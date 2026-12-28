@@ -395,13 +395,30 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
-                    VkDeviceSize bytes, uint32_t fillWord) {
+                    VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
+                    size_t spitch) {
     return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
-        if (src) {
-            const VkBufferCopy region{srcOffset, dstOffset, bytes};
-            vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+        if (rows == 1 || (dpitch == bytes && (!src || spitch == bytes))) {
+            if (src) {
+                const VkBufferCopy region{srcOffset, dstOffset, bytes * rows};
+                vkCmdCopyBuffer(cmd, src, dst, 1, &region);
+            } else {
+                vkCmdFillBuffer(cmd, dst, dstOffset, bytes * rows, fillWord);
+            }
+        } else if (src) {
+            // Bound host scratch without submitting or waiting per row.
+            VkBufferCopy regions[64];
+            uint32_t count = 0;
+            for (size_t row = 0; row < rows; ++row) {
+                regions[count++] = {srcOffset + row * spitch, dstOffset + row * dpitch, bytes};
+                if (count == 64 || row + 1 == rows) {
+                    vkCmdCopyBuffer(cmd, src, dst, count, regions);
+                    count = 0;
+                }
+            }
         } else {
-            vkCmdFillBuffer(cmd, dst, dstOffset, bytes, fillWord);
+            for (size_t row = 0; row < rows; ++row)
+                vkCmdFillBuffer(cmd, dst, dstOffset + row * dpitch, bytes, fillWord);
         }
         return hipSuccess;
     });

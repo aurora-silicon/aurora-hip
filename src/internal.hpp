@@ -28,7 +28,8 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 // The caller checks usage, range and alignment. Null source selects fill.
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
-                    VkDeviceSize bytes, uint32_t fillWord);
+                    VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
+                    size_t spitch);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,

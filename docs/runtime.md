@@ -50,6 +50,15 @@ Synchronous copies and frees wait for pending work. Aligned
 device-to-device asynchronous copies and fills use transfer commands.
 Pageable host transfers and unaligned operations complete synchronously.
 
+`hipMemcpy2DAsync` and `hipMemset2DAsync` use byte pitches. Aligned
+device rectangles submit as a single queue operation and can be captured
+in a graph. Contiguous rows collapse into one region. Padded copies group
+up to 64 row regions per Vulkan copy command. Source and destination
+rectangles should have disjoint memory ranges. Pageable storage and
+misaligned rows use the synchronous path and invalidate active capture.
+The [pitched test](../tests/pitched.cpp) checks three replays with changing
+source data, row guards, truncated allocations and unaligned host reads.
+
 ## Runtime compilation
 
 See [the module test](../tests/rtc.cpp). Use `hiprtcCreateProgram`,

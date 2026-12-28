@@ -51,9 +51,13 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 - [Runtime](docs/runtime.md) for memory, launches, streams, events and
   runtime compilation. The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
-- [hipBLAS](docs/blas.md) for FP32 vector operations and FP16/FP32 matrix products.
+  [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
+  exchange, subtraction, min, max and bitwise updates.
+- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
+  and FP16/FP32 matrix products.
 - [PyTorch bridge](docs/torch.md) for explicit FP16/FP32 matrix multiplication and gradients.
-- [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
+- [hipFFT](docs/fft.md) for batched 1D real and complex transforms
+  and 2D complex transforms with power-of-two dimensions.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR matrix–vector products.
 - [Mapped NumPy arrays](docs/array.md) with persistent storage shared by the CPU and GPU.

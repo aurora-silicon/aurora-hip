@@ -690,33 +690,41 @@ hipError_t hipStreamQuery(hipStream_t stream) {
 // transfers stay in the same queue as compute.
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
                           hipStream_t stream) {
+    return hipMemcpy2DAsync(dst, bytes, src, bytes, bytes, 1, kind, stream);
+}
+
+hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                            size_t height, hipMemcpyKind kind, hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
         if (auto e = r.checkCapture(stream))
             return e;
-        if (!bytes)
+        if (!width || !height)
             return hipSuccess;
         if (!dst || !src)
             return hipErrorInvalidValue;
         auto d = r.find(dst), s = r.find(src);
-        if ((d.alloc && d.remaining < bytes) || (s.alloc && s.remaining < bytes))
+        if (!fitsRows(dpitch, width, height, d) || !fitsRows(spitch, width, height, s))
             return hipErrorInvalidValue;
         if (auto e = validateCopy(d, s, kind))
             return e;
-        if (d.alloc && s.alloc && !((d.offset | s.offset | bytes) & 3) &&
-            (d.alloc != s.alloc || d.offset + bytes <= s.offset || s.offset + bytes <= d.offset)) {
+        const size_t pitches = height > 1 ? dpitch | spitch : 0;
+        if (d.alloc && s.alloc && !((d.offset | s.offset | width | pitches) & 3) &&
+            (d.alloc != s.alloc || d.offset + (height - 1) * dpitch + width <= s.offset ||
+             s.offset + (height - 1) * spitch + width <= d.offset)) {
+            auto submit = [=](Runtime& ctx) {
+                return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
+                                        d.offset, s.alloc->buffer, s.offset, width, 0, height,
+                                        dpitch, spitch);
+            };
             if (r.capture) {
                 r.capture->use(d.alloc);
                 r.capture->use(s.alloc);
-                r.capture->commands.emplace_back([d, s, bytes](Runtime& ctx) {
-                    return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
-                                            d.offset, s.alloc->buffer, s.offset, bytes, 0);
-                });
+                r.capture->commands.emplace_back(submit);
                 return hipSuccess;
             }
-            auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
-                                      s.alloc->buffer, s.offset, bytes, 0);
+            auto e = submit(r);
             if (!e)
                 r.mark(stream);
             return e;
@@ -725,33 +733,41 @@ hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKin
             return r.invalidate();
         if (auto e = aurora::synchronize(r.device))
             return e;
-        std::memmove(dst, src, bytes);
+        for (size_t row = 0; row < height; ++row)
+            std::memmove(static_cast<char*>(dst) + row * dpitch,
+                         static_cast<const char*>(src) + row * spitch, width);
         return hipSuccess;
     });
 }
+
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
+    return hipMemset2DAsync(dst, bytes, value, bytes, 1, stream);
+}
+
+hipError_t hipMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height,
+                            hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
         if (auto e = r.checkCapture(stream))
             return e;
-        if (!bytes)
+        if (!width || !height)
             return hipSuccess;
         auto d = r.find(dst);
-        if (d.remaining < bytes)
+        if (!d.alloc || !fitsRows(pitch, width, height, d))
             return hipErrorInvalidValue;
-        if (!((d.offset | bytes) & 3)) {
+        if (!((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
+            auto submit = [=](Runtime& ctx) {
+                return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
+                                        d.offset, VK_NULL_HANDLE, 0, width,
+                                        (value & 255u) * 0x01010101u, height, pitch, 0);
+            };
             if (r.capture) {
                 r.capture->use(d.alloc);
-                r.capture->commands.emplace_back([d, value, bytes](Runtime& ctx) {
-                    return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
-                                            d.offset, VK_NULL_HANDLE, 0, bytes,
-                                            (value & 255u) * 0x01010101u);
-                });
+                r.capture->commands.emplace_back(submit);
                 return hipSuccess;
             }
-            auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
-                                      VK_NULL_HANDLE, 0, bytes, (value & 255u) * 0x01010101u);
+            auto e = submit(r);
             if (!e)
                 r.mark(stream);
             return e;
@@ -760,7 +776,8 @@ hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream
             return r.invalidate();
         if (auto e = aurora::synchronize(r.device))
             return e;
-        std::memset(dst, value, bytes);
+        for (size_t row = 0; row < height; ++row)
+            std::memset(static_cast<char*>(dst) + row * pitch, value, width);
         return hipSuccess;
     });
 }
