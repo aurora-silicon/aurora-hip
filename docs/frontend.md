@@ -175,12 +175,30 @@ and half cast targets are unsupported. Continue to use the explicit half
 conversion intrinsics. See [the cast example](../tests/casts.hip) for
 chained casts and nested helper calls.
 
-## Local scalar type aliases
+## Scalar type aliases
 
-Declare `using Name = Type;` in the outermost block of a kernel or device
-helper. The target can be `float`, `int`, `unsigned`, `unsigned int`,
-`uint32_t`, an earlier local alias or a template type parameter that
-specializes to one of these types.
+Declare `using Name = Type;` at file scope or in the outermost block of a
+kernel or device helper. Use `float`, `int`, `unsigned`, `unsigned int`,
+`uint32_t` or an earlier visible alias. A local alias can also name a
+template type parameter that specializes to one of these types.
+
+A file-scope alias can appear in later kernel signatures, helper return
+types, parameters and device expressions. The frontend expands it only
+in device definitions and preserves the host declarations.
+
+```cpp
+using Real = float;
+using Index = unsigned;
+
+__device__ Real weight(Index i) { return Real(i) * 0.5f; }
+
+__global__ void scale(const Real input[], Real* output, Index n) {
+    Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = input[i] * weight(i);
+}
+```
+
+Local aliases have the scope of one function.
 
 ```cpp
 template <class T>
@@ -195,11 +213,12 @@ __global__ void assign_lane(T* out) {
 
 Aliases work in scalar declarations, array element types, constructors
 and scalar casts. Use a distinct name, declare it before use and avoid
-shadowing it in inner blocks. Devices do not import aliases from host
-code or file scope. Explicit helper template arguments are resolved
-before local aliases, so use the original template parameter or concrete
-type in those calls. Pointer, reference, qualified and vector aliases
-are unsupported. The [tiled example](../tests/type_alias.hip) uses
+shadowing it in inner blocks. Keep file-scope aliases and the device
+functions that use them outside namespaces and conditional compilation.
+Host-function aliases stay local to the host. Use concrete types for host
+template launches. Explicit helper template arguments can use file-scope
+aliases, but are resolved before local aliases. Pointer, reference,
+qualified and vector aliases are unsupported. The [tiled example](../tests/type_alias.hip) uses
 aliases for shared storage, per-thread arrays and a helper's return value.
 
 ## Local integer constants

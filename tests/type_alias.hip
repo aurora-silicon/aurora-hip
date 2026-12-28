@@ -1,6 +1,21 @@
-// Test local scalar aliases after specializing the kernel and a device helper.
+// Exercise file-scope and local type aliases across kernel and helper definitions.
 #include <cstdio>
 #include <hip/hip_runtime.h>
+
+using Scalar = float;
+using Sample = Scalar;
+using Position = unsigned int;
+
+__device__ Sample add_position(Scalar value, Position lane) {
+    return value + static_cast<Sample>(lane);
+}
+
+__global__ void add_indices(const Sample input[], Scalar* output, Position n) {
+    using Offset = Position;
+    Offset i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        output[i] = add_position(input[i], i);
+}
 
 template <class T> __device__ T adjust(T value, unsigned lane) {
     using Number = T;
@@ -43,6 +58,11 @@ int main() {
         x[i] = float(i * i) * 0.125f;
         a[i] = int(i * i) - 75;
     }
+    add_indices<<<3, 32>>>(x, y, n);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    for (Position i = 0; i < n; ++i)
+        CHECK(y[i] == x[i] + Sample(i));
     alias_tile<float><<<3, 32>>>(x, y);
     CHECK(hipGetLastError() == hipSuccess);
     alias_tile<int><<<3, 32>>>(a, b);
@@ -58,5 +78,5 @@ int main() {
     CHECK(hipFree(a) == hipSuccess);
     CHECK(hipFree(y) == hipSuccess);
     CHECK(hipFree(x) == hipSuccess);
-    std::puts("Local scalar aliases in tiled kernels and helpers passed");
+    std::puts("File and local scalar aliases in kernels and helpers passed");
 }

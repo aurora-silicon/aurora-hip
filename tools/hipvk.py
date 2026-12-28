@@ -1871,11 +1871,91 @@ def mask_source(source):
     return NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
 
 
+def file_aliases(source, masked):
+    """Expand earlier global aliases in device code, never in host C++."""
+    if 'using' not in masked:
+        return source, masked
+    # Braces or declarations in a macro body do not introduce C++ scopes.
+    scan = re.sub(r'^[ \t]*#(?:\\\n|[^\n])*', lambda m: ' ' * len(m[0]), masked, flags=re.M)
+    events = re.compile(
+        rf'\busing\s+({IDENT})\s*=\s*([^;{{}}]+);'
+        rf'|\b(?:__global__|__device__)\b[^;{{}}]*\{{|[{{}}]')
+    identifiers = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
+    bindings = {}
+    parts = []
+    depth = start = 0
+
+    def template_header(pos):
+        # Limit the scan to the current declaration, even in a large
+        # preprocessed translation unit containing many host aliases.
+        begin = max(scan.rfind(';', 0, pos), scan.rfind('}', 0, pos)) + 1
+        return re.search(r'\btemplate\s*<([^;{}]*)>\s*(?:(?:inline|static|__forceinline__)\s+)*$',
+                         scan[begin:pos])
+
+    for event in events.finditer(scan):
+        if event[1]:
+            if depth:
+                continue
+            name, target = event.groups()
+            # Preprocessed runtime headers also define built-in HIP aliases.
+            if name in HALF + BFLOAT or name in VECTORS or name in TEMPLATE_TYPES:
+                continue
+            target = ' '.join(target.split())
+            if re.fullmatch(TYPE, target):
+                kind, origins = TEMPLATE_TYPES[target], ()
+            else:
+                kind, origins = bindings.get(target, (None, ()))
+            # Only validate declarations that actually feed a device use.
+            # Unrelated C++ types and templates are the host compiler's job.
+            if name in bindings or template_header(event.start()):
+                kind = None
+            bindings[name] = (kind, origins + (event,))
+        elif event[0] in ('{', '}'):
+            depth += 1 if event[0] == '{' else -1
+        else:
+            depth += 1
+            if not bindings:
+                continue
+            end = body_end(scan, event, 'device function')
+            checked = set()
+            for token in identifiers.finditer(scan, event.start(), end):
+                name = token[0]
+                if name not in bindings:
+                    continue
+                kind, origins = bindings[name]
+                if depth != 1 or not kind:
+                    raise ValueError(f'{name}: unsupported or ambiguous file-scope type alias')
+                if not checked:
+                    validate_source(masked[:event.start()], masked[event.start():end])
+                if name not in checked:
+                    for origin in origins:
+                        validate_source(masked[:origin.start()], masked[origin.start():origin.end()])
+                    checked.add(name)
+                    header = template_header(event.start())
+                    if header and re.search(rf'\b{name}\b', header[1]):
+                        raise ValueError(f'template parameter shadows file-scope alias {name}')
+                before = scan[event.start():token.start()].rstrip()
+                after = scan[token.end():end].lstrip()
+                if (re.search(r'\busing$', before)
+                        or not re.match(rf'(?:{IDENT}|[(*&>,);])', after)
+                        or (after.startswith(';') and not before.endswith('='))
+                        or (after.startswith(')') and not before.endswith('('))
+                        or re.search(rf'\b(?:{TYPE}|bool)\s*[*&]?$', before)):
+                    raise ValueError(f'unsupported use or shadowing of file-scope alias {name}')
+                parts.extend((source[start:token.start()], kind))
+                start = token.end()
+    if not parts:
+        return source, masked
+    source = ''.join(parts) + source[start:]
+    return source, mask_source(source)
+
+
 def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allow_host_only=False,
                     preprocessed=False, expressions=None):
     """Visit compiled kernels in source order, optionally retaining host spans."""
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
-    source, masked = specialize_templates(source, mask_source(source), preprocessed, expressions)
+    source, masked = file_aliases(source, mask_source(source))
+    source, masked = specialize_templates(source, masked, preprocessed, expressions)
     source, masked = specialize_helpers(source, masked)
     names = set()
     helpers = {}

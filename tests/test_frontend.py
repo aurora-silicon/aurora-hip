@@ -150,15 +150,77 @@ class Frontend(unittest.TestCase):
             host = hipvk.translate(source, validate=validate)
             self.assertIn('using Real = float;', host)
             self.assertNotIn('using Real = T;', host)
+            self.assertIn('using Scalar = float;', host)
+            self.assertIn('using Sample = Scalar;', host)
+            self.assertIn('const float* input, float* output, unsigned n', host)
+            self.assertIn('x[i] + Sample(i)', host)
             self.assertEqual(host.count('128, false, true,'), 2)
-            self.assertEqual(compile_shader.call_count, 2)
-            for kind, call in zip(('float', 'int'), compile_shader.call_args_list):
+            self.assertEqual(compile_shader.call_count, 3)
+            global_code = compile_shader.call_args_list[0].args[0]
+            self.assertIn('float hipvk_fn_add_position(float v_value, uint v_lane)', global_code)
+            self.assertIn('uint v_i = gl_WorkGroupID.x', global_code)
+            self.assertIn('readonly buffer B0 { float v_input[];', global_code)
+            for kind, call in zip(('float', 'int'), compile_shader.call_args_list[1:]):
                 code = call.args[0]
                 self.assertNotIn('using ', code)
                 self.assertIn(f'shared {kind} v_tile[32];', code)
                 self.assertIn(f'{kind} v_pair[2];', code)
                 self.assertIn(f'{kind} v_weight = {kind}(v_lane);', code)
                 self.assertIn(f'return {kind}(v_value + v_weight);', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_file_alias_visibility(self, compile_shader):
+        source = """
+            #ifndef HEADER
+            #define HEADER
+            #define OPEN_BRACE {
+            // using Real = int;
+            using Real = float;
+            using x = uint32_t;
+            using Output = Real;
+            namespace other { using Real = int; }
+            void host() { using Real = double; Real y = 2.0; }
+            template<class T> __device__ T identity(T value) { return value; }
+            __global__ void copy(const Real* a, Output* b) {
+                constexpr x Width = 8;
+                __shared__ Real tile[Width];
+                x lane = threadIdx.x;
+                tile[lane] = identity<Real>(a[lane]);
+                b[lane] = Output(tile[lane]);
+            }
+            #endif
+        """
+        host = hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        self.assertIn('void host() { using Real = double; Real y = 2.0; }', host)
+        self.assertIn('namespace other { using Real = int; }', host)
+        code = compile_shader.call_args.args[0]
+        self.assertIn('shared float v_tile[8];', code)
+        self.assertIn('uint v_lane = gl_LocalInvocationID.x;', code)
+        self.assertIn('hipvk_fn_aurora_helper_identity_float(', code)
+        self.assertIn('float(v_tile[v_lane])', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_file_alias_limits(self, compile_shader):
+        kernel = '__global__ void k(Real* a) { a[0] = Real(1); }'
+        alias = 'using Real = float;'
+        for source in [
+            kernel + alias,
+            'namespace detail { ' + alias + ' }' + kernel,
+            'void host() { ' + alias + ' }' + kernel,
+            'using Real = double;' + kernel,
+            'using Real = float*;' + kernel,
+            'using Real = Later; using Later = int;' + kernel,
+            'using Real = int;' + alias + kernel,
+            '#ifdef FEATURE\n' + alias + '\n#endif\n' + kernel,
+            '#define Real int\n' + alias + '\n#undef Real\n' + kernel,
+            alias + 'namespace detail { using Real = int; ' + kernel + ' }',
+            alias + '__global__ void k(float* a) { using Real = int; }',
+            alias + '__global__ void k(float* a) { int Real = 3; }',
+            alias + 'template<class Real> ' + kernel + 'k<int><<<1,1>>>(p);',
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+        compile_shader.assert_not_called()
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_alias_scope_and_members(self, compile_shader):
