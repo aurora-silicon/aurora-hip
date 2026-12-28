@@ -618,3 +618,36 @@ captured on both implementations.
 
 Framework passed all 120 static checks with Clang validation and all
 175 shared checks at `8ce05dd`, with native AMD coverage counted separately.
+
+## 2026-12-28, volume transfers and executable graph updates
+
+M4 and M5 Max each passed 129 ARM64 programs, four capability overrides
+and live HIPRTC checks at `ccc2db6` on Linux 7.4.0-1-daily41+ with Vulkan
+2084903cff9. Both passed 57 mapped checks and the decoder examples.
+At `35e2683` both passed all 58 mapped checks, including 192 randomized
+volume copies against NumPy slicing. Half deliberately used four-byte
+alignment and graph replay. The other half varied offsets, widths and
+strides in single bytes. Each comparison covered the entire destination
+allocation, including padding and untouched planes.
+
+[Heat diffusion](../examples/heat3d.hip) evolved 7,315 cells for 24 steps.
+Maximum absolute error against dense FP64 was 8.29e-8 on both Macs,
+Radeon Vulkan and native AMD HIP on gfx1151. The [3D copy test](../tests/volume_memory.cpp)
+also exercised a five-plane subregion with 85 rows, nonzero X/Y/Z
+coordinates and changed inputs across graph replays.
+
+The [graph controls](../tests/graph_nodes.hip) and [replacement test](../tests/graph_update.hip)
+passed on both Macs and both Radeon paths. The mapped decoder cloned
+its training sequence and skipped the backward pass and all ten weight
+updates, checking the forward output, untouched gradients and unchanged
+weights. The original graph then passed the 24 checked and 24 queued
+training replays. A separate Radeon Vulkan stress check ran 256 pairs
+of clones across all eight enable masks of a three-command chain and
+verified storage release.
+
+Framework passed 127 static checks with Clang validation and 182 shared
+checks before adding the randomized volume test. The latter passed in a
+six-test rerun. Native AMD HIP passed 33 syntax checks and 54 programs,
+including symmetric BLAS and graph node controls. The update and heat
+clients passed separately, bringing total native executions to 56.
+M1 and M5 Ultra were reserved elsewhere during these checks.
