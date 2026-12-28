@@ -1,6 +1,6 @@
 #pragma once
 
-// Host source adapter for the FP32 operations implemented in Aurora hipBLAS.
+// Host source adapter for the operations implemented in Aurora hipBLAS.
 // CUDA and HIP assign different integers to status and operation enums.
 #include <cuda_runtime.h>
 #include <hipblas/hipblas.h>
@@ -129,6 +129,21 @@ inline cublasStatus_t cublasSgemmStridedBatched(
     const float* alpha, const float* a, int lda, long long strideA, const float* b, int ldb,
     long long strideB, const float* beta, float* c, int ldc, long long strideC, int count) {
     return aurora::cublas::status(hipblasSgemmStridedBatched(
+        h, aurora::cublas::operation(ta), aurora::cublas::operation(tb), m, n, k, alpha,
+        a, lda, strideA, b, ldb, strideB, beta, c, ldc, strideC, count));
+}
+inline cublasStatus_t cublasHgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                                  int m, int n, int k, const __half* alpha, const __half* a, int lda,
+                                  const __half* b, int ldb, const __half* beta, __half* c, int ldc) {
+    return aurora::cublas::status(hipblasHgemm(h, aurora::cublas::operation(ta),
+                                              aurora::cublas::operation(tb), m, n, k, alpha,
+                                              a, lda, b, ldb, beta, c, ldc));
+}
+inline cublasStatus_t cublasHgemmStridedBatched(
+    cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
+    const __half* alpha, const __half* a, int lda, long long strideA, const __half* b, int ldb,
+    long long strideB, const __half* beta, __half* c, int ldc, long long strideC, int count) {
+    return aurora::cublas::status(hipblasHgemmStridedBatched(
         h, aurora::cublas::operation(ta), aurora::cublas::operation(tb), m, n, k, alpha,
         a, lda, strideA, b, ldb, strideB, beta, c, ldc, strideC, count));
 }

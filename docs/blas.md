@@ -1,4 +1,4 @@
-# FP32 hipBLAS subset
+# hipBLAS subset
 
 Include `<hipblas/hipblas.h>` and link the CMake target `aurora_hipblas`.
 An ordinary C++17 host program can call the library directly. The library's
@@ -17,6 +17,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasHgemm` | FP16 matrices, FP32 accumulation | Column-major matrices |
+| `hipblasHgemmStridedBatched` | One FP16 GEMM per batch | Strides count FP16 elements |
 
 Create one handle per concurrent caller with `hipblasCreate`. Select a live
 HIP stream with `hipblasSetStream` or use the default stream. Keep the stream
@@ -26,7 +28,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
 ## Memory and scalar conventions
 
 - Allocate vectors and matrices with Aurora's `hipMalloc`. Passing pointers
-  into a larger allocation works at float alignment. Matrix leading dimensions
+  into a larger allocation works at element alignment. Matrix leading dimensions
   count elements between consecutive column starts. For a negative vector
   increment pass the lowest address of the view. Its first logical element
   is at offset `(n - 1) * abs(inc)`.
@@ -54,10 +56,25 @@ magnitude and a scaled sum of squares per partial so large and small
 inputs avoid intermediate overflow or underflow.
 
 The implementation covers these source APIs only. It does not load ROCm
-binaries or implement mixed precision. [The tests](../tests/blas.cpp)
+binaries. [The tests](../tests/blas.cpp)
 exercise non-square shapes, transposed storage, offsets, padding, signed
 increments, zero coefficients, a multi-pass GPU reduction and both pointer
 modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.
+
+## Half-precision matrix multiplication
+
+Check `hipDeviceProp_t::hasHalf` before using HGEMM. The public
+`hipblasHalf`, `__half` and `half` types all use IEEE binary16 storage.
+Supply matrices and both coefficients in this type. Device scalar mode
+copies two bytes per coefficient. The kernel converts inputs to FP32
+before multiplication, accumulates and applies α and β in FP32, then
+converts the result to FP16. A device without FP16 support returns
+`HIPBLAS_STATUS_NOT_SUPPORTED` for an HGEMM launch.
+
+[The HGEMM test](../tests/hgemm.cpp) checks all transpose combinations,
+odd strides and subviews, a broadcast input batch, both pointer modes
+and a cancellation case that distinguishes FP32 from FP16 accumulation.
+Run `ctest --test-dir build -R '^hgemm$' --output-on-failure`.
 
 ## Training example
 
@@ -75,7 +92,7 @@ build/train_xor
 
 ## CUDA source adapter
 
-`<cublas_v2.h>` exposes the same FP32 routines with `cublas` prefixes,
+`<cublas_v2.h>` exposes the same FP32 and FP16 routines with `cublas` prefixes,
 including stream and pointer mode accessors. The header translates
 operation and status codes and provides `cublasGetStatusName`. Link
 `aurora_hipblas` directly or use the driver's `-lcublas` alias. CUDA

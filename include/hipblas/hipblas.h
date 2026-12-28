@@ -1,10 +1,12 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
-// Source-compatible FP32 subset. Handles and device pointers belong to Aurora.
+// Source-compatible subset. Handles and device pointers belong to Aurora.
 using hipblasHandle_t = void*;
 using hipblasStride = int64_t;
+using hipblasHalf = __half;
 enum hipblasStatus_t {
     HIPBLAS_STATUS_SUCCESS = 0,
     HIPBLAS_STATUS_NOT_INITIALIZED = 1,
@@ -59,5 +61,16 @@ hipblasStatus_t hipblasSgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
     const float* b, int ldb, long long strideB, const float* beta, float* c, int ldc,
+    long long strideC, int batchCount);
+
+// FP16 storage and coefficients, FP32 accumulation.
+hipblasStatus_t hipblasHgemm(hipblasHandle_t handle, hipblasOperation_t transA,
+                             hipblasOperation_t transB, int m, int n, int k,
+                             const hipblasHalf* alpha, const hipblasHalf* a, int lda,
+                             const hipblasHalf* b, int ldb, const hipblasHalf* beta, hipblasHalf* c, int ldc);
+hipblasStatus_t hipblasHgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* a, int lda, long long strideA,
+    const hipblasHalf* b, int ldb, long long strideB, const hipblasHalf* beta, hipblasHalf* c, int ldc,
     long long strideC, int batchCount);
 }

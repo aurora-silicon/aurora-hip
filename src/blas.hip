@@ -1,4 +1,5 @@
 #include <hipblas/hipblas.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <new>
@@ -25,35 +26,43 @@ hipblasStatus_t status(hipError_t result) {
     }
 }
 
-hipblasStatus_t scalar(hipblasHandle_t handle, const float* ptr, float& value) {
+template<class T>
+hipblasStatus_t scalar(hipblasHandle_t handle, const T* ptr, float& value) {
     if (!ptr) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
     if (ctx->mode == HIPBLAS_POINTER_MODE_DEVICE) {
-        auto err = hipMemcpyAsync(&value, ptr, sizeof(value), hipMemcpyDeviceToHost, ctx->stream);
-        return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+        T stored;
+        auto err = hipMemcpyAsync(&stored, ptr, sizeof(T), hipMemcpyDeviceToHost, ctx->stream);
+        if (err == hipSuccess) err = hipStreamSynchronize(ctx->stream);
+        if (err != hipSuccess) return status(err);
+        value = static_cast<float>(stored);
+    } else {
+        value = static_cast<float>(*ptr);
     }
-    value = *ptr;
     return HIPBLAS_STATUS_SUCCESS;
 }
 
-// Descriptor offsets may require stricter alignment than a float. Bind the
+// Descriptor offsets may require stricter alignment than the element type. Bind the
 // whole allocation and add the subview offset inside the kernel instead.
-struct View {
-    float* base;
+template<class T> struct BufferView {
+    T* base;
     unsigned offset;
 };
 
-bool view(const float* ptr, uint64_t last, View& result) {
+using View = BufferView<float>;
+
+template<class T>
+bool view(const T* ptr, uint64_t last, BufferView<T>& result) {
     void* base;
     size_t size;
-    if (!ptr || hipMemGetAddressRange(&base, &size, const_cast<float*>(ptr)) != hipSuccess)
+    if (!ptr || hipMemGetAddressRange(&base, &size, const_cast<T*>(ptr)) != hipSuccess)
         return false;
     size_t bytes = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base);
-    uint64_t offset = bytes / sizeof(float);
-    if (bytes % sizeof(float) || offset + last > UINT32_MAX ||
-        offset + last >= size / sizeof(float))
+    uint64_t offset = bytes / sizeof(T);
+    if (bytes % sizeof(T) || offset + last > UINT32_MAX ||
+        offset + last >= size / sizeof(T))
         return false;
-    result = {static_cast<float*>(base), static_cast<unsigned>(offset)};
+    result = {static_cast<T*>(base), static_cast<unsigned>(offset)};
     return true;
 }
 
@@ -239,8 +248,9 @@ uint64_t last_element(int rows, int cols, int ld) {
 // Require disjoint output spans. Input batches may overlap, including a
 // stride of zero for a matrix shared by every batch. Bound the stride before
 // multiplying by a 32-bit batch count so the host calculation cannot wrap.
-bool matrix_view(const float* ptr, int rows, int cols, int ld, int count, long long stride,
-                 bool output, View& result) {
+template<class T>
+bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long stride,
+                 bool output, BufferView<T>& result) {
     uint64_t last = last_element(rows, cols, ld);
     if (count == 1) return view(ptr, last, result);
     if (stride < 0 || stride > UINT32_MAX || (output && uint64_t(stride) <= last))
@@ -270,6 +280,72 @@ __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
             }
         }
     }
+}
+
+// Half precision is limited to storage. Widen both operands before multiplying
+// and round once after applying both FP32 coefficients.
+__global__ void hgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
+                             const __half* a, unsigned a0, unsigned ar, unsigned ac,
+                             const __half* b, unsigned b0, unsigned br, unsigned bc,
+                             float beta, __half* c, unsigned c0, unsigned cr, unsigned ldc,
+                             unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned bi = b0 + batch * sb;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+                float sum = 0.0f;
+                for (unsigned p = 0u; p < k; ++p)
+                    sum += __half2float(a[ai + row * ar + p * ac]) *
+                           __half2float(b[bi + p * br + col * bc]);
+                unsigned i = ci + col * ldc + row * cr;
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * __half2float(c[i]);
+                c[i] = __float2half_rn(result);
+            }
+        }
+    }
+}
+
+template<class T, class Kernel>
+hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const T* alpha, const T* a, int lda, long long strideA,
+    const T* b, int ldb, long long strideB, const T* beta, T* c, int ldc,
+    long long strideC, int batchCount) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
+    bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
+    if (m < 0 || n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, ta ? k : m) ||
+        ldb < std::max(1, tb ? n : k) || ldc < std::max(1, m))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
+    float scaleA = 0, scaleC;
+    auto err = scalar(handle, beta, scaleC);
+    if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    if (k) {
+        err = scalar(handle, alpha, scaleA);
+        if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    }
+    if (scaleA == 0) k = 0;
+    if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
+
+    BufferView<T> vc;
+    if (!matrix_view(c, m, n, ldc, batchCount, strideC, true, vc))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    // With no product, A and B need not exist. Supply valid descriptors for
+    // the unused shader arguments and let the empty reduction produce zero.
+    BufferView<T> va = vc, vb = vc;
+    if (k && (!matrix_view(a, ta ? k : m, ta ? m : k, lda, batchCount, strideA, false, va) ||
+              !matrix_view(b, tb ? n : k, tb ? k : n, ldb, batchCount, strideB, false, vb)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    dim3 grid(groups(m, 16), groups(n, 8), groups(batchCount, 1));
+    return status(hipLaunchKernelGGL(kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
+                                     va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
+                                     vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
+                                     scaleC, vc.base, vc.offset, 1, ldc, batchCount,
+                                     strideA, strideB, strideC));
 }
 } // namespace
 
@@ -435,37 +511,23 @@ hipblasStatus_t hipblasSgemmStridedBatched(
     int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
     const float* b, int ldb, long long strideB, const float* beta, float* c, int ldc,
     long long strideC, int batchCount) {
-    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
-    if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
-    bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
-    if (m < 0 || n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, ta ? k : m) ||
-        ldb < std::max(1, tb ? n : k) || ldc < std::max(1, m))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
-    float scaleA = 0, scaleC;
-    auto err = scalar(handle, beta, scaleC);
-    if (err != HIPBLAS_STATUS_SUCCESS) return err;
-    if (k) {
-        err = scalar(handle, alpha, scaleA);
-        if (err != HIPBLAS_STATUS_SUCCESS) return err;
-    }
-    if (scaleA == 0) k = 0;
-    if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
+    return gemm(sgemm_kernel, handle, transA, transB, m, n, k, alpha, a, lda, strideA,
+                b, ldb, strideB, beta, c, ldc, strideC, batchCount);
+}
 
-    View vc;
-    if (!matrix_view(c, m, n, ldc, batchCount, strideC, true, vc))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    // With no product, A and B need not exist. Supply valid descriptors for
-    // the unused shader arguments and let the empty reduction produce zero.
-    View va = vc, vb = vc;
-    if (k && (!matrix_view(a, ta ? k : m, ta ? m : k, lda, batchCount, strideA, false, va) ||
-              !matrix_view(b, tb ? n : k, tb ? k : n, ldb, batchCount, strideB, false, vb)))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    auto stream = static_cast<Context*>(handle)->stream;
-    dim3 grid(groups(m, 16), groups(n, 8), groups(batchCount, 1));
-    return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
-                                     va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
-                                     vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
-                                     scaleC, vc.base, vc.offset, 1, ldc, batchCount,
-                                     strideA, strideB, strideC));
+hipblasStatus_t hipblasHgemm(hipblasHandle_t handle, hipblasOperation_t transA,
+                             hipblasOperation_t transB, int m, int n, int k,
+                             const hipblasHalf* alpha, const hipblasHalf* a, int lda,
+                             const hipblasHalf* b, int ldb, const hipblasHalf* beta, hipblasHalf* c, int ldc) {
+    return hipblasHgemmStridedBatched(handle, transA, transB, m, n, k, alpha, a, lda, 0,
+                                      b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+hipblasStatus_t hipblasHgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* a, int lda, long long strideA,
+    const hipblasHalf* b, int ldb, long long strideB, const hipblasHalf* beta, hipblasHalf* c, int ldc,
+    long long strideC, int batchCount) {
+    return gemm(hgemm_kernel, handle, transA, transB, m, n, k, alpha, a, lda, strideA,
+                b, ldb, strideB, beta, c, ldc, strideC, batchCount);
 }
