@@ -38,6 +38,33 @@ def check(build_dir, installed):
         (cwd / 'bad.hip').write_text('__global__ void bad(double* a) {}')
         run(driver, '-c', 'bad.hip', error='unsupported kernel argument')
 
+        # Offline output can be loaded by a plain C++ client with no compiler
+        # executable on its runtime search path.
+        run(driver, '--genco', ROOT / 'examples/vector_add.hip', '-o', 'add.bundle')
+        before = (cwd / 'add.bundle').read_bytes()
+        run(driver, '--genco', 'bad.hip', '-o', 'add.bundle', error='unsupported kernel argument')
+        if before != (cwd / 'add.bundle').read_bytes():
+            raise RuntimeError('failed compilation overwrote a good module')
+        (cwd / 'loader.cpp').write_text(r"""
+#include <hip/hip_runtime.h>
+int main() {
+    hipModule_t module;
+    hipFunction_t add;
+    if (hipModuleLoad(&module,"add.bundle") || hipModuleGetFunction(&add,module,"add")) return 1;
+    float* a;
+    if (hipMallocManaged(&a, 3 * sizeof(float))) return 2;
+    float *b = a+1, *c = a+2;
+    *a = 42; *b = -5; *c = 0;
+    unsigned n = 1;
+    void* params[] = {&a,&b,&c,&n};
+    if (hipModuleLaunchKernel(add,1,1,1,1,1,1,0,nullptr,params,nullptr) ||
+        hipModuleUnload(module) || hipDeviceSynchronize() || *c != 37) return 3;
+    return hipFree(a);
+}
+""")
+        run(driver, 'loader.cpp', '-o', 'loader')
+        run(cwd / 'loader')
+
         # Single-step translation and linking, including a nontrivial kernel.
         run(driver, ROOT / 'tests' / 'reduce.hip', '-O2', '-o', 'test reduce')
         run(cwd / 'test reduce')
@@ -102,6 +129,8 @@ int main() {
 ''')
         run(driver, 'plan.cu', '-Wl,--as-needed', '-lcufft', '-o', 'test_plan')
         run(cwd / 'test_plan')
+        run(driver, ROOT / 'tests' / 'sparse.cpp', '-lhipsparse', '-o', 'test_sparse')
+        run(cwd / 'test_sparse')
 
 
 if __name__ == '__main__':

@@ -35,6 +35,7 @@ Use separate compile steps for sources with conflicting local header names.
 | `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
 | `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
+| `-lhipsparse` | `libaurora_hipsparse` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and
@@ -91,3 +92,13 @@ generated sources, invoke `hipvk.py` directly.
 
 Run `python3 tests/test_driver.py build` for the end-to-end driver test.
 Append an installed `hipcc` path to exercise a staged installation.
+
+## Offline module compilation
+
+Use `tools/hipcc --genco examples/vector_add.hip -o build/add.bundle` to
+compile a single source file into an Aurora module without a host C++
+build. This mode accepts the input and an explicit output path. The
+generated image contains device kernels and argument metadata. Load it
+with `hipModuleLoad` and select `add` via `hipModuleGetFunction`. The
+target needs only the Aurora runtime and Vulkan. Rebuild modules before
+using a runtime older than their image version.

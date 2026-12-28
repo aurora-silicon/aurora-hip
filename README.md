@@ -52,6 +52,7 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 - [PyTorch bridge](docs/torch.md) for explicit FP16/FP32 matrix multiplication and gradients.
 - [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
+- [hipSPARSE](docs/sparse.md) for FP32 CSR matrix–vector products.
 - [Mapped NumPy arrays](docs/array.md) with persistent storage shared by the CPU and GPU.
 
 ## Scope
@@ -73,12 +74,13 @@ use different Python environments.
 ```sh
 cmake -S . -B build-shared -DBUILD_SHARED_LIBS=ON \
   -DAURORA_TORCH_PYTHON=/path/to/torch/bin/python \
+  -DAURORA_NUMPY_PYTHON=/path/to/numpy/bin/python \
   -DAURORA_TRITON_PYTHON=/path/to/triton/bin/python
 cmake --build build-shared --parallel 3
 ctest --test-dir build-shared --output-on-failure
 ```
 
-Omit either interpreter to skip its tests. These settings have no effect
+Omit any interpreter to skip its tests. These settings have no effect
 on the interpreter used by the HIP frontend.
 
 See the [validation record](docs/validation.md) for the tested revisions,
