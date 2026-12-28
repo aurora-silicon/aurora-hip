@@ -909,3 +909,39 @@ Both Framework builds passed the expanded driver test with Clang
 validation. A function-like macro expanded a two-argument launch bound
 using a command-line definition. The driver rejected 33 threads, accepted
 32 and returned 43 through nested conversion intrinsics.
+
+### December 28, 2026 – stream-ordered memory, symmetric bands and funnel shifts
+
+At 91359d8 the M4 and M5 Max passed 162 programs, five capability overrides
+and live HIPRTC on daily41 with Vulkan Aurora 2084903cff9. Both passed
+90 mapped tests at c8f59d0. Each decoder matched 282 tokens in FP32 and
+Q4. M1 and M5 Ultra were reserved. No performance tests were run.
+
+The [allocator client](../tests/async_alloc.hip) checked cross-stream
+event ordering, reuse at a new allocation generation, stale graph
+rejection, trimming and 137 queued temporary buffers. The [concurrent
+client](../tests/pool_threads.cpp) checked 1,572,864 copied bytes across
+four threads sharing one pool with interleaved trims. The budget fallback
+counted the same Vulkan reservation once in each of its live, pending
+and idle states. The [funnel shifts](../tests/funnel.hip) matched a
+64-bit host reference for 2,448 input combinations per operation.
+
+The [heat example](../examples/banded_heat.py) preserved mean temperature
+and matched discrete cosine decay on both Macs after 64 steps. Maximum
+absolute errors were 5.18e-6 and 3.84e-6 for rates 0.125 and 0.1875.
+A separate Framework check with NumPy seed 29537 compared 130,374
+outputs from 576 symmetric band replays to dense FP64 products. Maximum
+absolute error was below 1.38e-5.
+
+Framework passed 159 static checks with Clang validation and 222 shared
+checks at 91359d8. AMD gfx1151 passed 34 SDK syntax checks and 87 executions
+in the batch. The added concurrent client and expanded allocation and
+memory checks also passed individually on AMD.
+
+At 9928730 the public device attribute values matched all 14 corresponding
+AMD SDK entries. Runtime, CUDA and async allocation tests passed again
+on both Framework builds and both Macs. These were targeted reruns.
+An application compiled against the 8918d47 header read matching UUIDs
+from the new shared library without modifying the 128-byte trailing guard.
+The runtime test also checked that legacy attribute 88 still queries warp
+size while new clients use 88 for pool support.
