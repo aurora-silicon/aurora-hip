@@ -33,5 +33,5 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars);
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords);
 } // namespace aurora

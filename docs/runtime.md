@@ -57,3 +57,17 @@ and pass an array of addresses of argument values to
 standard output. Use only trusted compiler output. Module unloading
 invalidates its function handles while already submitted work retains
 its Vulkan resources.
+
+## Shared memory
+
+Static workgroup array sizes are counted by the translator. A kernel may
+also declare one `extern __shared__` array of 32-bit elements. Supply a
+positive byte count divisible by four as the third launch configuration
+field. The runtime checks the sum of static and dynamic sizes against
+the device limit. The dynamic length in words is Vulkan specialization
+constant 3 and forms part of the pipeline cache key. Applications must
+still size the array for their own indexing pattern.
+
+Aurora image version 2 includes the static byte count and a dynamic
+shared array flag for each function. The loader still reads version 1
+images, which lack this metadata.

@@ -8,14 +8,14 @@ import hipvk
 
 
 def main():
-    lines = ['AURORA_HIP_1']
+    lines = ['AURORA_HIP_2']
 
-    def emit_kernel(name, args, words):
+    def emit_kernel(name, args, words, static_bytes, dynamic):
         if not name.isascii():
             raise ValueError('runtime kernel names must be ASCII')
         layout = ''.join('p' if arg.pointer else 's' for arg in args)
         code = ''.join(f'{word:08x}' for word in words)
-        lines.append(f'{name} {layout} {code}')
+        lines.append(f'{name} {layout} {static_bytes} {int(dynamic)} {code}')
 
     try:
         hipvk.compile_kernels(sys.stdin.read(), emit_kernel)

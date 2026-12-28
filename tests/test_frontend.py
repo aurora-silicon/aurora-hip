@@ -19,12 +19,18 @@ class Frontend(unittest.TestCase):
             return subprocess.run([tool], input=text, text=True, capture_output=True)
 
         first = 'extern "C" __global__ void scale(float x, float* a) { a[0] *= x; }'
-        second = '__global__ void copy(const int* a, int* b, int i) { b[i] = a[i]; }'
+        second = '''__global__ void copy(const int* a, int* b, int i) {
+            __shared__ int x[2][3];
+            extern __shared__ int scratch[];
+            x[0][0] = a[i];
+            scratch[0] = x[0][0];
+            b[i] = scratch[0];
+        }'''
         result = compile_source(first + '\n' + second)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        self.assertRegex(result.stdout, r'^AURORA_HIP_1\nscale sp 07230203(?:[0-9a-f]{8})+\n'
-                                        r'copy pps 07230203(?:[0-9a-f]{8})+\n\Z')
+        self.assertRegex(result.stdout, r'^AURORA_HIP_2\nscale sp 0 0 07230203(?:[0-9a-f]{8})+\n'
+                                        r'copy pps 24 1 07230203(?:[0-9a-f]{8})+\n\Z')
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -38,7 +44,7 @@ class Frontend(unittest.TestCase):
 
     def test_argument_order_and_builtins(self):
         args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
-        source = hipvk.shader(args, """
+        source, static_bytes, dynamic = hipvk.shader(args, """
             const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < n) out[i] = scale * a[i];
         """)
@@ -47,7 +53,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('float v_scale;\n    uint v_n;', source)
         self.assertIn('uint v_i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;', source)
         self.assertIn('v_out[v_i] = v_scale * v_a[v_i];', source)
-        host = hipvk.wrapper('scale_copy', args, [0x07230203])
+        self.assertEqual((static_bytes, dynamic), (0, False))
+        host = hipvk.wrapper('scale_copy', args, [0x07230203], static_bytes, dynamic)
         self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
         self.assertIn('0x07230203', host)
 
@@ -66,13 +73,14 @@ class Frontend(unittest.TestCase):
 
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
-        source = hipvk.shader(args, '''
+        source, static_bytes, dynamic = hipvk.shader(args, '''
             __shared__ unsigned int tile[8][8];
             tile[threadIdx.y][threadIdx.x] = unsigned(in[threadIdx.x]);
             __syncthreads();
             atomicAdd(&out[0], tile[0][0]);
             float x = sqrtf(fabsf(float(in[0])));
         ''')
+        self.assertEqual((static_bytes, dynamic), (256, False))
         self.assertIn('readonly buffer B0 { int v_in[];', source)
         self.assertIn('buffer B1 { uint v_out[];', source)
         self.assertLess(source.index('shared uint v_tile[8][8];'), source.index('void main()'))

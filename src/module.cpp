@@ -11,6 +11,8 @@
 
 struct ihipFunction_t {
     std::string layout;
+    uint32_t staticBytes{};
+    bool dynamic{};
     std::vector<uint32_t> words;
 };
 struct ihipModule_t {
@@ -23,12 +25,16 @@ std::map<hipModule_t, std::unique_ptr<ihipModule_t>> modules;
 
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
-    if (!std::getline(in, line) || line != "AURORA_HIP_1")
+    if (!std::getline(in, line) || (line != "AURORA_HIP_1" && line != "AURORA_HIP_2"))
         return false;
+    const bool hasSharedInfo = line == "AURORA_HIP_2";
     while (std::getline(in, line)) {
         std::istringstream fields(line);
         std::string name, layout, hex, extra;
-        if (!(fields >> name >> layout >> hex) || fields >> extra ||
+        uint32_t staticBytes = 0;
+        bool dynamic = false;
+        if (!(fields >> name >> layout) || (hasSharedInfo && !(fields >> staticBytes >> dynamic)) ||
+            !(fields >> hex) || fields >> extra ||
             layout.find_first_not_of("ps") != std::string::npos ||
             layout.find('p') == std::string::npos || hex.size() % 8 || hex.size() < 40)
             return false;
@@ -37,6 +43,8 @@ bool parse(std::istream& in, ihipModule_t& module) {
             return false;
         auto& fn = it->second;
         fn.layout = std::move(layout);
+        fn.staticBytes = staticBytes;
+        fn.dynamic = dynamic;
         fn.words.resize(hex.size() / 8);
         auto p = hex.data();
         for (auto& word : fn.words) {
@@ -136,6 +144,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned gx, unsigned gy, uns
             }
         }
         return aurora::launch({gx, gy, gz}, {bx, by, bz}, shared, stream, fn->words.data(),
-                              fn->words.size() * sizeof(uint32_t), pointers, scalars);
+                              fn->words.size() * sizeof(uint32_t), pointers, scalars,
+                              fn->staticBytes, fn->dynamic);
     });
 }

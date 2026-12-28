@@ -112,6 +112,7 @@ template <class T> uint32_t bits(T value) {
 }
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
                   size_t bytes, const std::vector<const void*>& pointers,
-                  const std::vector<uint32_t>& scalars);
+                  const std::vector<uint32_t>& scalars, size_t staticBytes = 0,
+                  bool dynamic = false);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

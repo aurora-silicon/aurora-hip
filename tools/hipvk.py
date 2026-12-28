@@ -4,6 +4,7 @@
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,8 @@ IDENT = r'[a-zA-Z_]\w*'
 SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
 SHARED = re.compile(
-    rf'\b__shared__\s+({TYPE})\s+({IDENT})((?:\s*\[\s*[1-9]\d*\s*\])+?)\s*;'
+    rf'\b(extern\s+)?__shared__\s+({TYPE})\s+({IDENT})'
+    rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
 )
 MATH = {
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
@@ -230,16 +232,33 @@ def shader(args, body):
             scalars.append(f'    {arg.shader_type} v_{arg.name};')
     if scalars:
         lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
-    # GLSL workgroup variables live at module scope. Literal dimensions keep
-    # their layout independent of specialization and host preprocessing.
+    # Workgroup arrays are module-scoped in GLSL. Preserve their launch
+    # requirements even if the shader compiler removes unused storage.
+    static_bytes = 0
+    dynamic = False
+
     def declare_shared(match):
-        kind, name, dimensions = match.groups()
+        nonlocal static_bytes, dynamic
+        external, kind, name, dimensions = match.groups()
+        sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
+        if external:
+            if dynamic or sizes != ['']:
+                raise ValueError('expected one extern __shared__ array with empty brackets')
+            dynamic = True
+            lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;')
+            dimensions = '[hipvk_dynamic_words]'
+        else:
+            if '' in sizes:
+                raise ValueError('unsized shared array requires extern')
+            static_bytes += 4 * math.prod(map(int, sizes))
+            if static_bytes > 0xffffffff:
+                raise ValueError('static shared storage exceeds 32-bit size')
         lines.append(f'shared {shader_type(kind)} v_{name}{dimensions};')
         return ''
 
     body = SHARED.sub(declare_shared, body)
     lines.extend(['void main() {', lower_body(body), '}'])
-    return '\n'.join(lines) + '\n'
+    return '\n'.join(lines) + '\n', static_bytes, dynamic
 
 
 def compile_shader(source):
@@ -252,7 +271,7 @@ def compile_shader(source):
     return [word for word, in struct.iter_unpack('<I', result.stdout)]
 
 
-def wrapper(name, args, words):
+def wrapper(name, args, words, static_bytes, dynamic):
     declarations = ', '.join(a.declaration for a in args)
     pointers = ', '.join(a.name for a in args if a.pointer)
     values = ', '.join(f'aurora::bits({a.name})' for a in args if not a.pointer)
@@ -264,7 +283,8 @@ def wrapper(name, args, words):
 {code}
     }};
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
-                          hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}});
+                          hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
+                          {static_bytes}, {str(dynamic).lower()});
 }}"""
 
 
@@ -331,12 +351,13 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
             args = arguments(params)
             if validate:
                 validate_clang(kernel, name)
-            words = compile_shader(shader(args, masked[signature.end():end-1]))
+            glsl, static_bytes, dynamic = shader(args, masked[signature.end():end-1])
+            words = compile_shader(glsl)
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc
         if emit_host:
             emit_host(source[start:marker.start()], masked[start:marker.start()])
-        emit_kernel(name, args, words)
+        emit_kernel(name, args, words, static_bytes, dynamic)
         start = end
     if not names and not allow_host_only:
         raise ValueError('no __global__ kernels found')
@@ -350,8 +371,8 @@ def translate(source, *, validate=False, allow_host_only=False):
     def emit_host(text, masked):
         parts.append(host_launches(text, masked))
 
-    def emit_kernel(name, args, words):
-        parts.append(wrapper(name, args, words))
+    def emit_kernel(name, args, words, static_bytes, dynamic):
+        parts.append(wrapper(name, args, words, static_bytes, dynamic))
 
     compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate,
                     allow_host_only=allow_host_only)

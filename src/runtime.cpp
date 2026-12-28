@@ -348,12 +348,16 @@ const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers,
-                          const std::vector<uint32_t>& scalars) {
-    if (shared)
+                          const std::vector<uint32_t>& scalars, size_t staticBytes, bool dynamic) {
+    if (shared && !dynamic)
         return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
+        const size_t limit = r.props.limits.maxComputeSharedMemorySize;
+        if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
+            shared > limit - staticBytes)
+            return hipErrorInvalidConfiguration;
         std::vector<VkDescriptorBufferInfo> buffers;
         for (auto ptr : pointers) {
             auto s = r.find(ptr);
@@ -365,7 +369,7 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             buffers.push_back({s.alloc->buffer, s.offset, s.remaining});
         }
         auto result = dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
-                               bytes, buffers, scalars);
+                               bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
         if (!result)
             r.mark(stream);
         return result;

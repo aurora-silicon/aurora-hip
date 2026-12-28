@@ -53,13 +53,15 @@ int main(int argc, char** argv) {
     CHECK(!hipModuleLaunchKernel(fn, 2, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr));
     CHECK(!hipModuleGetFunction(&fn, module, "twice"));
     void* args2[] = {&y};
-    CHECK(!hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr));
+    CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
+          hipErrorInvalidConfiguration);
+    CHECK(!hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 256, nullptr, args2, nullptr));
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);
     CHECK(!hipDeviceSynchronize());
     for (int i = 0; i < 64; ++i)
-        CHECK(y[i] == 2 * (scale * x[i] + bias));
+        CHECK(y[i] == 2 * (scale * x[63 - i] + bias));
     CHECK(!hipFree(x) && !hipFree(y));
     std::puts("two module kernels and mixed argument layout passed");
 }

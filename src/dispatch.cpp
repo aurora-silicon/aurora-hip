@@ -34,8 +34,8 @@ static_assert(ticks(UINT64_MAX - 1, 1, 64) == 3);
 
 struct Pipeline {
     Pipeline(VkDevice device, dim3 block, uint32_t count, VkPushConstantRange push,
-             const uint32_t* words, size_t bytes)
-        : device(device), block(block), count(count), push(push),
+             const uint32_t* words, size_t bytes, uint32_t dynamicWords)
+        : device(device), block(block), count(count), dynamicWords(dynamicWords), push(push),
           code(words, words + bytes / sizeof(uint32_t)) {}
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
@@ -43,6 +43,7 @@ struct Pipeline {
     VkDevice device;
     dim3 block;
     uint32_t count;
+    uint32_t dynamicWords;
     VkPushConstantRange push;
     std::vector<uint32_t> code;
     VkDescriptorSetLayout set_layout{};
@@ -118,14 +119,14 @@ bool fits(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block) {
 // Specialization and layout affect pipeline creation. The grid, argument
 // values and descriptors remain dynamic, so a hit can reuse the pipeline.
 hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushConstantRange push,
-                           const uint32_t* code, size_t bytes) {
+                           const uint32_t* code, size_t bytes, uint32_t dynamicWords) {
     auto& cache = state->cache;
     for (auto it = cache.begin(); it != cache.end(); ++it) {
         const auto& candidate = **it;
         if (candidate.device == device && candidate.count == count &&
-            candidate.push.size == push.size && candidate.block.x == block.x &&
-            candidate.block.y == block.y && candidate.block.z == block.z &&
-            candidate.code.size() == bytes / sizeof(uint32_t) &&
+            candidate.dynamicWords == dynamicWords && candidate.push.size == push.size &&
+            candidate.block.x == block.x && candidate.block.y == block.y &&
+            candidate.block.z == block.z && candidate.code.size() == bytes / sizeof(uint32_t) &&
             std::memcmp(candidate.code.data(), code, bytes) == 0) {
             cache.splice(cache.begin(), cache, it);
             return hipSuccess;
@@ -134,7 +135,8 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
 
     // Publish only fully initialized objects. A failed build leaves the
     // previous entries intact and the local owner releases partial state.
-    auto pending = std::make_shared<Pipeline>(device, block, count, push, code, bytes);
+    auto pending =
+        std::make_shared<Pipeline>(device, block, count, push, code, bytes, dynamicWords);
     auto& entry = *pending;
     std::vector<VkDescriptorSetLayoutBinding> bindings(count);
     for (uint32_t i = 0; i < count; ++i)
@@ -171,10 +173,12 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     if (status != VK_SUCCESS)
         return result(status);
 
-    // The frontend assigns specialization IDs 0, 1, 2 to the local dimensions.
-    const uint32_t sizes[] = {block.x, block.y, block.z};
-    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    const VkSpecializationInfo spec{3, entries, sizeof(sizes), sizes};
+    // IDs 0–2 set local dimensions. Only kernels declaring dynamic shared
+    // memory receive ID 3, the number of 32-bit words in their shared array.
+    const uint32_t sizes[] = {block.x, block.y, block.z, dynamicWords};
+    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    const uint32_t sizeCount = dynamicWords ? 4 : 3;
+    const VkSpecializationInfo spec{sizeCount, entries, sizeCount * sizeof(uint32_t), sizes};
     VkComputePipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -407,7 +411,7 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars) {
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) {
     if (!fits(limits, grid, block))
         return hipErrorInvalidConfiguration;
     if (!code || !bytes || bytes % sizeof(uint32_t) ||
@@ -426,7 +430,7 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
         const auto count = static_cast<uint32_t>(buffers.size());
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                        static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
-        const auto error = preparePipeline(device, block, count, push, code, bytes);
+        const auto error = preparePipeline(device, block, count, push, code, bytes, dynamicWords);
         if (error != hipSuccess)
             return error;
 
