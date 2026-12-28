@@ -387,7 +387,7 @@ def _matvec(a, x, out, *, allow_complex=False):
 
 
 def gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0):
-    """Queue out = alpha * op(a) @ x + beta * out. Batches require float32."""
+    """Queue out = alpha * op(a) @ x + beta * out. Supports matching batches."""
     matrix, src, dst = _matvec(a, x, out, allow_complex=True)
     if transpose and adjoint:
         raise ValueError('choose either transpose or adjoint')
@@ -400,10 +400,14 @@ def gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0):
         raise ValueError('incompatible gemv shapes')
     ctx = _context()
     is_complex = matrix.dtype == np.complex64
-    if batch and is_complex:
-        raise ValueError('complex gemv requires a single matrix')
     scalar = _Complex if is_complex else _F
     scale, prior = c.byref(scalar(alpha)), c.byref(scalar(beta))
+    if is_complex and batch:
+        # Each row vector multiplies the column-major view of one matrix.
+        op = 113 if adjoint else 112 if transpose else 111
+        ctx.cbatch(ctx.handle, 111, op, 1, rows, inner, scale, src.ptr, 1, inner,
+                   matrix.ptr, n, m * n, prior, dst.ptr, 1, rows, batch[0])
+        return out
     if is_complex and adjoint:
         # BLAS sees B = A.T. GEMV cannot conjugate B without transposing it.
         # Compute the row result (A.H @ x).T = x.T @ B.H instead.

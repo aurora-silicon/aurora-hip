@@ -807,6 +807,37 @@ class MappedArrays(unittest.TestCase):
                 ar.synchronize()
                 np.testing.assert_array_equal(out.numpy(), product)
 
+    def test_complex_gemv_batches(self):
+        rng = np.random.default_rng(297)
+        ctx = ar._context()
+        for b, m, n in ((1, 1, 9), (3, 19, 7), (5, 17, 129)):
+            for transpose, adjoint in ((False, False), (True, False), (False, True)):
+                rows, inner = (n, m) if transpose or adjoint else (m, n)
+                with (ar.Array((b, m, n), np.complex64) as a,
+                      ar.Array((b, inner), np.complex64) as x,
+                      ar.Array((b, rows), np.complex64) as y):
+                    with (patch.object(ctx, 'cbatch', wraps=ctx.cbatch) as calls,
+                          patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                          ar.capture() as graph):
+                        ar.gemv(a, x, y, transpose=transpose, adjoint=adjoint,
+                                alpha=.5j, beta=.25-.25j)
+                    self.addCleanup(graph.close)
+                    calls.assert_called_once()
+                    for _ in range(3):
+                        for buf in (a, x, y):
+                            buf.numpy()[:] = (rng.integers(-5, 6, buf.shape)
+                                              + 1j * rng.integers(-5, 6, buf.shape))
+                        op = a.numpy().astype(np.complex128)
+                        if transpose or adjoint:
+                            op = op.swapaxes(-2, -1)
+                        if adjoint:
+                            op = op.conj()
+                        expected = .5j * np.einsum('bij,bj->bi', op, x.numpy()) + (.25-.25j) * y.numpy()
+                        graph.replay()
+                        ar.synchronize()
+                        np.testing.assert_array_equal(y.numpy(), expected)
+                    graph.close()
+
     def test_complex_gemv_invalid(self):
         with (ar.Array((3, 3), np.complex64) as a, ar.Array(3, np.complex64) as x,
               ar.Array(3, np.complex64) as y, ar.Array(3) as real,
@@ -817,7 +848,9 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ar.gemv(a, x, x, adjoint=True)
             with self.assertRaises(ValueError):
-                ar.gemv(batch, bx, by)
+                ar.gemv(batch, bx, y)
+            with self.assertRaises(ValueError):
+                ar.gemv(batch, x, by)
             for args in ((a, real, y), (a, x, real)):
                 with self.assertRaises(TypeError):
                     ar.gemv(*args)

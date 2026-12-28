@@ -80,14 +80,15 @@ before requesting HGEMM. An unsupported call raises an error.
 `(m, n)`, supply vectors of shape `(n,)` and `(m,)`. Set `transpose=True`
 to swap the required vector lengths and multiply by `a.T`. Set
 `adjoint=True` to multiply by `a.conj().T` with the same swapped lengths.
-Choose at most one flag. For FP32 strided batches, add a matching leading
+Choose at most one flag. For real or complex FP32 strided batches, add a matching leading
 batch dimension to all three arrays. Each matrix uses its own vector.
 
 A single matrix and both vectors may also use `np.complex64` with complex
 alpha and beta. Normal and transposed products use `hipblasCgemv`. For the
 adjoint, BLAS sees the row-major storage as `B = a.T`. The bridge uses one
 row of `hipblasCgemm` to compute `x.T @ B.conj().T` directly into the output.
-No conjugated copy is needed.
+Complex batches use one `hipblasCgemmStridedBatched` call for any of the
+three operations. No conjugated copy is needed.
 
 Run `PYTHONPATH=python python3 -B examples/complex_beam.py` to simulate a
 37-sensor linear array. Five graph replays synthesize incoming waves and
