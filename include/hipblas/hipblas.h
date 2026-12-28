@@ -1,0 +1,38 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+// Source-compatible FP32 subset. Handles and device pointers belong to Aurora.
+using hipblasHandle_t = void*;
+enum hipblasStatus_t {
+    HIPBLAS_STATUS_SUCCESS = 0,
+    HIPBLAS_STATUS_NOT_INITIALIZED = 1,
+    HIPBLAS_STATUS_ALLOC_FAILED = 2,
+    HIPBLAS_STATUS_INVALID_VALUE = 3,
+    HIPBLAS_STATUS_MAPPING_ERROR = 4,
+    HIPBLAS_STATUS_EXECUTION_FAILED = 5,
+    HIPBLAS_STATUS_INTERNAL_ERROR = 6,
+    HIPBLAS_STATUS_NOT_SUPPORTED = 7,
+    HIPBLAS_STATUS_ARCH_MISMATCH = 8,
+    HIPBLAS_STATUS_HANDLE_IS_NULLPTR = 9,
+    HIPBLAS_STATUS_INVALID_ENUM = 10,
+    HIPBLAS_STATUS_UNKNOWN = 11
+};
+enum hipblasOperation_t { HIPBLAS_OP_N = 111, HIPBLAS_OP_T = 112, HIPBLAS_OP_C = 113 };
+enum hipblasPointerMode_t { HIPBLAS_POINTER_MODE_HOST, HIPBLAS_POINTER_MODE_DEVICE };
+
+extern "C" {
+hipblasStatus_t hipblasCreate(hipblasHandle_t* handle);
+hipblasStatus_t hipblasDestroy(hipblasHandle_t handle);
+hipblasStatus_t hipblasSetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t mode);
+hipblasStatus_t hipblasGetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t* mode);
+
+hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,
+                             const float* x, int incx, float* y, int incy);
+
+// Matrices are column-major. Leading dimensions count elements, including padding.
+hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
+                             hipblasOperation_t transB, int m, int n, int k,
+                             const float* alpha, const float* a, int lda,
+                             const float* b, int ldb, const float* beta, float* c, int ldc);
+}

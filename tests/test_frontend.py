@@ -1,0 +1,93 @@
+"""Check shader and host ABI agreement independently of a Vulkan device."""
+
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import hipvk
+
+
+class Frontend(unittest.TestCase):
+    def test_argument_order_and_builtins(self):
+        args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
+        source = hipvk.shader(args, """
+            const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) out[i] = scale * a[i];
+        """)
+        self.assertIn('binding=0) readonly buffer B0 { float v_a[];', source)
+        self.assertIn('binding=1) buffer B1 { float v_out[];', source)
+        self.assertIn('float v_scale;\n    uint v_n;', source)
+        self.assertIn('uint v_i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;', source)
+        self.assertIn('v_out[v_i] = v_scale * v_a[v_i];', source)
+        host = hipvk.wrapper('scale_copy', args, [0x07230203])
+        self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
+        self.assertIn('0x07230203', host)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_host_preserved_and_nested_braces(self, compile_shader):
+        host = '// __global__ fake\nconst char *s = "__global__";\n'
+        kernel = '__global__ void f(float* a) { /* } */ if (gridDim.y > 0) { a[0] = 1.0f; } }'
+        out = hipvk.translate(host + kernel + '\n' + kernel.replace('void f', 'void g'))
+        self.assertIn(host, out)
+        self.assertIn('inline hipError_t f(', out)
+        self.assertIn('inline hipError_t g(', out)
+        self.assertEqual(compile_shader.call_count, 2)
+        shader = compile_shader.call_args.args[0]
+        self.assertNotIn('push_constant', shader)
+        self.assertIn('gl_NumWorkGroups.y', shader)
+
+    def test_workgroup_and_integer_operations(self):
+        args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
+        source = hipvk.shader(args, '''
+            __shared__ unsigned int tile[8][8];
+            tile[threadIdx.y][threadIdx.x] = unsigned(in[threadIdx.x]);
+            __syncthreads();
+            atomicAdd(&out[0], tile[0][0]);
+            float x = sqrtf(fabsf(float(in[0])));
+        ''')
+        self.assertIn('readonly buffer B0 { int v_in[];', source)
+        self.assertIn('buffer B1 { uint v_out[];', source)
+        self.assertLess(source.index('shared uint v_tile[8][8];'), source.index('void main()'))
+        self.assertIn('barrier();', source)
+        self.assertIn('atomicAdd(v_out[0], v_tile[0][0]);', source)
+        self.assertIn('sqrt(abs(float(v_in[0])))', source)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_direct_launch(self, compile_shader):
+        out = hipvk.translate('''
+            __global__ void f(float* a) {}
+            f<<<dim3(1,2), dim3{4,5}>>>(a);
+            f<<<g,b,0>>>(a);
+            f<<<g,b,0,stream>>>(a);
+            // f<<<g,b>>>(a)
+            auto s = "f<<<g,b>>>(a)";
+        ''')
+        self.assertIn('f(dim3(1,2), dim3{4,5},0,0, a);', out)
+        self.assertIn('f(g,b,0,0, a);', out)
+        self.assertIn('f(g,b,0,stream, a);', out)
+        self.assertIn('// f<<<g,b>>>(a)', out)
+        self.assertIn('"f<<<g,b>>>(a)"', out)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_rejects_unsupported_input(self, compile_shader):
+        for source in [
+            '// __global__',
+            '__global__ int f(float* a) {}',
+            '__global__ void f(double* a) {}',
+            '__global__ void f(float* a, float a) {}',
+            '__global__ void f(float* a) { __syncwarp(); }',
+            '__global__ void f(float* a) { __shared__ float tmp[N]; }',
+            '__global__ void f(float* a) {} f<<<1>>>(a);',
+            '__global__ void f(float* a) {} f<<<1,>>>(a);',
+            '__global__ void f(float* a) {} f<<<1,2,3,4,5>>>(a);',
+            '__global__ void f(float* a) {} f<<<1,2(a);',
+            '__global__ void f(float* a) {',
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+
+
+if __name__ == '__main__':
+    unittest.main()

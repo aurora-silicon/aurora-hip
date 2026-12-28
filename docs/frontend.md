@@ -1,0 +1,70 @@
+# HIP kernel frontend
+
+Run `python3 tools/hipvk.py input.hip output.cpp` with `glslc` on PATH.
+Compile the generated C++17 file against `aurora_hip`. The CMake helper
+`hip_source(output.cpp input.hip)` runs the translation during builds.
+
+The frontend recognizes a small source subset by scanning the translation
+unit before C++ preprocessing. It emits a GLSL 450 compute shader for
+each kernel, compiles it to Vulkan 1.1 SPIR-V and embeds the words in an
+inline host wrapper. The wrapper takes grid, block, dynamic shared byte
+count, stream and the original typed arguments, in that order.
+
+## Supported source
+
+Write kernels directly in the input file, before use, with an explicit
+`__global__ void name(...)` definition. At least one buffer is required.
+The following example uses a partial last block.
+
+```cpp
+__global__ void roots(const float* input, float* output, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = sqrtf(fabsf(input[i]));
+}
+
+// In host code, with device allocations and a positive count.
+roots<<<(n + 63) / 64, 64>>>(input, output, n);
+```
+
+- Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
+  `uint32_t`, by value or as pointers. Use leading `const` for read-only
+  buffers. Each pointer is a separate storage buffer in set zero, in
+  pointer order. Each scalar consumes four bytes in the push constant
+  block, in scalar order. Observe the device's range, alignment, descriptor
+  and push constant limits.
+- Use `threadIdx`, `blockIdx`, `blockDim` and `gridDim` with `.x`, `.y` and
+  `.z`. Workgroup dimensions use specialization IDs 0, 1 and 2.
+- The body supports indexed loads and stores, local arithmetic, comparisons,
+  ternaries, `if`, `else`, `for` and `return`. Use unsigned indices and
+  constructor-style conversions such as `float(i)` and `int(threadIdx.x)`.
+- Declare static workgroup arrays at kernel scope with positive decimal
+  literal dimensions, for example `__shared__ float tile[8][8];`. Keep the
+  combined size within `sharedMemPerBlock`. The frontend does not check the
+  device's memory budget. All threads in the block must reach each
+  `__syncthreads()` together. This maps to GLSL `barrier()` for shared
+  memory. Do not use it to publish global buffer writes.
+- Integer `atomicAdd(&buffer[index], value)` maps to the GLSL atomic
+  operation. Match the value's signedness to the destination element.
+  See [the reduction test](../tests/reduce.hip) for a multi-block sum.
+- Float functions include `sqrtf`, `rsqrtf`, `sinf`, `cosf`, `tanf`, `fabsf`,
+  `expf`, `exp2f`, `logf`, `log2f`, `powf`, `floorf`, `ceilf`, `fminf`,
+  `fmaxf` and `fmaf`. They inherit GLSL precision and special-value behavior.
+- Host code can use `hipLaunchKernelGGL(name, grid, block, 0, nullptr, ...)`
+  or `name<<<grid, block[, shared[, stream]]>>>(...)`. Only zero dynamic
+  shared bytes and the default stream are supported. Parenthesize launch
+  fields containing top-level commas. Check `hipGetLastError()` after launch.
+
+## Boundaries
+
+The translator has no C++ type checker or preprocessor. Avoid device helper
+functions, templates, overloaded names, pointer arithmetic, block-scoped
+shared names, macros and conditional compilation of device code. Keep
+kernel names and arguments free of the reserved `hipvk_` prefix. There
+is no linking of device code across files or loading of AMD binaries.
+
+GLSL determines expression types, conversions, integer overflow behavior
+and built-in semantics. Local `const` is erased so an initializer can use
+an invocation ID. Unsupported code may fail during translation, shader
+compilation or host compilation. Code that compiles can still differ from
+HIP, particularly with mixed signedness or out-of-range indexing. Test
+results against a CPU reference and keep all buffer accesses in bounds.

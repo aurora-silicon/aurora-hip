@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+
+struct dim3 {
+    unsigned x, y, z;
+    constexpr dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
+};
+
+enum hipError_t {
+    hipSuccess = 0, hipErrorInvalidValue = 1, hipErrorOutOfMemory = 2,
+    hipErrorInitializationError = 3, hipErrorInvalidConfiguration = 9,
+    hipErrorInvalidDevicePointer = 17, hipErrorInvalidMemcpyDirection = 21,
+    hipErrorNoDevice = 100, hipErrorInvalidDevice = 101,
+    hipErrorInvalidResourceHandle = 400, hipErrorNotReady = 600, hipErrorLaunchFailure = 719, hipErrorNotSupported = 801, hipErrorUnknown = 999
+};
+enum hipMemcpyKind {
+    hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost,
+    hipMemcpyDeviceToDevice, hipMemcpyDefault
+};
+using hipStream_t = struct ihipStream_t*;
+struct hipDeviceProp_t {
+    char name[256];
+    int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
+    size_t sharedMemPerBlock;
+};
+
+extern "C" {
+hipError_t hipInit(unsigned flags);
+hipError_t hipGetDeviceCount(int* count);
+hipError_t hipGetDevice(int* device);
+hipError_t hipSetDevice(int device);
+hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
+hipError_t hipMalloc(void** ptr, size_t bytes);
+hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr);
+hipError_t hipFree(void* ptr);
+hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
+hipError_t hipMemset(void* dst, int value, size_t bytes);
+hipError_t hipDeviceSynchronize();
+hipError_t hipStreamCreate(hipStream_t* stream);
+hipError_t hipStreamDestroy(hipStream_t stream);
+hipError_t hipStreamSynchronize(hipStream_t stream);
+hipError_t hipStreamQuery(hipStream_t stream);
+hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, hipStream_t stream = nullptr);
+hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream = nullptr);
+hipError_t hipGetLastError();
+hipError_t hipPeekAtLastError();
+const char* hipGetErrorName(hipError_t error);
+const char* hipGetErrorString(hipError_t error);
+}
+template<class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
+    return hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+}
+
+namespace aurora {
+template<class T> uint32_t bits(T value) {
+    static_assert(sizeof(T) == 4);
+    uint32_t word;
+    std::memcpy(&word, &value, sizeof(word));
+    return word;
+}
+hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
+                  const uint32_t* code, size_t bytes,
+                  std::initializer_list<const void*> pointers,
+                  std::initializer_list<uint32_t> scalars);
+}
+#define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

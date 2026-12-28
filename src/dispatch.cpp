@@ -1,0 +1,350 @@
+// A launch owns its Vulkan objects until the queue finishes. The runtime
+// serializes access to the queue and keeps the mapped allocations alive.
+#include "internal.hpp"
+
+#include <cstring>
+#include <list>
+#include <memory>
+#include <new>
+#include <utility>
+
+namespace aurora {
+namespace {
+
+struct Pipeline {
+    Pipeline(VkDevice device, dim3 block, uint32_t count, VkPushConstantRange push,
+             const uint32_t* words, size_t bytes)
+        : device(device), block(block), count(count), push(push),
+          code(words, words + bytes / sizeof(uint32_t)) {}
+    Pipeline(const Pipeline&) = delete;
+    Pipeline& operator=(const Pipeline&) = delete;
+
+    VkDevice device;
+    dim3 block;
+    uint32_t count;
+    VkPushConstantRange push;
+    std::vector<uint32_t> code;
+    VkDescriptorSetLayout set_layout{};
+    VkPipelineLayout layout{};
+    VkPipeline pipeline{};
+
+    ~Pipeline() {
+        vkDestroyPipeline(device, pipeline, nullptr);
+        vkDestroyPipelineLayout(device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+    }
+};
+
+struct Launch {
+    explicit Launch(const std::shared_ptr<Pipeline>& entry)
+        : device(entry->device), pipeline(entry) {}
+    Launch(const Launch&) = delete;
+    Launch& operator=(const Launch&) = delete;
+
+    VkDevice device;
+    // A cache eviction must leave the pipeline alive until the fence signals.
+    std::shared_ptr<Pipeline> pipeline;
+    VkFence fence{};
+    VkDescriptorPool descriptors{};
+    VkCommandPool commands{};
+
+    ~Launch() {
+        vkDestroyFence(device, fence, nullptr);
+        vkDestroyCommandPool(device, commands, nullptr);
+        vkDestroyDescriptorPool(device, descriptors, nullptr);
+    }
+};
+
+// Tie lifetime to the runtime device rather than static destructor ordering.
+constexpr size_t max_pipelines = 16;
+constexpr size_t max_outstanding = 32;
+struct QueueState {
+    std::list<std::shared_ptr<Pipeline>> cache;
+    std::list<Launch> outstanding;
+};
+QueueState* state = nullptr;
+
+hipError_t result(VkResult status) {
+    switch (status) {
+    case VK_SUCCESS:
+        return hipSuccess;
+    case VK_NOT_READY:
+        return hipErrorNotReady;
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+    case VK_ERROR_OUT_OF_POOL_MEMORY:
+        return hipErrorOutOfMemory;
+    default:
+        return hipErrorLaunchFailure;
+    }
+}
+
+bool fits(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block) {
+    const uint32_t counts[] = {grid.x, grid.y, grid.z};
+    const uint32_t sizes[] = {block.x, block.y, block.z};
+    uint32_t remaining = limits.maxComputeWorkGroupInvocations;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!counts[i] || counts[i] > limits.maxComputeWorkGroupCount[i] ||
+            !sizes[i] || sizes[i] > limits.maxComputeWorkGroupSize[i] ||
+            sizes[i] > remaining)
+            return false;
+        remaining /= sizes[i];
+    }
+    return true;
+}
+
+// Specialization and layout affect pipeline creation. The grid, argument
+// values and descriptors remain dynamic, so a hit can reuse the pipeline.
+hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushConstantRange push,
+                           const uint32_t* code, size_t bytes) {
+    auto& cache = state->cache;
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+        const auto& candidate = **it;
+        if (candidate.device == device && candidate.count == count && candidate.push.size == push.size &&
+            candidate.block.x == block.x && candidate.block.y == block.y && candidate.block.z == block.z &&
+            candidate.code.size() == bytes / sizeof(uint32_t) &&
+            std::memcmp(candidate.code.data(), code, bytes) == 0) {
+            cache.splice(cache.begin(), cache, it);
+            return hipSuccess;
+        }
+    }
+
+    // Publish only fully initialized objects. A failed build leaves the
+    // previous entries intact and the local owner releases partial state.
+    auto pending = std::make_shared<Pipeline>(device, block, count, push, code, bytes);
+    auto& entry = *pending;
+    std::vector<VkDescriptorSetLayoutBinding> bindings(count);
+    for (uint32_t i = 0; i < count; ++i)
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo set_info{};
+    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    set_info.bindingCount = count;
+    set_info.pBindings = bindings.data();
+    auto status = vkCreateDescriptorSetLayout(device, &set_info, nullptr, &entry.set_layout);
+    if (status != VK_SUCCESS) {
+        entry.set_layout = VK_NULL_HANDLE;
+        return result(status);
+    }
+
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &entry.set_layout;
+    layout_info.pushConstantRangeCount = push.size ? 1 : 0;
+    layout_info.pPushConstantRanges = &push;
+    status = vkCreatePipelineLayout(device, &layout_info, nullptr, &entry.layout);
+    if (status != VK_SUCCESS) {
+        entry.layout = VK_NULL_HANDLE;
+        return result(status);
+    }
+
+    VkShaderModule shader{};
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = bytes;
+    shader_info.pCode = code;
+    status = vkCreateShaderModule(device, &shader_info, nullptr, &shader);
+    if (status != VK_SUCCESS)
+        return result(status);
+
+    // The frontend assigns specialization IDs 0, 1, 2 to the local dimensions.
+    const uint32_t sizes[] = {block.x, block.y, block.z};
+    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    const VkSpecializationInfo spec{3, entries, sizeof(sizes), sizes};
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline_info.stage.module = shader;
+    pipeline_info.stage.pName = "main";
+    pipeline_info.stage.pSpecializationInfo = &spec;
+    pipeline_info.layout = entry.layout;
+    status = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                      &entry.pipeline);
+    vkDestroyShaderModule(device, shader, nullptr);
+    if (status != VK_SUCCESS)
+        return result(status);
+
+    cache.push_front(std::move(pending));
+    if (cache.size() > max_pipelines)
+        cache.pop_back();
+    return hipSuccess;
+}
+
+// Retire in submission order, releasing descriptors and pipelines only
+// after Vulkan has finished using every object owned by that launch.
+hipError_t retire(VkDevice device, size_t allowed_pending) {
+    while (state && !state->outstanding.empty()) {
+        const auto fence = state->outstanding.front().fence;
+        const auto status = state->outstanding.size() > allowed_pending
+            ? vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX)
+            : vkGetFenceStatus(device, fence);
+        if (status != VK_SUCCESS)
+            return result(status);
+        state->outstanding.pop_front();
+    }
+    return hipSuccess;
+}
+
+} // namespace
+
+hipError_t synchronize(VkDevice device) {
+    return retire(device, 0);
+}
+
+hipError_t query(VkDevice device) {
+    return retire(device, max_outstanding);
+}
+
+void clearPipelines(VkDevice device) {
+    if (synchronize(device) != hipSuccess)
+        vkDeviceWaitIdle(device);
+    delete state;
+    state = nullptr;
+}
+
+hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
+                    const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                    const uint32_t* code, size_t bytes,
+                    const std::vector<VkDescriptorBufferInfo>& buffers,
+                    const std::vector<uint32_t>& scalars) try {
+    if (!fits(limits, grid, block))
+        return hipErrorInvalidConfiguration;
+    if (!code || !bytes || bytes % sizeof(uint32_t) ||
+        buffers.size() > limits.maxPerStageDescriptorStorageBuffers ||
+        buffers.size() > limits.maxDescriptorSetStorageBuffers ||
+        buffers.size() > limits.maxPerStageResources ||
+        scalars.size() > limits.maxPushConstantsSize / sizeof(uint32_t))
+        return hipErrorInvalidValue;
+    for (const auto& buffer : buffers) {
+        if (!buffer.buffer || !buffer.range || buffer.range > limits.maxStorageBufferRange ||
+            buffer.offset % limits.minStorageBufferOffsetAlignment)
+            return hipErrorInvalidValue;
+    }
+
+    if (!state)
+        state = new QueueState;
+    // Reap finished launches without stalling. At capacity only the oldest
+    // fence must complete before there is room to submit another command.
+    const auto progress = retire(device, max_outstanding - 1);
+    if (progress != hipSuccess && progress != hipErrorNotReady)
+        return progress;
+
+    const auto count = static_cast<uint32_t>(buffers.size());
+    const VkPushConstantRange push{
+        VK_SHADER_STAGE_COMPUTE_BIT, 0, static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
+    const auto error = preparePipeline(device, block, count, push, code, bytes);
+    if (error != hipSuccess)
+        return error;
+
+    // Allocate the list node before submitting. Once submitted, ownership
+    // moves to the queue by splice, which cannot throw or allocate.
+    std::list<Launch> pending;
+    auto& launch = pending.emplace_back(state->cache.front());
+    const auto& entry = *launch.pipeline;
+    VkResult status;
+    VkDescriptorSet set{};
+    if (count) {
+        const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count};
+        VkDescriptorPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool_info.maxSets = 1;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &pool_size;
+        status = vkCreateDescriptorPool(device, &pool_info, nullptr, &launch.descriptors);
+        if (status != VK_SUCCESS) {
+            launch.descriptors = VK_NULL_HANDLE;
+            return result(status);
+        }
+
+        VkDescriptorSetAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocate.descriptorPool = launch.descriptors;
+        allocate.descriptorSetCount = 1;
+        allocate.pSetLayouts = &entry.set_layout;
+        status = vkAllocateDescriptorSets(device, &allocate, &set);
+        if (status != VK_SUCCESS)
+            return result(status);
+
+        std::vector<VkWriteDescriptorSet> writes(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& write = writes[i];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = set;
+            write.dstBinding = i;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &buffers[i];
+        }
+        vkUpdateDescriptorSets(device, count, writes.data(), 0, nullptr);
+    }
+
+    VkCommandPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pool.queueFamilyIndex = family;
+    status = vkCreateCommandPool(device, &pool, nullptr, &launch.commands);
+    if (status != VK_SUCCESS) {
+        launch.commands = VK_NULL_HANDLE;
+        return result(status);
+    }
+
+    VkCommandBufferAllocateInfo allocate{};
+    allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocate.commandPool = launch.commands;
+    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1;
+    VkCommandBuffer cmd{};
+    status = vkAllocateCommandBuffers(device, &allocate, &cmd);
+    if (status != VK_SUCCESS)
+        return result(status);
+
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    status = vkBeginCommandBuffer(cmd, &begin);
+    if (status != VK_SUCCESS)
+        return result(status);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
+    if (count)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout,
+                                0, 1, &set, 0, nullptr);
+    if (push.size)
+        vkCmdPushConstants(cmd, entry.layout, push.stageFlags, 0, push.size, scalars.data());
+    vkCmdDispatch(cmd, grid.x, grid.y, grid.z);
+
+    // Publish shader writes both to mapped host reads and to later kernels
+    // that consume this allocation without an intervening host copy.
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    status = vkEndCommandBuffer(cmd);
+    if (status != VK_SUCCESS)
+        return result(status);
+
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    status = vkCreateFence(device, &fence_info, nullptr, &launch.fence);
+    if (status != VK_SUCCESS) {
+        launch.fence = VK_NULL_HANDLE;
+        return result(status);
+    }
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    status = vkQueueSubmit(queue, 1, &submit, launch.fence);
+    if (status != VK_SUCCESS)
+        return result(status);
+    state->outstanding.splice(state->outstanding.end(), pending);
+    return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
+}
+
+} // namespace aurora
