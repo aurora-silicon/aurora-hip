@@ -1,0 +1,8 @@
+include(CMakeFindDependencyMacro)
+find_dependency(AuroraHIP CONFIG PATHS "${CMAKE_CURRENT_LIST_DIR}/../AuroraHIP" NO_DEFAULT_PATH)
+foreach(mode host device)
+  if(NOT TARGET hip::${mode})
+    add_library(hip::${mode} INTERFACE IMPORTED)
+    set_target_properties(hip::${mode} PROPERTIES INTERFACE_LINK_LIBRARIES AuroraHIP::runtime)
+  endif()
+endforeach()

@@ -11,7 +11,6 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-import hipvk
 
 BINDIR = Path(__file__).resolve().parent
 PREFIX = BINDIR.parent
@@ -179,6 +178,7 @@ def lower_clang(path, directory, flags, read, dependencies, no_bda):
 
 
 def lower(path, directory, cuda, read):
+    import hipvk
     directory.mkdir()
     stem = 'stdin' if path == Path('-') else path.stem
     try:
@@ -207,6 +207,7 @@ def dependency_job(args, temp):
     if '-MD' not in args and '-MMD' not in args:
         return args, [], None
     clean, dep, sources = [], [], []
+    clang_spv = os.environ.get('AURORA_HIP_CLANG_SPV') == '1' or '--clang-spv' in args or '--no-bda' in args
     language = 'none'
     output = depfile = kind = None
     has_target = compile_only = assembly = False
@@ -242,7 +243,9 @@ def dependency_job(args, temp):
             assembly |= arg == '-S'
         elif arg == '-' or not arg.startswith('-'):
             path = Path(arg)
-            device = language in ('hip', 'cuda') or (language == 'none' and path.suffix in ('.hip', '.cu'))
+            device = language in ('hip', 'cu', 'cuda') or (language == 'none' and path.suffix in ('.hip', '.cu'))
+            if language == 'c++' and path.suffix == '.cu' and clang_spv:
+                device = True
             if device or language == 'c++' or path.suffix not in ('.o', '.a', '.so'):
                 sources.append((path, device))
         clean.append(arg)
@@ -267,6 +270,8 @@ def dependency_job(args, temp):
 
 def command(args, temp, dependency_flags=()):
     compiler = shlex.split(os.environ.get('CXX', 'c++'))
+    if compiler and Path(compiler[0]).name == 'hipcc':
+        compiler = ['c++']
     if not compiler:
         raise ValueError('empty CXX command')
     result = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
@@ -317,6 +322,7 @@ def command(args, temp, dependency_flags=()):
     read = preprocessor(args, compiler, dependency_flags)
     headers = []
     clang_host = False
+    native_bundle = None
     reset_language = False
     link = True
     requested = set()
@@ -332,7 +338,7 @@ def command(args, temp, dependency_flags=()):
             language = arg[2:] or next(tokens, None)
             if not language:
                 raise ValueError('-x requires a value')
-            if language not in ('none', 'hip', 'cuda', 'c++'):
+            if language not in ('none', 'hip', 'cu', 'cuda', 'c++'):
                 raise ValueError(f'unsupported input language {language}')
         elif arg.startswith('-l') and arg[2:] in LIBRARIES:
             requested.add(LIBRARIES[arg[2:]])
@@ -368,7 +374,9 @@ def command(args, temp, dependency_flags=()):
             path = Path(arg)
             sources.append(path)
             mode = language
-            if mode == 'none':
+            if mode == 'cu':
+                mode = 'cuda'
+            if mode == 'none' or (clang_spv and mode == 'c++' and path.suffix == '.cu'):
                 mode = {'.hip': 'hip', '.cu': 'cuda'}.get(path.suffix)
             if reset_language:
                 result.extend(['-x', 'none'])
@@ -379,7 +387,18 @@ def command(args, temp, dependency_flags=()):
                     headers.append(header)
                 result.extend(['-x', 'c++', arg])
                 reset_language = True
-            elif mode == 'hip' and clang_spv:
+            elif mode == 'cuda' and clang_spv and not no_bda and path != Path('-'):
+                # Clang's HIP host ABI preserves address-taken kernels and
+                # implicit template instantiations across translation units.
+                if native_bundle:
+                    raise ValueError('compile one HIP bundle per command')
+                native_bundle = temp / 'device.bin'
+                subprocess.run([sys.executable, '-B', BINDIR / 'hip_clang_spv.py',
+                                path, native_bundle, '--native-bundle',
+                                *('--clang-arg=' + f for f in clang_flags)], check=True)
+                result.extend(['-x', 'hip', arg])
+                reset_language = True
+            elif mode in ('hip', 'cuda') and clang_spv:
                 lowered, headers_dir = lower_clang(path, temp / str(len(sources)), clang_flags,
                                                    read, dependency_flags, no_bda)
                 if headers_dir.exists():
@@ -421,6 +440,12 @@ def command(args, temp, dependency_flags=()):
         if reset_language:
             result.extend(['-x', 'none'])
         result.extend(link_libraries(requested))
+    if native_bundle:
+        result[len(compiler) + 1] = '-isystem'
+        result[:len(compiler)] = ['clang++', '--cuda-host-only', '-nogpuinc', '-nogpulib',
+                                  '-include', 'hip/aurora_device_runtime.h',
+                                  '-Xclang', '-fcuda-include-gpubinary', '-Xclang', str(native_bundle),
+                                  *dependency_flags]
     if clang_host or 'hip/hip_runtime.h' in headers:
         result[len(compiler):len(compiler)] = HIP_OPTIONS
     return result
@@ -487,6 +512,8 @@ def main(args):
                 else:
                     Path(destination).write_bytes(data)
             return status
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode
     except (ValueError, OSError) as exc:
         print(f'hipcc: {exc}', file=sys.stderr)
         return 1

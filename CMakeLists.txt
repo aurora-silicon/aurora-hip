@@ -4,7 +4,7 @@ find_package(Vulkan 1.1 REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLC glslc REQUIRED)
 include(CTest)
-add_library(aurora_hip src/device.cpp src/runtime.cpp src/dispatch.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
+add_library(aurora_hip src/clang_bundle.cpp src/device.cpp src/runtime.cpp src/dispatch.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
 target_compile_features(aurora_hip PUBLIC cxx_std_17)
 target_include_directories(aurora_hip PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -598,6 +598,7 @@ endif()
 # Keep SDK names outside the main CMake search path so installing AuroraHIP
 # alongside AMD's SDK does not silently redirect existing consumers.
 function(aurora_roc_package package targets)
+  set(aurora_config_path ../../../../../../lib/cmake/AuroraHIP)
   configure_file(cmake/roc-client-config.cmake.in "${package}-config.cmake" @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${package}-config.cmake"
           DESTINATION share/aurora-hip/rocm/lib/cmake/${package})
@@ -607,3 +608,21 @@ aurora_roc_package(rocfft AuroraHIP::fft)
 aurora_roc_package(rocsparse AuroraHIP::sparse)
 aurora_roc_package(rocsolver "AuroraHIP::solver;AuroraHIP::blas")
 aurora_roc_package(rocrand AuroraHIP::rand)
+
+# An isolated SDK can expose HIP package names directly. Preserve coexistence
+# with other toolchains for normal system installations.
+option(AURORA_HIP_INSTALL_COMPAT_PACKAGES "Install HIP and BLAS CMake packages in lib/cmake" OFF)
+if(AURORA_HIP_INSTALL_COMPAT_PACKAGES)
+  include(CMakePackageConfigHelpers)
+  write_basic_package_version_file(hip-config-version.cmake VERSION 7.17.0
+                                   COMPATIBILITY AnyNewerVersion)
+  install(FILES cmake/hip-config.cmake "${CMAKE_CURRENT_BINARY_DIR}/hip-config-version.cmake"
+          DESTINATION lib/cmake/hip)
+  foreach(package hipblas rocblas)
+    set(targets AuroraHIP::blas)
+    set(aurora_config_path ../AuroraHIP)
+    configure_file(cmake/roc-client-config.cmake.in "compat/${package}-config.cmake" @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/compat/${package}-config.cmake"
+            DESTINATION lib/cmake/${package})
+  endforeach()
+endif()

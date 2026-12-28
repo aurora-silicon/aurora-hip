@@ -248,6 +248,28 @@ int main() {
     replay(h, stream, false);
     replay(h, stream, true);
     validation(h, stream);
+    // The table is read on the handle stream, including nonzero offsets.
+    Buffer matrices(12), scratch(2048);
+    const float* coefficients[] = {matrices.ptr, matrices.ptr + 4};
+    float* rhs[] = {matrices.ptr + 8, matrices.ptr + 10};
+    matrices.ptr[1] = 2;
+    matrices.ptr[5] = -1;
+    rhs[0][0] = 3;
+    rhs[0][1] = 10;
+    rhs[1][0] = 5;
+    rhs[1][1] = 1;
+    float alpha = 1;
+    OK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST));
+    OK(hipblasStrsmBatched(h, HIPBLAS_SIDE_LEFT, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_N,
+                           HIPBLAS_DIAG_UNIT, 2, 1, &alpha, coefficients, 2, rhs, 2, 2));
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    CHECK(rhs[0][1] == 4 && rhs[1][1] == 6);
+    OK(hipblasSetWorkspace(h, scratch.ptr, 2048 * sizeof(float)));
+    float sum = 0;
+    OK(hipblasSasum(h, 4, rhs[0], 1, &sum));
+    CHECK(sum == 18);
+    OK(hipblasSetWorkspace(h, nullptr, 0));
+    CHECK(hipMemset(scratch.ptr, 0, sizeof(float)) == hipSuccess);
     OK(hipblasDestroy(h));
     CHECK(hipStreamDestroy(stream) == hipSuccess);
     std::puts("FP32 triangular solves and graph replay matched known solutions");

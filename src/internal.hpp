@@ -5,6 +5,9 @@
 #include <vulkan/vulkan.h>
 
 namespace aurora {
+// Clang HIP bundles are compiled for a fixed wave32 ISA profile.
+bool hasClangBundles();
+bool requireWave32();
 hipError_t recordError(hipError_t error);
 void* hostMapping(const void* devPtr);
 hipError_t allocateVmm(void** ptr, size_t bytes);

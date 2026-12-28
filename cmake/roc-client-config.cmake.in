@@ -1,6 +1,6 @@
 # Only visible to consumers that explicitly select the compatibility prefix.
 include(CMakeFindDependencyMacro)
-find_dependency(AuroraHIP CONFIG PATHS "${CMAKE_CURRENT_LIST_DIR}/../../../../../../lib/cmake/AuroraHIP"
+find_dependency(AuroraHIP CONFIG PATHS "${CMAKE_CURRENT_LIST_DIR}/@aurora_config_path@"
                 NO_DEFAULT_PATH)
 if(NOT TARGET roc::@package@)
   add_library(roc::@package@ INTERFACE IMPORTED)

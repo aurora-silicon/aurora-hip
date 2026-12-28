@@ -322,6 +322,7 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
+    bool nativeHip{}, wave32{};
     uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{}, coopMatrixMask{};
     size_t totalGlobalMem{};
     VkPhysicalDevice physical{};
@@ -656,6 +657,7 @@ struct Runtime {
                 const bool core13 = std::min(app.apiVersion, props.apiVersion) >= VK_API_VERSION_1_3;
                 bool bdaAvailable = core, storage8Available = core, scalarAvailable = core;
                 bool maintenance4Available = core13;
+                bool sizeControl = core13;
                 bool hasCoopExt = false;
                 bool hasCoop2Ext = false;
                 bool hasBfloatExt = false;
@@ -669,6 +671,7 @@ struct Runtime {
                             bdaAvailable |= !std::strcmp(ext.extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
                             storage8Available |= !std::strcmp(ext.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
                             scalarAvailable |= !std::strcmp(ext.extensionName, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+                            sizeControl |= !std::strcmp(ext.extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
                             maintenance4Available |= !std::strcmp(ext.extensionName, VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
                             hasPci |= std::strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
                             hasCores |= std::strcmp(ext.extensionName, VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0;
@@ -681,7 +684,7 @@ struct Runtime {
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[10]{};
+                const char* enabled[11]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -717,7 +720,34 @@ struct Runtime {
                     storage8.pNext = supported.pNext;
                     supported.pNext = &storage8;
                 }
+                nativeHip = aurora::hasClangBundles();
+                VkPhysicalDeviceSubgroupSizeControlFeatures sizes{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+                if (nativeHip && sizeControl) {
+                    sizes.pNext = supported.pNext;
+                    supported.pNext = &sizes;
+                }
                 vkGetPhysicalDeviceFeatures2(gpu, &supported);
+                if (nativeHip) {
+                    VkPhysicalDeviceSubgroupSizeControlProperties limits{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+                    VkPhysicalDeviceSubgroupProperties group{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    props2.pNext = &group;
+                    if (sizeControl) group.pNext = &limits;
+                    vkGetPhysicalDeviceProperties2(gpu, &props2);
+                    if (group.subgroupSize != 32) {
+                        if (!sizes.subgroupSizeControl || limits.minSubgroupSize > 32 ||
+                            limits.maxSubgroupSize < 32 ||
+                            !(limits.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT))
+                            return hipErrorNotSupported;
+                        wave32 = true;
+                        sizes.computeFullSubgroups = VK_FALSE;
+                        appendFeature(&sizes);
+                        if (!core13) enabled[dc.enabledExtensionCount++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+                    }
+                }
                 VkPhysicalDeviceFeatures base{};
                 base.shaderFloat64 = supported.features.shaderFloat64;
                 base.shaderInt64 = supported.features.shaderInt64;
@@ -922,7 +952,7 @@ struct Runtime {
                 if (hasPci) readTopology();
                 static_assert(sizeof(uuid.bytes) == VK_UUID_SIZE);
                 std::memcpy(uuid.bytes, ids.deviceUUID, VK_UUID_SIZE);
-                subgroupSize = subgroups.subgroupSize;
+                subgroupSize = wave32 ? 32 : subgroups.subgroupSize;
                 if (subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
                     subgroupOps = subgroups.supportedOperations;
                 if (std::getenv("AURORA_HIP_DISABLE_SHUFFLE"))
@@ -1524,6 +1554,8 @@ hipError_t hipSetDevice(int device) {
     if (!contexts.empty()) contexts.back() = &primaryContext;
     return hipSuccess;
 }
+bool aurora::requireWave32() { return runtime().wave32; }
+
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     if (!p)
         return record(hipErrorInvalidValue);
@@ -1600,6 +1632,14 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
         p->clockRate = runtime().coreMHz * 1000;
         p->memoryClockRate = runtime().memoryMHz * 1000;
         p->memoryBusWidth = runtime().busWidth;
+    }
+    // Report the compiler target for code selection. The device name and
+    // PCI IDs continue to identify the physical Vulkan device.
+    if (runtime().nativeHip) {
+        std::strcpy(p->gcnArchName, "gfx1030");
+        p->major = 10;
+        p->minor = 3;
+        p->asicRevision = 0;
     }
     for (int i = 0; i < 3; ++i) {
         p->maxTexture3D[i] = p->maxSurface3D[i] = p->maxTexture3DAlt[i] = l.maxImageDimension3D;

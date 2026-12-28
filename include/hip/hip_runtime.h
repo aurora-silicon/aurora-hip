@@ -1467,7 +1467,7 @@ hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr);
 hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop);
 hipError_t hipEventQuery(hipEvent_t event);
 hipError_t hipEventSynchronize(hipEvent_t event);
-hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags);
+hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags = 0);
 hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream = nullptr,
                                     unsigned flags = hipEventRecordDefault);
 hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest);
@@ -1837,7 +1837,7 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
 #ifndef HIP_KERNEL_NAME
 #define HIP_KERNEL_NAME(...) __VA_ARGS__
 #endif
-#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__)
+#if defined(__HIP__) && defined(__clang__) && (!defined(__HIP_PLATFORM_AURORA__) || defined(AURORA_HIP_NATIVE_HOST))
 #define hipLaunchKernelGGL(kernel, grid, block, shared, stream, ...) \
     kernel<<<grid, block, shared, stream>>>(__VA_ARGS__)
 #else

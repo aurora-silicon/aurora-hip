@@ -33,6 +33,7 @@ constexpr unsigned result_slot = 2 * max_partials; // NRM2 writes two floats per
 struct Context {
     hipStream_t stream = nullptr;
     float* workspace = nullptr;
+    bool borrowed = false;
     float* planes = nullptr;
     size_t planeCapacity = 0;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
@@ -1598,11 +1599,27 @@ hipblasStatus_t hipblasCreate(hipblasHandle_t* handle) {
 hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     auto ctx = static_cast<Context*>(handle);
-    auto err = hipFree(ctx->workspace);
+    auto err = ctx->borrowed ? hipSuccess : hipFree(ctx->workspace);
     auto planes = hipFree(ctx->planes);
     if (err == hipSuccess) err = planes;
     delete ctx;
     return status(err);
+}
+
+hipblasStatus_t hipblasSetWorkspace(hipblasHandle_t handle, void* workspace, size_t bytes) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (bytes && (!workspace || reinterpret_cast<uintptr_t>(workspace) % alignof(float)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    if (!ctx->borrowed && ctx->workspace) {
+        auto err = hipFree(ctx->workspace);
+        if (err != hipSuccess) return status(err);
+    }
+    // Only reductions need scratch storage. Smaller buffers leave automatic
+    // allocation enabled. The caller retains ownership of supplied memory.
+    ctx->borrowed = bytes >= (result_slot + 1) * sizeof(float);
+    ctx->workspace = ctx->borrowed ? static_cast<float*>(workspace) : nullptr;
+    return HIPBLAS_STATUS_SUCCESS;
 }
 
 hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream) {
@@ -2790,6 +2807,34 @@ hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hip
     if (!device && scale == 0) return leaf(order, va, vb, vc, false);
     return side_blocks(SideOp::Triangular, {ctx, scale, 1, coeff, coeff}, leaf,
                        right, lower, transpose, order, systems, va, lda, vb, ldb, vc, ldc);
+}
+
+hipblasStatus_t hipblasStrsmBatched(hipblasHandle_t handle, hipblasSideMode_t side,
+                                    hipblasFillMode_t uplo, hipblasOperation_t transA,
+                                    hipblasDiagType_t diag, int m, int n, const float* alpha,
+                                    const float* const a[], int lda, float* const b[], int ldb,
+                                    int batchCount) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (batchCount < 0 || m < 0 || n < 0) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!batchCount || !m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!a || !b || !alpha) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    hipStreamCaptureStatus capture;
+    if (auto err = hipStreamIsCapturing(stream, &capture)) return status(err);
+    if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    // As for pointer-array GEMM, snapshot the tables in stream order. No
+    // matrix data is staged and the solves use the normal panel kernels.
+    std::unique_ptr<const float*[]> aa(new (std::nothrow) const float*[batchCount]);
+    std::unique_ptr<float*[]> bb(new (std::nothrow) float*[batchCount]);
+    if (!aa || !bb) return HIPBLAS_STATUS_ALLOC_FAILED;
+    const size_t bytes = sizeof(float*) * batchCount;
+    if (auto err = hipMemcpyAsync(aa.get(), a, bytes, hipMemcpyDefault, stream)) return status(err);
+    if (auto err = hipMemcpyAsync(bb.get(), b, bytes, hipMemcpyDefault, stream)) return status(err);
+    for (int i = 0; i < batchCount; ++i) {
+        auto rc = hipblasStrsm(handle, side, uplo, transA, diag, m, n, alpha, aa[i], lda, bb[i], ldb);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+    }
+    return HIPBLAS_STATUS_SUCCESS;
 }
 
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

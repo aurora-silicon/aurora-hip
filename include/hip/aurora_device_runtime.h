@@ -6,6 +6,9 @@
 #ifndef AURORA_HIP_USE_ROCM_HEADERS
 #define __HIP_PLATFORM_AURORA__ 1
 #define __HIP_PLATFORM_AMD__ 1
+#if !defined(__HIP_DEVICE_COMPILE__)
+#define AURORA_HIP_NATIVE_HOST 1
+#endif
 #define __host__ __attribute__((host))
 #define __device__ __attribute__((device))
 #define __global__ __attribute__((global))
@@ -13,6 +16,7 @@
 #define __constant__ __attribute__((constant))
 #define __managed__ __attribute__((managed))
 #define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
+#define __align__(n) __attribute__((aligned(n)))
 #define __forceinline__ inline __attribute__((always_inline))
 
 #include <algorithm>
@@ -27,6 +31,7 @@
 #include <vector>
 // libstdc++ uses __noinline__ as an attribute token in basic_string.
 #include <string>
+#include <memory>
 #define __noinline__ __attribute__((noinline))
 
 // Share storage layouts and conversions with the host. Keep the pragma
@@ -92,6 +97,9 @@ AURORA_DEVICE void __threadfence_system() { __atomic_thread_fence(__ATOMIC_SEQ_C
 AURORA_DEVICE unsigned long long clock64() { return __builtin_readcyclecounter(); }
 AURORA_DEVICE unsigned long long wall_clock64() { return __builtin_readsteadycounter(); }
 AURORA_DEVICE clock_t clock() { return clock64(); }
+AURORA_DEVICE void abort() { __builtin_trap(); }
+AURORA_DEVICE int __isnanf(float x) { return __builtin_isnan(x); }
+AURORA_DEVICE int __float2int_rn(float x) { return int(__builtin_rintf(x)); }
 AURORA_DEVICE void __assert_fail(const char*, const char*, unsigned, const char*) {}
 AURORA_DEVICE void* memcpy(void* d, const void* s, size_t n) { return __builtin_memcpy(d, s, n); }
 AURORA_DEVICE void* memset(void* d, int v, size_t n) { return __builtin_memset(d, v, n); }
@@ -331,7 +339,11 @@ __device__ __forceinline__ int printf(const char*, Args...) { return 0; }
 __host__ inline bool operator==(__half x, int y) { return float(x) == y; }
 #endif
 #undef hipLaunchKernelGGL
+#ifdef AURORA_HIP_NATIVE_HOST
+inline hipError_t hip_spv_launch_status() { return hipPeekAtLastError(); }
+#else
 const hipError_t& hip_spv_launch_status();
+#endif
 // Aurora also provides a typed host overload for mapped allocations.
 template<class T> hipError_t hipHostGetDevicePointer(T**, void*, unsigned);
 #define hipLaunchKernelGGL(k,g,b,s,t,...) (k<<<g,b,s,t>>>(__VA_ARGS__), hip_spv_launch_status())
@@ -341,7 +353,11 @@ unsigned aurora_shuffle(unsigned, __attribute__((maybe_undef)) unsigned, unsigne
 template<class T>
 __device__ __forceinline__ T aurora_shuffle_value(unsigned op, __attribute__((maybe_undef)) T x, unsigned lane,
                                                   unsigned width = warpSize) {
-    if constexpr (sizeof(T) == 2) {
+    if constexpr (sizeof(T) == 1) {
+        unsigned char bits = __builtin_bit_cast(unsigned char, x);
+        bits = aurora_shuffle(op, bits, lane, width);
+        return __builtin_bit_cast(T, bits);
+    } else if constexpr (sizeof(T) == 2) {
         unsigned short bits = __builtin_bit_cast(unsigned short, x);
         bits = aurora_shuffle(op, bits, lane, width);
         return __builtin_bit_cast(T, bits);

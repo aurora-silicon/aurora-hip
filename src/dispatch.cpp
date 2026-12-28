@@ -295,6 +295,9 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     VkComputePipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32};
+    if (requireWave32()) pipeline_info.stage.pNext = &wave;
     pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     pipeline_info.stage.module = shader;
     pipeline_info.stage.pName = "main";

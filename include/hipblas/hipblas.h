@@ -70,6 +70,7 @@ enum auroraGemmEpilogue_t {
 extern "C" {
 hipblasStatus_t hipblasCreate(hipblasHandle_t* handle);
 hipblasStatus_t hipblasDestroy(hipblasHandle_t handle);
+hipblasStatus_t hipblasSetWorkspace(hipblasHandle_t handle, void* workspace, size_t bytes);
 hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream);
 hipblasStatus_t hipblasGetStream(hipblasHandle_t handle, hipStream_t* stream);
 hipblasStatus_t hipblasSetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t mode);
@@ -184,6 +185,12 @@ hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hip
                              hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
                              const float* alpha, const float* a, int lda, const float* b, int ldb,
                              float* c, int ldc);
+hipblasStatus_t hipblasStrsmBatched(hipblasHandle_t handle, hipblasSideMode_t side,
+                                    hipblasFillMode_t uplo, hipblasOperation_t transA,
+                                    hipblasDiagType_t diag, int m, int n, const float* alpha,
+                                    const float* const a[], int lda, float* const b[], int ldb,
+                                    int batchCount);
+
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
                              const float* alpha, const float* a, int lda, float* b, int ldb);

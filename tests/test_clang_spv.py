@@ -40,7 +40,8 @@ def check(build, validator):
                    fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
         if env.get('AURORA_HIP_USE_ROCM_HEADERS') != '1':
-            sources.extend([CASES / 'clang_spv_ggml_patterns.hip', CASES / 'clang_spv_device_intrinsics.hip'])
+            sources.extend([CASES / 'clang_spv_ggml_patterns.hip', CASES / 'clang_spv_device_intrinsics.hip',
+                            CASES / 'clang_spv_bundle.cu'])
         sources.extend(ROOT / 'examples' / name for name in
                        ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
                         'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))
@@ -53,6 +54,8 @@ def check(build, validator):
                 flags = ['-x', 'hip', '--offload-arch=gfx1151', '--amdgpu-target=gfx1151',
                          '-fgpu-rdc', '-fno-gpu-rdc', '-mprintf-kind=buffered', '-MMD']
             companion = []
+            if source.suffix == '.cu':
+                flags = ['-x', 'c++', '-fPIC', '-MD', '-MT', 'bundle', '-MF', work / 'bundle.d']
             if source == registration:
                 obj = work / 'companion.o'
                 run(DRIVER, '--clang-spv', '-O3', '-x', 'hip', '-c',
@@ -63,6 +66,10 @@ def check(build, validator):
         # Overlap independent compiler invocations. Keep GPU runs serial.
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(build_case, sources))
+        deps = (work / 'bundle.d')
+        if not env.get('AURORA_HIP_USE_ROCM_HEADERS') == '1':
+            if not deps.read_text().startswith('bundle:') or 'clang_spv_bundle.cu' not in deps.read_text():
+                raise RuntimeError('native HIP host pass lost dependency information')
         # Force the Clang module path with a global, then check both the
         # serialized v9 ABI and the physical addressing model in the binary.
         module = work / 'bda.code'

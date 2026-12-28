@@ -59,6 +59,9 @@ def bind(result, args, names):
         setattr(llvm, name, fn)
 
 
+bind(U, [P], 'GetFunctionCallConv CountStructElementTypes GetArrayLength GetNumIndices')
+bind(P, [P], 'ConstNull GetUndef')
+bind(U, [P, P], 'ABIAlignmentOfType')
 bind(P, [], 'ContextCreate')
 bind(None, [P], 'ContextDispose DisposeMemoryBuffer DisposeModule DisposeMessage')
 bind(P, [S, ct.c_size_t, S], 'CreateMemoryBufferWithMemoryRangeCopy')
@@ -289,7 +292,8 @@ class ControlFlow:
                 if llvm.GetInstructionOpcode(v) != 44:
                     self.instructions[b].append(v)
                     continue
-                if kind(v) not in TYPES and kind(v) not in ('ptr', 'vector') and not int_width(kind(v)):
+                if (kind(v) not in TYPES and kind(v) not in ('ptr', 'vector') and
+                        not int_width(kind(v)) and llvm.GetTypeKind(llvm.TypeOf(v)) not in (10, 11)):
                     raise ValueError('unsupported phi ' + describe(v))
                 self.phis[b].append(v)
                 for i in range(llvm.CountIncoming(v)):
@@ -857,6 +861,16 @@ class Shader:
         return self.wide_select(cond, a, b) if ty == '%wide' else self.op('Select', cond, a, b, ty=ty)
 
     # Phis, selects and access branches all merge registers component-wise.
+    def fields(self, ty):
+        if llvm.GetTypeKind(ty) == 10:
+            for i in range(llvm.CountStructElementTypes(ty)):
+                yield llvm.OffsetOfElement(self.layout, ty, i), llvm.StructGetTypeAtIndex(ty, i)
+        else:
+            elem = llvm.GetElementType(ty)
+            size = llvm.ABISizeOfType(self.layout, elem)
+            for i in range(llvm.GetArrayLength(ty)):
+                yield i * size, elem
+
     def leaves(self, ty, value):
         if isinstance(value, Address):
             return [(self.offset_type(value), value.offset)]
@@ -866,21 +880,27 @@ class Shader:
             return [('%u', x) for x in value]
         if isinstance(value, Vector):
             return [(TYPES[type_kind(llvm.GetElementType(ty))], x) for x in value]
-        if isinstance(value, tuple) and llvm.GetTypeKind(ty) == 10:
-            return [leaf for i, x in enumerate(value)
-                    for leaf in self.leaves(llvm.StructGetTypeAtIndex(ty, i), x)]
+        if isinstance(value, tuple) and llvm.GetTypeKind(ty) in (10, 11):
+            return [leaf for (_, elem), x in zip(self.fields(ty), value)
+                    for leaf in self.leaves(elem, x)]
         if type_kind(ty) not in TYPES or isinstance(value, tuple):
             raise ValueError('unsupported value across control flow')
         return [(TYPES[type_kind(ty)], value)]
 
     def rebuild(self, value, ids):
-        if isinstance(value, Address):
-            return Address(value.space, value.base, ids[0])
-        if isinstance(value, Choice):
-            return Choice(value.bases, *ids)
-        if isinstance(value, (Vector, Words)):
-            return type(value)(ids)
-        return tuple(ids) if isinstance(value, tuple) else ids[0]
+        values = iter(ids)
+
+        def restore(item):
+            if isinstance(item, Address):
+                return Address(item.space, item.base, next(values))
+            if isinstance(item, Choice):
+                return Choice(item.bases, next(values), next(values))
+            if isinstance(item, (Vector, Words)):
+                return type(item)(next(values) for _ in item)
+            if isinstance(item, tuple):
+                return tuple(map(restore, item))
+            return next(values)
+        return restore(value)
 
     def root_bases(self, root):
         # A loop backedge can load a new address after its header phi.
@@ -1062,6 +1082,9 @@ class Shader:
     def value(self, v):
         if v in self.values:
             return self.values[v]
+        if llvm.GetTypeKind(llvm.TypeOf(v)) in (10, 11) and (llvm.IsUndef(v) or llvm.IsAConstantAggregateZero(v)):
+            init = llvm.GetUndef if llvm.IsUndef(v) else llvm.ConstNull
+            return tuple(self.value(init(t)) for _, t in self.fields(llvm.TypeOf(v)))
         if llvm.IsUndef(v) and kind(v) in TYPES:
             return '%undef_' + TYPES[kind(v)][1:]
         if llvm.IsUndef(v) and kind(v) == 'ptr':
@@ -1567,6 +1590,12 @@ class Shader:
             return self.advance(address, offset), min(align, step) if step else align
 
         ordered = inst and llvm.GetOrdering(inst)
+        if llvm.GetTypeKind(ty) in (10, 11) and not ordered:
+            result = []
+            for i, (offset, element) in enumerate(self.fields(ty)):
+                place, known = field(offset)
+                result.append(self.memory(inst, place, element, None if data is None else data[i], known))
+            return tuple(result) if data is None else None
         if k == 'vector' and self.bits(llvm.GetElementType(ty)) % 8 == 0 and not ordered:
             element = llvm.GetElementType(ty)
             size = self.bits(element) // 8
@@ -1780,6 +1809,50 @@ class Shader:
             src = self.op('Select', valid, src, lane)
         return self.op('GroupNonUniformShuffle', self.const(3), self.value(value), src)
 
+    def lane_permute(self, name, args):
+        # DPP operates on 16-lane rows. DS bitmask mode permutes each
+        # 32-lane group independently, including on wave64 hardware.
+        self.subgroup_ops |= 0x11
+        self.min_warp = max(self.min_warp, 32)
+        lane = self.op('Load', '%laneId')
+        valid = []
+        if name.endswith('swizzle'):
+            value, mask = args
+            mask = llvm.ConstIntGetZExtValue(mask)
+            if mask & 0x8000:
+                ctrl = mask & 255
+            else:
+                src = self.op('BitwiseAnd', lane, self.const(mask | ~31))
+                src = self.op('BitwiseOr', src, self.const((mask >> 5) & 31))
+                src = self.op('BitwiseXor', src, self.const((mask >> 10) & 31))
+                return self.op('GroupNonUniformShuffle', self.const(3), self.value(value), src)
+        else:
+            old, value, *imm = args
+            ctrl, rows, banks, bound = map(llvm.ConstIntGetZExtValue, imm)
+            for mask, shift in ((rows, 4), (banks, 0)):
+                if mask != 15:
+                    idx = self.op('BitFieldUExtract', lane, self.const(shift), self.const(2))
+                    bit = self.op('BitFieldUExtract', self.const(mask), idx, self.const(1))
+                    valid.append(self.op('INotEqual', bit, self.const(0), ty='%bool'))
+        if ctrl < 256:
+            idx = self.op('BitwiseAnd', lane, self.const(3))
+            pos = self.op('BitFieldUExtract', self.const(ctrl), self.op('IAdd', idx, idx), self.const(2))
+            src = self.op('BitFieldInsert', lane, pos, self.const(0), self.const(2))
+        elif ctrl in (0x140, 0x141):
+            src = self.op('BitwiseXor', lane, self.const(15 if ctrl == 0x140 else 7))
+        elif 0x100 <= ctrl < 0x130:
+            pos = self.op('BitwiseAnd', lane, self.const(15))
+            index = self.op('IAdd' if ctrl < 0x110 else 'ISub', pos, self.const(ctrl & 15))
+            if ctrl < 0x120:
+                valid.append(self.op('ULessThan', index, self.const(16), ty='%bool'))
+            src = self.op('BitFieldInsert', lane, index, self.const(0), self.const(4))
+        else:
+            raise ValueError(f'unsupported DPP control {ctrl:#x}')
+        result = self.op('GroupNonUniformShuffle', self.const(3), self.value(value), src)
+        for cond in reversed(valid):
+            result = self.op('Select', cond, result, self.value(old))
+        return result
+
     def round_away(self, x, ty='%f'):
         # GLSL Round allows either tie direction. Truncating before testing
         # the fraction also avoids rounding the float just below 0.5 up to 1.
@@ -1922,6 +1995,11 @@ class Shader:
     def inline_assembly(self, v, callee):
         length = ct.c_size_t()
         text = ct.string_at(llvm.GetInlineAsmAsmString(callee, ct.byref(length)), length.value)
+        if text.strip() == b'v_dot2_f32_f16 $0, $1, $2, $0' and kind(v) == 'float':
+            a, b, c, _ = operands(v)
+            x, y = [self.op('ExtInst', '%glsl', 'UnpackHalf2x16', self.value(t), ty='%fpair')
+                    for t in (a, b)]
+            return self.op('FAdd', self.op('Dot', x, y, ty='%f'), self.value(c), ty='%f')
         # An empty statement or a hardware no-op only constrains Clang's
         # scheduling, which has already happened.
         if kind(v) != 'void' or not re.fullmatch(rb'(\s|;|[sv]_nop(\s+\d+)?)*', text):
@@ -1959,7 +2037,8 @@ class Shader:
                 inst == v for block in self.cfg.instructions.values() for inst in block):
             # A bare grid rendezvous cannot communicate anything.
             return
-        if name in ('llvm.amdgcn.s.sleep', 'llvm.trap'):
+        if name in ('llvm.amdgcn.s.sleep', 'llvm.trap', 'llvm.amdgcn.sched.group.barrier',
+                    'llvm.amdgcn.sched.barrier'):
             return
         if name in ('llvm.readsteadycounter', 'llvm.readcyclecounter',
                     'llvm.amdgcn.s.memrealtime', 'llvm.amdgcn.s.memtime'):
@@ -1994,6 +2073,57 @@ class Shader:
             if llvm.IsAConstantInt(axis):
                 groups = self.op('Load', '%groups', ty='%xyz')
                 return self.pair(self.extract(groups, llvm.ConstIntGetZExtValue(axis)), self.const(0))
+        if name in ('llvm.amdgcn.sdot4', 'llvm.amdgcn.udot4'):
+            return self.packed_dot('__ockl_' + name.split('.')[-1], args)
+        if name == 'llvm.amdgcn.perm':
+            hi, lo, selector = args
+            result = self.const(0)
+            for shift in range(0, 32, 8):
+                index = ((llvm.ConstIntGetZExtValue(selector) >> shift) & 255
+                         if llvm.IsAConstantInt(selector) else None)
+                if index is None:
+                    idx = self.op('BitFieldUExtract', self.value(selector), self.const(shift), self.const(8))
+                    def choose(bit, yes, no):
+                        flag = self.op('BitwiseAnd', idx, self.const(bit))
+                        return self.op('Select', self.op('INotEqual', flag, self.const(0), ty='%bool'), yes, no)
+                    word = choose(4, self.value(hi), self.value(lo))
+                    pos = self.op('ShiftLeftLogical', self.op('BitwiseAnd', idx, self.const(3)), self.const(3))
+                    byte = self.op('BitFieldUExtract', word, pos, self.const(8))
+                    sign = self.op('BitFieldSExtract', choose(2, self.value(hi), self.value(lo)),
+                                   choose(1, self.const(31), self.const(15)), self.const(1))
+                    special = self.op('Select', self.op('IEqual', idx, self.const(12), ty='%bool'),
+                                      self.const(0), self.const(255))
+                    special = self.op('Select', self.op('ULessThan', idx, self.const(12), ty='%bool'),
+                                      sign, special)
+                    byte = self.op('Select', self.op('ULessThan', idx, self.const(8), ty='%bool'),
+                                   byte, special)
+                elif index < 8:
+                    byte = self.op('BitFieldUExtract', self.value(hi if index >= 4 else lo),
+                                   self.const((index & 3) * 8), self.const(8))
+                elif index < 12:
+                    byte = self.op('BitFieldSExtract', self.value(hi if index >= 10 else lo),
+                                   self.const(31 if index & 1 else 15), self.const(1))
+                else:
+                    byte = self.const(0 if index == 12 else 255)
+                result = self.op('BitFieldInsert', result, byte, self.const(shift), self.const(8))
+            return result
+        if name in ('llvm.amdgcn.permlanex16.i32', 'llvm.amdgcn.permlane16.i32'):
+            # Two packed dwords select a source column for each lane.
+            # The X variant reads the neighboring row of the same wave32.
+            self.subgroup_ops |= 0x11
+            self.min_warp = max(self.min_warp, 32)
+            lane = self.op('Load', '%laneId')
+            upper = self.op('INotEqual', self.op('BitwiseAnd', lane, self.const(8)),
+                            self.const(0), ty='%bool')
+            table = self.op('Select', upper, self.value(args[3]), self.value(args[2]))
+            shift = self.op('ShiftLeftLogical', self.op('BitwiseAnd', lane, self.const(7)), self.const(2))
+            column = self.op('BitFieldUExtract', table, shift, self.const(4))
+            src = self.op('BitFieldInsert', lane, column, self.const(0), self.const(4))
+            if 'permlanex' in name:
+                src = self.op('BitwiseXor', src, self.const(16))
+            return self.op('GroupNonUniformShuffle', self.const(3), self.value(args[1]), src)
+        if name in ('llvm.amdgcn.update.dpp.i32', 'llvm.amdgcn.ds.swizzle'):
+            return self.lane_permute(name, args)
         if name in ('__ockl_sdot2', '__ockl_sdot4', '__ockl_sdot8',
                     '__ockl_udot2', '__ockl_udot4', '__ockl_udot8'):
             return self.packed_dot(name, args)
@@ -2445,6 +2575,17 @@ class Shader:
             if not size:
                 raise ValueError('empty private allocation')
             return self.allocation('Private', (size + 3) // 4)
+        if opcode in (53, 54):
+            result = self.value(args[0])
+            parents = []
+            for i in llvm.GetIndices(v)[:llvm.GetNumIndices(v)]:
+                parents.append((result, i))
+                result = result[i]
+            if opcode == 54:
+                result = self.value(args[1])
+                for parent, i in reversed(parents):
+                    result = parent[:i] + (result,) + parent[i+1:]
+            return result
         types = {ty, *map(kind, args)}
         if ('vector' in types or opcode == 52) and opcode not in (27, 28, 45, 53):
             return self.vector_operation(v, opcode, ty, args)
@@ -2496,10 +2637,6 @@ class Shader:
             return self.rebuild(a, ids)
         if opcode in (56, 57):
             return self.atomic(v, opcode, args)
-        if opcode == 53:  # extractvalue from cmpxchg or frexp
-            result = self.value(args[0])
-            if isinstance(result, tuple) and result[0] != 'local_size':
-                return result[llvm.GetIndices(v)[0]]
         if opcode == 45:
             return self.call(v)
         if opcode == 29:
@@ -2798,6 +2935,11 @@ class Shader:
         # allocation constant, or merge its index along with the offset.
         ty = llvm.TypeOf(v)
         if kind(v) == 'ptr':
+            # The implicit argument base and workgroup-size selectors are
+            # compile-time markers, with no SSA definition to merge.
+            if previous is None and (taken == 'implicit' or
+                                     isinstance(taken, tuple) and taken[0] == 'local_size'):
+                return taken
             if not isinstance(taken, (Address, Choice)):
                 raise ValueError('unsupported implicit pointer phi')
             if previous is not None:
@@ -3097,6 +3239,7 @@ OpDecorate %sz SpecId 2
 %undef_bool = OpUndef %bool
 %undef_wide = OpUndef %wide
 %result = OpTypeStruct %u %u
+%fpair = OpTypeVector %f 2
 %frexp = OpTypeStruct %f %u
 %xyz = OpTypeVector %u 3
 %input = OpTypePointer Input %xyz
@@ -3798,9 +3941,88 @@ def link_library(bitcode, flags, directory):
     return linked, options
 
 
+def ir_pointer_fields(layout, ty):
+    """Compute pointer slots in a byref kernel parameter using the target ABI."""
+    k = llvm.GetTypeKind(ty)
+    if k == 12:
+        yield 0
+    elif k == 10:
+        for i in range(llvm.CountStructElementTypes(ty)):
+            offset = llvm.OffsetOfElement(layout, ty, i)
+            for field in ir_pointer_fields(layout, llvm.StructGetTypeAtIndex(ty, i)):
+                yield offset + field
+    elif k == 11:
+        elem = llvm.GetElementType(ty)
+        stride = llvm.ABISizeOfType(layout, elem)
+        for i in range(llvm.GetArrayLength(ty)):
+            for field in ir_pointer_fields(layout, elem):
+                yield i * stride + field
+
+
+def native_kernel(module, fn):
+    # Clang emits one argument slot per parameter, passing aggregate values
+    # via a byref attribute. The host stub supplies their original addresses.
+    shader = Shader(module, bda=True)
+    layout = shader.layout
+    args = []
+    end = 0
+    byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
+    for i in range(llvm.CountParams(fn)):
+        attr = llvm.GetEnumAttributeAtIndex(fn, i + 1, byref)
+        param = llvm.GetParam(fn, i)
+        ty = llvm.GetTypeAttributeValue(attr) if attr else llvm.TypeOf(param)
+        size = llvm.ABISizeOfType(layout, ty)
+        align = llvm.ABIAlignmentOfType(layout, ty)
+        offset = (end + align - 1) & -align
+        patches = tuple(offset + n for n in ir_pointer_fields(layout, ty)) if attr else ()
+        args.append(Parameter(str(i), str(i), '', llvm.GetTypeKind(ty) == 12, False,
+                              offset=offset, alignment=align, packed_size=size, patches=patches))
+        end = offset + size
+    shader.function(fn, args)
+    if shader.symbols:
+        raise ValueError('mutable device globals require typed host wrappers')
+    words = shader.compile()
+    key = b'amdgpu-flat-work-group-size'
+    bound = llvm.GetStringAttributeAtIndex(fn, -1, key, len(key))
+    threads = 0
+    if bound:
+        length = U()
+        limits = llvm.GetStringAttributeValue(bound, ct.byref(length))
+        threads = int(ct.string_at(limits, length.value).split(b',')[1])
+    patches = [p for a in args for p in a.patches]
+    name = llvm.GetValueName(fn) + b'\0'
+    name += bytes(-len(name) % 4)
+    # Each record is word aligned. Keep the shader in the mapped executable.
+    fields = [len(name), len(words), shader.shared_bytes + (4 if shader.reduction else 0),
+              shader.dynamic, shader.needs_half, threads, shader.subgroup_ops, shader.min_warp,
+              shader.arg_bytes > MAX_PUSH_BYTES, shader.arg_bytes, shader.needs_double,
+              shader.atomics64, len(args), len(patches)]
+    for arg in args:
+        fields.extend((arg.offset, arg.size, arg.pointer))
+    fields.extend(patches)
+    return struct.pack(f'<{len(fields)}I', *fields) + name + struct.pack(f'<{len(words)}I', *words)
+
+
+def native_bundle(tu, path, module, header_dir):
+    # AMDGPU_KERNEL is calling convention 91. Using the emitted entry points
+    # includes implicit instantiations and kernels reached via function pointers.
+    records = []
+    for fn in walk(llvm.GetFirstFunction(module), llvm.GetNextFunction):
+        if llvm.GetFunctionCallConv(fn) != 91 or llvm.IsDeclaration(fn):
+            continue
+        try:
+            records.append(native_kernel(module, fn))
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f'{llvm.GetValueName(fn).decode()}: {exc}') from exc
+    return b'AUR1' + struct.pack('<I', len(records)) + b''.join(records)
+
+
 def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no_bda=False):
     flags = ['-x', 'hip', '-std=c++17', '--cuda-device-only', '--offload-arch=gfx1151',
              '-nogpulib', '-fno-builtin-printf', '-O2']
+    if emit_module is native_bundle:
+        # Wave32 plus packed integer dot products, without AMD-only WMMA.
+        flags[4] = '--offload-arch=gfx1030'
     if USE_ROCM:
         flags.append(f'--rocm-path={ROCM}')
     library_flags = flags.copy()
@@ -3864,9 +4086,12 @@ def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no
             opt.extend(['-force-remove-attribute=optnone', '-force-remove-attribute=noinline'])
             passes = 'forceattrs,default<O1>,' + passes
         bc = subprocess.check_output([*opt, '-passes=' + passes, '-o', '-'], input=bc)
-        resource = subprocess.check_output(['clang++', '-print-resource-dir'], text=True).strip()
-        tu = ci.Index.create().parse(str(path), args=[*flags, '-resource-dir=' + resource])
-    for diag in tu.diagnostics:
+        if emit_module is native_bundle:
+            tu = None
+        else:
+            resource = subprocess.check_output(['clang++', '-print-resource-dir'], text=True).strip()
+            tu = ci.Index.create().parse(str(path), args=[*flags, '-resource-dir=' + resource])
+    for diag in tu.diagnostics if tu else ():
         if diag.severity >= ci.Diagnostic.Error:
             raise ValueError(str(diag))
     context = llvm.ContextCreate()
@@ -3875,7 +4100,8 @@ def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no
     try:
         if llvm.ParseBitcodeInContext2(context, buf, ct.byref(module)):
             raise ValueError('LLVM could not read device bitcode')
-        tu.aurora_bda = not no_bda and os.environ.get('AURORA_HIP_DISABLE_BDA') != '1'
+        if tu:
+            tu.aurora_bda = not no_bda and os.environ.get('AURORA_HIP_DISABLE_BDA') != '1'
         return emit_module(tu, path, module, header_dir)
     finally:
         if module:
@@ -3909,12 +4135,17 @@ def main():
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--no-bda', action='store_true', help='use Vulkan 1.1 storage buffers')
+    parser.add_argument('--native-bundle', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--host-headers', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--clang-arg', action='append', default=[], help='one Clang argument (repeatable)')
     options = parser.parse_intermixed_args(list(device_options(sys.argv[1:], parser)))
     try:
         if options.input.resolve() == options.output.resolve():
             raise ValueError('input and output must be different files')
+        if options.native_bundle:
+            options.output.write_bytes(translate(options.input.resolve(), options.clang_arg,
+                                                 emit_module=native_bundle))
+            return
         options.output.write_text(translate(options.input.resolve(), options.clang_arg, options.host_headers,
                                             no_bda=options.no_bda))
     except (ValueError, OSError, subprocess.CalledProcessError, ci.TranslationUnitLoadError) as exc:

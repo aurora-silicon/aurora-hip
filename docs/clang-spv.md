@@ -3,7 +3,8 @@
 `tools/hipcc --clang-spv` compiles HIP device code with Clang and embeds
 Vulkan compute shaders in a C++17 host program. The default backend is
 `hipvk`. Set `AURORA_HIP_CLANG_SPV=1` to select Clang for all HIP inputs in
-a build. CUDA inputs and `--genco` continue to use the default backend.
+a build. In this mode `.cu` files use Clang's HIP host stubs and an embedded
+Aurora SPIR-V image. `--genco` still uses the offline module path.
 
 ## Standalone Linux toolchain
 
@@ -45,8 +46,73 @@ These options do not enable relocatable device code, select a Vulkan
 adapter or change device printing. The driver forwards `-std=`, `-fPIC` and
 `-pthread` to both compilers. Use a PIC runtime when linking a shared
 library with `-shared`. Dependency flags `-MD` and `-MMD` accept `-MT` and
-`-MF` with a single device input. Explicit `-x cuda` still selects the
-CUDA subset handled by hipvk.
+`-MF` with a single device input. The Clang driver treats `-x cu`, `-x cuda` and
+`.cu` inputs (including CMake's `-x c++ file.cu`) as HIP in BDA mode.
+Compile one such input per command. The host stub uses the kernel's mangled
+name to register its shader and argument layout. This path requires wave32
+and uses the gfx1030 compiler profile for code selection, including on
+devices with newer native instruction sets. A device with a different
+default subgroup size must support requesting 32 lanes for compute.
+Use the typed `.hip` path for mutable device globals.
+
+### Isolated HIP SDK for llama.cpp
+
+The compatibility packages are opt-in to avoid changing package discovery
+on systems with other SDKs. From the Aurora HIP source directory, set
+`work` to an absolute staging directory containing an upstream `llama.cpp`
+checkout. For revision `fb89eb9`, the CLI depends on the server library,
+so keep `LLAMA_BUILD_SERVER` enabled even when only building command-line
+tools.
+
+```sh
+export ROCM_PATH="$work/aurora-sdk"
+cmake -S . -B "$work/aurora-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$ROCM_PATH" -DBUILD_SHARED_LIBS=ON \
+  -DAURORA_HIP_INSTALL_COMPAT_PACKAGES=ON
+cmake --build "$work/aurora-build" -j6 --target aurora_hip aurora_hipblas \
+  aurora_hipsolver aurora_hipfft aurora_hiprand aurora_hipsparse aurora_rocprim aurora_miopen
+cmake --install "$work/aurora-build"
+export AURORA_HIP_CLANG_SPV=1
+cmake -S "$work/llama.cpp" -B "$work/build-hip" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$ROCM_PATH/bin/hipcc" \
+  -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON \
+  -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF
+cmake --build "$work/build-hip" -j6 --target llama-cli llama-bench test-backend-ops
+```
+
+Use a fresh build directory when changing compilers. Leave `CXX` unset
+or point it at the underlying host compiler, since `hipcc` invokes it for
+ordinary C++ and final linking.
+
+For a Qwen3.5 4B Q4_K smoke test set `model` to the GGUF path. The
+262144-token default context requests one 8 GiB KV buffer. The tested
+RX 7900 XTX RADV driver limits each buffer to 4294967292 bytes and
+ggml's HIP buffer type provides no smaller maximum to its allocator.
+Use the same explicit context on both paths. The model's default chat
+template spends the first 32 tokens on reasoning. Add `--reasoning off`
+to both CLI invocations to see a short final answer.
+
+```sh
+for layers in 0 99; do
+  "$work/build-hip/bin/llama-cli" -m "$model" -ngl "$layers" -c 4096 \
+    --temp 0 --seed 1 -n 32 -p "The capital of France is" --single-turn --simple-io
+done
+"$work/build-hip/bin/llama-bench" -m "$model" -ngl 99 -p 128 -n 32 -r 2
+"$work/build-hip/bin/test-backend-ops" test -b ROCm0 -o MUL_MAT \
+  -p 'type_a=q4_K,type_b=f32,.*n=(1|16|32|64|128),'
+```
+
+The HIP package names resolve under `$ROCM_PATH/lib/cmake`. The upstream
+ROCm backend label identifies the selected ggml implementation. Check
+`ldd -r "$work/build-hip/bin/libggml-hip.so"` for the Aurora runtime,
+Aurora BLAS and Vulkan loader. This build uses ggml's defaults for
+FlashAttention and `GGML_HIP_NO_VMM`, which are both on at this revision.
+Pointer-array triangular solves snapshot device tables like batched GEMM
+and reject active graph capture. The caller retains ownership of any
+reduction scratch space supplied with `hipblasSetWorkspace`.
+
+### Catch2
 
 For example, run the optional Catch2 cases with a local Catch2 v3 prefix
 in `$catch2` and the Aurora runtime in `build/`.
