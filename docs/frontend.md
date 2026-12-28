@@ -182,14 +182,44 @@ destination, including for comparisons in `atomicMin` and `atomicMax`.
 
 Use `&buffer[i]` for a device element or `&tile[row][col]` for a shared
 element. A bare buffer pointer or one-dimensional shared array addresses
-element zero. Pointer arithmetic, read-only storage, private local
-arrays and floating-point targets are unsupported. Each operation
+element zero. Pointer arithmetic, read-only storage and private local
+arrays are unsupported. Each operation
 provides atomicity for its addressed word. Use `__syncthreads()` when
 a block must finish initializing shared memory before concurrent access.
 
 The [atomic test](../tests/atomics.hip) checks both CAS outcomes, signed
 and unsigned limits, subviews and concurrent ticket allocation. The
 [reduction test](../tests/reduce.hip) combines partial sums across blocks.
+
+## FP32 atomic addition
+
+`atomicAdd` accepts a writable `float*` device buffer or the address of
+a directly indexed element. It returns the value held at that address
+before adding the supplied float. For example, each thread can record
+the previous total for its bin.
+
+```cpp
+__global__ void accumulate(float* totals, const unsigned* bins,
+                           const float* weights, float* previous, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        previous[i] = atomicAdd(&totals[bins[i]], weights[i]);
+}
+```
+
+The compiler uses an integer compare-and-swap loop on the FP32 bit
+pattern, so no Vulkan floating-point atomic extension is required.
+It evaluates the index and delta once and compares bits during retries
+so a NaN cannot prevent termination. Addition follows device FP32 rules,
+and the order of concurrent additions can affect rounding.
+
+Each atomic target uses one four-byte buffer view. Plain indexed reads
+and standalone assignments on the same argument preserve float bits
+and use the same subview offset. Do not race ordinary accesses against
+atomic writes. Compound assignments and increments on that buffer,
+read-only or shared float targets, and other float atomic operations
+are unsupported. See [the FP32 atomic test](../tests/float_atomic.hip)
+for contention, subviews, ordinary accesses, signed zero and NaN.
 
 ## Block-wide votes
 

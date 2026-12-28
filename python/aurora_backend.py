@@ -11,6 +11,7 @@ from torch.nn import functional as F
 
 from aurora_activation import activation
 from aurora_attention import attention, compatible
+from aurora_batchnorm import batch_norm
 from aurora_conv import conv2d
 import aurora_linalg as la
 from aurora_pool import pool2d
@@ -253,6 +254,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
     **FFT_FUNCTIONS,
+    F.batch_norm: batch_norm,
     torch.linalg.solve: _linear_solve, torch.ops.aten.linalg_solve.default: _linear_solve,
     torch.linalg.inv: _inverse, torch.inverse: _inverse, torch.ops.aten.linalg_inv.default: _inverse,
     torch.linalg.cholesky: _cholesky, torch.ops.aten.linalg_cholesky.default: _cholesky,
@@ -284,6 +286,7 @@ _METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    batch_norm: {"input", "running_mean", "running_var", "weight", "bias", "training", "momentum", "eps"},
     _linear_solve: {'A', 'B', 'left'}, _inverse: {'A'},
     _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},
     _triangular: {'A', 'B', 'upper', 'left', 'unitriangular'},

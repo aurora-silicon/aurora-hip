@@ -445,6 +445,123 @@ __global__ void pool_backward(const float* dy, const unsigned* mask, float* dx, 
     }
 }
 
+// A workgroup owns one channel at a time. Sharing the statistics path
+// keeps the backward recomputation consistent with the training kernel.
+// Pass 0 trains, 1 infers and 2 differentiates. In the last case biasOrDy
+// holds dy, and the running-statistic outputs instead receive parameter gradients.
+__global__ void spatial_bn(const float* x, const float* scale, const float* biasOrDy, float* out,
+                           float* means, float* variances, float* aux1, float* aux2,
+                           unsigned count, unsigned channels, unsigned plane, unsigned pass,
+                           unsigned stats, unsigned running, float epsilon, float factor,
+                           float alpha, float beta, float alphaParam, float betaParam) {
+    __shared__ float partial[128];
+    __shared__ float products[128];
+    unsigned lane = threadIdx.x;
+    float size = float(count);
+    for (unsigned c = blockIdx.x; c < channels; c += gridDim.x) {
+        float mean = 0.0f;
+        float inv = 0.0f;
+        if (pass == 0u || stats == 0u) {
+            // Center before summation to retain small differences when the
+            // channel has a large common offset. Avoid E[x²] - E[x]².
+            float origin = x[c * plane];
+            float sum = 0.0f;
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                sum += __fsub_rn(x[i], origin);
+            }
+            partial[lane] = sum;
+            __syncthreads();
+            for (unsigned step = 64u; step > 0u; step >>= 1u) {
+                if (lane < step) partial[lane] += partial[lane + step];
+                __syncthreads();
+            }
+            mean = origin + partial[0] / size;
+            __syncthreads();
+            float squared = 0.0f;
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                float centered = __fsub_rn(x[i], mean);
+                squared += centered * centered;
+            }
+            partial[lane] = squared;
+            __syncthreads();
+            for (unsigned step = 64u; step > 0u; step >>= 1u) {
+                if (lane < step) partial[lane] += partial[lane + step];
+                __syncthreads();
+            }
+            float variance = partial[0] / size;
+            inv = 1.0f / sqrtf(variance + epsilon);
+            if (lane == 0u && pass == 0u) {
+                if (stats != 0u) {
+                    means[c] = mean;
+                    variances[c] = inv;
+                }
+                if (running != 0u && factor != 0.0f) {
+                    float sample = count > 1u ? partial[0] / float(count - 1u) : variance;
+                    float nextMean = factor * mean;
+                    float nextVar = factor * sample;
+                    if (factor != 1.0f) {
+                        nextMean += (1.0f - factor) * aux1[c];
+                        nextVar += (1.0f - factor) * aux2[c];
+                    }
+                    aux1[c] = nextMean;
+                    aux2[c] = nextVar;
+                }
+            }
+            __syncthreads();
+        } else {
+            mean = means[c];
+            inv = pass == 1u ? 1.0f / sqrtf(variances[c] + epsilon) : variances[c];
+        }
+        float db = 0.0f;
+        float dg = 0.0f;
+        if (pass == 2u) {
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                float normalized = __fsub_rn(x[i], mean) * inv;
+                db += biasOrDy[i];
+                dg += biasOrDy[i] * normalized;
+            }
+            partial[lane] = db;
+            products[lane] = dg;
+            __syncthreads();
+            for (unsigned step = 64u; step > 0u; step >>= 1u) {
+                if (lane < step) {
+                    partial[lane] += partial[lane + step];
+                    products[lane] += products[lane + step];
+                }
+                __syncthreads();
+            }
+            db = partial[0];
+            dg = products[0];
+            if (lane == 0u) {
+                float gradScale = alphaParam * dg;
+                float gradBias = alphaParam * db;
+                if (betaParam != 0.0f) {
+                    gradScale += betaParam * aux1[c];
+                    gradBias += betaParam * aux2[c];
+                }
+                aux1[c] = gradScale;
+                aux2[c] = gradBias;
+            }
+        }
+        for (unsigned j = lane; j < count; j += blockDim.x) {
+            unsigned i = (j / plane * channels + c) * plane + j % plane;
+            float normalized = __fsub_rn(x[i], mean) * inv;
+            float v = 0.0f;
+            if (pass == 2u)
+                v = scale[c] * inv * (biasOrDy[i] - (db + normalized * dg) / size);
+            else
+                v = scale[c] * normalized + biasOrDy[c];
+            float result = alpha * v;
+            if (beta != 0.0f) result += beta * out[i];
+            out[i] = result;
+        }
+        __syncthreads();
+    }
+}
+
 bool matching(miopenTensorDescriptor_t a, miopenTensorDescriptor_t b) {
     return a && b && a->n && a->n == b->n && a->c == b->c && a->h == b->h && a->w == b->w;
 }
@@ -993,4 +1110,95 @@ miopenStatus_t miopenPoolingBackward(miopenHandle_t handle, miopenPoolingDescrip
         static_cast<float*>(dx), dxDesc->elements(), xDesc->h, xDesc->w, yDesc->h, yDesc->w,
         desc->kh, desc->kw, desc->ph, desc->pw, desc->sh, desc->sw, int(desc->mode), int(desc->index),
         *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenDeriveBNTensorDescriptor(miopenTensorDescriptor_t derived,
+    miopenTensorDescriptor_t x, miopenBatchNormMode_t mode) {
+    if (!derived || !x) return miopenStatusBadParm;
+    if (!x->n) return miopenStatusNotInitialized;
+    if (mode != miopenBNSpatial) return miopenStatusNotImplemented;
+    return miopenSet4dTensorDescriptor(derived, miopenFloat, 1, x->c, 1, 1);
+}
+
+namespace {
+enum class BatchNormPass : unsigned { Training, Inference, Backward };
+
+miopenStatus_t batch_norm(miopenHandle_t handle, miopenBatchNormMode_t mode, BatchNormPass pass,
+    const void* alpha, const void* beta, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenTensorDescriptor_t outDesc, void* out, miopenTensorDescriptor_t params, const void* scale,
+    const void* biasOrDy, double epsilon, const void* mean, const void* variance,
+    double factor, void* aux1, void* aux2, const void* alphaParam, const void* betaParam) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (mode != miopenBNSpatial) return miopenStatusNotImplemented;
+    if (!alpha || !beta || !matching(xDesc, outDesc) || !params || params->n != 1 ||
+        params->c != xDesc->c || params->h != 1 || params->w != 1 ||
+        !std::isfinite(float(epsilon)) || !(float(epsilon) > 0)) return miopenStatusBadParm;
+    bool backward = pass == BatchNormPass::Backward;
+    bool stats = mean && variance;
+    bool running = pass == BatchNormPass::Training && aux1 && aux2;
+    if (running && !(factor >= 0 && factor <= 1)) return miopenStatusBadParm;
+    if (backward && (!alphaParam || !betaParam || !aux1 || !aux2)) return miopenStatusBadParm;
+    size_t dataBytes = xDesc->elements() * sizeof(float);
+    size_t channelBytes = xDesc->c * sizeof(float);
+    // Read-only inputs may alias each other. Keep outputs separate because
+    // reductions revisit x and dy and may span several workgroups.
+    const Span spans[] = {
+        {x, dataBytes}, {scale, channelBytes}, {biasOrDy, backward ? dataBytes : channelBytes},
+        {mean, channelBytes}, {variance, channelBytes}, {out, dataBytes},
+        {aux1, channelBytes}, {aux2, channelBytes}
+    };
+    const bool use[] = {true, true, true, stats, stats, true, running || backward, running || backward};
+    const unsigned firstOutput = pass == BatchNormPass::Training ? 3 : 5;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!use[i]) continue;
+        if (!spans[i].valid()) return miopenStatusBadParm;
+        if (i >= firstOutput)
+            for (unsigned j = 0; j < i; ++j)
+                if (use[j] && spans[i].overlaps(spans[j])) return miopenStatusBadParm;
+    }
+    // Supply a valid descriptor for each inactive optional pair. Uniform
+    // flags keep these bindings unused during dispatch and graph replay.
+    auto data = static_cast<float*>(out);
+    auto savedMean = stats ? static_cast<float*>(const_cast<void*>(mean)) : data;
+    auto savedVar = stats ? static_cast<float*>(const_cast<void*>(variance)) : data;
+    int plane = xDesc->h * xDesc->w;
+    return status(hipLaunchKernelGGL(spatial_bn, std::min(xDesc->c, 65535), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<const float*>(scale), static_cast<const float*>(biasOrDy),
+        data, savedMean, savedVar, use[6] ? static_cast<float*>(aux1) : data,
+        use[7] ? static_cast<float*>(aux2) : data, xDesc->n * plane, xDesc->c, plane,
+        unsigned(pass), unsigned(stats), unsigned(running), float(epsilon), float(factor),
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta),
+        backward ? *static_cast<const float*>(alphaParam) : 0.f,
+        backward ? *static_cast<const float*>(betaParam) : 0.f));
+}
+} // namespace
+
+miopenStatus_t miopenBatchNormalizationForwardTraining(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    void* alpha, void* beta, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenTensorDescriptor_t yDesc, void* y, miopenTensorDescriptor_t bnDesc, void* scale, void* bias,
+    double factor, void* runningMean, void* runningVariance, double epsilon,
+    void* savedMean, void* savedInvVariance) {
+    return batch_norm(handle, mode, BatchNormPass::Training, alpha, beta, xDesc, x, yDesc, y,
+                      bnDesc, scale, bias, epsilon, savedMean, savedInvVariance, factor,
+                      runningMean, runningVariance, nullptr, nullptr);
+}
+
+miopenStatus_t miopenBatchNormalizationForwardInference(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    void* alpha, void* beta, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenTensorDescriptor_t yDesc, void* y, miopenTensorDescriptor_t bnDesc, void* scale, void* bias,
+    void* estimatedMean, void* estimatedVariance, double epsilon) {
+    return batch_norm(handle, mode, BatchNormPass::Inference, alpha, beta, xDesc, x, yDesc, y,
+                      bnDesc, scale, bias, epsilon, estimatedMean, estimatedVariance, 0,
+                      nullptr, nullptr, nullptr, nullptr);
+}
+
+miopenStatus_t miopenBatchNormalizationBackward(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    const void* alphaData, const void* betaData, const void* alphaParam, const void* betaParam,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t dxDesc, void* dx, miopenTensorDescriptor_t bnDesc, const void* scale,
+    void* dScale, void* dBias, double epsilon, const void* savedMean, const void* savedInvVariance) {
+    if (!matching(xDesc, dyDesc)) return miopenStatusBadParm;
+    return batch_norm(handle, mode, BatchNormPass::Backward, alphaData, betaData, xDesc, x,
+                      dxDesc, dx, bnDesc, scale, dy, epsilon, savedMean, savedInvVariance, 0,
+                      dScale, dBias, alphaParam, betaParam);
 }

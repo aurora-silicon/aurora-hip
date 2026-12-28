@@ -1,4 +1,5 @@
 """Compare compiled convolution training against eager CPU PyTorch."""
+import argparse
 import copy
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -20,13 +21,16 @@ def batch(generator, size):
     return patterns[labels, None] + noise, labels
 
 
-def main():
+def main(normalize=False):
     torch.set_num_threads(1)
     torch.manual_seed(25)
     generator = torch.Generator().manual_seed(123)
     cpu = nn.Sequential(nn.Conv2d(1, 4, 3, padding=1), nn.Tanh(),
                         nn.Conv2d(4, 4, 3, groups=2), nn.Tanh(),
                         nn.Flatten(), nn.Linear(4 * 7 * 7, 3))
+    if normalize:
+        cpu.insert(1, nn.BatchNorm2d(4))
+        cpu.insert(4, nn.BatchNorm2d(4))
     model = copy.deepcopy(cpu)
     compiled = torch.compile(model, backend=backend, fullgraph=True)
     opts = [torch.optim.SGD(net.parameters(), lr=0.08, momentum=0.5) for net in (cpu, model)]
@@ -41,6 +45,9 @@ def main():
         gpu = _miopen()
         calls = {name: scope.enter_context(patch.object(gpu, name, wraps=getattr(gpu, name)))
                  for name in ('forward', 'bias', 'data', 'weights', 'dbias', 'activate', 'dactivate')}
+        if normalize:
+            for name in ('bn_train', 'bn_eval', 'bn_grad'):
+                calls[name] = scope.enter_context(patch.object(gpu, name, wraps=getattr(gpu, name)))
         gemm = scope.enter_context(patch.object(_backend(), 'gemm', wraps=_backend().gemm))
         steps = 8
         for step in range(steps):
@@ -59,9 +66,13 @@ def main():
             for a, b in zip(cpu.parameters(), model.parameters()):
                 compare(a.grad, b.grad)
                 compare(a, b)
+            for a, b in zip(cpu.buffers(), model.buffers()):
+                compare(a, b)
             if step == 0:
                 initial = loss.item()
 
+        model.eval()
+        cpu.eval()
         with torch.no_grad():
             inputs, labels = batch(generator, 30)
             logits = compiled(inputs)
@@ -70,6 +81,8 @@ def main():
             final = nn.functional.cross_entropy(logits, labels).item()
         for name, op in calls.items():
             expected = 2 * (steps + int(name in ('forward', 'bias', 'activate')))
+            if name == 'bn_eval':
+                expected = 2
             if op.call_count != expected:
                 raise RuntimeError(f'{name} called {op.call_count} times, expected {expected}')
         if gemm.call_count != steps * 3 + 1:
@@ -82,4 +95,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--batch-norm', action='store_true')
+    main(parser.parse_args().batch_norm)

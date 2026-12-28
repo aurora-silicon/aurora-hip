@@ -540,6 +540,63 @@ class Frontend(unittest.TestCase):
         self.assertIn('atomicAdd(v_b[hipvk_offset_1 + (1)], 0u - uint(2u))', code)
         self.assertIn('atomicXor(v_values[0], v_v)', code)
 
+    def test_float_atomic_storage(self):
+        args = hipvk.arguments('const float* src, float* out, const unsigned* ids, float* state')
+        code, info = hipvk.shader(args, """
+            unsigned index = 0u;
+            float step = src[0];
+            state[0] = src[1];
+            out[0] = atomicAdd(&state[ids[index++]], step++);
+            out[1] = atomicAdd(state, -0.5f);
+            state[2] = state[0] * step;
+        """)
+        self.assertEqual((info.static_bytes, info.needs_half, info.subgroup_ops), (0, False, 0))
+        self.assertEqual(code.count('layout(std430,'), 4)
+        self.assertIn('readonly buffer B0 { float v_src[];', code)
+        self.assertIn('buffer B1 { float v_out[];', code)
+        self.assertIn('coherent buffer B3 { uint v_state[];', code)
+        self.assertIn('uint index = hipvk_offset_3 + element;', code)
+        self.assertIn('uintBitsToFloat(v_state[hipvk_offset_3 + (0)])', code)
+        self.assertIn('v_state[hipvk_offset_3 + (0)] = floatBitsToUint(', code)
+        self.assertIn('v_ids[hipvk_offset_2 + (v_index++)]', code)
+        self.assertEqual(code.count('v_index++'), 1)
+        self.assertEqual(code.count('v_step++'), 1)
+        self.assertEqual(code.count('atomicCompSwap('), 1)
+        self.assertIn('while (observed != expected);', code)
+        self.assertIn('return uintBitsToFloat(expected);', code)
+        plain, _ = hipvk.shader(args, 'state[0] += src[0];')
+        self.assertIn('buffer B3 { float v_state[];', plain)
+        self.assertNotIn('atomicCompSwap', plain)
+
+    def test_float_atomic_capabilities(self):
+        source = (Path(__file__).parent / 'float_atomic.hip').read_text()
+        kernels = []
+
+        def inspect(name, args, words, info):
+            pos = 5
+            while pos < len(words):
+                if words[pos] & 0xffff == 17:
+                    self.assertEqual(words[pos + 1], 1)  # Only OpCapability Shader.
+                pos += words[pos] >> 16
+            kernels.append(name)
+
+        hipvk.compile_kernels(source, inspect)
+        self.assertEqual(kernels, ['tickets', 'mixed'])
+
+    def test_float_atomic_rejections(self):
+        args = hipvk.arguments('const float* src, float* a')
+        for statement in [
+            'atomicAdd(src, 1.0f);',
+            '__shared__ float tile[1]; atomicAdd(&tile[0], 1.0f);',
+            'atomicAdd(a, 1.0f); atomicExch(a, 0.0f);',
+            'atomicAdd(a, 1.0f); atomicCAS(a, 0.0f, 1.0f);',
+            'atomicAdd(a, 1.0f); a[0] += 2.0f;',
+            'atomicAdd(a, 1.0f); a[0]++;',
+            'atomicAdd(a, 1.0f); float x = a[0] = 1.0f;',
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(ValueError):
+                hipvk.shader(args, statement)
+
     def test_atomic_rejections(self):
         args = hipvk.arguments('int* a, const unsigned* b, float* c, half* h')
         for call in [

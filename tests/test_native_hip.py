@@ -18,7 +18,8 @@ def main():
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
                    'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
                    'tests/pooling.cpp', 'tests/spmm.cpp', 'tests/cgemm.cpp',
-                   'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp'):
+                   'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
+                   'tests/radix.cpp', 'tests/batchnorm.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
         # Keep native runtime caches and artifacts private to this run.
@@ -32,6 +33,7 @@ def main():
             ('examples/mlp.hip', ['-lhipblas']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
+            ('examples/voxelize.hip', []), ('tests/float_atomic.hip', []),
             ('examples/intervals.hip', []),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipblas', '-lhipsparse']),

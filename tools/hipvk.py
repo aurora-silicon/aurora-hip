@@ -193,6 +193,7 @@ class Storage:
     offset: str = ''  # Only descriptors have a subview offset.
     readonly: bool = False
     rank: int = 1
+    float_atomic: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,6 +313,7 @@ def clang_preamble():
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
+        '__device__ float atomicAdd(float*, float);',
     ]
     for name in BLOCK_VOTES:
         lines.append(f'template<class P> __device__ int {name}(P);')
@@ -451,12 +453,36 @@ def atomic_address(text, storage):
     return text[1:].strip(), target
 
 
+def float_atomic_helper(name, offset):
+    # Start by expecting +0, so the common zero-initialized case takes
+    # one atomic and no racing plain load. Compare bits, never floats:
+    # NaNs must terminate and signed zeros must remain distinguishable.
+    return f"""float hipvk_atomic_add_{name}(uint element, float delta) {{
+    uint index = {offset} + element;
+    uint observed = 0u;
+    uint expected;
+    do {{
+        expected = observed;
+        uint desired = floatBitsToUint(uintBitsToFloat(expected) + delta);
+        observed = atomicCompSwap(v_{name}[index], expected, desired);
+    }} while (observed != expected);
+    return uintBitsToFloat(expected);
+}}"""
+
+
 def atomic_call(body, start, name, storage, helpers, masks):
     args, end = call_arguments(body, start, name)
     arity = 3 if name == 'atomicCAS' else 2
     if len(args) != arity or not all(args):
         raise ValueError(f'{name} requires {arity} arguments')
     address, target = atomic_address(args[0], storage)
+    if target.shader_type == 'float':
+        if name != 'atomicAdd' or not target.float_atomic or target.readonly:
+            raise ValueError(f'{name}: only atomicAdd on writable float device buffers is supported')
+        pointer, index = address.split('[', 1)
+        index = lower_body(index[:-1], storage, helpers, masks)
+        delta = lower_body(args[1], storage, helpers, masks)
+        return f'hipvk_atomic_add_{pointer.strip()}(uint({index}), float({delta}))', end
     if target.readonly or target.shader_type not in ('int', 'uint'):
         raise ValueError(f'{name} requires a writable 32-bit integer address')
     args[0] = address
@@ -596,7 +622,7 @@ def lower_body(body, storage, helpers=(), masks=None):
             bracket = bracket_after.match(body, match.end())
             if not bracket:
                 raise ValueError(f'kernel pointer {value} requires direct indexing')
-            subscripts.append((len(output), storage[value]))
+            subscripts.append((len(output), storage[value], pos))
             output.append(f'v_{value}[{storage[value].offset} + (')
             pos = bracket.end()
             continue
@@ -607,20 +633,31 @@ def lower_body(body, storage, helpers=(), masks=None):
                 raise ValueError('unmatched closing subscript')
             pointer = subscripts.pop()
             if pointer:
-                start, buffer = pointer
+                start, buffer, pointer_pos = pointer
                 value = ')]'
-                if buffer.shader_type == 'uint16_t':
+                if buffer.shader_type == 'uint16_t' or buffer.float_atomic:
                     store = re.compile(r'\s*=(?!=)').match(body, match.end())
                     if store:
                         end = body.find(';', store.end())
                         if end < 0 or buffer.readonly:
-                            raise ValueError('expected a writable bfloat16 element assignment')
+                            raise ValueError('expected a writable buffer element assignment')
+                        prefix = body[:pointer_pos].rstrip()
+                        if prefix and not re.search(r'[;{}:)]$|\belse$', prefix):
+                            raise ValueError('encoded buffer stores must be standalone assignments')
                         rhs = lower_body(body[store.end():end], storage, helpers, masks)
-                        output.append(f')] = uint16_t(({rhs}).bits)')
+                        bits = (f'floatBitsToUint({rhs})' if buffer.float_atomic
+                                else f'uint16_t(({rhs}).bits)')
+                        output.append(f')] = {bits}')
                         pos = end
                         continue
-                    output[start] = 'hipvk_bf(uint(' + output[start]
-                    value += '))'
+                    if buffer.float_atomic:
+                        if re.match(r'\s*(?:[+*/%-]=|\+\+|--)', body[match.end():]):
+                            raise ValueError('compound stores on float atomic buffers are unsupported')
+                        output[start] = 'uintBitsToFloat(' + output[start]
+                        value += ')'
+                    else:
+                        output[start] = 'hipvk_bf(uint(' + output[start]
+                        value += '))'
         elif value in ATOMICS:
             expression, pos = atomic_call(body, match.end(), value, storage, helpers, masks)
             output.append(expression)
@@ -718,6 +755,9 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
+    # Give only float atomic targets a uint view. Every access to a given
+    # argument then uses the same descriptor and subview offset.
+    add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))
     block_votes = any(re.search(rf'\b{name}\b', body) for name in BLOCK_VOTES)
     half_mask = vec2_mask = vec4_mask = 0
     scalars = []
@@ -734,18 +774,24 @@ def shader(args, body, helpers=None):
                     vec2_mask |= 1 << binding
                 else:
                     vec4_mask |= 1 << binding
-            storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly)
+            float_atomic = arg.shader_type == 'float' and arg.name in add_targets and not arg.readonly
+            storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly,
+                                        float_atomic=float_atomic)
+            element = 'uint' if float_atomic else arg.shader_type
             access = 'readonly ' if arg.readonly else ''
-            if block_votes:
+            if block_votes or float_atomic:
                 access = 'coherent ' + access
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
-                         f'{{ {arg.shader_type} v_{arg.name}[]; }};')
+                         f'{{ {element} v_{arg.name}[]; }};')
         else:
             scalars.append(f'    {arg.shader_type} v_{arg.name};')
     # The launch ABI appends one element offset per descriptor after all
     # the source scalars. Different views may alias the same allocation.
     scalars.extend(f'    uint {item.offset};' for item in storage.values())
     lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
+    for name, item in storage.items():
+        if item.float_atomic:
+            lines.append(float_atomic_helper(name, item.offset))
     # Workgroup arrays are module-scoped in GLSL. Preserve their launch
     # requirements even if the shader compiler removes unused storage.
     static_bytes = 4 if block_votes else 0

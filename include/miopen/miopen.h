@@ -27,6 +27,7 @@ enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
 };
+enum miopenBatchNormMode_t { miopenBNPerActivation = 0, miopenBNSpatial = 1 };
 enum miopenPoolingMode_t {
     miopenPoolingMax = 0, miopenPoolingAverage = 1, miopenPoolingAverageInclusive = 2
 };
@@ -198,4 +199,21 @@ miopenStatus_t miopenPoolingBackward(miopenHandle_t handle, miopenPoolingDescrip
     const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
     miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
     const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, void* workspace);
+
+miopenStatus_t miopenDeriveBNTensorDescriptor(miopenTensorDescriptor_t derived,
+    miopenTensorDescriptor_t x, miopenBatchNormMode_t mode);
+miopenStatus_t miopenBatchNormalizationForwardTraining(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    void* alpha, void* beta, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenTensorDescriptor_t yDesc, void* y, miopenTensorDescriptor_t bnDesc, void* scale, void* bias,
+    double factor, void* runningMean, void* runningVariance, double epsilon,
+    void* savedMean, void* savedInvVariance);
+miopenStatus_t miopenBatchNormalizationForwardInference(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    void* alpha, void* beta, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenTensorDescriptor_t yDesc, void* y, miopenTensorDescriptor_t bnDesc, void* scale, void* bias,
+    void* estimatedMean, void* estimatedVariance, double epsilon);
+miopenStatus_t miopenBatchNormalizationBackward(miopenHandle_t handle, miopenBatchNormMode_t mode,
+    const void* alphaData, const void* betaData, const void* alphaParam, const void* betaParam,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t dxDesc, void* dx, miopenTensorDescriptor_t bnDesc, const void* scale,
+    void* dScale, void* dBias, double epsilon, const void* savedMean, const void* savedInvVariance);
 }

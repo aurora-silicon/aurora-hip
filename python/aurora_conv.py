@@ -43,6 +43,15 @@ class _MIOpen:
         self.set_activation = _bind(self.lib, 'miopenSetActivationDescriptor', P, I, *([c.c_double] * 3))
         self.activate = _bind(self.lib, 'miopenActivationForward', *([P] * 8))
         self.dactivate = _bind(self.lib, 'miopenActivationBackward', *([P] * 12))
+        # NCHW descriptors and device pointers are opaque. Momentum and
+        # epsilon are doubles even when the tensor elements are FP32.
+        bn = (P, I, *([P] * 9))
+        self.bn_train = _bind(self.lib, 'miopenBatchNormalizationForwardTraining',
+                              *bn, c.c_double, P, P, c.c_double, P, P)
+        self.bn_eval = _bind(self.lib, 'miopenBatchNormalizationForwardInference',
+                             *bn, P, P, c.c_double)
+        self.bn_grad = _bind(self.lib, 'miopenBatchNormalizationBackward',
+                             P, I, *([P] * 14), c.c_double, P, P)
         self.dbias = _bind(self.lib, 'miopenConvolutionBackwardBias', P, P, P, P, P, P, P)
 
     @contextmanager
