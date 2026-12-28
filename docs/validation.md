@@ -89,3 +89,17 @@ runs of RMSNorm only. The M1 and M5 Ultra did not run these binaries.
 Framework passed 42 shared and 35 static tests. Both driver test paths
 exercise rejection of a 48-thread configuration, expansion of a header
 with a conditional device function and offline module generation.
+
+## 2026-12-28, local revision f949307
+
+The M1, M4, M5 Max and M5 Ultra each ran 37 ARM64 programs successfully
+on daily41 with Borealis 2084903cff9. Compared with b40549b the suite
+adds two RMSNorm specializations, test_gemv, test_atomics, test_pitched
+and test_real_fft. The module client now launches mixed scalar and pointer
+arguments from a packed buffer and checks invalid lengths and handles.
+
+Real transforms were checked in both directions against independent CPU
+DFTs. The pitched test replays a 137-row graph with unequal strides.
+Atomic tests include shared and global memory, signed and unsigned updates
+and contention. The Radeon host passed all 46 shared and 39 static tests.
+The static build enabled Clang validation. The Macs ran precompiled modules.
