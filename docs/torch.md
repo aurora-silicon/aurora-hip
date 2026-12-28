@@ -9,9 +9,9 @@ products use the same bridge. The bridge needs PyTorch with
 `torch.library.custom_op`.
 
 - `mm` accepts `(M, K)` and `(K, N)` matrices and calls hipBLAS SGEMM
-  for FP32, CGEMM for complex64 or HGEMM for FP16.
+  for FP32, CGEMM for complex64, HGEMM for FP16 or GemmEx for BF16.
 - `bmm` accepts `(B, M, K)` and `(B, K, N)` tensors and calls strided
-  batched SGEMM, CGEMM or HGEMM in a single dispatch. Batch sizes must match. Use an
+  batched SGEMM, CGEMM, HGEMM or GemmEx in a single dispatch. Batch sizes must match. Use an
   expanded view to reuse one matrix across batches. The bridge uploads
   a zero-stride batch only once.
   PyTorch can materialize a lazy conjugate before dispatch, which may
@@ -48,9 +48,12 @@ if has_half():
 
 `has_half()` checks the selected Vulkan device and runtime. HGEMM uses
 FP16 storage with FP32 accumulation and rounds each output to FP16.
-An explicit nonempty FP16 product raises `RuntimeError` if that path is
+BF16 products pass two BF16 inputs to strided batched GemmEx with an
+FP32 output buffer, then round to BF16 in PyTorch on the CPU. Both paths
+require Vulkan 16-bit storage in this implementation.
+An explicit nonempty FP16 or BF16 product raises `RuntimeError` if that path is
 unavailable. Empty outputs and zero inner dimensions are handled on the
-CPU without a GPU launch for either dtype. Fake tensors exercise the
+CPU without a GPU launch for all dtypes. Fake tensors exercise the
 shape and dtype rules without probing hardware.
 
 The tests check expanded and noncontiguous views, empty dimensions, forward and
@@ -78,22 +81,21 @@ inputs = torch.randn(4, 12, 32, requires_grad=True)
 run(inputs).square().mean().backward()
 ```
 
-The backend rewrites captured matrix operations. Eligible FP32 and FP16
+The backend rewrites captured matrix operations. Eligible FP32, FP16, BF16 and complex64
 products use Aurora's Vulkan bridge. The registered autograd rules send matrix
-products in backward through the bridge too. Other operations, including
-activations, bias addition and scalar multiplication, stay in PyTorch.
+products in backward through the bridge too. Bias addition and scalar multiplication stay in PyTorch.
 Each product moves its inputs and result between CPU tensors and Vulkan
 buffers. This backend targets compatibility and numerical checking.
 
 | Captured operation | Eligible dtypes | Vulkan work |
 | --- | --- | --- |
-| `mm`, `bmm` | FP32, FP16 | Forward product and requested input gradient products |
-| `matmul`, `@` | FP32, FP16 | Matrix pairs and rank-three batches with equal batch sizes |
+| `mm`, `bmm` | FP32, FP16, BF16, complex64 | Forward product and requested input gradient products |
+| `matmul`, `@` | FP32, FP16, BF16, complex64 | Matrix pairs and rank-three batches with equal batch sizes |
 | `addmm` | FP32 | Matrix product, with scaling and addend handled in PyTorch |
-| `nn.Linear`, `functional.linear` | FP32, FP16 without bias | Multiply the flattened input by the transposed weight |
+| `nn.Linear`, `functional.linear` | FP32, plus bias-free FP16, BF16 and complex64 | Multiply the flattened input by the transposed weight |
 
-The compile backend preserves native PyTorch execution for FP16 if
-`has_half()` is false. FP16 `addmm` and linear layers with FP16 bias stay
+The compile backend preserves native PyTorch execution for FP16 and BF16 if
+`has_half()` is false. Reduced-precision `addmm` and linear layers with reduced-precision bias stay
 in PyTorch to avoid rounding the product before applying the bias.
 CPU autocast, other dtypes, `out=` calls, vector or broadcasting matmul
 and unrecognized signatures keep their original implementations.
@@ -291,3 +293,32 @@ against eager PyTorch, and counts hipFFT and batched CGEMM calls.
 ```sh
 PYTHONPATH=python python3 -B examples/train_spectral.py
 ```
+
+
+## Dense factorization and solves
+
+Build both `aurora_hipsolver` and `aurora_hipblas` as shared libraries.
+The [dense operator bridge](../python/aurora_linalg.py) accepts dense CPU
+FP32 matrices and preserves column-major output strides. The compile
+backend selects the following operations for nonempty rank-two inputs
+with a square coefficient matrix of order 1 through 256.
+
+| PyTorch call | Vulkan call | Options |
+| --- | --- | --- |
+| `torch.linalg.cholesky` | `hipsolverSpotrf` | Upper or lower factor |
+| `torch.cholesky_solve` | `hipsolverDnSpotrs` | Upper or lower factor, multiple columns |
+| `torch.linalg.solve_triangular` | `hipblasStrsm` | Left or right, upper or lower, unit or explicit diagonal |
+
+Batched systems, larger matrices and other dtypes stay in PyTorch.
+Factorization checks the device status before returning and raises
+`torch.linalg.LinAlgError` with the first failed minor. Triangular
+solves assume a nonsingular coefficient matrix. Backward rules use
+matrix products and triangular or Cholesky solves. The
+[tests](../tests/test_linalg.py) compare first and second derivatives
+with eager CPU PyTorch and count native calls in a compiled graph.
+
+Run `PYTHONPATH=python python3 examples/train_gp.py` to fit a Gaussian
+process length scale. Each step factors a 41 × 41 covariance matrix,
+whitens the observations and differentiates the marginal likelihood.
+Prediction reuses one factor for a Cholesky solve. The example checks
+the training trajectory, predictions and dispatch counts.

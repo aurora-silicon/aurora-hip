@@ -190,6 +190,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
   if(AURORA_NUMPY_PYTHON)
     aurora_python_test(array "${AURORA_NUMPY_PYTHON}" tests/test_array.py)
     aurora_python_test(mapped_fft "${AURORA_NUMPY_PYTHON}" tests/test_mapped_fft.py)
+    aurora_python_test(mapped_solver "${AURORA_NUMPY_PYTHON}" tests/test_mapped_solver.py)
     aurora_python_test(mapped_sparse "${AURORA_NUMPY_PYTHON}" tests/test_mapped_sparse.py)
   endif()
   if(AURORA_TORCH_PYTHON)

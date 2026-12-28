@@ -1,0 +1,60 @@
+"""Check graph replay, triangle selection and mapped row-major solves."""
+import unittest
+
+import numpy as np
+
+import aurora_array as ar
+from aurora_solver import cholesky, cholesky_solve, triangular
+
+
+class Solver(unittest.TestCase):
+    def array(self, shape, dtype=np.float32):
+        return self.enterContext(ar.Array(shape, dtype))
+
+    def test_replay(self):
+        rng = np.random.default_rng(98)
+        for upper in (False, True):
+            a, b, info = self.array((19, 19)), self.array((19, 7)), self.array(1, np.int32)
+            av, bv, status = a.numpy(), b.numpy(), info.numpy()
+            with ar.capture() as graph:
+                cholesky(a, info, upper=upper)
+                cholesky_solve(a, b, upper=upper)
+            self.addCleanup(graph.close)
+            for _ in range(3):
+                x = rng.normal(size=a.shape)
+                matrix = x @ x.T + np.eye(19) * 5
+                rhs = rng.normal(size=b.shape)
+                av[:] = matrix
+                av[np.tril_indices(19, -1) if upper else np.triu_indices(19, 1)] = np.nan
+                bv[:] = rhs
+                status[:] = -1
+                graph.replay()
+                ar.synchronize()
+                self.assertEqual(status[0], 0)
+                np.testing.assert_allclose(matrix @ bv, rhs, atol=4.e-6)
+            graph.close()
+            av[:] = np.eye(19)
+            av[6, 6] = -1
+            cholesky(a, info)
+            ar.synchronize()
+            self.assertEqual(status[0], 7)
+
+    def test_right(self):
+        a = self.array((5, 5))
+        a.numpy()[:] = np.triu(np.arange(25).reshape(5, 5) / 100)
+        unit = np.triu(a.numpy(), 1) + np.eye(5)
+        for shape in [(5,), (7, 5)]:
+            b = self.array(shape)
+            b.numpy().fill(1)
+            triangular(a, b, left=False, unit=True, upper=True, alpha=-2)
+            ar.synchronize()
+            np.testing.assert_allclose(b.numpy() @ unit, -2, atol=1.e-6)
+        for rhs in [a, self.array(6), self.array((5, 2))]:
+            with self.assertRaises(ValueError):
+                triangular(a, rhs, left=False)
+        with self.assertRaises(ValueError):
+            cholesky(a, self.array(1))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -26,6 +26,7 @@ ctest --test-dir build --output-on-failure
 ./build/diffusion
 ./build/spectral
 ./build/ridge
+./build/bf_projection  # requires 16-bit storage
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```
@@ -39,6 +40,8 @@ The [attention example](docs/attention.md) checks tiled online softmax
 with and without causal masking.
 The [ridge regression example](examples/ridge.cpp) fits three targets with
 one Cholesky factorization and checks the gradient in double precision.
+The [BF16 projection](examples/bf_projection.hip) multiplies token embeddings
+by a synthetic weight matrix, then runs a HIP bias and ReLU kernel.
 
 Install under a private prefix to try the driver from another project.
 
@@ -84,11 +87,12 @@ throughput claims.
 
 ## Optional compiler integrations
 
-[PyTorch graph lowering](docs/torch.md) supports selected FP16, FP32 and
-complex64 products, FFTs, FP32 convolution, pooling, activations and
+[PyTorch graph lowering](docs/torch.md) supports selected BF16, FP16, FP32 and
+complex64 products, FFTs, FP32 dense solves, convolution, pooling, activations and
 attention through `torch.compile` on CPU tensors. The training examples
 compare a [convolution classifier](examples/train_conv.py),
 [causal attention model](examples/train_attention.py),
+[Gaussian process](examples/train_gp.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)

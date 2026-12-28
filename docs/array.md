@@ -169,3 +169,38 @@ graph.close()
 
 The [mapped FFT tests](../tests/test_mapped_fft.py) replay complex products
 and inverse real transforms after closing intermediate array wrappers.
+
+## Mapped dense solves
+
+The [mapped solver](../python/aurora_solver.py) uses row-major FP32
+arrays. Factorization updates only the requested triangle of a square
+matrix of order at most 256. Supply one mapped int32 element for the
+one-based failed pivot, or zero for success. Synchronize before reading
+the status or the solution.
+
+```python
+import numpy as np
+import aurora_array as ar
+from aurora_solver import cholesky, cholesky_solve
+
+with ar.Array((2, 2)) as a, ar.Array(2) as b, ar.Array(1, np.int32) as info:
+    a.numpy()[:] = [[4, 2], [2, 3]]
+    b.numpy()[:] = [8, 8]
+    cholesky(a, info)
+    ar.synchronize()
+    if info.numpy()[0]:
+        raise ValueError('factorization failed')
+    cholesky_solve(a, b)
+    ar.synchronize()
+    np.testing.assert_allclose(b.numpy(), [1, 2], atol=1.e-6)
+```
+
+For multiple right-hand sides, use an N × K array. Two hipBLAS
+triangular solves overwrite the right-hand side while retaining the
+factor. The lower-level `triangular` call also supports right-side
+systems, transposition, unit diagonal and scaling by a host scalar.
+
+Graph replay executes the entire captured sequence. Only capture the
+factor and solve together for known positive definite systems. Refresh
+both inputs before each replay and discard the result on a failed pivot.
+See the [replay tests](../tests/test_mapped_solver.py) for both triangles.
