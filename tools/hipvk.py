@@ -719,10 +719,102 @@ def host_launches(source, masked):
     return ''.join(parts) + source[start:]
 
 
-def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allow_host_only=False):
+def body_end(masked, signature, name):
+    depth = 1
+    end = signature.end()
+    while end < len(masked) and depth:
+        depth += (masked[end] == '{') - (masked[end] == '}')
+        end += 1
+    if depth:
+        raise ValueError(f'{name}: unterminated kernel body')
+    return end
+
+
+# Canonical spellings must also work as constructor expressions, e.g. T(i).
+TEMPLATE_TYPES = {
+    'int': 'int', 'float': 'float', 'unsigned': 'unsigned',
+    'unsigned int': 'unsigned', 'uint32_t': 'unsigned',
+    'half': '__half', '__half': '__half',
+}
+
+
+def specialize_templates(source, masked, preprocessed):
+    """Resolve explicit launch types before the normal kernel and host passes."""
+    edits = []
+    headers = re.compile(r'\btemplate\s*<([^;{}]*?)>\s*(?=__global__\b)')
+    for header in headers.finditer(masked):
+        parameter = re.fullmatch(rf'\s*(?:class|typename)\s+({IDENT})\s*', header[1])
+        sig = SIGNATURE.match(masked, header.end())
+        if not parameter or not sig:
+            raise ValueError('expected template<typename T> __global__ void name(arguments) { ... }')
+        name = sig[1]
+        if name == parameter[1] or any(other[1] == name and other.start() != sig.start()
+                                       for other in SIGNATURE.finditer(masked)):
+            raise ValueError(f'{name}: duplicate or conflicting kernel template name')
+        end = body_end(masked, sig, name)
+        validate_source(masked[:header.start()], masked[header.start():end])
+        instances = {}
+        # Preprocessing replaces hipLaunchKernelGGL with name<T>(grid, block, ...).
+        calls = re.compile(
+            rf'(?P<macro>\bhipLaunchKernelGGL\s*\(\s*)?'
+            rf'(?P<target>(?P<wrapped>\bHIP_KERNEL_NAME\s*\(\s*)?'
+            rf'\b{name}\b(?:\s*<(?!<)(?P<kind>[^;{{}}()<>]*)>)?'
+            rf'(?(wrapped)\s*\)))\s*(?P<after><<<|\(|,)')
+        for call in calls.finditer(masked):
+            if call['after'] == ',' and not call['macro']:
+                continue
+            if call['after'] == '(':
+                if call.start() <= sig.start(1) or call['kind'] is None and not preprocessed:
+                    continue
+                if not preprocessed:
+                    raise ValueError(f'{name}: use triple chevrons or hipLaunchKernelGGL')
+            if call.start() < end:
+                raise ValueError(f'{name}: template must be defined before launch')
+            if call['kind'] is None:
+                raise ValueError(f'{name}: template launch requires an explicit type')
+            spelling = ' '.join(call['kind'].split())
+            kind = TEMPLATE_TYPES.get(spelling)
+            if kind is None:
+                raise ValueError(f'{name}: unsupported kernel template type {spelling!r}')
+            instance = instances.setdefault(kind, f'hipvk_spec_{name}_{kind.lstrip("_")}')
+            edits.append((*call.span('target'), instance))
+        if not instances:
+            raise ValueError(f'{name}: kernel template requires an explicit launch in the same file')
+        # Keep comments and literals intact so normal validation still sees
+        # unsupported literals. Only replace whole tokens in the masked code.
+        tokens = list(re.compile(rf'\b{parameter[1]}\b').finditer(masked, sig.end(1), end))
+        clones = []
+        for kind, instance in instances.items():
+            clone = [source[sig.start():sig.start(1)], instance]
+            start = sig.end(1)
+            for token in tokens:
+                clone.extend([source[start:token.start()], kind])
+                start = token.end()
+            clone.append(source[start:end])
+            clones.append(''.join(clone))
+        edits.append((header.start(), end, '\n'.join(clones)))
+    if not edits:
+        return source, masked
+    result = []
+    start = 0
+    for left, right, replacement in sorted(edits):
+        if left < start:
+            raise ValueError('nested kernel templates and launches are unsupported')
+        result.extend([source[start:left], replacement])
+        start = right
+    source = ''.join(result) + source[start:]
+    return source, mask_source(source)
+
+
+def mask_source(source):
+    return NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
+
+
+def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allow_host_only=False,
+                    preprocessed=False):
     """Visit compiled kernels in source order, optionally retaining host spans."""
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
-    masked = NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
+    source, masked = specialize_templates(source, mask_source(source), preprocessed)
     names = set()
     helpers = {}
     declarations = []
@@ -745,13 +837,7 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
         if name in names or name in helpers:
             label = 'device helper' if helper else 'kernel name'
             raise ValueError(f'duplicate {label} {name}')
-        depth = 1
-        end = signature.end()
-        while end < len(masked) and depth:
-            depth += (masked[end] == '{') - (masked[end] == '}')
-            end += 1
-        if depth:
-            raise ValueError(f'{name}: unterminated kernel body')
+        end = body_end(masked, signature, name)
         try:
             for literal in NON_CODE.finditer(source, marker.start(), end):
                 if not literal[0].startswith('/'):
@@ -795,7 +881,7 @@ def translate(source, *, validate=False, allow_host_only=False, preprocessed=Fal
         parts.append(wrapper(name, args, words, info))
 
     compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate,
-                    allow_host_only=allow_host_only)
+                    allow_host_only=allow_host_only, preprocessed=preprocessed)
     return ''.join(parts)
 
 

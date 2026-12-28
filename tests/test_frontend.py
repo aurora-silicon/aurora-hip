@@ -388,6 +388,66 @@ class Frontend(unittest.TestCase):
         self.assertIn('// f<<<g,b>>>(a)', out)
         self.assertIn('"f<<<g,b>>>(a)"', out)
 
+    def test_template_specializations(self):
+        source = (Path(__file__).parent / 'templates.hip').read_text()
+        out = hipvk.translate(source)
+        self.assertEqual(out.count('inline hipError_t hipvk_spec_'), 4)
+        self.assertIn('hipvk_spec_fill_progression_float(3, 64,0,0, f,', out)
+        self.assertIn('hipLaunchKernelGGL(hipvk_spec_fill_progression_int, dim3(3)', out)
+        self.assertIn('unsigned* values, unsigned base, unsigned step, unsigned count', out)
+        self.assertEqual(out.count('hipvk_spec_double_values_float'), 3)
+
+    def test_template_aliases_and_half_layout(self):
+        source = """
+            template<typename T> __global__ void twice(T* data) {
+                T v = data[0];
+                data[0] = v + v;
+            }
+            // twice<double><<<1, 1>>>(d);
+            auto ignored = "twice<long><<<1, 1>>>(d);";
+            twice<half><<<1,1>>>(h);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(twice<__half>), 1, 1, 0, 0, h);
+            twice<unsigned int><<<1,1>>>(x);
+            twice < unsigned > <<<1,1>>>(x);
+            twice<uint32_t><<<1,1>>>(x);
+        """
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((args[0].shader_type, info.half_mask, info.needs_half)))
+        self.assertEqual(kernels, [('float16_t', 1, True), ('uint', 0, False)])
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_template_host_syntax(self, compile_shader):
+        kernel = 'template<class Value> __global__ void init(Value* data) { data[0] = Value(0); }'
+        out = hipvk.translate(kernel + """
+            auto text = "init<char><<<1,1>>>(a)";
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(init<int>), g, b, 0, stream, a);
+        """)
+        self.assertIn('hipLaunchKernelGGL(hipvk_spec_init_int, g, b, 0, stream, a)', out)
+        self.assertIn('"init<char><<<1,1>>>(a)"', out)
+        out = hipvk.translate(kernel + 'init<float>(g,b,0,stream,a);', preprocessed=True)
+        self.assertIn('hipvk_spec_init_float(g,b,0,stream,a);', out)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_template_errors(self, compile_shader):
+        kernel = 'template<class T> __global__ void init(T* data) {}'
+        launch = 'init<int><<<1,1>>>(a);'
+        for source, message in [
+            (kernel, 'requires an explicit launch'),
+            (kernel + 'init<<<1,1>>>(a);', 'requires an explicit type'),
+            (kernel + 'hipLaunchKernelGGL(init,1,1,0,0,a);', 'requires an explicit type'),
+            (kernel + launch + 'init<double><<<1,1>>>(a);', 'unsupported kernel template type'),
+            (kernel + 'hipLaunchKernelGGL(init<float,int>,1,1,0,0,a);', 'unsupported kernel template type'),
+            (kernel.replace('class T', 'class T, int N') + launch, 'expected template'),
+            (kernel.replace('class T', 'class T = int') + launch, 'expected template'),
+            (kernel + '__global__ void init(int* x) {}' + launch, 'conflicting kernel'),
+            (launch + kernel, 'defined before launch'),
+            (kernel.replace('T* data', 'T* data, T x') + 'init<half><<<1,1>>>(a,b);',
+             'half parameters must be pointers'),
+        ]:
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, message):
+                hipvk.translate(source)
+
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_preprocessor_and_cast_boundaries(self, compile_shader):
         kernel = '__global__ void f(float* a) { a[0] = float(threadIdx.x); }'

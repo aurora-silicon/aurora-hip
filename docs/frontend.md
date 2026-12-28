@@ -56,6 +56,36 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
 
+## Kernel templates
+
+A kernel can have one named type parameter declared with `typename` or
+`class`. Specify the concrete type at each launch in the same source file,
+after the definition.
+
+```cpp
+template <typename T>
+__global__ void fill(T* data, T base, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        data[i] = base + T(i);
+}
+
+fill<float><<<grid, block>>>(floats, 0.5f, n);
+hipLaunchKernelGGL(fill<int>, grid, block, 0, nullptr, ints, -2, n);
+```
+
+The translator generates one kernel per distinct type used at launch.
+It accepts `float`, `int`, `unsigned` (also `unsigned int` or `uint32_t`) and
+`__half` (also `half`). Half values can be local variables or buffer elements.
+The by-value parameter in the example rules out a half specialization.
+`hipLaunchKernelGGL` also accepts `HIP_KERNEL_NAME(fill<int>)`.
+
+Each specialization follows the ordinary kernel rules. Give each template
+a unique name. Type deduction, defaults, multiple parameters, explicit
+specialization definitions and templated device helpers are unsupported.
+The translator needs at least one visible launch for each template, so a
+standalone HIPRTC kernel definition cannot request a specialization.
+
 ## Vector buffers and local components
 
 Use `float2`, `float4`, `int2`, `int4`, `uint2` or `uint4` for local
@@ -318,7 +348,7 @@ header guards around a file are accepted. Use `hipcc --hip-preprocess`
 to expand includes and conditionals before translation. The standalone
 translator cannot see definitions from compiler arguments or headers.
 
-Avoid templates, overloaded names, pointer arithmetic, C-style or named
+Avoid overloaded names, pointer arithmetic, C-style or named
 casts and block-scoped shared names even after preprocessing. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.
