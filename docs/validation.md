@@ -114,3 +114,22 @@ The maximum absolute error against the double-precision CPU reference
 was 2.95 × 10⁻⁸ on M1 and 2.32 × 10⁻⁸ on M4, M5 Max and M5 Ultra.
 The Radeon produced 2.23 × 10⁻⁸. This was a targeted softmax test.
 It did not run the Triton compiler or Python on the Macs.
+
+## 2026-12-28, local revisions 8a16295 and 38f0507
+
+At 8a16295 all four Apple GPUs ran the exported FP16-input Triton
+RMSNorm and ReLU module. For 23 rows at each of 1, 17, 97 and 128 columns,
+the largest absolute error against the double-precision reference was
+1.35 × 10⁻⁷ on M1 and 1.58 × 10⁻⁷ on M4, M5 Max and M5 Ultra. The
+Radeon also reported 1.58 × 10⁻⁷. Input was a half-element subview.
+
+At 38f0507 the M4 and M5 Max passed the combined suite of 39 programs on
+daily41 with Borealis 2084903cff9. This included the earlier 37 clients
+plus the portable softmax and RMSNorm modules. The M1 and M5 Ultra ran
+the individual milestones above, without a combined rerun at 38f0507.
+
+Framework passed 53 shared tests and 39 static tests. The shared suite
+includes all three Triton export, validation and native execution paths.
+With FP16 disabled separately, the half module exported and validated
+and its native execution test skipped as expected. All Python compilation
+took place on Framework.

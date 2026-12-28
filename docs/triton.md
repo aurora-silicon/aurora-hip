@@ -128,3 +128,13 @@ grid. The caller is responsible for indexing and mask bounds. The Python
 launcher copies all arrays in and out for each call, shares identical
 array views, and rejects partial overlaps. Use the kernel as a context
 manager to release its module. Do not pass untrusted code or images.
+
+## Verifying portable images
+
+Configure the shared build with `AURORA_TRITON_PYTHON` and run
+`ctest --test-dir build-shared -R '_load$' --output-on-failure`. Each
+client triggers its own export fixture. If `spirv-val` is available, a
+second fixture validates the exact exported words for Vulkan 1.1 and
+checks FP16 and subgroup capabilities against the module metadata
+before the native client loads the file. The RMSNorm client skips
+execution on devices without FP16.
