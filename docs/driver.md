@@ -66,6 +66,8 @@ shows a triple-chevron launch on a named stream. The [cuBLAS client](../tests/cu
 forms a Gram matrix with `cublasSgemm` and scales its columns in place
 with `cublasSdgmm`. It then applies a triangular matrix in place using
 `cublasStrmm` and recovers the scaled matrix with `cublasStrsm`.
+The vector forms `cublasStrmv` and `cublasStrsv` apply the same operation
+to a reversed row using a negative increment.
 
 The same kernel subset and execution limits apply to both file types.
 Device properties expose the fields implemented by Aurora. Diagnostic

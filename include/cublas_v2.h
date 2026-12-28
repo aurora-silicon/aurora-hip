@@ -59,7 +59,31 @@ inline hipblasOperation_t operation(cublasOperation_t op) {
     default: return static_cast<hipblasOperation_t>(0); // Rejected by hipBLAS.
     }
 }
+
+inline cublasStatus_t triangularVector(cublasHandle_t h, cublasFillMode_t uplo,
+                                       cublasOperation_t op, cublasDiagType_t diag, int n,
+                                       const float* a, int lda, float* x, int incx, bool solve) {
+    if ((uplo != CUBLAS_FILL_MODE_LOWER && uplo != CUBLAS_FILL_MODE_UPPER) ||
+        (diag != CUBLAS_DIAG_NON_UNIT && diag != CUBLAS_DIAG_UNIT))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    auto fn = solve ? hipblasStrsv : hipblasStrmv;
+    return status(fn(h, uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER,
+                     operation(op), diag == CUBLAS_DIAG_UNIT ? HIPBLAS_DIAG_UNIT : HIPBLAS_DIAG_NON_UNIT,
+                     n, a, lda, x, incx));
+}
 } // namespace aurora::cublas
+
+inline cublasStatus_t cublasStrmv(cublasHandle_t h, cublasFillMode_t uplo, cublasOperation_t op,
+                                  cublasDiagType_t diag, int n, const float* a, int lda,
+                                  float* x, int incx) {
+    return aurora::cublas::triangularVector(h, uplo, op, diag, n, a, lda, x, incx, false);
+}
+
+inline cublasStatus_t cublasStrsv(cublasHandle_t h, cublasFillMode_t uplo, cublasOperation_t op,
+                                  cublasDiagType_t diag, int n, const float* a, int lda,
+                                  float* x, int incx) {
+    return aurora::cublas::triangularVector(h, uplo, op, diag, n, a, lda, x, incx, true);
+}
 
 inline const char* cublasGetStatusName(cublasStatus_t value) {
     switch (value) {
