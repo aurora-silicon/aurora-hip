@@ -15,6 +15,8 @@ def compiled(fn, **options):
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
+        # Isolate Dynamo guards for builtin functions shared by unrelated tests.
+        torch.compiler.reset()
         self.rng = torch.Generator().manual_seed(493)
         # Correct outputs alone cannot distinguish Vulkan from a CPU fallback.
         runtime = _backend()
@@ -95,6 +97,25 @@ class BackendTests(unittest.TestCase):
                                            torch.autograd.grad(expected, (x, y), grad),
                                            atol=2e-3, rtol=1e-3)
                 self.assertEqual(op.call_count, 3)
+
+    def test_bfloat_products(self):
+        if not has_half():
+            self.skipTest('Vulkan 16-bit storage unavailable')
+        rt = _backend()
+        with patch.object(rt, 'gemm_ex', wraps=rt.gemm_ex) as ex:
+            for op, shape in [(torch.mm, ()), (torch.bmm, (5,))]:
+                x = self.rand(7, 9).detach().bfloat16().T.expand(*shape, 9, 7).requires_grad_()
+                y = self.rand(*shape, 7, 10).detach().bfloat16()[..., ::2].requires_grad_()
+                actual = compiled(op)(x, y)
+                expected = op(x.float(), y.float()).bfloat16()
+                torch.testing.assert_close(actual, expected)
+                grad = torch.randn(expected.shape, generator=self.rng).bfloat16()
+                torch.testing.assert_close(torch.autograd.grad(actual, (x, y), grad),
+                                           torch.autograd.grad(expected, (x, y), grad))
+            self.assertEqual(ex.call_count, 6)
+            with patch.object(rt, 'hgemm', None):
+                torch.testing.assert_close(compiled(torch.bmm)(x, y), torch.bmm(x, y))
+            self.assertEqual(ex.call_count, 6)
 
     def test_half_native_paths(self):
         x = self.rand(5, 7).detach().half()

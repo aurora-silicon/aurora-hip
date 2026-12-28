@@ -57,6 +57,9 @@ class _Backend:
 
         self.gemm, self.batched = products('hipblasSgemm', F)
         self.cgemm, self.cbatched = products('hipblasCgemm', _Complex)
+        self.gemm_ex = _bind(self.blas, 'hipblasGemmStridedBatchedEx',
+                             P, I, I, I, I, I, P, P, I, I, Stride,
+                             P, I, I, Stride, P, P, I, I, Stride, I, I, I)
         self.hgemm = self.hbatched = None
         capability = getattr(self.runtime, 'auroraHasHalf', None)
         if capability is not None:
@@ -71,7 +74,13 @@ class _Backend:
         output = a.new_empty((*a.shape[:-1], n))
         if not output.numel() or not k:
             return output.zero_()
-        if a.dtype == torch.complex64:
+        if a.dtype == torch.bfloat16:
+            if self.hgemm is None:
+                raise RuntimeError('Aurora Vulkan BF16 storage is unavailable')
+            # GemmEx accumulates to FP32. Round only after copying the result.
+            output = output.new_empty(output.shape, dtype=torch.float32)
+            one, zero = F(1), F(0)
+        elif a.dtype == torch.complex64:
             gemm, batched = self.cgemm, self.cbatched
             one, zero = _Complex(1, 0), _Complex(0, 0)
         elif a.dtype == torch.float16:
@@ -108,14 +117,20 @@ class _Backend:
             y, sy = upload(b)
             z = allocate(output.nbytes)
             # Row-major C = A B is column-major C^T = B^T A^T.
-            if a.ndim == 2:
+            if a.dtype == torch.bfloat16:
+                bf16, fp32, compute32, default = 14, 0, 2, 160
+                self.gemm_ex(handle, 111, 111, n, m, k, c.byref(one),
+                             y, bf16, n, sy, x, bf16, k, sx, c.byref(zero),
+                             z, fp32, n, m * n, 1 if a.ndim == 2 else a.size(0),
+                             compute32, default)
+            elif a.ndim == 2:
                 gemm(handle, 111, 111, n, m, k, c.byref(one), y, n,
                      x, k, c.byref(zero), z, n)
             else:
                 batched(handle, 111, 111, n, m, k, c.byref(one), y, n, sy,
                         x, k, sx, c.byref(zero), z, n, m * n, a.shape[0])
             self.copy(output.data_ptr(), z, output.nbytes, 2)
-            return output
+            return output.to(a.dtype)
 
 
 @lru_cache(maxsize=1)
@@ -132,8 +147,8 @@ def has_half():
 def _validate(a, b, rank):
     if a.device.type != 'cpu' or b.device.type != 'cpu':
         raise ValueError('expected CPU tensors')
-    if a.dtype != b.dtype or a.dtype not in (torch.float32, torch.float16, torch.complex64):
-        raise TypeError('expected matching float32, float16 or complex64 inputs')
+    if a.dtype != b.dtype or a.dtype not in (torch.float32, torch.float16, torch.bfloat16, torch.complex64):
+        raise TypeError('expected matching float32, float16, bfloat16 or complex64 inputs')
     if a.layout != torch.strided or b.layout != torch.strided:
         raise ValueError('expected dense tensors')
     if a.ndim != rank or b.ndim != rank or a.shape[-1] != b.shape[-2]:
@@ -146,7 +161,7 @@ def _validate(a, b, rank):
 
 @torch.library.custom_op('aurora_hip::mm', mutates_args=())
 def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Compute a dense FP32, complex64 or FP16 product on Vulkan and return a CPU tensor."""
+    """Compute a dense FP32, complex64, BF16 or FP16 product on Vulkan and return a CPU tensor."""
     _validate(a, b, 2)
     return _backend().multiply(a, b)
 
@@ -159,7 +174,7 @@ def _fake(a, b):
 
 @torch.library.custom_op('aurora_hip::bmm', mutates_args=())
 def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Multiply two equal-size batches of dense FP32, complex64 or FP16 matrices on Vulkan."""
+    """Multiply two equal-size batches of dense FP32, complex64, BF16 or FP16 matrices on Vulkan."""
     _validate(a, b, 3)
     return _backend().multiply(a, b)
 

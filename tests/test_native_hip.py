@@ -29,6 +29,7 @@ def main():
             ('tests/bits.hip', []),
             ('tests/packed.hip', []), ('tests/bfloat.hip', []),
             ('examples/mlp.hip', ['-lhipblas']),
+            ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipblas', '-lhipsparse']),
             ('examples/diffusion.cpp', ['-lhipsparse']),

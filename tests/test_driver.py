@@ -94,6 +94,7 @@ int main() {
         # after preprocessing and resolve the public library spellings.
         for source, flags in [
             ('tests/templates.hip', ['--hip-preprocess']),
+            ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),
             ('examples/diffusion.cpp', ['-lhipsparse']),

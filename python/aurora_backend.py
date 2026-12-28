@@ -58,7 +58,8 @@ def _triangular(A, B, *, upper, left=True, unitriangular=False):
 
 def _product_eligible(a, b):
     return (_eligible(a, b) or _eligible(a, b, dtype=torch.complex64) or
-            (_eligible(a, b, dtype=torch.float16) and has_half()))
+            ((_eligible(a, b, dtype=torch.float16) or _eligible(a, b, dtype=torch.bfloat16))
+             and has_half()))
 
 
 def _mm(input, mat2):
@@ -98,7 +99,7 @@ def _addmm(input, mat1, mat2, *, beta=1, alpha=1):
 
 
 def _linear(input, weight, bias=None):
-    # A separate FP16 bias addition would round the product prematurely.
+    # A separate FP16 or BF16 bias addition would round the product prematurely.
     eligible = _product_eligible(input, weight) if bias is None else _eligible(input, weight, bias)
     if (eligible and input.ndim >= 1 and weight.ndim == 2
             and (bias is None or bias.ndim == 1)):
