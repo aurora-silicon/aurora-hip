@@ -547,3 +547,29 @@ CPU reference within 2.53e-7 on AMD HIP.
 
 M5 Ultra was reserved elsewhere during the grouped decoder checks.
 Its single-head result applies only to the earlier revision.
+
+## 2026-12-28, incremental inference and greedy token feedback
+
+At `bbcddfc` M4 and M5 Max on daily41+ with Vulkan 2084903cff9
+each passed 114 programs, four capability overrides, 52 mapped tests,
+the training example and [incremental inference](mapped_attention.md#incremental-inference).
+The native cached attention test differed from its FP64 reference by
+at most 1.45e-7. The full incremental block differed by at most 2.52e-7
+over two 141-token sequences with 67 cache slots. With greedy feedback,
+all 282 IDs matched the CPU reference on each GPU, with 36 distinct IDs.
+The weights and seeds are synthetic. These checks measure correctness.
+
+An earlier M5 Ultra run exposed a stale capture error when all mapped
+tests ran in one process. The Aurora path now checks direct launch
+status. A regression invalidates capture before queuing decode. M1 and
+M5 Ultra were in use during the corrected runs and remain unverified
+for this change.
+
+Framework passed 114 Clang-validated static checks and 168 shared checks.
+Native AMD HIP on gfx1151 passed 31 syntax checks and 44 executions.
+The expanded decoder client was rerun separately on each backend after
+adding the greedy tie case. AMD cached attention error was 1.50e-7.
+A further [cross-library client](../tests/tensor_extrema.cpp) passed
+separately on native AMD HIP, both Aurora host builds, M4 and M5 Max.
+It checks all 510 tensor elements and the one-based indices returned
+after a tied maximum and a unique minimum.
