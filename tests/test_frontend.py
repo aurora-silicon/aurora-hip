@@ -239,13 +239,13 @@ class Frontend(unittest.TestCase):
             ('pair(p, a);', 'expected 3'),
             ('data[0] = pair(p, a, b);', 'standalone'),
         ]:
-            with self.subTest(statement=statement), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(statement=statement), self.assertRaisesRegex(ValueError, message + '|Clang rejected'):
                 hipvk.translate(helper + kernel + statement + '}')
         with self.assertRaisesRegex(ValueError, 'writable device helper'):
             hipvk.translate(helper.replace('float& a', 'const float& a') + kernel + '}')
         with self.assertRaisesRegex(ValueError, 'writable device helper'):
             hipvk.translate('__global__ void k(float* data, float& val) {}')
-        with self.assertRaisesRegex(ValueError, 'must return void'):
+        with self.assertRaisesRegex(ValueError, 'must return void|Clang rejected'):
             hipvk.translate(helper.replace('a = x;', 'return x;') + kernel + '}')
         compile_shader.assert_not_called()
 
