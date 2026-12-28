@@ -87,3 +87,30 @@ propagate to the caller.
 Run `PYTHONPATH=python python3 tests/test_backend.py` to compare compiled
 outputs and gradients against eager PyTorch. The tests also count calls
 to the Vulkan bridge to distinguish offload from CPU fallback.
+
+## Training and checking a classifier
+
+From the repository root, with the shared build available, run
+
+```sh
+PYTHONPATH=python python3 -B examples/train.py
+```
+
+[The training example](../examples/train.py) uses three linear layers
+(24 → 48 → 32 → 5), GELU and tanh to classify noisy synthetic clusters.
+It creates two copies of one seeded model. Eager CPU and the Aurora
+backend each run 12 SGD steps with momentum on identical batches, followed
+by a separate validation batch. No dataset download is needed.
+
+Each step checks logits, cross-entropy loss, input and parameter gradients,
+optimizer updates and resulting parameters against eager PyTorch with
+absolute and relative tolerances of 0.00003. The example also verifies
+that the first step changes every parameter tensor, validation loss falls
+below the initial loss and validation accuracy reaches at least 90 percent.
+
+The printed breakdown counts successful native hipBLAS SGEMM calls by
+shape. Each layer must have 13 forward products, 12 input-gradient products
+and 12 weight-gradient products, totaling 111 calls. The input explicitly
+requires gradients so this includes backward through the first layer.
+The counters check that the bridge reached Vulkan. They measure neither
+elapsed GPU time nor work performed by CPU operations.
