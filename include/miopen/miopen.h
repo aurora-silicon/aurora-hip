@@ -8,6 +8,7 @@ using miopenHandle_t = struct miopenHandle*;
 using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
 using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;
 using miopenActivationDescriptor_t = struct miopenActivationDescriptor*;
+using miopenLRNDescriptor_t = struct miopenLRNDescriptor*;
 using miopenPoolingDescriptor_t = struct miopenPoolingDescriptor*;
 using miopenAcceleratorQueue_t = hipStream_t;
 
@@ -37,6 +38,7 @@ enum miopenNormMode_t {
     MIOPEN_ELEMENTWISE_AFFINE_T5 = 4, MIOPEN_WEIGHT_BIAS_T5 = 5
 };
 enum miopenBatchNormMode_t { miopenBNPerActivation = 0, miopenBNSpatial = 1 };
+enum miopenLRNMode_t { miopenLRNWithinChannel = 0, miopenLRNCrossChannel = 1 };
 enum miopenPoolingMode_t {
     miopenPoolingMax = 0, miopenPoolingAverage = 1, miopenPoolingAverageInclusive = 2
 };
@@ -208,6 +210,21 @@ miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationD
     const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
     miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
     const void* beta, miopenTensorDescriptor_t dxDesc, void* dx);
+
+miopenStatus_t miopenCreateLRNDescriptor(miopenLRNDescriptor_t* desc);
+miopenStatus_t miopenDestroyLRNDescriptor(miopenLRNDescriptor_t desc);
+miopenStatus_t miopenSetLRNDescriptor(miopenLRNDescriptor_t desc, miopenLRNMode_t mode,
+    unsigned window, double alpha, double beta, double k);
+miopenStatus_t miopenGetLRNDescriptor(miopenLRNDescriptor_t desc, miopenLRNMode_t* mode,
+    unsigned* window, double* alpha, double* beta, double* k);
+miopenStatus_t miopenLRNGetWorkSpaceSize(miopenTensorDescriptor_t yDesc, size_t* bytes);
+miopenStatus_t miopenLRNForward(miopenHandle_t handle, miopenLRNDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, bool do_backward, void* workspace);
+miopenStatus_t miopenLRNBackward(miopenHandle_t handle, miopenLRNDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, const void* workspace);
 
 miopenStatus_t miopenCreatePoolingDescriptor(miopenPoolingDescriptor_t* desc);
 miopenStatus_t miopenDestroyPoolingDescriptor(miopenPoolingDescriptor_t desc);

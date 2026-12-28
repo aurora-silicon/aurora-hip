@@ -534,6 +534,22 @@ bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long 
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
+// Each selected matrix element has one writer. Do not mirror the update
+// into the other triangle, which may hold unrelated application data.
+__global__ void ssyr_kernel(unsigned n, unsigned upper, const float* x, unsigned x0, unsigned incx,
+                            float* a, unsigned a0, unsigned lda, float hostAlpha,
+                            const float* alphaPtr, unsigned p0, unsigned device) {
+    float alpha = device != 0u ? alphaPtr[p0] : hostAlpha;
+    if (alpha == 0.0f) return;
+    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+        float factor = alpha * x[x0 + col * incx];
+        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
+            if (upper != 0u ? row <= col : row >= col)
+                a[a0 + row + col * lda] += x[x0 + row * incx] * factor;
+        }
+    }
+}
+
 // Reflect the row and column across the diagonal before loading A. The
 // unused triangle may contain arbitrary data, including NaNs.
 __global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigned a0, unsigned lda,
@@ -1002,6 +1018,47 @@ hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* a
     return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(16, 8), 0, stream, m, n, 1, scale,
                                      vx.base, vx.offset, incx, 0, vy.base, vy.offset, 0, incy,
                                      1, va.base, va.offset, 1, lda, 1, 0, 0, 0));
+}
+
+hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                            const float* alpha, const float* x, int incx, float* a, int lda) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    if (n < 0 || lda < std::max(1, n) || !incx) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    float scale = device ? 0.f : *alpha;
+    if (!device && scale == 0) return HIPBLAS_STATUS_SUCCESS;
+    View va, vx, p{};
+    if (device) {
+        if (!view(alpha, 0, p)) return HIPBLAS_STATUS_INVALID_VALUE;
+        if (!a || !x) {
+            // A zero device coefficient can excuse null data only outside
+            // capture, since the value may change between graph replays.
+            hipStreamCaptureStatus capture;
+            auto err = hipStreamIsCapturing(ctx->stream, &capture);
+            if (err != hipSuccess) return status(err);
+            if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+            auto rc = scalar(handle, alpha, scale);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            return scale == 0 ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+        }
+    }
+    const auto last = last_element(n, n, lda);
+    if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!device) p = vx;
+    VectorRange input(vx, n, incx);
+    const int64_t end = va.offset + last;
+    if ((vx.base == va.base && input.first <= end && va.offset <= input.last) ||
+        (device && p.base == va.base && p.offset >= va.offset && p.offset <= end))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    dim3 grid(groups(n, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(ssyr_kernel, grid, dim3(16, 8), 0, ctx->stream,
+        n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), vx.base, vx.offset, incx, va.base,
+        va.offset, lda, scale, p.base, p.offset, unsigned(device)));
 }
 
 hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,

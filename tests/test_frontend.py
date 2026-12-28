@@ -143,6 +143,61 @@ class Frontend(unittest.TestCase):
             hipvk.translate('__global__ __launch_bounds__(8) void __launch_bounds__(9) k(int* a) {}')
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_local_type_aliases(self, compile_shader):
+        source = (Path(__file__).parent / 'type_alias.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('using Real = float;', host)
+            self.assertNotIn('using Real = T;', host)
+            self.assertEqual(host.count('128, false, true,'), 2)
+            self.assertEqual(compile_shader.call_count, 2)
+            for kind, call in zip(('float', 'int'), compile_shader.call_args_list):
+                code = call.args[0]
+                self.assertNotIn('using ', code)
+                self.assertIn(f'shared {kind} v_tile[32];', code)
+                self.assertIn(f'{kind} v_pair[2];', code)
+                self.assertIn(f'{kind} v_weight = {kind}(v_lane);', code)
+                self.assertIn(f'return {kind}(v_value + v_weight);', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_alias_scope_and_members(self, compile_shader):
+        source = """
+            __global__ void first(float* out) {
+                using Real = float;
+                using x = uint32_t;
+                x lane = threadIdx.x;
+                Real a = (Real)lane;
+                out[lane] = a;
+            }
+            __global__ void second(int* out) {
+                using Real = int;
+                Real i = static_cast<Real>(threadIdx.x);
+                out[i] = Real(7);
+            }
+        """
+        hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        first, second = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertIn('uint v_lane = gl_LocalInvocationID.x;', first)
+        self.assertIn('float v_a = float(v_lane);', first)
+        self.assertIn('int v_i = int(gl_LocalInvocationID.x);', second)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_alias_limits(self, compile_shader):
+        for body in [
+            'using Real = double;', 'using Real = const float;', 'using Real = float*;',
+            'using Index = Missing;', 'using A = A;', 'using A = B; using B = float;',
+            'using namespace math;', 'using T = float; using T = int;', 'using out = int;',
+            'using threadIdx = float;', 'using T = float; { using T = int; }', 'using if = int;',
+            '{ using Index = int; } Index i = 0;', 'Real value; using Real = float;',
+            'using Value = int; { float Value = 2.0f; }',
+            'if (true) using Real = float;', 'using T = float; T = 3.0f;',
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, 'alias'):
+                hipvk.translate('__global__ void k(int* out) {' + body + '}')
+        compile_shader.assert_not_called()
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_constexpr_tiling(self, compile_shader):
         source = (Path(__file__).parent / 'constexpr.hip').read_text()
         outputs = []

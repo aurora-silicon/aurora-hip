@@ -69,7 +69,16 @@ using hipGraphNode_t = struct ihipGraphNode_t*;
 enum hipGraphNodeType {
     hipGraphNodeTypeKernel = 0,
     hipGraphNodeTypeMemcpy = 1,
-    hipGraphNodeTypeMemset = 2
+    hipGraphNodeTypeMemset = 2,
+    hipGraphNodeTypeGraph = 4,
+    hipGraphNodeTypeEmpty = 5
+};
+struct hipMemsetParams {
+    void* dst;
+    unsigned elementSize;
+    size_t height, pitch;
+    unsigned value;
+    size_t width;
 };
 enum hipGraphExecUpdateResult {
     hipGraphExecUpdateSuccess = 0,
@@ -166,6 +175,20 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                hipGraphNode_t* errorNode = nullptr, char* log = nullptr,
                                size_t logSize = 0);
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
+hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags);
+hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
+                                const hipGraphNode_t* deps, size_t count);
+hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
+                                     const hipGraphNode_t* deps, size_t count, hipGraph_t child);
+hipError_t hipGraphAddMemcpyNode1D(hipGraphNode_t* node, hipGraph_t graph,
+                                   const hipGraphNode_t* deps, size_t count, void* dst,
+                                   const void* src, size_t bytes, hipMemcpyKind kind);
+hipError_t hipGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
+                                 const hipGraphNode_t* deps, size_t count,
+                                 const hipMemcpy3DParms* params);
+hipError_t hipGraphAddMemsetNode(hipGraphNode_t* node, hipGraph_t graph,
+                                 const hipGraphNode_t* deps, size_t count,
+                                 const hipMemsetParams* params);
 hipError_t hipGraphGetNodes(hipGraph_t graph, hipGraphNode_t* nodes, size_t* count);
 hipError_t hipGraphGetRootNodes(hipGraph_t graph, hipGraphNode_t* roots, size_t* count);
 hipError_t hipGraphGetEdges(hipGraph_t graph, hipGraphNode_t* from, hipGraphNode_t* to,

@@ -283,3 +283,26 @@ start addresses and strides in use must be multiples of four for this path.
 The [volume test](../tests/volume_memory.cpp) checks different plane
 strides, partial planes, nonzero offsets and replay after editing the
 original copy parameters.
+
+## Building a graph explicitly
+
+Start with `hipGraphCreate(&graph, 0)`. Add independent roots with zero
+dependencies, then pass an array of existing nodes to each dependent
+operation. Dependencies must be unique and belong to the same graph.
+The single queue executes nodes in insertion order. Queries preserve
+the declared roots, joins and edges. See [the two-branch pipeline](../tests/explicit_graph.hip).
+
+- `hipGraphAddEmptyNode` creates a dependency join.
+- `hipGraphAddMemsetNode` accepts one-, two- and four-byte elements.
+  Width counts elements and pitch counts bytes.
+- `hipGraphAddMemcpyNode1D` and `hipGraphAddMemcpyNode` copy disjoint
+  device regions. The latter uses the same positions and plane strides
+  as `hipMemcpy3D`. Fills and copies require four-byte-aligned transfers.
+- `hipGraphAddChildGraphNode` takes a snapshot of a graph, including
+  captured kernels. Its original handle can then be destroyed.
+
+Appending nodes preserves earlier clones and executables. A node added
+later cannot be used to control an earlier executable. Updating an
+executable also checks dependency edges and the structure of child
+graphs. All allocation generations, including those of child graphs,
+are checked before submitting the first operation.

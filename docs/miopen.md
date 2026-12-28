@@ -289,6 +289,47 @@ Once work completes, free the workspace and destroy the descriptor with
 compares GPU gradients with a CPU scatter and checks both index formats
 across graph replays.
 
+## Cross-channel local response normalization
+
+Use `miopenCreateLRNDescriptor` and `miopenSetLRNDescriptor` to configure
+`miopenLRNCrossChannel`. Choose an odd positive window width W, nonnegative
+normalization coefficients A and B, and positive K. These parameters must
+be finite in FP32. Read the settings with `miopenGetLRNDescriptor` and
+release the descriptor with `miopenDestroyLRNDescriptor`. Within-channel
+normalization is unsupported.
+
+At each batch and spatial coordinate, output channel c uses the sum of
+squares of input channels within W/2 positions of c, rounded down. Missing
+channels contribute zero. The normalization denominator is
+`D[c] = K + (A / W) * sum_of_squares`, even at the first and last channel.
+The normalized result is `x[c] * D[c]^(-B)`.
+
+The host float scalars passed to the execution calls are separate from
+A and B. Forward computes `y = alpha * normalized + beta * y`. Backward
+computes `dx = alpha * Jᵀ dy + beta * dx`, where J is the Jacobian of
+the normalization itself. Zero beta skips the old destination read.
+Use matching packed FP32 NCHW descriptors and separate input, output
+and workspace buffers.
+
+For inference pass `false, nullptr` as the last two forward arguments.
+For training allocate the byte count returned by
+`miopenLRNGetWorkSpaceSize` on the device. The workspace holds one FP32
+denominator per output element. A typical sequence with handle `h`,
+configured LRN descriptor `norm` and tensor descriptor `d` follows.
+
+```cpp
+const float one = 1, zero = 0;
+auto rc = miopenLRNForward(h, norm, &one, d, x, &zero, d, y, true, workspace);
+if (rc == miopenStatusSuccess)
+    rc = miopenLRNBackward(h, norm, &one, d, y, d, dy, d, x, &zero, d, dx, workspace);
+```
+
+Preserve the inputs, settings and workspace between passes. Both passes
+support graph capture. Keep buffer addresses valid through the final
+replay. The [LRN test](../tests/lrn.cpp) compares outputs and gradients
+with a double-precision CPU reference, including windows wider than the
+channel count and repeated replay with different data.
+
 ## Spatial batch normalization
 
 Use `miopenBNSpatial` with packed FP32 input, output and gradient tensors

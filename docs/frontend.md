@@ -175,6 +175,33 @@ and half cast targets are unsupported. Continue to use the explicit half
 conversion intrinsics. See [the cast example](../tests/casts.hip) for
 chained casts and nested helper calls.
 
+## Local scalar type aliases
+
+Declare `using Name = Type;` in the outermost block of a kernel or device
+helper. The target can be `float`, `int`, `unsigned`, `unsigned int`,
+`uint32_t`, an earlier local alias or a template type parameter that
+specializes to one of these types.
+
+```cpp
+template <class T>
+__global__ void assign_lane(T* out) {
+    using Real = T;
+    using Index = unsigned;
+    Index i = threadIdx.x;
+    Real value = static_cast<Real>(i);
+    out[i] = value;
+}
+```
+
+Aliases work in scalar declarations, array element types, constructors
+and scalar casts. Use a distinct name, declare it before use and avoid
+shadowing it in inner blocks. Devices do not import aliases from host
+code or file scope. Explicit helper template arguments are resolved
+before local aliases, so use the original template parameter or concrete
+type in those calls. Pointer, reference, qualified and vector aliases
+are unsupported. The [tiled example](../tests/type_alias.hip) uses
+aliases for shared storage, per-thread arrays and a helper's return value.
+
 ## Local integer constants
 
 Declare `constexpr int`, `constexpr unsigned`, `constexpr unsigned int` or

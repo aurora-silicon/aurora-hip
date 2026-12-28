@@ -94,6 +94,8 @@ hipblasStatus_t hipblasIsamin(hipblasHandle_t handle, int n, const float* x, int
 // Matrices are column-major. Leading dimensions count elements, including padding.
 hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* alpha,
                             const float* x, int incx, const float* y, int incy, float* a, int lda);
+hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                            const float* alpha, const float* x, int incx, float* a, int lda);
 hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                              const float* alpha, const float* a, int lda, const float* x,
                              int incx, const float* beta, float* y, int incy);

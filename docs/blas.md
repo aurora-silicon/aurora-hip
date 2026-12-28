@@ -24,6 +24,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
+| `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgeam` | C = α op(A) + β op(B) | Independent transpose flags |
 | `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
@@ -59,7 +60,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYRK, SYMV,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYRK, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -200,6 +201,30 @@ is unsupported during capture. Use an allocated operand for that case.
 The CUDA adapter exposes `cublasSgeam`. [The GEAM test](../tests/geam.cpp)
 covers all transpose combinations, host and device coefficient replay,
 padded matrices, valid in-place sums and rejected overlaps.
+
+## FP32 symmetric rank-one updates
+
+`hipblasSsyr` adds **αxxᵀ** to one triangle of a column-major N × N
+matrix. Choose `HIPBLAS_FILL_MODE_UPPER` or `HIPBLAS_FILL_MODE_LOWER`.
+The diagonal is included. The opposite triangle and leading-dimension
+padding retain their old values. Use `lda >= max(1, N)` and keep the
+input vector and device coefficient outside the matrix span.
+
+For example, the following call accumulates a reversed vector's outer
+product into the lower triangle. Pass the lowest address of the vector.
+
+```cpp
+const float alpha = 1.0f;
+auto status = hipblasSsyr(handle, HIPBLAS_FILL_MODE_LOWER, n, &alpha,
+                         x, -1, a, lda);
+```
+
+Either sign of nonzero increment is supported. Zero alpha leaves the
+matrix unchanged and skips the vector reads. During graph capture, host
+alpha is recorded by value. A device alpha is read at each replay, so
+supply both vector and matrix buffers even if the current alpha is zero.
+[The SYR test](../tests/syr.cpp) checks repeated accumulation, both
+triangles, signed increments and changes to device alpha.
 
 ## FP32 symmetric rank-k updates
 

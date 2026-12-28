@@ -475,6 +475,9 @@ def clang_preamble():
 def check_ast(node, array_element=False, constants=None, ldg_address=False):
     if constants is None:
         constants = set()
+    if node.get('kind') == 'TypeAliasDecl':
+        # resolve_aliases checks scope, names and the complete type spelling.
+        return
     if node.get('kind') == 'VarDecl' and node.get('constexpr'):
         # fold_constants validates the whole initializer and limits both
         # signed and unsigned values to the range shared by int and uint.
@@ -804,6 +807,58 @@ def integer_constant(text, label, constants=None):
     if current:
         raise ValueError(error)
     return result
+
+
+def resolve_aliases(body, args):
+    """Resolve local scalar type aliases after template specialization."""
+    if not re.search(r'\busing\b', body):
+        return body
+    declaration = re.compile(rf'using\s+({IDENT})\s*=\s*({TYPE}|{IDENT})\s*;')
+    tokens = re.compile(rf'[{{}}]|\.\s*{IDENT}|\b{IDENT}\b')
+    used = {arg.name for arg in args}
+    aliases = {}
+    parts = []
+    depth = start = 0
+    for token in tokens.finditer(body):
+        if token.start() < start:
+            continue
+        word = token[0]
+        depth += (word == '{') - (word == '}')
+        if word == 'using':
+            decl = declaration.match(body, token.start())
+            prefix = body[:token.start()].rstrip()
+            if not decl or depth or (prefix and prefix[-1] not in ';}'):
+                raise ValueError('expected a function-scope scalar using alias')
+            name, target = decl.groups()
+            if (name in used or name in aliases or name in BUILTINS or name in VECTORS
+                    or name in HALF + BFLOAT or name in TEMPLATE_TYPES
+                    or name in ('warpSize', 'bool', 'void', 'const', 'using', 'constexpr',
+                                'auto', 'short', 'long', 'double', 'char', 'signed', 'volatile',
+                                'return', 'if', 'else', 'for', 'while', 'do', 'break', 'continue',
+                                'true', 'false', 'static_cast', 'class', 'struct', 'template')
+                    or name.startswith(('__', 'hipvk_'))):
+                raise ValueError(f'duplicate, reserved or previously used alias {name}')
+            target = aliases.get(target, target)
+            if not re.fullmatch(TYPE, target):
+                raise ValueError(f'{name}: expected a 32-bit scalar alias target')
+            aliases[name] = 'unsigned' if shader_type(target) == 'uint' else target
+            parts.append(body[start:token.start()])
+            start = decl.end()
+        elif word in aliases:
+            # Names are valid as type specifiers, constructors or cast
+            # targets. Reject shadowing instead of rewriting an inner value.
+            if not re.match(rf'\s*(?:{IDENT}|[()>])', body[token.end():]):
+                raise ValueError(f'unsupported use or shadowing of type alias {word}')
+            parts.extend((body[start:token.start()], aliases[word]))
+            start = token.end()
+        else:
+            used.add(word)
+    return ''.join(parts) + body[start:]
+
+
+def prepare_body(body, args):
+    body = resolve_aliases(body, args)
+    return scalar_casts(fold_constants(body, args))
 
 
 def fold_constants(body, args):
@@ -1266,7 +1321,7 @@ def lower_helper(name, result, args, body, helpers):
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
-    body = scalar_casts(fold_constants(body, args))
+    body = prepare_body(body, args)
     refs = {a.name: a.shader_type for a in args if a.reference}
     if refs:
         if result != 'void' or re.search(r'\breturn\b(?!\s*;)', body):
@@ -1286,7 +1341,7 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
-    body = scalar_casts(fold_constants(body, args))
+    body = prepare_body(body, args)
     # Give only float atomic targets a uint view. Every access to a given
     # argument then uses the same descriptor and subview offset.
     add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))

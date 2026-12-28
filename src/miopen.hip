@@ -1703,3 +1703,126 @@ miopenStatus_t miopenScaleTensor(miopenHandle_t handle, const miopenTensorDescri
     constexpr float zero = 0.0f;
     return miopenTransformTensor(handle, alpha, yDesc, y, &zero, yDesc, y);
 }
+
+struct miopenLRNDescriptor {
+    unsigned window{};
+    double alpha{}, beta{}, k{};
+};
+
+miopenStatus_t miopenCreateLRNDescriptor(miopenLRNDescriptor_t* desc) { return create(desc); }
+
+miopenStatus_t miopenDestroyLRNDescriptor(miopenLRNDescriptor_t desc) {
+    if (!desc) return miopenStatusBadParm;
+    delete desc;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenSetLRNDescriptor(miopenLRNDescriptor_t desc, miopenLRNMode_t mode,
+    unsigned window, double alpha, double beta, double k) {
+    if (!desc || !(window & 1u) || !(alpha >= 0) || !(beta >= 0) || !(float(k) > 0) ||
+        !std::isfinite(float(alpha)) || !std::isfinite(float(beta)) || !std::isfinite(float(k)))
+        return miopenStatusBadParm;
+    if (mode != miopenLRNCrossChannel) return miopenStatusNotImplemented;
+    *desc = {window, alpha, beta, k};
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenGetLRNDescriptor(miopenLRNDescriptor_t desc, miopenLRNMode_t* mode,
+    unsigned* window, double* alpha, double* beta, double* k) {
+    if (!desc || !mode || !window || !alpha || !beta || !k) return miopenStatusBadParm;
+    if (!desc->window) return miopenStatusNotInitialized;
+    *mode = miopenLRNCrossChannel;
+    *window = desc->window;
+    *alpha = desc->alpha;
+    *beta = desc->beta;
+    *k = desc->k;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenLRNGetWorkSpaceSize(miopenTensorDescriptor_t yDesc, size_t* bytes) {
+    return miopenGetTensorNumBytes(yDesc, bytes);
+}
+
+namespace {
+// Fixed spatial coordinates, advancing one channel plane per step. Padded
+// channels contribute zero without changing the configured window divisor.
+__global__ void lrn_forward(const float* x, float* y, float* saved, unsigned count,
+    unsigned channels, unsigned plane, unsigned radius, float coeff, float power, float k,
+    float alpha, float beta, unsigned save) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned channel = i / plane % channels;
+        unsigned start = i - channel * plane;
+        unsigned lo = channel > radius ? channel - radius : 0u;
+        unsigned hi = channel + radius < channels ? channel + radius + 1u : channels;
+        float sum = 0.0f;
+        for (unsigned j = lo; j < hi; ++j) {
+            float v = x[start + j * plane];
+            sum += v * v;
+        }
+        float denom = k + coeff * sum;
+        if (save != 0u) saved[i] = denom;
+        float value = alpha * x[i] * powf(denom, -power);
+        if (beta != 0.0f) value += beta * y[i];
+        y[i] = value;
+    }
+}
+
+// Gather the contributions of neighboring output channels. Reconstruct
+// unscaled activations from x and the saved denominators because the user's
+// forward destination may also contain an accumulated residual.
+__global__ void lrn_backward(const float* x, const float* dy, const float* saved, float* dx,
+    unsigned count, unsigned channels, unsigned plane, unsigned radius, float coeff, float power,
+    float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned channel = i / plane % channels;
+        unsigned start = i - channel * plane;
+        unsigned lo = channel > radius ? channel - radius : 0u;
+        unsigned hi = channel + radius < channels ? channel + radius + 1u : channels;
+        float sum = 0.0f;
+        for (unsigned j = lo; j < hi; ++j) {
+            unsigned pos = start + j * plane;
+            float d = saved[pos];
+            sum += dy[pos] * x[pos] * powf(d, -power) / d;
+        }
+        float value = alpha * (dy[i] * powf(saved[i], -power) - 2.0f * coeff * power * x[i] * sum);
+        if (beta != 0.0f) value += beta * dx[i];
+        dx[i] = value;
+    }
+}
+} // namespace
+
+miopenStatus_t miopenLRNForward(miopenHandle_t handle, miopenLRNDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, bool do_backward, void* workspace) {
+    if (!handle || !desc || !desc->window) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !matching(xDesc, yDesc)) return miopenStatusBadParm;
+    const size_t bytes = xDesc->elements() * sizeof(float);
+    const Span spans[] = {{x, bytes}, {y, bytes}, {workspace, bytes}};
+    if (do_backward) {
+        if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
+    } else if (!spans[0].valid() || !spans[1].valid() || spans[0].overlaps(spans[1])) {
+        return miopenStatusBadParm;
+    }
+    return status(hipLaunchKernelGGL(lrn_forward, blocks(xDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<float*>(y), static_cast<float*>(do_backward ? workspace : y),
+        xDesc->elements(), xDesc->c, xDesc->h * xDesc->w, desc->window / 2, float(desc->alpha / desc->window),
+        float(desc->beta), float(desc->k), *static_cast<const float*>(alpha),
+        *static_cast<const float*>(beta), unsigned(do_backward)));
+}
+
+miopenStatus_t miopenLRNBackward(miopenHandle_t handle, miopenLRNDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, const void* workspace) {
+    if (!handle || !desc || !desc->window) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !matching(xDesc, yDesc) || !matching(xDesc, dyDesc) ||
+        !matching(xDesc, dxDesc)) return miopenStatusBadParm;
+    const size_t bytes = xDesc->elements() * sizeof(float);
+    const Span spans[] = {{x, bytes}, {y, bytes}, {dy, bytes}, {workspace, bytes}, {dx, bytes}};
+    if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(lrn_backward, blocks(xDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<const float*>(dy), static_cast<const float*>(workspace),
+        static_cast<float*>(dx), xDesc->elements(), xDesc->c, xDesc->h * xDesc->w, desc->window / 2,
+        float(desc->alpha / desc->window), float(desc->beta), *static_cast<const float*>(alpha),
+        *static_cast<const float*>(beta)));
+}
