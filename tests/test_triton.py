@@ -244,6 +244,30 @@ class TestTriton(unittest.TestCase):
                 np.testing.assert_allclose(out.numpy(), expected, rtol=1.e-5, atol=1.e-6)
             graph.close()
 
+    def test_mapped_attention(self):
+        from contextlib import ExitStack
+        import aurora_array as ar
+        from triton_softmax import softmax, signature
+        rng = np.random.default_rng(928)
+        with ExitStack() as stack:
+            q, k, v, scores, out = (stack.enter_context(ar.Array((6, *shape))) for shape in
+                                    [(17, 31), (128, 31), (128, 23), (17, 128), (17, 23)])
+            scale = 31 ** -0.5
+            with Kernel(softmax, signature, {'BLOCK': 128}) as kernel:
+                with ar.capture() as graph:
+                    ar.gemm(q, k, scores, transpose_b=True, alpha=scale)
+                    kernel.enqueue(6 * 17, scores, scores)
+                    ar.gemm(scores, v, out)
+            stack.callback(graph.close)
+            for _ in range(3):
+                for buf in (q, k, v):
+                    buf.numpy()[:] = rng.standard_normal(buf.shape)
+                logits = scale * (q.numpy().astype(np.float64) @ k.numpy().swapaxes(1, 2))
+                weights = np.exp(logits - logits.max(axis=-1, keepdims=True))
+                expected = (weights / weights.sum(axis=-1, keepdims=True)) @ v.numpy()
+                graph.replay()
+                np.testing.assert_allclose(np.from_dlpack(out), expected, rtol=1.e-5, atol=1.e-6)
+
     def test_mapped_integer(self):
         import aurora_array as ar
         sig = dict(x='*u32', n='i32', BLOCK='constexpr')

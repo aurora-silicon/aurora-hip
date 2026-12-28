@@ -61,7 +61,9 @@ The second call reads the first result on the GPU. NumPy operations on
 
 `gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False)`
 queues `out = alpha * op(a) @ op(b) + beta * out` and returns `out`.
-All three arrays must be rank two and share one dtype. The output must
+Use a common dtype and either three matrices or three rank-three arrays
+with equal batch counts. Batches use strided batched GEMM and transpose
+flags apply to the last two dimensions. The output must
 be distinct from both inputs. The transpose flags change indexing without
 materializing a transpose. Zero beta ignores the previous output.
 

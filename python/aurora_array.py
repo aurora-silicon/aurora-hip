@@ -72,6 +72,13 @@ class _Context:
 
         self.sgemm = product('hipblasSgemm', _F)
         self.hgemm = product('hipblasHgemm', _H)
+        def batched(name, scalar):
+            ref = c.POINTER(scalar)
+            matrix = (_P, _I, c.c_longlong)
+            return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, *matrix, *matrix, ref, *matrix, _I)
+
+        self.sbatch = batched('hipblasSgemmStridedBatched', _F)
+        self.hbatch = batched('hipblasHgemmStridedBatched', _H)
         create = _bind(blas, 'hipblasCreate', c.POINTER(_P))
         destroy = _bind(blas, 'hipblasDestroy', _P)
         self.handle = _P()
@@ -255,23 +262,28 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
         raise TypeError('matrix dtypes must match')
     if z is x or z is y:
         raise ValueError('GEMM output must be distinct from inputs')
-    if any(len(buf.shape) != 2 for buf in (x, y, z)):
-        raise ValueError('expected rank-two matrices')
-    m, k = reversed(x.shape) if transpose_a else x.shape
-    inner, n = reversed(y.shape) if transpose_b else y.shape
-    if k != inner or z.shape != (m, n):
+    if len(x.shape) not in (2, 3) or any(len(buf.shape) != len(x.shape) for buf in (y, z)):
+        raise ValueError('expected all rank-two or all rank-three matrices')
+    batch = x.shape[:-2]
+    m, k = x.shape[-2:][::-1] if transpose_a else x.shape[-2:]
+    inner, n = y.shape[-2:][::-1] if transpose_b else y.shape[-2:]
+    if k != inner or y.shape[:-2] != batch or z.shape != batch + (m, n):
         raise ValueError('incompatible matrix shapes')
     ctx = _context()
     if x.dtype == np.float16:
         if not ctx.half:
             raise RuntimeError('Aurora Vulkan FP16 matrix multiplication is unavailable')
-        product, scalar = ctx.hgemm, _half
+        product, scalar = (ctx.hbatch if batch else ctx.hgemm), _half
     else:
-        product, scalar = ctx.sgemm, _F
+        product, scalar = (ctx.sbatch if batch else ctx.sgemm), _F
     # Row-major C = op(A) op(B) is column-major C^T = op(B^T) op(A^T).
+    def matrix(buf):
+        rows, cols = buf.shape[-2:]
+        return (buf.ptr, cols, rows * cols) if batch else (buf.ptr, cols)
+
     product(ctx.handle, 112 if transpose_b else 111, 112 if transpose_a else 111,
-            n, m, k, c.byref(scalar(alpha)), y.ptr, y.shape[1], x.ptr, x.shape[1],
-            c.byref(scalar(beta)), z.ptr, n)
+            n, m, k, c.byref(scalar(alpha)), *matrix(y), *matrix(x),
+            c.byref(scalar(beta)), *matrix(z), *batch)
     return out
 
 

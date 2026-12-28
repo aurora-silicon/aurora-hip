@@ -106,6 +106,32 @@ class MappedArrays(unittest.TestCase):
             self.skipTest('Vulkan FP16 unavailable')
         self.check_gemm(np.float16)
 
+    def test_batched_replay(self):
+        rng = np.random.default_rng(31)
+        for dtype in (np.float32, np.float16):
+            if dtype == np.float16 and not ar.has_half():
+                continue
+            for ta, tb in itertools.product((False, True), repeat=2):
+                with ar.Array((6, 7, 3) if ta else (6, 3, 7), dtype) as a, \
+                        ar.Array((6, 5, 7) if tb else (6, 7, 5), dtype) as b, \
+                        ar.Array((6, 3, 5), dtype) as out:
+                    with ar.capture() as graph:
+                        ar.gemm(a, b, out, transpose_a=ta, transpose_b=tb, alpha=0.5, beta=1)
+                    out.numpy().fill(1)
+                    for _ in range(2):
+                        x, y = a.numpy(), b.numpy()
+                        x[:] = rng.integers(-4, 4, x.shape)
+                        y[:] = rng.integers(-4, 4, y.shape)
+                        expected = out.numpy() + 0.5 * ((x.swapaxes(1, 2) if ta else x)
+                                                      @ (y.swapaxes(1, 2) if tb else y))
+                        graph.replay()
+                        ar.synchronize()
+                        np.testing.assert_array_equal(out.numpy(), expected)
+                    graph.close()
+        with ar.Array((3, 5, 5)) as a, ar.Array((2, 5, 5)) as b:
+            with self.assertRaisesRegex(ValueError, 'incompatible'):
+                ar.gemm(a, a, b)
+
     def test_dlpack_owns_mapping(self):
         for dtype in (np.float32, np.float16, np.int32, np.uint32):
             with ar.Array((7, 5), dtype) as array:

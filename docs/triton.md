@@ -158,3 +158,9 @@ graph.close()
 The [integration test](../tests/test_triton.py) changes the inputs between
 three replays and checks results after closing the module and intermediate
 array. As with the copying launcher, provide valid bounds for every access.
+
+The mapped attention test captures two batched matrix products around
+an in-place Triton softmax. It checks six independent heads with 17
+queries, 128 keys and 23 output channels against double-precision NumPy.
+Each replay uses new queries, keys and values. Exporting the result
+through CPU DLPack waits for the queued operations.
