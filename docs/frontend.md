@@ -45,9 +45,6 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 - All threads in the block must reach each `__syncthreads()` together.
   This maps to GLSL `barrier()` for shared memory. Do not use it to
   publish global buffer writes.
-- Integer `atomicAdd(&buffer[index], value)` maps to the GLSL atomic
-  operation. Match the value's signedness to the destination element.
-  See [the reduction test](../tests/reduce.hip) for a multi-block sum.
 - Float functions include `sqrtf`, `rsqrtf`, `sinf`, `cosf`, `tanf`, `fabsf`,
   `expf`, `exp2f`, `logf`, `log2f`, `powf`, `floorf`, `ceilf`, `fminf`,
   `fmaxf` and `fmaf`. They inherit GLSL precision and special-value behavior.
@@ -58,6 +55,32 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   submission order. Parenthesize launch fields containing top-level
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
+
+## Integer atomics
+
+These operations act on writable 32-bit signed or unsigned integers in
+device buffers and shared arrays. Each call returns the value held at
+the address **before** the operation. Match operand signedness to the
+destination, including for comparisons in `atomicMin` and `atomicMax`.
+
+| Call | Update |
+| --- | --- |
+| `atomicAdd(p, x)`, `atomicSub(p, x)` | Add or subtract modulo 2³² |
+| `atomicMin(p, x)`, `atomicMax(p, x)` | Store the smaller or larger value |
+| `atomicAnd(p, x)`, `atomicOr(p, x)`, `atomicXor(p, x)` | Apply the corresponding bitwise operation |
+| `atomicExch(p, x)` | Replace the value with `x` |
+| `atomicCAS(p, compare, x)` | Replace the value with `x` only if the old value equals `compare` |
+
+Use `&buffer[i]` for a device element or `&tile[row][col]` for a shared
+element. A bare buffer pointer or one-dimensional shared array addresses
+element zero. Pointer arithmetic, read-only storage, private local
+arrays and floating-point targets are unsupported. Each operation
+provides atomicity for its addressed word. Use `__syncthreads()` when
+a block must finish initializing shared memory before concurrent access.
+
+The [atomic test](../tests/atomics.hip) checks both CAS outcomes, signed
+and unsigned limits, subviews and concurrent ticket allocation. The
+[reduction test](../tests/reduce.hip) combines partial sums across blocks.
 
 ## Warp shuffles
 

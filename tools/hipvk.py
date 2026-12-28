@@ -69,6 +69,12 @@ MATH = {
 ARGUMENT = re.compile(
     rf'(?:(const)\s+)?({TYPE}|half|__half)\b\s*(\*)?\s*({IDENT})'
 )
+ATOMICS = {
+    'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
+    'atomicMin': 'atomicMin', 'atomicMax': 'atomicMax',
+    'atomicAnd': 'atomicAnd', 'atomicOr': 'atomicOr', 'atomicXor': 'atomicXor',
+    'atomicExch': 'atomicExchange', 'atomicCAS': 'atomicCompSwap',
+}
 VOTES = {'__all': 'subgroupAll', '__any': 'subgroupAny', '__ballot': 'subgroupBallot'}
 BALLOT_LOCAL = re.compile(
     rf'\b(?:uint64_t|unsigned\s+long\s+long|auto)\s+({IDENT})\s*=\s*(?=__ballot\s*\()')
@@ -88,6 +94,14 @@ class Argument:
     shader_type: str
     pointer: bool
     readonly: bool
+
+
+@dataclass(frozen=True)
+class Storage:
+    shader_type: str
+    offset: str = ''  # Only descriptors have a subview offset.
+    readonly: bool = False
+    rank: int = 1
 
 
 @dataclass(frozen=True)
@@ -191,9 +205,11 @@ def clang_preamble():
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
-        '__device__ unsigned atomicAdd(unsigned*, unsigned);',
-        '__device__ int atomicAdd(int*, int);',
     ]
+    for name in ATOMICS:
+        for kind in ('int', 'unsigned'):
+            values = f'{kind}, {kind}' if name == 'atomicCAS' else kind
+            lines.append(f'__device__ {kind} {name}({kind}*, {values});')
     for name in SHUFFLES:
         for kind in ('float', 'int', 'unsigned'):
             lines.append(f'template<class I> __device__ {kind} {name}({kind}, I);')
@@ -279,7 +295,48 @@ def call_arguments(body, start, name):
     return args, pos + 1
 
 
-def shuffle_call(body, start, name, offsets, helpers, masks):
+def atomic_address(text, storage):
+    # Bare array pointers address their first element. All other addresses
+    # must index a complete element, including every shared array dimension.
+    if text in storage and storage[text].rank == 1:
+        return text + '[0]', storage[text]
+    address = re.match(rf'&\s*({IDENT})\s*(?=\[)', text)
+    if not address or address[1] not in storage:
+        raise ValueError('expected a buffer pointer or &array[index]')
+    target = storage[address[1]]
+    depth = rank = 0
+    for char in text[address.end():]:
+        if char == '[':
+            if depth == 0:
+                rank += 1
+            depth += 1
+        elif depth == 0 and not char.isspace():
+            raise ValueError('unexpected expression after atomic address')
+        elif char == ']':
+            depth -= 1
+    if depth or rank != target.rank or re.search(r'\[\s*\]', text):
+        raise ValueError('atomic address must index one complete element')
+    return text[1:].strip(), target
+
+
+def atomic_call(body, start, name, storage, helpers, masks):
+    args, end = call_arguments(body, start, name)
+    arity = 3 if name == 'atomicCAS' else 2
+    if len(args) != arity or not all(args):
+        raise ValueError(f'{name} requires {arity} arguments')
+    address, target = atomic_address(args[0], storage)
+    if target.readonly or target.shader_type not in ('int', 'uint'):
+        raise ValueError(f'{name} requires a writable 32-bit integer address')
+    args[0] = address
+    operands = [lower_body(arg, storage, helpers, masks) for arg in args]
+    if name == 'atomicSub':
+        # Negate in unsigned arithmetic, including when subtracting INT_MIN.
+        delta = f'0u - uint({operands[1]})'
+        operands[1] = f'int({delta})' if target.shader_type == 'int' else delta
+    return f'{ATOMICS[name]}({", ".join(operands)})', end
+
+
+def shuffle_call(body, start, name, storage, helpers, masks):
     args, end = call_arguments(body, start, name)
     if len(args) not in (2, 3) or not all(args):
         raise ValueError(f'expected {name}(value, selector[, width])')
@@ -290,7 +347,7 @@ def shuffle_call(body, start, name, offsets, helpers, masks):
         width = width.rstrip('uU')
     else:
         raise ValueError(f'{name} width must be warpSize or a power-of-two literal from 1 to 128')
-    value, selector = (lower_body(expr, offsets, helpers, masks) for expr in args[:2])
+    value, selector = (lower_body(expr, storage, helpers, masks) for expr in args[:2])
     lane = f'hipvk_lane_{SHUFFLES[name]}_{width}(uint({selector}))'
     return f'subgroupShuffle({value}, {lane})', end
 
@@ -313,11 +370,11 @@ def shuffle_lane(mode, width):
 }}"""
 
 
-def vote_call(body, start, name, offsets, helpers, masks):
+def vote_call(body, start, name, storage, helpers, masks):
     args, end = call_arguments(body, start, name)
     if len(args) != 1 or not args[0]:
         raise ValueError(f'expected {name}(predicate)')
-    predicate = lower_body(args[0], offsets, helpers, masks)
+    predicate = lower_body(args[0], storage, helpers, masks)
     vote = f'{VOTES[name]}(bool({predicate}))'
     if name == '__ballot':
         # Vulkan returns 128 bits. HIP exposes up to 64, ordered low word
@@ -326,7 +383,7 @@ def vote_call(body, start, name, offsets, helpers, masks):
     return f'int({vote})', end
 
 
-def ballot_word(body, start, cast, offsets, helpers, masks):
+def ballot_word(body, start, cast, storage, helpers, masks):
     # Support unsigned(mask), unsigned(mask >> 32) and the equivalent
     # nested __ballot(...) spelling without enabling general 64-bit math.
     prefix = re.compile(rf'\s*\(\s*({IDENT})\b').match(body, start)
@@ -334,7 +391,7 @@ def ballot_word(body, start, cast, offsets, helpers, masks):
         return None
     name = prefix[1]
     if name == '__ballot':
-        value, end = vote_call(body, prefix.end(), name, offsets, helpers, masks)
+        value, end = vote_call(body, prefix.end(), name, storage, helpers, masks)
     elif name in masks:
         value, end = 'v_' + name, prefix.end()
     else:
@@ -347,17 +404,16 @@ def ballot_word(body, start, cast, offsets, helpers, masks):
     return f'{kind}({value}.{field})', tail.end()
 
 
-def lower_body(body, offsets, helpers=(), masks=None):
+def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
     for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half)\s+({IDENT})\b', body):
-        if local in offsets:
-            raise ValueError(f'local variable shadows kernel pointer {local}')
+        if local in storage:
+            raise ValueError(f'local variable shadows storage {local}')
     bracket_after = re.compile(r'\s*\[')
     token = re.compile(
         rf'\b({"|".join(BUILTINS)})\s*\.\s*([xyz])\b'
-        rf'|\batomicAdd\s*\(\s*&'
         rf'|0[xX][0-9a-fA-F]+[uU]?'
         rf'|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?'
         rf'|{IDENT}|\s+|[+*/%=!<>&|^(){{}}\[\];,?:-]'
@@ -377,28 +433,28 @@ def lower_body(body, offsets, helpers=(), masks=None):
             declaration = BALLOT_LOCAL.match(body, pos)
             if declaration:
                 name = declaration[1]
-                if name in offsets or name in masks:
+                if name in storage or name in masks:
                     raise ValueError(f'duplicate ballot local {name}')
                 masks.add(name)
                 vote, pos = vote_call(body, declaration.end() + len('__ballot'), '__ballot',
-                                      offsets, helpers, masks)
+                                      storage, helpers, masks)
                 if not body[pos:].lstrip().startswith(';'):
                     raise ValueError('expected a single ballot initializer')
                 output.append(f'uvec2 v_{name} = {vote}')
                 continue
         if value in ('unsigned', 'uint32_t', 'int') and (masks or '__ballot' in body):
-            word = ballot_word(body, match.end(), value, offsets, helpers, masks)
+            word = ballot_word(body, match.end(), value, storage, helpers, masks)
             if word:
                 expression, pos = word
                 output.append(expression)
                 continue
         if match[1]:
             value = BUILTINS[match[1]] + '.' + match[2]
-        elif value in offsets:
+        elif value in storage and storage[value].offset:
             bracket = bracket_after.match(body, match.end())
             if not bracket:
                 raise ValueError(f'kernel pointer {value} requires direct indexing')
-            output.append(f'v_{value}[{offsets[value]} + (')
+            output.append(f'v_{value}[{storage[value].offset} + (')
             subscripts.append(True)
             pos = bracket.end()
             continue
@@ -409,16 +465,21 @@ def lower_body(body, offsets, helpers=(), masks=None):
                 raise ValueError('unmatched closing subscript')
             if subscripts.pop():
                 value = ')]'
-        elif value.startswith('atomicAdd') and value.endswith('&'):
-            value = 'atomicAdd('
+        elif value in ATOMICS:
+            expression, pos = atomic_call(body, match.end(), value, storage, helpers, masks)
+            output.append(expression)
+            continue
+        elif (re.fullmatch(r'atomic[A-Z]\w*', value) and value not in helpers
+              and re.match(r'\s*\(', body[match.end():])):
+            raise ValueError(f'unsupported atomic operation {value}')
         elif value in masks or value == '__ballot':
             raise ValueError('use unsigned(mask) or unsigned(mask >> 32) to extract ballot words')
         elif value in VOTES:
-            expression, pos = vote_call(body, match.end(), value, offsets, helpers, masks)
+            expression, pos = vote_call(body, match.end(), value, storage, helpers, masks)
             output.append(expression)
             continue
         elif value in SHUFFLES:
-            expression, pos = shuffle_call(body, match.end(), value, offsets, helpers, masks)
+            expression, pos = shuffle_call(body, match.end(), value, storage, helpers, masks)
             output.append(expression)
             continue
         elif value == 'warpSize':
@@ -450,9 +511,10 @@ def lower_body(body, offsets, helpers=(), masks=None):
 
 
 def lower_helper(name, result, args, body, helpers):
-    if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name == 'atomicAdd':
+    if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name in ATOMICS:
         raise ValueError('reserved device helper name')
-    if re.search(r'\b(?:__shared__|__syncthreads|atomicAdd)\b', body):
+    if re.search(r'\b(?:__shared__|__syncthreads)\b', body) or any(
+            token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
     if not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
         raise ValueError('device helpers must return a scalar value')
@@ -468,15 +530,15 @@ def shader(args, body, helpers=None):
     helpers = helpers or {}
     half_mask = 0
     scalars = []
-    offsets = {}
+    storage = {}
     for arg in args:
         if arg.pointer:
-            binding = len(offsets)
+            binding = len(storage)
             if arg.shader_type == 'float16_t':
                 if binding >= 32:
                     raise ValueError('half buffer index exceeds the 32-bit pointer mask')
                 half_mask |= 1 << binding
-            offsets[arg.name] = f'hipvk_offset_{binding}'
+            storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly)
             access = 'readonly ' if arg.readonly else ''
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
                          f'{{ {arg.shader_type} v_{arg.name}[]; }};')
@@ -484,7 +546,7 @@ def shader(args, body, helpers=None):
             scalars.append(f'    {arg.shader_type} v_{arg.name};')
     # The launch ABI appends one element offset per descriptor after all
     # the source scalars. Different views may alias the same allocation.
-    scalars.extend(f'    uint {name};' for name in offsets.values())
+    scalars.extend(f'    uint {item.offset};' for item in storage.values())
     lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
     # Workgroup arrays are module-scoped in GLSL. Preserve their launch
     # requirements even if the shader compiler removes unused storage.
@@ -496,8 +558,8 @@ def shader(args, body, helpers=None):
         external, kind, name, dimensions = match.groups()
         if kind in HALF:
             raise ValueError('half shared arrays are unsupported')
-        if name in offsets:
-            raise ValueError(f'shared array shadows kernel pointer {name}')
+        if name in storage:
+            raise ValueError(f'duplicate storage name {name}')
         sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
         if external:
             if dynamic or sizes != ['']:
@@ -511,11 +573,12 @@ def shader(args, body, helpers=None):
             static_bytes += 4 * math.prod(map(int, sizes))
             if static_bytes > 0xffffffff:
                 raise ValueError('static shared storage exceeds 32-bit size')
+        storage[name] = Storage(shader_type(kind), rank=len(sizes))
         lines.append(f'shared {shader_type(kind)} v_{name}{dimensions};')
         return ''
 
     body = SHARED.sub(declare_shared, body)
-    main = lower_body(body, offsets, helpers)
+    main = lower_body(body, storage, helpers)
     # A half-using helper must not require FP16 on unrelated kernels. Calls
     # always point to earlier definitions, so one reverse pass suffices.
     calls = re.compile(rf'\bhipvk_fn_({IDENT})\s*\(')

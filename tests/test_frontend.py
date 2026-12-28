@@ -288,6 +288,35 @@ class Frontend(unittest.TestCase):
         self.assertIn('uint hipvk_offset_0;', shader)
         self.assertIn('gl_NumWorkGroups.y', shader)
 
+    def test_atomic_targets_and_results(self):
+        args = hipvk.arguments('int* a, unsigned* b, const int* idx')
+        code, info = hipvk.shader(args, """
+            __shared__ int cells[2][3];
+            extern __shared__ unsigned values[];
+            int old = atomicCAS(&a[idx[0]], -1, atomicExch(&cells[1][2], 4));
+            old = atomicSub(a, -2147483647 - 1);
+            unsigned v = atomicSub(&b[1], 2u);
+            atomicXor(values, v);
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic), (24, True))
+        self.assertIn('int v_old = atomicCompSwap(v_a[hipvk_offset_0 + '
+                      '(v_idx[hipvk_offset_2 + (0)])], -1, atomicExchange(v_cells[1][2], 4))', code)
+        self.assertIn('atomicAdd(v_a[hipvk_offset_0 + (0)], int(0u - uint(-2147483647 - 1)))', code)
+        self.assertIn('atomicAdd(v_b[hipvk_offset_1 + (1)], 0u - uint(2u))', code)
+        self.assertIn('atomicXor(v_values[0], v_v)', code)
+
+    def test_atomic_rejections(self):
+        args = hipvk.arguments('int* a, const unsigned* b, float* c, half* h')
+        for call in [
+            'atomicMin(&b[1], 1u)', 'atomicMax(c, 2)', 'atomicAdd(&h[0], 1)',
+            'atomicSub(a + 1, 1)', 'atomicCAS(a, 1)', 'atomicCAS(a, 2, 3, 4)',
+            'atomicOr(a[1], 2)', 'atomicAnd(&a[1] + a[0], 1)', 'atomicXor(&a[], 1)',
+            'atomicExch(&scratch[0], 2)', 'atomicMax(&scratch[0][1][0], 1)',
+            'atomicMin(&local[0], 1)', 'atomicInc(a, 1)',
+        ]:
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, 'atomic|address|pointer'):
+                hipvk.shader(args, '__shared__ int scratch[2][2]; int local[2]; ' + call + ';')
+
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
         source, info = hipvk.shader(args, '''
@@ -346,7 +375,8 @@ class Frontend(unittest.TestCase):
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_clang_validation(self, compile_shader):
         for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip',
-                     'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip', 'tests/half.hip']:
+                     'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip', 'tests/half.hip',
+                     'tests/atomics.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
         with self.assertRaisesRegex(ValueError, 'Clang rejected'):
             hipvk.translate('__device__ float fail(float x) { return missing; }'
