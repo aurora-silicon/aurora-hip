@@ -764,6 +764,44 @@ class Frontend(unittest.TestCase):
                 hipvk.translate(source)
         compile_shader.assert_not_called()
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_readonly_loads(self, compile_shader):
+        source = (Path(__file__).parent / 'ldg.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            self.assertNotIn('__ldg', host)
+            code = compile_shader.call_args.args[0]
+            self.assertNotIn('__ldg', code)
+            self.assertEqual(code.count('readonly buffer'), 3)
+            self.assertIn('v_input[hipvk_offset_0 + (v_order[hipvk_offset_1 + (v_i)])]', code)
+            self.assertIn('v_input[hipvk_offset_0 + ((v_i + 1u) % v_n)]', code)
+            self.assertIn('v_weights[hipvk_offset_2 + (v_i)]', code)
+            self.assertIn('v_input[hipvk_offset_0 + (0)]', code)
+
+    def test_readonly_load_offsets(self):
+        args = hipvk.arguments('const uint32_t* data, unsigned* out')
+        code, info = hipvk.shader(args, """
+            unsigned i = threadIdx.x;
+            unsigned x = __ldg(&data[i++]);
+            out[i] = __ldg(data + ((i + 3u) & 7u)) + x;
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertIn('v_data[hipvk_offset_0 + (((v_i + 3u) & 7u))]', code)
+        self.assertEqual(info.static_bytes, 0)
+
+    def test_readonly_load_limits(self):
+        args = hipvk.arguments('const float* data, float* out, const int2* v, const half* h')
+        for expr in [
+            '__ldg()', '__ldg(data, 0)', '__ldg(data[0])', '__ldg(&data)', '__ldg(&data[])',
+            '__ldg(&data[0][1])', '__ldg(&data[0] + 1)', '__ldg(data + )', '__ldg(data++)',
+            '__ldg(data + i << 1)', '__ldg(data + i & 3)', '__ldg(&data[0])++', '++__ldg(data)',
+            '__ldg(out)', '__ldg(&out[0])', '__ldg(v)', '__ldg(h)', '__ldg(&tmp[0])',
+            '__ldg(&tile[0])', '__ldg(data) = 2.0f', '__ldg(&data[0]) += 1.0f',
+        ]:
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, '__ldg'):
+                hipvk.shader(args, '__shared__ int tile[4]; int tmp[4]; unsigned i = 1u; '
+                             + 'out[0] = ' + expr + ';')
+
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
         source, _ = hipvk.shader(args, '''

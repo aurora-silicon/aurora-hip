@@ -410,6 +410,8 @@ def clang_preamble():
         '__device__ void __syncthreads();',
         '__device__ float atomicAdd(float*, float);',
     ]
+    for kind in ('float', 'int', 'unsigned'):
+        lines.append(f'__device__ {kind} __ldg(const {kind}*);')
     for name in BLOCK_VOTES:
         lines.append(f'template<class P> __device__ int {name}(P);')
     # Clang's extended vector type supports the same xyzw component
@@ -450,7 +452,7 @@ def clang_preamble():
     return '\n'.join(lines) + '\n'
 
 
-def check_ast(node, array_element=False, constants=None):
+def check_ast(node, array_element=False, constants=None, ldg_address=False):
     if constants is None:
         constants = set()
     if node.get('kind') == 'VarDecl' and node.get('constexpr'):
@@ -480,7 +482,8 @@ def check_ast(node, array_element=False, constants=None):
     if kind == 'BinaryOperator' and node.get('opcode') == ',':
         raise ValueError('comma expressions are unsupported')
     if kind in ('BinaryOperator', 'UnaryOperator', 'CompoundAssignOperator'):
-        if '*' in typ and node.get('opcode') != '&':
+        if '*' in typ and node.get('opcode') != '&' and not (
+                ldg_address and kind == 'BinaryOperator' and node.get('opcode') == '+'):
             raise ValueError('pointer arithmetic is unsupported')
     if kind == 'ImplicitCastExpr' and not node.get('isPartOfExplicitCast'):
         cast = node['castKind']
@@ -496,10 +499,15 @@ def check_ast(node, array_element=False, constants=None):
         if not literal and cast not in ('LValueToRValue', 'ArrayToPointerDecay',
                                         'FunctionToPointerDecay', 'NoOp', 'VectorSplat'):
             raise ValueError(f'unsupported implicit {cast}, use an explicit constructor conversion')
+    # A direct __ldg(buffer + index) argument is the one supported
+    # exception to the ban on pointer arithmetic.
+    load = (kind == 'CallExpr' and len(children) == 2
+            and children[0].get('castKind') == 'FunctionToPointerDecay'
+            and children[0]['inner'][0].get('referencedDecl', {}).get('name') == '__ldg')
     # For partially initialized arrays Clang puts the explicit elements
     # alongside the implicit filler in array_filler instead of inner.
     for child in children + node.get('array_filler', []):
-        check_ast(child, kind == 'InitListExpr', constants)
+        check_ast(child, kind == 'InitListExpr', constants, load and child is children[1])
 
 
 def validate_clang(kernel, name, previous, helper):
@@ -569,6 +577,43 @@ def atomic_address(text, storage):
     if depth or rank != target.rank or re.search(r'\[\s*\]', text):
         raise ValueError('atomic address must index one complete element')
     return text[1:].strip(), target
+
+
+def ldg_call(body, start, storage, helpers, masks):
+    args, end = call_arguments(body, start, '__ldg')
+    error = '__ldg expects ptr, &ptr[index] or ptr + offset'
+    if len(args) != 1:
+        raise ValueError(error)
+    address = args[0]
+    direct = re.fullmatch(rf'({IDENT})(?:\s*\+(?!\+)\s*(.+))?', address, re.S)
+    indexed = re.match(rf'&\s*({IDENT})\s*(?=\[)', address)
+    if direct:
+        name, index = direct[1], direct[2] or '0'
+        # Pointer addition binds more tightly than shifts, comparisons
+        # and bitwise operators. Require parentheses for compound offsets.
+        depth = 0
+        for ch in index:
+            depth += (ch in '([') - (ch in ')]')
+            if depth < 0 or (not depth and ch in '+-<>=&|^?:,'):
+                raise ValueError('__ldg: parenthesize a compound pointer offset')
+        if depth or not index.strip():
+            raise ValueError(error)
+    elif indexed:
+        name = indexed[1]
+        if cast_group(address, indexed.end(), label='__ldg') != len(address):
+            raise ValueError(error)
+        index = address[indexed.end() + 1:-1]
+    else:
+        raise ValueError(error)
+    target = storage.get(name)
+    if (not target or not target.offset or not target.readonly
+            or target.shader_type not in ('float', 'int', 'uint')):
+        raise ValueError('__ldg requires a const float, int or unsigned kernel buffer')
+    if (body[:start - len('__ldg')].rstrip().endswith(('++', '--'))
+            or re.match(r'\s*(?:\+\+|--|=(?!=)|(?:[+*/%&|^-]|<<|>>)=)', body[end:])):
+        raise ValueError('__ldg returns a value and cannot be assigned to')
+    # Reuse ordinary descriptor indexing, including for nested gathers.
+    return lower_body(f'{name}[{index}]', storage, helpers, masks), end
 
 
 def float_atomic_helper(name, offset):
@@ -1065,6 +1110,10 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                 continue
         if match[1]:
             value = BUILTINS[match[1]] + '.' + match[2]
+        elif value == '__ldg':
+            expression, pos = ldg_call(body, match.end(), storage, helpers, masks)
+            output.append(expression)
+            continue
         elif value in storage and storage[value].offset:
             bracket = bracket_after.match(body, match.end())
             if not bracket:

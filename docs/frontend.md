@@ -659,8 +659,9 @@ scalars and eight- or sixteen-byte alignment for vectors. For example,
 launch
 `roots<<<blocks, threads>>>(input + 1, output + 3, n);`. Inside the
 kernel, `input[0]` now denotes the second element of the original input.
-Keep indices nonnegative and within the remaining allocation. Only direct
-subscripting is supported. Use `a[i + 1]` instead of `(a + 1)[i]`.
+Keep indices nonnegative and within the remaining allocation. Use
+`a[i + 1]` instead of `(a + 1)[i]`. The read-only `__ldg` intrinsic below
+also accepts a pointer plus an element offset.
 
 Vulkan may require descriptor offsets to be aligned more strictly. The
 runtime rounds the descriptor start down and supplies the remaining
@@ -673,6 +674,23 @@ Version 3 and newer runtime bundles use this same offset convention. The
 offsets are supplied by the runtime, so callers pass only the original
 arguments. Regenerate older bundles to enable four-byte subviews. They
 retain their original Vulkan descriptor alignment requirement.
+
+### Read-only scalar loads
+
+Use `__ldg(ptr)` for the first element, `__ldg(&ptr[index])` for an indexed
+address or `__ldg(ptr + offset)` for an element offset. The pointer must be
+a kernel parameter declared as a pointer to const `float`, `int`, `unsigned`,
+`unsigned int` or `uint32_t`. Parenthesize compound offsets, for example
+`__ldg(input + ((i + 1u) % n))`. For a gather, use
+`__ldg(input + __ldg(&order[i]))`. Each buffer retains its own subview
+offset.
+
+The compiler emits a normal Vulkan read-only storage-buffer load. Cache
+behavior is device dependent. Keep these inputs unchanged throughout the
+kernel, including through any aliases. Local and shared arrays, writable
+buffers, vector and 16-bit inputs are unsupported. The
+[read-only load test](../tests/ldg.hip) exercises nested loads through
+several subviews.
 
 ## Sizing dynamic shared memory
 
