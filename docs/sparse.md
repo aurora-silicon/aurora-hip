@@ -144,3 +144,16 @@ returned for an unsupported FP64 request.
 tools/hipcc tests/cusparse.cu -lcusparse -o build/check_cusparse
 build/check_cusparse
 ```
+
+## Numerical examples
+
+[Poisson](../examples/poisson.cpp) solves a two-dimensional Dirichlet
+problem with conjugate gradients. Each iteration combines one hipSPARSE
+matrix–vector product with hipBLAS vector operations. Only the dot
+products return to the CPU during the iteration. The final residual
+uses a separate double-precision stencil on the CPU.
+
+[Diffusion](../examples/diffusion.cpp) updates 17 independent signals
+over a directed ring of 257 vertices. It alternates two dense matrices
+for 15 SpMM steps, then compares every output with a double-precision
+CPU recurrence. The optional AMD test runs both examples unchanged.

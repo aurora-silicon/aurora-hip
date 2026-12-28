@@ -23,6 +23,7 @@ ctest --test-dir build --output-on-failure
 ./build/attention
 ./build/attention_graph
 ./build/poisson
+./build/diffusion
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```

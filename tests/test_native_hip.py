@@ -28,6 +28,7 @@ def main():
             ('tests/bits.hip', []),
             ('examples/mlp.hip', ['-lhipblas']),
             ('examples/poisson.cpp', ['-lhipblas', '-lhipsparse']),
+            ('examples/diffusion.cpp', ['-lhipsparse']),
             ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
         ]:
             output = Path(directory) / Path(source).stem
