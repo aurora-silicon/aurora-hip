@@ -1,11 +1,11 @@
-# MIOpen convolution
+# MIOpen convolution and softmax
 
 Include `<miopen/miopen.h>` and link the installed CMake target
 `AuroraHIP::miopen` or pass `-lMIOpen` or `-lmiopen` to Aurora's `hipcc`.
-The implementation runs direct FP32 convolution and its gradients on the HIP
-stream associated with a MIOpen handle.
+FP32 convolution, softmax and their gradients run on the HIP stream
+associated with the MIOpen handle.
 
-## Tensor layout and setup
+## Convolution setup
 
 1. Create a handle with `miopenCreate` or `miopenCreateWithStream`. Change
    streams with `miopenSetStream`. The caller owns the stream.
@@ -28,7 +28,7 @@ stream associated with a MIOpen handle.
 5. Allocate tensors on the device. Float-aligned offsets within allocations
    are supported. The destination must fit and be disjoint from both inputs.
 
-## Operations
+## Convolution operations
 
 The forward kernel uses cross-correlation with zero padding. A filter tap at
 `(r,s)` reads the image at `(oy*sh - ph + r*dh, ox*sw - pw + s*dw)`.
@@ -67,3 +67,44 @@ Transposed convolution, other algorithms, nonpacked layouts and non-FP32
 types are unsupported. See [the C++ test](../tests/miopen.cpp) for complete
 forward and gradient calls with independent CPU checks. Run it with
 `ctest --test-dir build -R '^miopen$' --output-on-failure`.
+
+## Softmax and log-softmax
+
+`miopenSoftmaxForward_V2` and `miopenSoftmaxBackward_V2` use identical packed
+FP32 shapes for all operands. No convolution descriptor or workspace is
+needed. Set the normalization domain with the mode argument.
+
+| Mode | Elements normalized together |
+| --- | --- |
+| `MIOPEN_SOFTMAX_MODE_INSTANCE` | All C, H and W values in one batch item |
+| `MIOPEN_SOFTMAX_MODE_CHANNEL` | All C values at one batch item and spatial position |
+
+Both `MIOPEN_SOFTMAX_ACCURATE` and `MIOPEN_SOFTMAX_FAST` use the same stable
+implementation. It subtracts the largest logit before exponentiating.
+`MIOPEN_SOFTMAX_LOG` computes the shifted logit minus the log of the sum
+of shifted exponentials. This retains finite log probabilities even when
+a small probability would round to zero.
+
+For a matrix of logits with one sample per row, use shape `[rows,classes,1,1]`.
+Given a handle, descriptor and device buffers, a forward and backward pair
+can be enqueued as follows.
+
+```cpp
+const float one = 1, zero = 0;
+auto algorithm = MIOPEN_SOFTMAX_LOG;
+auto mode = MIOPEN_SOFTMAX_MODE_CHANNEL;
+auto status = miopenSoftmaxForward_V2(handle, &one, desc, x, &zero, desc, y, algorithm, mode);
+if (status == miopenStatusSuccess)
+    status = miopenSoftmaxBackward_V2(handle, &one, desc, y, desc, dy, &zero, desc, dx,
+                                      algorithm, mode);
+```
+
+Backward expects the unscaled output of the same algorithm and mode. Each
+call applies host FP32 alpha and beta to its own result. Zero beta skips the
+old destination read. Exact in-place buffers are supported, including
+`x == y` and `dy == dx`. Partially overlapping destinations are rejected.
+
+Both calls support HIP stream capture. Replaying a captured graph uses the
+original coefficient values and reads current data at the captured device
+addresses. [The softmax test](../tests/softmax.cpp) compares repeated replays
+with a double-precision CPU reference and an explicit Jacobian.

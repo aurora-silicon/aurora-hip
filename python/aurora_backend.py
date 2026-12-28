@@ -10,6 +10,7 @@ import torch
 from torch.nn import functional as F
 
 from aurora_conv import conv2d
+from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
 
 
@@ -101,9 +102,49 @@ def _convolution(input, weight, bias, stride, padding, dilation, transposed, out
                                               transposed, output_padding, groups)
 
 
+def _normalize(input, dim, dtype, log):
+    if (_eligible(input) and isinstance(dim, int) and input.ndim
+            and 0 < input.numel() <= 2**31 - 1 and dtype in (None, torch.float32)):
+        return softmax(input, dim, log)
+    op = F.log_softmax if log else F.softmax
+    return op(input, dim=dim, dtype=dtype)
+
+
+def _softmax(input, dim, dtype=None):
+    return _normalize(input, dim, dtype, False)
+
+
+def _log_softmax(input, dim, dtype=None):
+    return _normalize(input, dim, dtype, True)
+
+
+def _functional_softmax(input, dim=None, _stacklevel=3, dtype=None):
+    return _normalize(input, dim, dtype, False)
+
+
+def _functional_log_softmax(input, dim=None, _stacklevel=3, dtype=None):
+    return _normalize(input, dim, dtype, True)
+
+
+def _aten_softmax(self, dim, half_to_float):
+    if half_to_float:
+        return torch.ops.aten._softmax.default(self, dim, half_to_float)
+    return _softmax(self, dim)
+
+
+def _aten_log_softmax(self, dim, half_to_float):
+    if half_to_float:
+        return torch.ops.aten._log_softmax.default(self, dim, half_to_float)
+    return _log_softmax(self, dim)
+
+
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    torch.softmax: _softmax, torch.log_softmax: _log_softmax,
+    F.softmax: _functional_softmax, F.log_softmax: _functional_log_softmax,
+    torch.ops.aten._softmax.default: _aten_softmax,
+    torch.ops.aten._log_softmax.default: _aten_log_softmax,
     torch.mm: _mm, torch.ops.aten.mm.default: _mm,
     torch.bmm: _bmm, torch.ops.aten.bmm.default: _bmm,
     torch.matmul: _matmul, operator.matmul: _matmul, torch.ops.aten.matmul.default: _matmul,
@@ -112,8 +153,14 @@ _FUNCTIONS = {
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
-_METHODS = {'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
+_METHODS = {'softmax': _softmax, 'log_softmax': _log_softmax,
+            'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _softmax: {'input', 'dim', 'dtype'}, _log_softmax: {'input', 'dim', 'dtype'},
+    _functional_softmax: {'input', 'dim', '_stacklevel', 'dtype'},
+    _functional_log_softmax: {'input', 'dim', '_stacklevel', 'dtype'},
+    _aten_softmax: {'self', 'dim', 'half_to_float'},
+    _aten_log_softmax: {'self', 'dim', 'half_to_float'},
     _mm: {'input', 'mat2'}, _bmm: {'input', 'mat2'}, _matmul: {'input', 'other'},
     _addmm: {'input', 'mat1', 'mat2', 'alpha', 'beta'},
     _convolution: {'input', 'weight', 'bias', 'stride', 'padding', 'dilation',

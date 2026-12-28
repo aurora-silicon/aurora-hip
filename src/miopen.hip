@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <new>
 
 struct miopenHandle {
@@ -217,6 +218,110 @@ __global__ void add_bias(const float* bias, float* y, unsigned count, unsigned p
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
         y[i] += bias[(i / plane) % channels];
 }
+
+// One workgroup owns a normalization domain. The channel mode interleaves
+// neighboring spatial positions while instance mode uses a contiguous row.
+__global__ void softmax_forward(const float* x, float* y, unsigned rows, unsigned width,
+                                unsigned stride, unsigned logarithmic, float alpha, float beta) {
+    __shared__ float partial[128];
+    unsigned lane = threadIdx.x;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned base = (row / stride) * width * stride + row % stride;
+        float largest = -3.402823466e38f;
+        for (unsigned j = lane; j < width; j += blockDim.x)
+            largest = fmaxf(largest, x[base + j * stride]);
+        partial[lane] = largest;
+        __syncthreads();
+        for (unsigned step = 64u; step > 0u; step >>= 1u) {
+            if (lane < step) partial[lane] = fmaxf(partial[lane], partial[lane + step]);
+            __syncthreads();
+        }
+        largest = partial[0];
+        __syncthreads();
+        float sum = 0.0f;
+        for (unsigned j = lane; j < width; j += blockDim.x)
+            sum += expf(x[base + j * stride] - largest);
+        partial[lane] = sum;
+        __syncthreads();
+        for (unsigned step = 64u; step > 0u; step >>= 1u) {
+            if (lane < step) partial[lane] += partial[lane + step];
+            __syncthreads();
+        }
+        sum = partial[0];
+        float normalizer = logarithmic != 0u ? logf(sum) : 1.0f / sum;
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            float shifted = x[i] - largest;
+            float value = logarithmic != 0u ? shifted - normalizer : expf(shifted) * normalizer;
+            value = alpha != 0.0f ? alpha * value : 0.0f;
+            if (beta != 0.0f) value += beta * y[i];
+            y[i] = value;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void softmax_backward(const float* y, const float* dy, float* dx, unsigned rows,
+                                 unsigned width, unsigned stride, unsigned logarithmic,
+                                 float alpha, float beta) {
+    __shared__ float partial[128];
+    unsigned lane = threadIdx.x;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned base = (row / stride) * width * stride + row % stride;
+        float sum = 0.0f;
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            sum += logarithmic != 0u ? dy[i] : dy[i] * y[i];
+        }
+        partial[lane] = sum;
+        __syncthreads();
+        for (unsigned step = 64u; step > 0u; step >>= 1u) {
+            if (lane < step) partial[lane] += partial[lane + step];
+            __syncthreads();
+        }
+        sum = partial[0];
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            float value = logarithmic != 0u ? dy[i] - expf(y[i]) * sum : y[i] * (dy[i] - sum);
+            value = alpha != 0.0f ? alpha * value : 0.0f;
+            if (beta != 0.0f) value += beta * dx[i];
+            dx[i] = value;
+        }
+        __syncthreads();
+    }
+}
+
+bool matching(miopenTensorDescriptor_t a, miopenTensorDescriptor_t b) {
+    return a && b && a->n && a->n == b->n && a->c == b->c && a->h == b->h && a->w == b->w;
+}
+
+struct Softmax {
+    unsigned rows, width, stride, logarithmic;
+    float alpha, beta;
+
+    miopenStatus_t init(miopenHandle_t handle, const void* a, const void* b,
+                        miopenTensorDescriptor_t src, const void* input,
+                        miopenTensorDescriptor_t dst, void* output,
+                        miopenSoftmaxAlgorithm_t algorithm, miopenSoftmaxMode_t mode) {
+        if (!handle) return miopenStatusNotInitialized;
+        if (!a || !b || !matching(src, dst)) return miopenStatusBadParm;
+        if (algorithm != MIOPEN_SOFTMAX_FAST && algorithm != MIOPEN_SOFTMAX_ACCURATE &&
+            algorithm != MIOPEN_SOFTMAX_LOG) return miopenStatusBadParm;
+        if (mode != MIOPEN_SOFTMAX_MODE_INSTANCE && mode != MIOPEN_SOFTMAX_MODE_CHANNEL)
+            return miopenStatusBadParm;
+        Span in{input, src->elements() * sizeof(float)}, out{output, in.bytes};
+        if (!in.valid() || !out.valid() || (input != output && in.overlaps(out)))
+            return miopenStatusBadParm;
+        stride = mode == MIOPEN_SOFTMAX_MODE_INSTANCE ? 1 : src->h * src->w;
+        rows = src->n * stride;
+        width = src->elements() / rows;
+        logarithmic = algorithm == MIOPEN_SOFTMAX_LOG;
+        alpha = *static_cast<const float*>(a);
+        beta = *static_cast<const float*>(b);
+        return miopenStatusSuccess;
+    }
+    unsigned grid() const { return std::min(rows, 65535u); }
+};
 } // namespace
 
 const char* miopenGetErrorString(miopenStatus_t error) {
@@ -500,4 +605,31 @@ miopenStatus_t miopenConvolutionForwardBias(miopenHandle_t handle, const void* a
     return status(hipLaunchKernelGGL(add_bias, blocks(yDesc->elements()), 128, 0, handle->stream,
                                      static_cast<const float*>(b), static_cast<float*>(y),
                                      yDesc->elements(), yDesc->h * yDesc->w, yDesc->c));
+}
+
+miopenStatus_t miopenSoftmaxForward_V2(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, miopenSoftmaxAlgorithm_t algorithm,
+    miopenSoftmaxMode_t mode) {
+    Softmax op;
+    auto result = op.init(handle, alpha, beta, xDesc, x, yDesc, y, algorithm, mode);
+    if (result != miopenStatusSuccess) return result;
+    return status(hipLaunchKernelGGL(softmax_forward, op.grid(), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<float*>(y), op.rows, op.width, op.stride,
+        op.logarithmic, op.alpha, op.beta));
+}
+
+miopenStatus_t miopenSoftmaxBackward_V2(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t yDesc, const void* y, miopenTensorDescriptor_t dyDesc, const void* dy,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, miopenSoftmaxAlgorithm_t algorithm,
+    miopenSoftmaxMode_t mode) {
+    Softmax op;
+    auto result = op.init(handle, alpha, beta, yDesc, y, dxDesc, dx, algorithm, mode);
+    if (result != miopenStatusSuccess) return result;
+    if (!matching(yDesc, dyDesc)) return miopenStatusBadParm;
+    Span in{dy, dyDesc->elements() * sizeof(float)}, out{dx, in.bytes};
+    if (!in.valid() || (dy != dx && in.overlaps(out))) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(softmax_backward, op.grid(), 128, 0, handle->stream,
+        static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<float*>(dx),
+        op.rows, op.width, op.stride, op.logarithmic, op.alpha, op.beta));
 }

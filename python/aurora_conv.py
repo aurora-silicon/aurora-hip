@@ -28,10 +28,12 @@ class _MIOpen:
         self.data = _bind(self.lib, 'miopenConvolutionBackwardData', *signature)
         self.weights = _bind(self.lib, 'miopenConvolutionBackwardWeights', *signature)
         self.bias = _bind(self.lib, 'miopenConvolutionForwardBias', P, P, P, P, P, P, P)
+        self.softmax = _bind(self.lib, 'miopenSoftmaxForward_V2', P, P, P, P, P, P, P, I, I)
+        self.dsoftmax = _bind(self.lib, 'miopenSoftmaxBackward_V2', P, P, P, P, P, P, P, P, P, I, I)
         self.dbias = _bind(self.lib, 'miopenConvolutionBackwardBias', P, P, P, P, P, P, P)
 
     @contextmanager
-    def session(self, stride, padding, dilation, groups):
+    def session(self, stride=None, padding=None, dilation=None, groups=None):
         with ExitStack() as scope:
             def resource(create, destroy):
                 obj = P()
@@ -51,9 +53,11 @@ class _MIOpen:
                 return desc, buf
 
             handle = resource(self.create, self.destroy)
-            conv = resource(self.conv, self.free_conv)
-            self.init(conv, 0, *padding, *stride, *dilation)
-            self.groups(conv, groups)
+            conv = None
+            if stride is not None:
+                conv = resource(self.conv, self.free_conv)
+                self.init(conv, 0, *padding, *stride, *dilation)
+                self.groups(conv, groups)
             yield handle, conv, tensor
 
     def run(self, x, weight, bias, stride, padding, dilation, groups, shape):

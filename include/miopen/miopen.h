@@ -2,7 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
-// Source API for the direct FP32 convolution path.
+// Source API for FP32 convolution and softmax.
 using miopenHandle_t = struct miopenHandle*;
 using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
 using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;
@@ -24,6 +24,12 @@ enum miopenStatus_t {
 enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
+};
+enum miopenSoftmaxAlgorithm_t {
+    MIOPEN_SOFTMAX_FAST = 0, MIOPEN_SOFTMAX_ACCURATE = 1, MIOPEN_SOFTMAX_LOG = 2
+};
+enum miopenSoftmaxMode_t {
+    MIOPEN_SOFTMAX_MODE_INSTANCE = 0, MIOPEN_SOFTMAX_MODE_CHANNEL = 1
 };
 enum miopenConvolutionMode_t {
     miopenConvolution = 0, miopenTranspose = 1, miopenGroupConv = 2, miopenDepthwise = 3
@@ -128,4 +134,12 @@ miopenStatus_t miopenConvolutionBackwardWeights(miopenHandle_t handle, const voi
 miopenStatus_t miopenConvolutionBackwardBias(miopenHandle_t handle, const void* alpha,
     miopenTensorDescriptor_t dyDesc, const void* dy, const void* beta,
     miopenTensorDescriptor_t dbDesc, void* db);
+miopenStatus_t miopenSoftmaxForward_V2(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, miopenSoftmaxAlgorithm_t algorithm,
+    miopenSoftmaxMode_t mode);
+miopenStatus_t miopenSoftmaxBackward_V2(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t yDesc, const void* y, miopenTensorDescriptor_t dyDesc, const void* dy,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, miopenSoftmaxAlgorithm_t algorithm,
+    miopenSoftmaxMode_t mode);
 }
