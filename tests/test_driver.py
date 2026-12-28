@@ -34,6 +34,17 @@ def check(build_dir, installed):
         if 'Aurora HIP' not in run(driver, '--version'):
             raise RuntimeError('unexpected driver version')
         run(driver, '-o', error='requires a value')
+        run(driver, '-x', error='requires a value')
+        run(driver, '-x', 'opencl', error='unsupported input language')
+        # A language selection persists until reset and applies regardless of suffix.
+        (cwd / 'forced.cpp').write_text((ROOT / 'examples/vector_add.hip').read_text())
+        (cwd / 'host.hip').write_text('int helper() { return 4; }')
+        run(driver, '-xc++', '-c', 'host.hip', '-o', 'host.o')
+        run(driver, '-x', 'hip', 'forced.cpp', '-xnone', 'host.o', '-o', 'forced')
+        run(cwd / 'forced')
+        (cwd / 'cuda.txt').write_text('int main() { return cudaDeviceSynchronize(); }')
+        run(driver, '-xcuda', 'cuda.txt', '-o', 'forced_cuda')
+        run(cwd / 'forced_cuda')
         run(driver, 'missing.hip', error='missing.hip')
         (cwd / 'bad.hip').write_text('__global__ void bad(double* a) {}')
         run(driver, '-c', 'bad.hip', error='unsupported kernel argument')
@@ -95,7 +106,7 @@ int main() {
         run(driver, 'driver.o', '-lhipblas', '-o', 'test_driver')
         run(cwd / 'test_driver')
 
-        for client, library in [('cuda', 'cudart'), ('cublas', 'cublas'), ('cufft', 'cufft'), ('curand', 'curand')]:
+        for client, library in [('cuda', 'cudart'), ('cublas', 'cublas'), ('cufft', 'cufft'), ('curand', 'curand'), ('cusparse', 'cusparse')]:
             run(driver, ROOT / 'tests' / f'{client}.cu', '-l' + library, '-o', 'test_' + client)
             run(cwd / ('test_' + client))
 

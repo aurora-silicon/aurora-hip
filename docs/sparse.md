@@ -69,3 +69,23 @@ Release descriptors with `hipsparseDestroySpMat` and
 See [the sparse tests](../tests/sparse.cpp) for a complete checked example
 with padded buffers, both index bases and an independent dense reference.
 Run `ctest --test-dir build -R '^sparse$' --output-on-failure`.
+
+## CUDA source adapter
+
+Include `<cusparse.h>` and link with the driver's `-lcusparse` alias.
+The adapter exposes the same CSR and dense vector descriptors, pointer
+modes, stream selection, buffer query, preprocessing and multiplication
+under their `cusparse` names. Use `CUDA_R_32F`, `CUSPARSE_INDEX_32I`,
+`CUSPARSE_OPERATION_NON_TRANSPOSE` and `CUSPARSE_SPMV_ALG_DEFAULT`.
+`cusparseGetErrorName` and `cusparseGetErrorString` describe returned
+statuses. The same operation and storage limits apply.
+
+[The CUDA example](../tests/cusparse.cu) creates a one-based matrix with
+an empty row. A CUDA kernel fills the input vector on the same stream
+as the multiply. The test checks the resulting vector and the error
+returned for an unsupported FP64 request.
+
+```sh
+tools/hipcc tests/cusparse.cu -lcusparse -o build/check_cusparse
+build/check_cusparse
+```

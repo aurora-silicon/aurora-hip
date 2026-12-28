@@ -20,9 +20,11 @@ HELP = """Usage: hipcc [host options] [-c] input.hip|input.cu ... [-lLIB] [-o ou
        hipcc --genco input.hip -o module.bundle
 
 Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
+Use -x hip, -x cuda, -x c++ or -x none to select the input language.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
--lcufft for FFT, -lhiprand or -lcurand for random numbers.
+-lcufft for FFT, -lhiprand or -lcurand for random numbers, and
+-lhipsparse or -lcusparse for sparse matrix operations.
 -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
 Environment:
@@ -38,7 +40,7 @@ WITH_VALUE = {
 }
 LIBRARIES = {
     'hipblas': 'hipblas', 'cublas': 'hipblas',
-    'hipsparse': 'hipsparse',
+    'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
     'hiprand': 'hiprand', 'curand': 'hiprand',
     'hipfft': 'hipfft', 'cufft': 'hipfft',
     'hiprtc': 'hip', 'amdhip64': 'hip', 'cudart': 'hip',
@@ -73,11 +75,10 @@ def link_libraries(requested):
     return result + ['-lvulkan']
 
 
-def lower(path, directory):
+def lower(path, directory, cuda):
     directory.mkdir()
     target = directory / (path.stem + '.cpp')
     try:
-        cuda = path.suffix == '.cu'
         header = '#include <cuda_runtime.h>\n' if cuda else ''
         target.write_text(header + hipvk.translate(path.read_text(), allow_host_only=cuda))
     except (ValueError, OSError) as exc:
@@ -93,10 +94,17 @@ def command(args, temp):
     link = True
     requested = set()
     output = None
+    language = "none"
     sources = []
     tokens = iter(args)
     for arg in tokens:
-        if arg.startswith('-l') and arg[2:] in LIBRARIES:
+        if arg.startswith('-x'):
+            language = arg[2:] or next(tokens, None)
+            if not language:
+                raise ValueError('-x requires a value')
+            if language not in ('none', 'hip', 'cuda', 'c++'):
+                raise ValueError(f'unsupported input language {language}')
+        elif arg.startswith('-l') and arg[2:] in LIBRARIES:
             requested.add(LIBRARIES[arg[2:]])
         elif arg in WITH_VALUE:
             value = next(tokens, None)
@@ -113,14 +121,21 @@ def command(args, temp):
                 link = False
             if arg.startswith('-o') and len(arg) > 2:
                 output = arg[2:]
-            if arg.startswith(('-x', '--offload-arch', '--amdgpu-target')):
+            if arg.startswith(('--offload-arch', '--amdgpu-target')):
                 raise ValueError(f'unsupported option {arg}. Use .hip or .cu inputs for Vulkan kernels')
             result.append(arg)
         else:
             path = Path(arg)
             sources.append(path)
-            if path.suffix in ('.hip', '.cu'):
-                result.extend(lower(path, temp / str(len(sources))))
+            mode = language
+            if mode == 'none':
+                mode = {'.hip': 'hip', '.cu': 'cuda'}.get(path.suffix)
+            if mode in ('hip', 'cuda'):
+                result.extend(lower(path, temp / str(len(sources)), mode == 'cuda'))
+            elif mode == 'c++':
+                # Reset after this file so the compiler never parses an
+                # archive or an object from the link step as C++ source.
+                result.extend(['-x', 'c++', arg, '-x', 'none'])
             else:
                 result.append(arg)
     if not sources:

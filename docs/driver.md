@@ -35,7 +35,7 @@ Use separate compile steps for sources with conflicting local header names.
 | `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
 | `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
-| `-lhipsparse` | `libaurora_hipsparse` |
+| `-lhipsparse`, `-lcusparse` | `libaurora_hipsparse` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and
@@ -83,8 +83,10 @@ preprocessor logic that depends on NVIDIA architecture macros.
 - Use `--help` for a summary and `--version` to identify this driver.
   Use an explicit path if AMD's hipcc is also installed.
 
-The driver recognizes file extensions and common host options. AMD GPU
-target flags, explicit `-x` language selection, device linking and
+The driver recognizes file extensions and common host options. Select
+`-x hip`, `-x cuda` or `-x c++` for subsequent files regardless of their
+extension. Use `-x none` before object files to resume suffix detection.
+Joined forms like `-xhip` also work. AMD GPU target flags, device linking and
 compiling from stdin are unsupported. Temporary C++ files disappear
 after each call, so compiler-generated dependency files may refer to
 paths that no longer exist. For build systems that need persistent
