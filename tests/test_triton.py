@@ -3,7 +3,8 @@ import unittest
 import numpy as np
 import triton
 import triton.language as tl
-from aurora_triton import Kernel
+from aurora_triton import Kernel, has_half
+from aurora_ttir import lower
 
 
 @triton.jit
@@ -21,6 +22,22 @@ def saxpy(x, alpha, y, n, BLOCK: tl.constexpr):
     a = tl.load(x + i, i < n, other=0.0)
     b = tl.load(y + i, i < n, other=0.0)
     tl.store(y + i, a * alpha + b, i < n)
+
+
+@triton.jit
+def round_trip(x, out, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(x + i, i < n, other=0.0)
+    half = value.to(tl.float16)
+    tl.store(out + i, half.to(tl.float32), i < n)
+
+
+@triton.jit
+def half_sum(x, y, out, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(x + i, i < n, other=0.0)
+    b = tl.load(y + i, i < n, other=0.0)
+    tl.store(out + i, (a + b).to(tl.float32), i < n)
 
 
 @triton.jit
@@ -55,6 +72,51 @@ class TestTriton(unittest.TestCase):
                 compiled.run(1, x, y, x[1:], 64)
         with self.assertRaises(RuntimeError):
             compiled.run(1, x, y, result, n)
+
+    def test_fp16_lowering(self):
+        sig = dict(x='*fp16', alpha='fp32', y='*fp16', n='i32', BLOCK='constexpr')
+        source, block = lower(saxpy, sig, {'BLOCK': 64})
+        self.assertEqual(block, 64)
+        self.assertIn('__half* arg0', source)
+        self.assertIn('__half2float(', source)
+        self.assertIn('__float2half_rn(', source)
+        with self.assertRaisesRegex(ValueError, 'signature type fp16'):
+            lower(saxpy, dict(sig, alpha='fp16'), {'BLOCK': 64})
+
+    def test_fp16_storage(self):
+        if not has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        sig = dict(x='*fp16', alpha='fp32', y='*fp16', n='i32', BLOCK='constexpr')
+        with Kernel(saxpy, sig, {'BLOCK': 64}) as compiled:
+            rng = np.random.default_rng(12)
+            for n in (1, 63, 64, 65, 1027):
+                x = rng.normal(size=n).astype(np.float16)
+                y = rng.normal(size=n + 2).astype(np.float16)
+                expected = y.copy()
+                expected[:n] = x.astype(np.float32) * np.float32(2.5) + y[:n].astype(np.float32)
+                compiled.run(triton.cdiv(n, 64), x, 2.5, y, n)
+                np.testing.assert_array_equal(y, expected)
+            with self.assertRaisesRegex(ValueError, 'fp16'):
+                compiled.run(1, x.astype(np.float32), 2.5, y, 32)
+
+    def test_half_intermediates(self):
+        if not has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        # Exact midpoints exercise both tie directions, including negative
+        # numbers. A skipped narrowing step would preserve the FP32 inputs.
+        values = np.array([1 + 2**-11, 1 + 3*2**-11, -1 - 3*2**-11, 2049], dtype=np.float32)
+        out = np.zeros_like(values)
+        sig = dict(x='*fp32', out='*fp32', n='i32', BLOCK='constexpr')
+        with Kernel(round_trip, sig, {'BLOCK': 32}) as compiled:
+            compiled.run(1, values, out, len(values))
+            np.testing.assert_array_equal(out, values.astype(np.float16).astype(np.float32))
+        sig = dict(SIGNATURE, x='*fp16', y='*fp16')
+        with Kernel(half_sum, sig, {'BLOCK': 32}) as compiled:
+            x = np.array([1, 1, -1, 2048], dtype=np.float16)
+            y = np.array([2**-11, 3*2**-11, -3*2**-11, 1], dtype=np.float16)
+            out.fill(0)
+            compiled.run(1, x, y, out, x.size)
+            np.testing.assert_array_equal(out, (x + y).astype(np.float32))
 
     def test_integer(self):
         sig = dict(x='*u32', n='i32', BLOCK='constexpr')

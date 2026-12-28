@@ -14,6 +14,8 @@ from triton.compiler import ASTSource
 
 
 _TYPES = {'fp32': 'float', 'i32': 'int', 'u32': 'unsigned'}
+_POINTER_TYPES = {**_TYPES, 'fp16': '__half'}
+_LOCAL_TYPES = {'f16': '__half', 'f32': 'float', 'i32': 'int'}
 _BINARY = {
     'arith.addi': '+', 'arith.subi': '-', 'arith.muli': '*',
     'arith.addf': '+', 'arith.subf': '-', 'arith.mulf': '*', 'arith.divf': '/',
@@ -34,15 +36,16 @@ class _Pointer:
 
 def _literal(text, kind):
     # The 3.8 Python binding exposes scalar integer constants but returns
-    # None for FP32 and dense splats. Read just their MLIR literal spelling.
+    # None for floats and dense splats. Read just their MLIR literal spelling.
     if text.startswith('dense<') and text.endswith('>'):
         text = text[6:-1]
     if kind == 'i32' and re.fullmatch(r'-?\d+', text):
         return text
-    if kind == 'f32' and re.fullmatch(r'-?[0-9.]+(?:[eE][+-]?\d+)?', text):
+    if kind in ('f16', 'f32') and re.fullmatch(r'-?[0-9.]+(?:[eE][+-]?\d+)?', text):
         value = float(text)
         if math.isfinite(value):
-            return repr(value) + 'f'
+            literal = repr(value) + 'f'
+            return f'__float2half_rn({literal})' if kind == 'f16' else literal
     raise ValueError(f'unsupported TTIR constant {text!r} of type {kind}')
 
 
@@ -53,7 +56,7 @@ def _emit(module, runtime):
     params, values = [], {}
     for i, kind in enumerate(runtime):
         name = f'arg{i}'
-        ctype = _TYPES[kind.lstrip('*')]
+        ctype = _POINTER_TYPES[kind.lstrip('*')]
         if kind.startswith('*'):
             params.append(f'{ctype}* {name}')
             value = _Pointer(name, ctype)
@@ -106,7 +109,7 @@ def _emit(module, runtime):
             if result.get_shape() != [block]:
                 raise ValueError(f'unsupported TTIR shape {kind} at {name}')
             kind = kind.removeprefix(f'tensor<{block}x').removesuffix('>')
-        if kind not in ('f32', 'i32', 'i1', '!tt.ptr<f32>', '!tt.ptr<i32>'):
+        if kind not in (*_LOCAL_TYPES, 'i1', '!tt.ptr<f16>', '!tt.ptr<f32>', '!tt.ptr<i32>'):
             raise ValueError(f'unsupported TTIR type {kind} at {name}')
         tmp = f't{i}'
         if name == 'tt.get_program_id':
@@ -137,9 +140,22 @@ def _emit(module, runtime):
                 lhs, rhs = f'unsigned({lhs})', f'unsigned({rhs})'
             symbol = ('==', '!=', '<', '<=', '>', '>=', '<', '<=', '>', '>=')[predicate]
             value = f'({lhs} {symbol} {rhs})'
-        elif name in _BINARY and kind in ('i32', 'f32'):
-            ctype = 'float' if kind == 'f32' else 'int'
-            lines.append(f'    {ctype} {tmp} = {args[0]} {_BINARY[name]} {args[1]};')
+        elif name == 'arith.extf' and kind == 'f32':
+            lines.append(f'    float {tmp} = __half2float({args[0]});')
+            value = tmp
+        elif name == 'arith.truncf' and kind == 'f16':
+            lines.append(f'    __half {tmp} = __float2half_rn({args[0]});')
+            value = tmp
+        elif name in _BINARY and kind in _LOCAL_TYPES:
+            lhs, rhs = args
+            if kind == 'f16':
+                # TTIR's half-typed result is a rounding boundary, even if
+                # the next operation immediately extends it to float.
+                lhs, rhs = f'__half2float({lhs})', f'__half2float({rhs})'
+            expr = f'{lhs} {_BINARY[name]} {rhs}'
+            if kind == 'f16':
+                expr = f'__float2half_rn({expr})'
+            lines.append(f'    {_LOCAL_TYPES[kind]} {tmp} = {expr};')
             value = tmp
         elif name == 'tt.load':
             if op.get_bool_attr('isVolatile') or len(args) not in (1, 2, 3):
@@ -148,11 +164,11 @@ def _emit(module, runtime):
             access = source.access()
             if source.element == 'unsigned':
                 access = f'int({access})'
-            ctype = 'float' if kind == 'f32' else 'int'
+            ctype = _LOCAL_TYPES[kind]
             if len(args) == 1:
                 lines.append(f'    {ctype} {tmp} = {access};')
             else:
-                other = args[2] if len(args) == 3 else ('0.0f' if kind == 'f32' else '0')
+                other = args[2] if len(args) == 3 else _literal('0', kind)
                 lines.append(f'    {ctype} {tmp} = {other};')
                 lines.append(f'    if ({args[1]}) {tmp} = {access};')
             value = tmp
@@ -172,7 +188,7 @@ def lower(fn, signature, constants):
         raise ValueError('constants must match the constexpr arguments')
     runtime = [kind for kind in signature.values() if kind != 'constexpr']
     for kind in runtime:
-        if kind not in _TYPES and not (kind.startswith('*') and kind[1:] in _TYPES):
+        if kind not in _TYPES and not (kind.startswith('*') and kind[1:] in _POINTER_TYPES):
             raise ValueError(f'unsupported Triton signature type {kind}')
     context = ir.context()
     ir.load_dialects(context)

@@ -14,7 +14,7 @@ from aurora_ttir import lower
 _ROOT = Path(__file__).resolve().parents[1]
 _P = c.c_void_p
 _U = c.c_uint
-_DTYPES = {'*fp32': np.float32, '*i32': np.int32, '*u32': np.uint32}
+_DTYPES = {'*fp16': np.float16, '*fp32': np.float32, '*i32': np.int32, '*u32': np.uint32}
 
 
 def _check(status):
@@ -26,6 +26,7 @@ def _library():
     root = Path(os.environ.get('AURORA_HIP_BUILD_DIR', _ROOT / 'build-shared'))
     lib = c.CDLL(str(root.resolve() / 'libaurora_hip.so'))
     signatures = {
+        'auroraHasHalf': [],
         'hipModuleLoadData': [c.POINTER(_P), _P],
         'hipModuleGetFunction': [c.POINTER(_P), _P, c.c_char_p],
         'hipModuleUnload': [_P],
@@ -40,6 +41,11 @@ def _library():
         fn.argtypes = signature
         fn.restype = c.c_int
     return lib
+
+
+def has_half():
+    """Whether the runtime selected a Vulkan device with half support."""
+    return _library().auroraHasHalf() == 1
 
 
 def _scalar(kind, value):
