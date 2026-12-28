@@ -17,7 +17,8 @@ from aurora_conv import conv2d
 import aurora_linalg as la
 from aurora_pool import pool2d
 from aurora_softmax import softmax
-from aurora_torch import bmm, has_half, inner_product, mm
+from aurora_torch import (AuroraDeviceTensor, bmm, has_half, inner_product, mm,
+                          reset_transfer_stats, strict_resident, to_aurora, to_cpu, transfer_stats)
 from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
 from aurora_torch_scan import cumsum, segment_reduce
 from aurora_torch_sort import argsort, sort
@@ -27,7 +28,7 @@ def _eligible(*args, dtype=torch.float32):
     # Autocast can be entered within the captured graph. Check at the call,
     # when its actual dtype policy and any dynamic shapes are known.
     return not torch.is_autocast_enabled('cpu') and all(
-        isinstance(x, torch.Tensor) and x.device.type == 'cpu'
+        isinstance(x, torch.Tensor) and not isinstance(x, AuroraDeviceTensor) and x.device.type == 'cpu'
         and x.dtype == dtype and x.layout == torch.strided
         and not x.is_nested and all(d <= 2**31 - 1 for d in x.shape)
         for x in args if x is not None

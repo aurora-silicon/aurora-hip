@@ -496,17 +496,13 @@ void scan() {
         int sum = 0;
         b.verify([&](int i) { return sum += int(x(i)); });
     };
-    // Aurora's plain scan only accepts integers. A single constant-key
-    // segment computes the same FP32 inclusive sum. Time that API on both
-    // devices, counting only float payload, and report AMD's plain scan too.
+    // Measure both constant-key and plain FP32 inclusive scans on both devices.
     Buffer<unsigned> keys(n, [](int) { return 0u; });
     test("Inclusive scan 4194304 (1 key)", [&](void* tmp, size_t& size) {
         return rocprim::inclusive_scan_by_key(tmp, size, keys.p, a.p, b.p, n);
     });
-#if defined(__HIP_PLATFORM_AMD__)
     test("Inclusive scan 4194304",
          [&](void* tmp, size_t& size) { return rocprim::inclusive_scan(tmp, size, a.p, b.p, n); });
-#endif
 }
 
 void radix() {

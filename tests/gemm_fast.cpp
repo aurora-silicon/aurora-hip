@@ -325,6 +325,21 @@ int main() {
         for (auto opB : ops) {
             checkEdges<float, float>(h, opA, opB);
             if (props.hasHalf) {
+                // Aligned pitches with an eight-element K remainder and
+                // overlapping last tiles in M and N. Check both store widths.
+                for (float beta : {0.0f, -0.5f}) {
+                    checkGemm<hipblasHalf, hipblasHalf>(h, opA, opB, 104, 72, 88,
+                        112, 96, 112, 8, 16, 8, 2, 8, 16, 8, 0.75f, beta, !beta, 0.02, true);
+                    checkGemm<hipblasHalf, float>(h, opA, opB, 104, 72, 88,
+                        112, 96, 112, 8, 16, 4, 2, 8, 16, 4, 0.75f, beta, !beta, 1e-4, true);
+                    checkGemm<hipblasBfloat16, float>(h, opA, opB, 104, 72, 88,
+                        112, 96, 112, 8, 16, 4, 2, 8, 16, 4, 0.75f, beta, !beta, 1e-4, true);
+                }
+                // Tensor addressing must also handle a single partial K fragment.
+                checkGemm<hipblasHalf, float>(h, opA, opB, 35, 39, 7,
+                    41, 43, 37, 1, 3, 5, 2, 5, 9, 3, 0.75f, 0.0f, true, 1e-4, true);
+                checkGemm<hipblasBfloat16, float>(h, opA, opB, 35, 39, 7,
+                    41, 43, 37, 1, 3, 5, 2, 5, 9, 3, 0.75f, -0.5f, false, 1e-4, true);
                 checkEdges<hipblasHalf, hipblasHalf>(h, opA, opB);
                 checkEdges<hipblasHalf, float>(h, opA, opB);
                 checkEdges<hipblasBfloat16, float>(h, opA, opB);
@@ -344,6 +359,7 @@ int main() {
     CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
     auto caps = aurora::coopMatrixCaps();
     if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK(caps.mask == 0);
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT2")) CHECK(!(caps.mask & aurora::CoopMat2));
     std::printf("gemm_fast passed (coopMask=0x%x subgroup=%u)\n", caps.mask, caps.subgroupSize);
     return 0;
 }

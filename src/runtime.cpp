@@ -375,7 +375,7 @@ struct Runtime {
         uint32_t version = VK_API_VERSION_1_1;
         if (vkEnumerateInstanceVersion(&version) != VK_SUCCESS || version < VK_API_VERSION_1_1)
             return hipErrorInitializationError;
-        app.apiVersion = std::min(version, VK_API_VERSION_1_2);
+        app.apiVersion = std::min(version, VK_API_VERSION_1_3);
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
         if (vkCreateInstance(&ci, nullptr, &instance))
@@ -411,6 +411,7 @@ struct Runtime {
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
                 bool advertised = core;
                 bool hasCoopExt = false;
+                bool hasCoop2Ext = false;
                 bool hasBfloatExt = false;
                 bool hasVmmExt = core;
                 uint32_t extensions = 0;
@@ -422,11 +423,12 @@ struct Runtime {
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+                            hasCoop2Ext |= std::strcmp(ext.extensionName, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) == 0;
                             hasBfloatExt |= std::strcmp(ext.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0;
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[5]{};
+                const char* enabled[6]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -442,13 +444,16 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
                 VkPhysicalDevice16BitStorageFeatures storage{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
-                if (advertised && !std::getenv("AURORA_HIP_DISABLE_FP16")) {
+                bool int8Arithmetic = false;
+                if (advertised) {
                     VkPhysicalDeviceFeatures2 features{
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                     features.pNext = &storage;
                     storage.pNext = &arithmetic;
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
-                    hasHalf = storage.storageBuffer16BitAccess && arithmetic.shaderFloat16;
+                    int8Arithmetic = arithmetic.shaderInt8;
+                    hasHalf = storage.storageBuffer16BitAccess && arithmetic.shaderFloat16 &&
+                              !std::getenv("AURORA_HIP_DISABLE_FP16");
                     if (hasHalf) {
                         storage.uniformAndStorageBuffer16BitAccess = storage.storageInputOutput16 =
                             storage.storagePushConstant16 = VK_FALSE;
@@ -465,6 +470,10 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
                 VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
+                VkPhysicalDevice8BitStorageFeatures storage8{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+                VkPhysicalDeviceCooperativeMatrix2FeaturesNV tensor{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
                 uint32_t detectedCoopMask = 0;
                 if (hasCoopExt && hasVmmExt && !std::getenv("AURORA_HIP_DISABLE_COOPMAT")) {
                     auto getCoopProps =
@@ -475,7 +484,20 @@ struct Runtime {
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                     features.pNext = &vmm;
                     vmm.pNext = &coopFeat;
-                    if (hasHalf && hasBfloatExt) coopFeat.pNext = &bfloat;
+                    // Tensor shaders use SPIR-V 1.6 and the fixed subgroup shapes
+                    // below. Flexible dimensions and workgroup scope are independent.
+                    if (hasCoop2Ext && app.apiVersion >= VK_API_VERSION_1_3 &&
+                        props.apiVersion >= VK_API_VERSION_1_3 &&
+                        !std::getenv("AURORA_HIP_DISABLE_COOPMAT2"))
+                        coopFeat.pNext = &tensor;
+                    if (hasHalf && hasBfloatExt) {
+                        bfloat.pNext = coopFeat.pNext;
+                        coopFeat.pNext = &bfloat;
+                    }
+                    if (core && int8Arithmetic) {
+                        storage8.pNext = coopFeat.pNext;
+                        coopFeat.pNext = &storage8;
+                    }
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
                     VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopProps{
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
@@ -512,6 +534,13 @@ struct Runtime {
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                                         detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
+                                    if (storage8.storageBuffer8BitAccess && !s.saturatingAccumulation &&
+                                        s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
+                                        s.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatINT8_16x16x16_I32;
                                     if (s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
                                         s.AType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.BType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
@@ -528,6 +557,22 @@ struct Runtime {
                         coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
                         appendFeature(&vmm);
                         appendFeature(&coopFeat);
+                        if (detectedCoopMask & aurora::CoopMatINT8_16x16x16_I32) {
+                            if (!hasHalf) {
+                                arithmetic.shaderFloat16 = VK_FALSE;
+                                appendFeature(&arithmetic);
+                            }
+                            arithmetic.shaderInt8 = VK_TRUE;
+                            storage8.uniformAndStorageBuffer8BitAccess = storage8.storagePushConstant8 = VK_FALSE;
+                            appendFeature(&storage8);
+                        }
+                        if (tensor.cooperativeMatrixTensorAddressing) {
+                            tensor = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
+                            tensor.cooperativeMatrixTensorAddressing = VK_TRUE;
+                            appendFeature(&tensor);
+                            enabled[dc.enabledExtensionCount++] = VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME;
+                            detectedCoopMask |= aurora::CoopMat2;
+                        }
                         if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) {
                             bfloat.shaderBFloat16DotProduct = VK_FALSE;
                             appendFeature(&bfloat);
@@ -725,6 +770,8 @@ struct Runtime {
     }
 };
 
+thread_local bool inUserDestructor = false;
+
 void Destructors::run(Runtime& r) {
     for (;;) {
         std::unique_ptr<UserPayload> job;
@@ -747,7 +794,16 @@ void Destructors::run(Runtime& r) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (job->destroy) job->destroy(job->ptr);
+        if (job->destroy) {
+            inUserDestructor = true;
+            try {
+                job->destroy(job->ptr);
+            } catch (...) {
+                inUserDestructor = false;
+                throw;
+            }
+            inUserDestructor = false;
+        }
     }
 }
 
@@ -850,7 +906,7 @@ hipError_t release(void* ptr, bool host) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
         if (it == r.allocations.end() || (it->second->type == hipMemoryTypeHost) != host)
             return hipErrorInvalidDevicePointer;
-        if (r.capture)
+        if (r.capture && !inUserDestructor)
             return r.invalidate();
         if (auto e = aurora::synchronize(r.device))
             return e;

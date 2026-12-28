@@ -56,8 +56,9 @@ void store(hipComplex* matrix, int ld, hipblasOperation_t op, int row, int col, 
     else matrix[col + row * ld] = pack(op == HIPBLAS_OP_C ? std::conj(value) : value);
 }
 
-void run(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb, bool batched) {
-    constexpr int m = 19, n = 11, k = 7, ldc = m + 3;
+void run(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb, bool batched,
+         int m, int n, int k, bool capture = false) {
+    const int ldc = m + 3;
     const int count = batched ? 3 : 1;
     const int lda = (ta == HIPBLAS_OP_N ? m : k) + 2;
     const int ldb = (tb == HIPBLAS_OP_N ? k : n) + 3;
@@ -70,11 +71,11 @@ void run(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb, bool b
     const auto beta = batched ? make_hipComplex(0.25f, -0.5f) : make_hipComplex(0, 0);
     auto left = [strideA](int batch, int row, int p) -> Complex {
         if (!strideA) batch = 0;
-        return {((row * 3 + p * 7 + batch) % 13 - 6) / 4., (row + 2 * p - batch - 9) / 8.};
+        return {((row * 3 + p * 7 + batch) % 13 - 6) / 4., ((row + 2 * p - batch) % 19 - 9) / 8.};
     };
     auto right = [strideB](int batch, int p, int col) -> Complex {
         if (!strideB) batch = 0;
-        return {(p - 2 * col + batch) / 8., ((p + col * 5 + batch * 3) % 11 - 4) / 4.};
+        return {((p - 2 * col + batch) % 17) / 8., ((p + col * 5 + batch * 3) % 11 - 4) / 4.};
     };
     Values a(1 + (count - 1) * strideA + sizeA + 1, make_hipComplex(48, -73));
     Values b(3 + (count - 1) * strideB + sizeB + 1, make_hipComplex(67, -39));
@@ -93,7 +94,28 @@ void run(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb, bool b
                     make_hipComplex(float(i - j), float(batch + j)) : make_hipComplex(nan, nan);
     }
     Buffer da(a), db(b), dc(c);
-    if (batched) {
+    if (capture) {
+        hipStream_t stream{};
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        BLAS(hipblasGetStream(h, &stream));
+        HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        BLAS(hipblasCgemmStridedBatched(h, ta, tb, m, n, k, &alpha, da.ptr + 1, lda,
+            strideA, db.ptr + 3, ldb, strideB, &beta, dc.ptr + 2, ldc, strideC, count));
+        HIP(hipStreamEndCapture(stream, &graph));
+#ifndef __HIP_PLATFORM_AMD__
+        size_t nodes = 0;
+        HIP(hipGraphGetNodes(graph, nullptr, &nodes));
+        CHECK(nodes == 1); // No references to the handle's cached planes.
+#endif
+        HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        HIP(hipGraphDestroy(graph));
+        HIP(hipGraphLaunch(exec, stream));
+        HIP(hipMemcpyAsync(dc.ptr, c.data(), c.size() * sizeof(hipComplex), hipMemcpyHostToDevice, stream));
+        HIP(hipGraphLaunch(exec, stream));
+        HIP(hipStreamSynchronize(stream));
+        HIP(hipGraphExecDestroy(exec));
+    } else if (batched) {
         Buffer scales({beta, alpha});
         BLAS(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_DEVICE));
         BLAS(hipblasCgemmStridedBatched(h, ta, tb, m, n, k, scales.ptr + 1, da.ptr + 1, lda,
@@ -156,8 +178,12 @@ int main() {
     BLAS(hipblasSetStream(handle, stream));
     for (auto ta : {HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_OP_C})
         for (auto tb : {HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_OP_C}) {
-            run(handle, ta, tb, false);
-            run(handle, ta, tb, true);
+            for (bool batched : {false, true}) {
+                run(handle, ta, tb, batched, 19, 11, 7);
+                run(handle, ta, tb, batched, 65, 71, 67);
+                run(handle, ta, tb, batched, 65, 71, 67, true);
+                run(handle, ta, tb, batched, 128, 64, 80);
+            }
         }
     edges(handle);
     BLAS(hipblasDestroy(handle));

@@ -61,6 +61,10 @@ template <class T> T makeKey(unsigned i) {
                                   1.25f, -0.0f, -large, large, -0.25f, +0.0f, -3.5f, -1.0f};
         return keys[i % 16];
     }
+    if constexpr (std::is_same_v<T, unsigned>) {
+        // Exercise every digit while retaining exact duplicates across tiles.
+        return (i % 65521u) * 2654435761u;
+    }
     if (i % 19 == 0)
         return std::numeric_limits<T>::min();
     if (i % 23 == 0)
@@ -81,7 +85,7 @@ void check(unsigned n, unsigned begin, unsigned end, hipStream_t stream, bool de
     Key* result = n ? y.data + 1 : nullptr;
     const Value* source = n ? values.data + 1 : nullptr;
     Value* output = n ? sorted.data + 1 : nullptr;
-    const auto ids = order(keys, n, begin, end, descending);
+    const auto ids = order(input.data(), n, begin, end, descending);
     const bool debug = n == 257;
     auto sort = [&](void* tmp, size_t& bytes, bool pairs) {
         if (pairs) {
@@ -204,6 +208,12 @@ int main() {
     check<unsigned, int>(259, 4, 11, stream, true);
     check<float, unsigned>(263, 0, 32, stream);
     check<float, int>(263, 0, 32, stream, true);
+    check<float, unsigned>(4099, 0, 32, stream);
+    check<float, int>(4099, 0, 32, stream, true);
+    check<unsigned, unsigned>(1023, 3, 14, stream);
+    check<unsigned, unsigned>(1024, 3, 14, stream, true);
+    check<int, unsigned>(8195, 3, 14, stream, true);
+    check<unsigned, unsigned>(1u << 20, 0, 32, stream);
     replay(stream);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
     std::puts("rocPRIM radix keys, pairs and replay matched stable CPU ordering");

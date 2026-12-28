@@ -151,7 +151,7 @@ void run(hipStream_t stream, Shape s, bool real, bool inplace) {
 
 void invalid() {
     hipfftHandle plan{};
-    CHECK(hipfftPlan3d(&plan, 4, 3, 8, HIPFFT_C2C) == HIPFFT_INVALID_SIZE);
+    CHECK(hipfftPlan3d(&plan, 4, 0, 8, HIPFFT_C2C) == HIPFFT_INVALID_SIZE);
     CHECK(hipfftPlan3d(&plan, 65536, 65536, 65536, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
     int dims[] = {4, 2, 8};
     CHECK(hipfftPlanMany(&plan, 3, dims, nullptr, 1, 64, nullptr, 1, 39, HIPFFT_R2C, 2)

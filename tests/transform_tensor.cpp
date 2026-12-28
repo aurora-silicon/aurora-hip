@@ -51,7 +51,7 @@ int main() {
     CHECK(miopenSetTensorDescriptorV2(b, miopenFloat, 4, dims, oversized) == bad);
     CHECK(miopenSetTensorDescriptorV2(b, miopenFloat, 4, dims, padded) == unsupported);
     CHECK(miopenSetTensorDescriptorV2(b, miopenFloat, 3, dims, nullptr) == unsupported);
-    CHECK(miopenSetTensorDescriptorV2(b, miopenHalf, 4, dims, nullptr) == unsupported);
+    CHECK(miopenSetTensorDescriptorV2(b, miopenBFloat16, 4, dims, nullptr) == unsupported);
     // Invalid updates must leave the last successfully configured shape intact.
     int lengths[4], steps[4];
     miopenDataType_t type{};

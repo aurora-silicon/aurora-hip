@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -56,6 +59,104 @@ static void projection(hipStream_t stream) {
         }
     }
     std::puts("Signed Q4 projection and residual passed");
+}
+
+// Independent byte-oriented oracle for ggml-org/llama.cpp (MIT) block_q4_0,
+// block_q8_0 and block_q4_K. Read FP16 from the fixture, including its sign.
+static float read_half(const unsigned char* p) {
+    _Float16 value;
+    std::memcpy(&value, p, 2);
+    return float(value);
+}
+
+static void dequantize(const unsigned char* p, int bytes, float* weights) {
+    float d = read_half(p);
+    if (bytes == 18) {
+        for (int j = 0; j < 16; ++j) {
+            weights[j] = ((p[2+j] & 15) - 8) * d;
+            weights[j+16] = ((p[2+j] >> 4) - 8) * d;
+        }
+    } else if (bytes == 34) {
+        for (int j = 0; j < 32; ++j) {
+            int q = p[2+j];
+            weights[j] = (q < 128 ? q : q - 256) * d;
+        }
+    } else {
+        float dmin = read_half(p + 2);
+        const auto* scales = p + 4;
+        for (int j = 0; j < 8; ++j) {
+            int sc, mn;
+            if (j < 4) {
+                sc = scales[j] & 63;
+                mn = scales[j+4] & 63;
+            } else {
+                sc = (scales[j+4] & 15) + 16 * (scales[j-4] >> 6);
+                mn = (scales[j+4] >> 4) + 16 * (scales[j] >> 6);
+            }
+            for (int i = 0; i < 32; ++i) {
+                int pair = p[16 + 32 * (j / 2) + i];
+                int q = j % 2 ? pair >> 4 : pair & 15;
+                weights[j*32+i] = d * sc * q - dmin * mn;
+            }
+        }
+    }
+}
+
+static void ggml_projection(hipStream_t stream, int bytes, int rows, int blocks, int cols) {
+    auto linear = bytes == 18 ? auroraLinearQ4_0 : bytes == 34 ? auroraLinearQ8_0 : auroraLinearQ4_K;
+    int block = bytes == 144 ? 256 : 32;
+    int inner = block * blocks;
+    std::mt19937 rng(1234 + bytes);
+    std::vector<unsigned> packed((cols * blocks * bytes + 3) / 4);
+    for (auto& word : packed) word = rng();
+    auto* data = reinterpret_cast<unsigned char*>(packed.data());
+    std::vector<float> weights(cols * inner), input(rows * inner);
+    // Dyadic inputs keep every partial sum exact, independent of reduction
+    // order. Column zero exercises subnormal scales throughout the row.
+    for (int i = 0; i < cols * blocks; ++i) {
+        auto* p = data + i * bytes;
+        _Float16 d = _Float16(i < blocks ? 0x1p-23f : (i % 2 ? -0.046875f : 0.03125f));
+        std::memcpy(p, &d, 2);
+        if (bytes == 144) {
+            _Float16 dmin = _Float16(i < blocks ? 0x1p-24f : 0.015625f);
+            std::memcpy(p + 2, &dmin, 2);
+        }
+        dequantize(p, bytes, weights.data() + i * block);
+    }
+    for (float& xi : input) xi = float(int(rng() % 7) - 3) / 8;
+    std::vector<float> expected(rows * cols), output(rows * cols, std::numeric_limits<float>::quiet_NaN());
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < cols; ++j)
+            for (int i = 0; i < inner; ++i)
+                expected[r*cols+j] += input[r*inner+i] * weights[j*inner+i];
+
+    Buffer<float> x(input.size()), y(output.size());
+    Buffer<unsigned> w(packed.size() + 1);
+    packed.insert(packed.begin(), 0xdeadbeefu);
+    w.upload(packed.data(), packed.size());
+    x.upload(input.data(), input.size());
+    y.upload(output.data(), output.size());
+    CHECK(linear(x.p, w.p+1, y.p, rows, inner-1, cols, 0, stream) == hipErrorInvalidValue);
+    CHECK(linear(x.p, w.p+2, y.p, rows, inner, cols, 0, stream) == hipErrorInvalidDevicePointer);
+    CHECK(linear(x.p, w.p+1, x.p, rows, inner, 1, 0, stream) == hipErrorInvalidValue);
+    CHECK(linear(x.p, w.p+1, y.p, rows, inner, cols, INFINITY, stream) == hipErrorInvalidValue);
+    for (int beta : {0, 1}) {
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        OK(linear(x.p, w.p+1, y.p, rows, inner, cols, beta, stream));
+        OK(hipStreamEndCapture(stream, &graph));
+        OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        OK(hipGraphDestroy(graph));
+        for (int replay = 1; replay <= 2; ++replay) {
+            OK(hipGraphLaunch(exec, stream));
+            OK(hipStreamSynchronize(stream));
+            y.read(output.data(), output.size());
+            for (size_t i = 0; i < output.size(); ++i)
+                CHECK(output[i] == (1 + replay * beta) * expected[i]);
+        }
+        OK(hipGraphExecDestroy(exec));
+    }
 }
 
 int main() {
@@ -147,6 +248,11 @@ int main() {
     next.read(y, 3);
     for (int i = 0; i < 3; ++i) CHECK(y[i] == float(token * 3 + i));
     projection(stream);
+    for (int bytes : {18, 34, 144})
+        for (int rows : {1, 7, 16})
+            ggml_projection(stream, bytes, rows, bytes == 144 ? 3 : 9, 13);
+    ggml_projection(stream, 18, 1, 1, 262145);
+    std::puts("GGML Q4_0, Q8_0, Q4_K exact projections and graph replay passed");
     OK(hipStreamDestroy(stream));
     std::printf("Cached attention %d tokens, %d slots, max error %.3g\n", steps, capacity, worst);
     CHECK(worst < 1.e-5);

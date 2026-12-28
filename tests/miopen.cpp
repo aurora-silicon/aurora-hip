@@ -209,7 +209,7 @@ void invalid() {
     int n, c, h, width;
     auto dim = [&] { return miopenGetConvolutionForwardOutputDim(conv, x, w, &n, &c, &h, &width); };
     CHECK(dim() == miopenStatusNotInitialized);
-    CHECK(miopenSet4dTensorDescriptor(x, miopenHalf, 1, 1, 1, 1) == miopenStatusNotImplemented);
+    CHECK(miopenSet4dTensorDescriptor(x, miopenBFloat16, 1, 1, 1, 1) == miopenStatusNotImplemented);
     CHECK(miopenSet4dTensorDescriptor(x, miopenFloat, INT32_MAX, INT32_MAX, 3, 3) == miopenStatusBadParm);
     CHECK(miopenSet4dTensorDescriptorEx(x, miopenFloat, 1, 2, 3, 4, 25, 12, 4, 1)
           == miopenStatusNotImplemented);

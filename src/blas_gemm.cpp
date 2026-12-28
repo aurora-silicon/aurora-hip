@@ -99,7 +99,17 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                           128 * tile.rows * sizeof(float), true, transC);
     }
 
+    if (coop && !fp32 && !isHalfOut && (caps.mask & CoopMat2) && caps.maxInvocations >= 64)
+        return launchTile((bf ? bf_tensor : hf_tensor)[mode], 64, 32, dim3(64), 0);
+
     if (m < 16 || n < 16 || k < (fp32 ? 8 : 16)) return hipSuccess;
+    // Sliding the last tile inward must preserve the 16-byte alignment
+    // of both inputs and C. The K remainder is staged once per tile.
+    if (coop && !fp32 && alignedAB && alignedC && m >= 64 && n >= 64 &&
+        m % 8 == 0 && n % 8 == 0 && sg >= 32 && sg <= caps.maxInvocations) {
+        const auto* edge = bf ? bf_coop_edge : isHalfOut ? h_coop_edge : hf_coop_edge;
+        return launchTile(edge[mode], 64, 64, dim3(sg), 5120);
+    }
     // Shared A and B have a 16-byte pad per K step. C is staged in FP32
     // so that alpha/beta and FP16 rounding happen only for valid outputs.
     if (coop && fp32 && sg * 2 <= caps.maxInvocations)

@@ -18,7 +18,7 @@ int main() {
     CHECK(make(4, 1, rocfft_precision_single) == rocfft_status_invalid_dimensions);
     CHECK(make(3, SIZE_MAX, rocfft_precision_single) == rocfft_status_invalid_dimensions);
     CHECK(make(3, 1, rocfft_precision_double) == rocfft_status_invalid_arg_value);
-    dims[1] = 7;
+    dims[1] = 0;
     CHECK(make(3, 1, rocfft_precision_single) == rocfft_status_invalid_dimensions);
     dims[1] = 8;
     CHECK(make(3, 1, rocfft_precision_single) == rocfft_status_success);

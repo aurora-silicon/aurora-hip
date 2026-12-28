@@ -1,4 +1,4 @@
-"""PyTorch CPU tensor bridge for Aurora HIP's Vulkan matrix products.
+"""PyTorch CPU operators and explicit GPU-resident Aurora HIP tensors.
 
 The explicit mm and bmm operators leave torch.mm, torch.bmm and the default
 device unchanged. Their inputs and outputs live on the CPU.
@@ -6,10 +6,14 @@ device unchanged. Their inputs and outputs live on the CPU.
 import ctypes as c
 from contextlib import ExitStack
 from functools import lru_cache
+import math
 import os
+import threading
+import weakref
 from pathlib import Path
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_map
 
 P = c.c_void_p
 I = c.c_int
@@ -43,7 +47,9 @@ class _Backend:
         self.blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
         self.malloc = _bind(self.runtime, 'hipMalloc', c.POINTER(P), S)
         self.free = _bind(self.runtime, 'hipFree', P)
-        self.copy = _bind(self.runtime, 'hipMemcpy', P, P, S, I)
+        self._copy = _bind(self.runtime, 'hipMemcpy', P, P, S, I)
+        self.alloc_async = _bind(self.runtime, 'hipMallocAsync', c.POINTER(P), S, P)
+        self.free_async = _bind(self.runtime, 'hipFreeAsync', P, P)
         self.create = _bind(self.blas, 'hipblasCreate', c.POINTER(P))
         self.destroy = _bind(self.blas, 'hipblasDestroy', P)
 
@@ -67,6 +73,14 @@ class _Backend:
             capability.restype = I
             if capability() == 1:
                 self.hgemm, self.hbatched = products('hipblasHgemm', H)
+
+    def copy(self, dst, src, size, kind):
+        self._copy(dst, src, size, kind)
+        if kind in (1, 2):
+            prefix = 'h2d' if kind == 1 else 'd2h'
+            counts = _counts()
+            counts[prefix + '_calls'] += 1
+            counts[prefix + '_bytes'] += size.value if isinstance(size, S) else size
 
     def multiply(self, a, b):
         m, k = a.shape[-2:]
@@ -233,3 +247,443 @@ def _grad_inner(ctx, grad):
 
 
 inner_product.register_autograd(_grad_inner, setup_context=_save_inner)
+
+
+_local = threading.local()
+_FLOATS = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def reset_transfer_stats():
+    """Reset this thread's transfer and resident dispatch counters."""
+    _local.counts = dict(h2d_calls=0, h2d_bytes=0, d2h_calls=0, d2h_bytes=0,
+                         gpu_ops=0, cpu_fallbacks=0)
+
+
+def _counts():
+    if not hasattr(_local, 'counts'):
+        reset_transfer_stats()
+    return _local.counts
+
+
+def transfer_stats():
+    """Snapshot counters without waiting for the GPU."""
+    return _counts().copy()
+
+
+def strict_resident(enabled=True):
+    """Reject CPU fallback for resident inputs on this thread. Return the old setting."""
+    previous = getattr(_local, 'strict', False)
+    _local.strict = bool(enabled)
+    return previous
+
+
+class _Allocation:
+    """All aliases retain this owner. Stream-ordered release protects queued readers."""
+
+    def __init__(self, nbytes, start=0):
+        self.start, self.end = start, start + nbytes
+        rt = _backend()
+        self.ptr = P()
+        if nbytes:
+            rt.alloc_async(c.byref(self.ptr), nbytes, None)
+            weakref.finalize(self, rt.free_async, self.ptr, None)
+
+
+def _span(t):
+    if not t.numel():
+        return 0
+    return 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+
+
+def to_aurora(tensor):
+    """Upload a detached snapshot, retaining the CPU input's layout."""
+    if isinstance(tensor, AuroraDeviceTensor):
+        tensor._owner()
+        return tensor
+    if (tensor.device.type != 'cpu' or tensor.layout != torch.strided or tensor.is_nested
+            or tensor.dtype not in (*_FLOATS, torch.complex64)):
+        raise TypeError('expected a strided CPU float32, float16, bfloat16 or complex64 tensor')
+    src = tensor.detach().resolve_conj().resolve_neg()
+    size = _span(src)
+    base = torch.empty(src.storage_offset() + size, dtype=src.dtype, device='meta')
+    meta = base.as_strided(src.shape, src.stride(), src.storage_offset())
+    if size > 2**31 - 1:
+        raise ValueError('tensor exceeds HIP indexing range')
+    # Keep the offset in PyTorch metadata without allocating the unused
+    # prefix of a potentially much larger parent tensor.
+    allocation = _Allocation(size * src.element_size(), src.storage_offset() * src.element_size())
+    out = AuroraDeviceTensor(meta, allocation)
+    if size:
+        _backend().copy(out._ptr, src.data_ptr(), size * src.element_size(), 1)
+    return out
+
+
+def to_cpu(tensor):
+    """Read the logical tensor back into independent CPU storage."""
+    if not isinstance(tensor, AuroraDeviceTensor):
+        return tensor.cpu()
+    src = tensor._packed()
+    out = torch.empty(src.shape, dtype=src.dtype, device='cpu')
+    if out.numel():
+        _backend().copy(out.data_ptr(), src._ptr, out.nbytes, 2)
+    return out
+
+
+def _fallback(func, args, kwargs):
+    if getattr(_local, 'strict', False):
+        raise RuntimeError(f'strict resident mode forbids CPU fallback for {func}')
+    if hasattr(func, '_schema') and func._schema.is_mutable:
+        raise RuntimeError(f'cannot apply a CPU mutation to resident storage: {func}')
+    _counts()['cpu_fallbacks'] += 1
+    args, kwargs = tree_map(lambda t: to_cpu(t) if isinstance(t, AuroraDeviceTensor) else t,
+                            (args, kwargs))
+    return func(*args, **kwargs)
+
+
+# In inference_mode ATen may dispatch these composites intact. Reuse its
+# decomposition, including the clone required by an incompatible reshape.
+_COMPOSITES = {
+    'matmul', 'linear', 'layer_norm', 'conv2d', 'max_pool2d', 'softmax',
+    'log_softmax', 'flatten', 'reshape', 'chunk', 'fft_rfft', 'fft_irfft',
+    'fft_fft', 'fft_ifft',
+}
+_VIEWS = {
+    'view', '_unsafe_view', 'transpose', 't', 'permute', 'unsqueeze',
+    'squeeze', 'expand', 'slice', 'select', 'detach', 'alias', 'split',
+    'split_with_sizes', 'unbind', 'as_strided', 'narrow', 'diagonal',
+}
+
+
+class AuroraDeviceTensor(torch.Tensor):
+    """Inference wrapper with PyTorch layout metadata and no PyTorch data storage."""
+
+    @staticmethod
+    def __new__(cls, meta, allocation):
+        out = torch.Tensor._make_wrapper_subclass(
+            cls, meta.shape, strides=meta.stride(), storage_offset=meta.storage_offset(),
+            dtype=meta.dtype, device='cpu', requires_grad=False)
+        out._meta, out._allocation = meta, allocation
+        return out
+
+    def __repr__(self):
+        return f'AuroraDeviceTensor(shape={tuple(self.shape)}, dtype={self.dtype})'
+
+    def _owner(self):
+        if self._allocation is None:
+            raise RuntimeError('Aurora tensor is closed')
+        return self._allocation
+
+    @property
+    def _ptr(self):
+        owner = self._owner()
+        return P((owner.ptr.value or 0) + self.storage_offset() * self.element_size() - owner.start)
+
+    def _empty(self, shape, dtype=None):
+        meta = torch.empty(tuple(shape), dtype=dtype or self.dtype, device='meta')
+        if meta.numel() > 2**31 - 1:
+            raise ValueError('tensor exceeds HIP indexing range')
+        return AuroraDeviceTensor(meta, _Allocation(meta.nbytes))
+
+    def _view(self, meta):
+        # Meta as_strided does not enforce physical storage bounds. Only
+        # the portion initialized at upload may be referenced by a view.
+        owner = self._owner()
+        offset = meta.storage_offset() * meta.element_size()
+        if meta.numel() and (offset < owner.start or offset + _span(meta) * meta.element_size() > owner.end):
+            raise ValueError('view exceeds Aurora storage')
+        return AuroraDeviceTensor(meta, owner)
+
+    def _packed(self, *, copy=False):
+        import aurora_tensor as at
+        self._owner()
+        if not copy and self.is_contiguous():
+            return self
+        out = self._empty(self.shape)
+        at.device_pack(self, out)
+        if self.numel():
+            _counts()['gpu_ops'] += 1
+        return out
+
+    def _cast(self, dtype):
+        import aurora_tensor as at
+        x = self._packed()
+        if dtype == x.dtype:
+            return x
+        out = self._empty(self.shape, dtype)
+        at.device_cast(x, out)
+        _counts()['gpu_ops'] += 1
+        return out
+
+    def close(self):
+        self._allocation = None
+
+    def __enter__(self):
+        self._owner()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def cpu(self, memory_format=torch.preserve_format):
+        out = to_cpu(self)
+        return out if memory_format == torch.preserve_format else out.contiguous(memory_format=memory_format)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        # The composite CPU SDPA implementation can allocate a CPU mask
+        # before the first ATen dispatch. Intercept it before decomposition.
+        if func in (torch.nn.functional.scaled_dot_product_attention,
+                    torch.ops.aten.scaled_dot_product_attention.default,
+                    torch.ops.aten.scaled_dot_product_attention):
+            return _sdpa(func, *args, **(kwargs or {}))
+        with torch._C.DisableTorchFunctionSubclass():
+            return func(*args, **(kwargs or {}))
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        inputs = [t for t in tree_flatten((args, kwargs))[0] if isinstance(t, torch.Tensor)]
+        if any(not isinstance(t, cls) for t in inputs):
+            return _fallback(func, args, kwargs)
+        for t in inputs:
+            t._owner()
+        name = func._schema.name.removeprefix('aten::')
+        if func._schema.is_mutable or not func._schema.name.startswith('aten::'):
+            return _fallback(func, args, kwargs)
+        if name in _COMPOSITES:
+            return func.decompose(*args, **kwargs)
+        x = args[0]
+        if name in _VIEWS and func is not torch.ops.aten.view.dtype:
+            # Use PyTorch's own stride and offset rules for aliasing views.
+            meta = func(x._meta, *args[1:], **kwargs)
+            return tree_map(x._view, meta)
+        if name in ('clone', 'contiguous') and kwargs.get('memory_format') in (
+                None, torch.contiguous_format, torch.preserve_format):
+            return x._packed(copy=True)
+        if name == '_to_copy' and kwargs.get('device') is None and x.dtype in _FLOATS:
+            dtype = kwargs.get('dtype', x.dtype)
+            if dtype in _FLOATS:
+                return x._cast(dtype) if x.dtype != dtype else x._packed(copy=True)
+        if name in ('_fft_r2c', '_fft_c2r', '_fft_c2c'):
+            result = _fft(name, *args)
+        elif all(t.dtype in _FLOATS for t in inputs):
+            result = _dispatch(name, args, kwargs)
+        else:
+            result = NotImplemented
+        if result is NotImplemented:
+            return _fallback(func, args, kwargs)
+        _counts()['gpu_ops'] += 1
+        return result
+
+
+def _matrix(t):
+    # Avoid materializing the transposed weights in every linear layer.
+    if t.is_contiguous():
+        return t, 111, t.size(-1)
+    if t._meta.transpose(-1, -2).is_contiguous():
+        return t, 112, t.size(-2)
+    return t._packed(), 111, t.size(-1)
+
+
+def _gemm(a, b, alpha=1., *, accumulate=False):
+    import aurora_tensor as at
+    from aurora_array import _context
+    if (a.ndim < 2 or b.ndim < 2 or a.shape[:-2] != b.shape[:-2]
+            or a.shape[-1] != b.shape[-2] or a.dtype != b.dtype):
+        raise ValueError('expected matching matrix dimensions, batches and dtypes')
+    m, k = a.shape[-2:]
+    n = b.shape[-1]
+    batches = math.prod(a.shape[:-2])
+    dtype = torch.float32 if accumulate else a.dtype
+    out = a._empty((*a.shape[:-1], n), torch.float32 if dtype == torch.bfloat16 else dtype)
+    if not out.numel():
+        return out._cast(dtype)
+    if not k or alpha == 0:
+        return at.device_fill(a._empty(out.shape, torch.float32), 0)._cast(dtype)
+    x, ta, lda = _matrix(a)
+    y, tb, ldb = _matrix(b)
+    ctx = _context()
+    # Column-major C^T = B^T A^T. GemmEx keeps the accumulator in
+    # FP32 for BF16 and for low-precision products followed by a bias.
+    if a.dtype == torch.float32 or (dtype == torch.float16 and alpha == 1):
+        fn, one, zero = ((ctx.sbatch, F(alpha), F(0)) if a.dtype == torch.float32
+                         else (ctx.hbatch, H(0x3c00), H(0)))
+        fn(ctx.handle, tb, ta, n, m, k, c.byref(one), y._ptr, ldb, n*k,
+           x._ptr, lda, m*k, c.byref(zero), out._ptr, n, m*n, batches)
+    else:
+        kind = 14 if a.dtype == torch.bfloat16 else 2
+        if out.dtype != torch.float32:
+            out = a._empty(out.shape, torch.float32)
+        _backend().gemm_ex(ctx.handle, tb, ta, n, m, k, c.byref(F(alpha)),
+                           y._ptr, kind, ldb, n*k, x._ptr, kind, lda, m*k,
+                           c.byref(F(0)), out._ptr, 0, n, m*n, batches, 2, 160)
+    return out._cast(dtype)
+
+
+def _binary(x, y, op, alpha=1., other=1.):
+    import aurora_tensor as at
+    shape = x.shape
+    dtype = x.dtype
+    if isinstance(y, AuroraDeviceTensor):
+        shape = torch.broadcast_shapes(x.shape, y.shape)
+        dtype = torch.promote_types(x.dtype, y.dtype)
+        if x.shape != shape:
+            x = x._view(x._meta.expand(shape))
+        if (op == 'div' or len(shape) > 4) and y.shape != shape:
+            y = y._view(y._meta.expand(shape))
+        y = y._cast(torch.float32)
+    elif not isinstance(y, (int, float)):
+        return NotImplemented
+    x = x._cast(torch.float32)
+    return at.device_binary(x, y, x._empty(shape), op, alpha, other)._cast(dtype)
+
+
+def _sdpa(func, query, key, value, attn_mask=None, dropout_p=0., is_causal=False,
+          *, scale=None, enable_gqa=False):
+    import aurora_tensor as at
+    tensors = (query, key, value)
+    if (attn_mask is not None or dropout_p or not all(isinstance(t, AuroraDeviceTensor)
+            and t.dtype == query.dtype and t.dtype in _FLOATS for t in tensors)
+            or query.ndim < 2 or key.ndim != query.ndim or value.ndim != key.ndim
+            or not all(t.numel() for t in tensors)
+            or key.shape[:-1] != value.shape[:-1] or query.size(-1) != key.size(-1)
+            or (query.shape[:-2] != key.shape[:-2] and not (
+                enable_gqa and query.ndim >= 3 and query.shape[:-3] == key.shape[:-3]
+                and query.size(-3) % key.size(-3) == 0))):
+        return _fallback(func, (*tensors, attn_mask, dropout_p, is_causal),
+                         dict(scale=scale, enable_gqa=enable_gqa))
+    q, k, v = (t._cast(torch.float32) for t in tensors)
+    factor = q.shape[-1] ** -.5 if scale is None else scale
+    rows, cols = q.size(-2), k.size(-2)
+    # Group adjacent query heads as extra rows of each KV head.
+    q = q._view(q._meta.view(*k.shape[:-2], -1, q.size(-1)))
+    scores = _gemm(q, k._view(k._meta.transpose(-2, -1)), factor)
+    if is_causal:
+        at.device_causal(scores, rows, cols)
+    at.device_softmax(scores, scores, scores.ndim - 1)
+    result = _gemm(scores, v)
+    _counts()['gpu_ops'] += 3 + int(is_causal)
+    shape = (*query.shape[:-1], v.size(-1))
+    return result._view(result._meta.view(shape))._cast(query.dtype)
+
+
+def _dispatch(name, args, kwargs):
+    import aurora_tensor as at
+    x, *rest = args
+    if name in ('mm', 'bmm'):
+        rank = 2 if name == 'mm' else 3
+        if x.ndim != rank or rest[0].ndim != rank or kwargs:
+            return NotImplemented
+        return _gemm(x, rest[0])
+    if name in ('mv', 'dot'):
+        y, = rest
+        if y.ndim != 1 or x.ndim != (2 if name == 'mv' else 1):
+            return NotImplemented
+        z = _gemm(x if name == 'mv' else x._view(x._meta.unsqueeze(0)),
+                  y._view(y._meta.unsqueeze(1)))
+        return z._view(z._meta.view(x.shape[:-1]))
+    if name == 'addmm':
+        a, b = rest
+        if (a.ndim != 2 or b.ndim != 2 or x.dtype != a.dtype
+                or kwargs.keys() - {'alpha', 'beta'}):
+            return NotImplemented
+        alpha, beta = kwargs.get('alpha', 1), kwargs.get('beta', 1)
+        product = _gemm(a, b, alpha, accumulate=True)
+        if torch.broadcast_shapes(x.shape, product.shape) != product.shape:
+            raise ValueError('incompatible addmm input shape')
+        if beta:
+            product = _binary(product, x, 'add', other=beta)
+        return product._cast(x.dtype)
+    if name in ('add', 'sub', 'mul', 'div') and not kwargs.keys() - {'alpha'}:
+        return _binary(x, rest[0], name, other=kwargs.get('alpha', 1))
+    if name == 'reciprocal':
+        return _binary(x, 1., 'reciprocal')
+    if name == 'rsub' and isinstance(rest[0], (int, float)):
+        return _binary(_binary(x, -kwargs.get('alpha', 1), 'mul'), rest[0], 'add')
+    if name in ('relu', 'sigmoid', 'tanh', 'silu', 'gelu'):
+        modes = dict(sigmoid=1, tanh=2, relu=3, silu=1001, gelu=1002)
+        if kwargs.get('approximate', 'none') == 'tanh':
+            modes['gelu'] = 1003
+        elif kwargs.get('approximate', 'none') != 'none':
+            raise ValueError('unsupported GELU approximation')
+        if not x.numel():
+            return x._empty(x.shape)
+        src = x._cast(torch.float32)
+        return at.device_activation(src, src._empty(x.shape), modes[name])._cast(x.dtype)
+    if name in ('_softmax', '_log_softmax'):
+        dim, half_to_float = rest
+        if not x.ndim or not -x.ndim <= dim < x.ndim:
+            return NotImplemented
+        src = x._cast(torch.float32)
+        out = at.device_softmax(src, src._empty(x.shape), dim % x.ndim, name == '_log_softmax')
+        return out if half_to_float else out._cast(x.dtype)
+    if name == 'native_layer_norm':
+        shape, weight, bias, eps = rest
+        if (not shape or x.shape[-len(shape):] != tuple(shape) or not x.numel()
+                or any(t is not None and t.shape != tuple(shape) for t in (weight, bias))):
+            return NotImplemented
+        src, w, b = (t._cast(torch.float32) if t is not None else None for t in (x, weight, bias))
+        y, mu, inv = at.device_layer_norm(src, shape, w, b, eps)
+        stats_type = weight.dtype if weight is not None else x.dtype
+        return y._cast(x.dtype), mu._cast(stats_type), inv._cast(stats_type)
+    if name == 'convolution':
+        weight, bias, stride, padding, dilation, transposed, output_padding, groups = rest
+        if x.ndim != 4 or weight.ndim != 4 or transposed or any(output_padding):
+            return NotImplemented
+        src, w, b = (t._cast(torch.float32) if t is not None else None for t in (x, weight, bias))
+        return at.device_conv(src, w, b, stride, padding, dilation, groups)._cast(x.dtype)
+    if name in ('max_pool2d_with_indices', 'avg_pool2d') and x.ndim == 4:
+        kernel = rest[0]
+        stride = rest[1] if len(rest) > 1 and rest[1] else kernel
+        padding = rest[2] if len(rest) > 2 else [0, 0]
+        if name == 'max_pool2d_with_indices':
+            if len(rest) > 3 and (any(d != 1 for d in rest[3]) or len(rest) > 4 and rest[4]):
+                return NotImplemented
+            out, idx = at.device_pool(x._cast(torch.float32), kernel, stride, padding, 0)
+            return out._cast(x.dtype), idx
+        if (len(rest) > 3 and rest[3]) or (len(rest) > 5 and rest[5] is not None):
+            return NotImplemented
+        mode = 2 if len(rest) < 5 or rest[4] else 1
+        return at.device_pool(x._cast(torch.float32), kernel, stride,
+                              padding, mode)._cast(x.dtype)
+    return NotImplemented
+
+
+def _fft(name, x, dim, normalization, option):
+    """Batched trailing-axis transforms with device-side normalization."""
+    from aurora_array import _context
+    from aurora_fft import _FFT
+    if list(dim) != [x.ndim - 1] or not x.numel():
+        return NotImplemented
+    ctx = _context()
+    if not hasattr(ctx, 'fft'):
+        ctx.fft = _FFT(ctx.directory)
+    api = ctx.fft
+    width = option if name == '_fft_c2r' else x.size(-1)
+    if width <= 0 or width & (width - 1):
+        return NotImplemented
+    if name == '_fft_r2c' and option and x.dtype == torch.float32:
+        kind, size, dtype = 0x2a, width // 2 + 1, torch.complex64
+    elif name == '_fft_c2r' and x.dtype == torch.complex64 and x.size(-1) == width // 2 + 1:
+        kind, size, dtype = 0x2c, width, torch.float32
+    elif name == '_fft_c2c' and x.dtype == torch.complex64:
+        kind, size, dtype = 0x29, width, torch.complex64
+    else:
+        return NotImplemented
+    src = x._packed()
+    out = x._empty((*x.shape[:-1], size), dtype)
+    plan = P()
+    api.plan1(c.byref(plan), width, kind, math.prod(x.shape[:-1]))
+    try:
+        if kind == 0x29:
+            api.c2c(plan, src._ptr, out._ptr, -1 if option else 1)
+        elif kind == 0x2a:
+            api.r2c(plan, src._ptr, out._ptr)
+        else:
+            api.c2r(plan, src._ptr, out._ptr)
+    finally:
+        api.destroy(plan)
+    if normalization:
+        scale = width ** (-.5 if normalization == 1 else -1.)
+        ctx.scal(ctx.handle, out.nbytes // 4, c.byref(F(scale)), out._ptr, 1)
+    return out

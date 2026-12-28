@@ -538,3 +538,195 @@ extern "C" hipError_t auroraLinearQ4(const float* x, const unsigned* packed,
                          x, packed, scales, out, inner, cols, beta);
 }
 #undef DECODE_LAUNCH
+
+namespace {
+// GGML layouts and scale packing from ggml-org/llama.cpp (MIT), ggml-common.h
+// and ggml-quants.c. Decode binary16 without requiring shaderFloat16 support.
+__device__ float ggml_half(unsigned bits) {
+    unsigned mag = bits & 32767u;
+    unsigned sign = (bits & 32768u) << 16u;
+    unsigned base = mag >= 31744u ? 0x70000000u : 0x38000000u;
+    if (mag < 1024u)
+        return float(mag) * (sign != 0u ? -5.9604644775390625e-8f : 5.9604644775390625e-8f);
+    return __uint_as_float(sign | (base + (mag << 13u)));
+}
+
+// The 18- and 34-byte blocks alternate alignment, even across column
+// boundaries. A four-byte payload can straddle two storage-buffer words.
+__device__ unsigned ggml_word(const unsigned* w, unsigned offset) {
+    unsigned i = offset >> 2u;
+    unsigned lo = w[i];
+    if ((offset & 2u) == 0u) return lo;
+    return (lo >> 16u) | (w[i + 1u] << 16u);
+}
+
+// Each lane reconstructs four consecutive weights, sharing the metadata
+// loads across the lane's four FMAs and across all rows in a prefill tile.
+__device__ void ggml_four(const unsigned* w, unsigned bytes, unsigned base,
+    unsigned k, float& a, float& b, float& c, float& d) {
+    unsigned codes, mask = 15u;
+    int zero = 0;
+    float scale, bias = 0.0f;
+    if (bytes == 144u) {
+        unsigned i = (base >> 2u) + (k >> 8u) * 36u;
+        unsigned group = (k >> 5u) & 7u;
+        unsigned shift = (group & 3u) * 8u;
+        unsigned sc = w[i + 1u] >> shift;
+        unsigned mn = w[i + 2u] >> shift;
+        // High two bits of groups 4..7 live above groups 0..3.
+        unsigned extra = w[i + 3u] >> shift;
+        unsigned s = group < 4u ? sc & 63u : (extra & 15u) | ((sc >> 2u) & 48u);
+        unsigned m = group < 4u ? mn & 63u : ((extra >> 4u) & 15u) | ((mn >> 2u) & 48u);
+        unsigned header = w[i];
+        scale = ggml_half(header) * float(s);
+        bias = ggml_half(header >> 16u) * float(m);
+        codes = w[i + 4u + (group >> 1u) * 8u + ((k & 31u) >> 2u)] >> ((group & 1u) * 4u);
+    } else {
+        unsigned offset = base + (k >> 5u) * bytes;
+        scale = ggml_half(w[offset >> 2u] >> ((offset & 2u) * 8u));
+        if (bytes == 34u) {
+            // Flip each sign bit so the four bytes can be widened unsigned.
+            codes = ggml_word(w, offset + 2u + (k & 31u)) ^ 0x80808080u;
+            mask = 255u;
+            zero = 128;
+        } else {
+            codes = ggml_word(w, offset + 2u + (k & 15u)) >> ((k & 16u) >> 2u);
+            zero = 8;
+        }
+    }
+    a = scale * float(int(codes & mask) - zero) - bias;
+    b = scale * float(int((codes >> 8u) & mask) - zero) - bias;
+    c = scale * float(int((codes >> 16u) & mask) - zero) - bias;
+    d = scale * float(int((codes >> 24u) & mask) - zero) - bias;
+}
+
+__device__ float ggml_accumulate(const float* x, unsigned i, float sum,
+    float a, float b, float c, float d) {
+    sum = fmaf(x[i], a, sum);
+    sum = fmaf(x[i + 1u], b, sum);
+    sum = fmaf(x[i + 2u], c, sum);
+    return fmaf(x[i + 3u], d, sum);
+}
+
+// Each 32-lane team streams one packed row of W. Separate specializations
+// keep decode to one accumulator and amortize unpacking over eight prompts.
+template<unsigned Bytes, unsigned Tile>
+__global__ void ggml_linear(const float* x, const unsigned* w, float* out,
+    unsigned rows, unsigned inner, unsigned cols, unsigned stride, float beta) {
+    unsigned lane = threadIdx.x & 31u;
+    unsigned col = (blockIdx.z * gridDim.x + blockIdx.x) * 4u + (threadIdx.x >> 5u);
+    unsigned row = blockIdx.y * Tile;
+    if (col >= cols) return;
+    float sums[Tile] = {0.0f};
+    for (unsigned k = lane * 4u; k < inner; k += 128u) {
+        float a, b, c, d;
+        ggml_four(w, Bytes, col * stride, k, a, b, c, d);
+        for (unsigned r = 0u; r < Tile; ++r) {
+            if (Tile == 1u || row + r < rows)
+                sums[r] = ggml_accumulate(x, (row + r) * inner + k, sums[r], a, b, c, d);
+        }
+    }
+    for (unsigned r = 0u; r < Tile; ++r) {
+        if (Tile == 1u || row + r < rows) {
+            float sum = sums[r];
+            sum += __shfl_xor(sum, 16u, 32);
+            sum += __shfl_xor(sum, 8u, 32);
+            sum += __shfl_xor(sum, 4u, 32);
+            sum += __shfl_xor(sum, 2u, 32);
+            sum += __shfl_xor(sum, 1u, 32);
+            if (lane == 0u) {
+                unsigned i = (row + r) * cols + col;
+                if (beta != 0.0f) sum += beta * out[i];
+                out[i] = sum;
+            }
+        }
+    }
+}
+
+// A distinct shader keeps subgroup features out of the fallback entirely.
+__global__ void ggml_shared(const float* x, const unsigned* w, float* out,
+    unsigned inner, unsigned cols, unsigned stride, float beta, unsigned bytes) {
+    __shared__ float sums[128];
+    unsigned tid = threadIdx.x;
+    unsigned lane = tid & 31u;
+    unsigned col = (blockIdx.z * gridDim.x + blockIdx.x) * 4u + (tid >> 5u);
+    unsigned row = blockIdx.y;
+    float sum = 0.0f;
+    if (col < cols) {
+        for (unsigned k = lane * 4u; k < inner; k += 128u) {
+            float a, b, c, d;
+            ggml_four(w, bytes, col * stride, k, a, b, c, d);
+            sum = ggml_accumulate(x, row * inner + k, sum, a, b, c, d);
+        }
+    }
+    sums[tid] = sum;
+    for (unsigned delta = 16u; delta > 0u; delta >>= 1u) {
+        __syncthreads();
+        if (lane < delta) sums[tid] += sums[tid + delta];
+    }
+    if (lane == 0u && col < cols) {
+        unsigned i = row * cols + col;
+        float total = sums[tid];
+        if (beta != 0.0f) total += beta * out[i];
+        out[i] = total;
+    }
+}
+
+hipError_t ggml_project(const float* x, const unsigned* packed, float* out,
+    int rows, int inner, int cols, float beta, hipStream_t stream, unsigned bytes) {
+    int block = bytes == 144 ? 256 : 32;
+    if (rows < 1 || rows > 65535 || inner < 1 || inner % block ||
+        cols < 1 || rows > INT32_MAX / inner ||
+        rows > INT32_MAX / cols || !std::isfinite(beta))
+        return hipErrorInvalidValue;
+    size_t stride = size_t(inner / block) * bytes;
+    if (stride > UINT32_MAX / unsigned(cols)) return hipErrorInvalidValue;
+    Range src{x, size_t(rows) * inner * sizeof(float)};
+    Range weights{packed, (stride * cols + 3) / 4 * 4};
+    Range dst{out, size_t(rows) * cols * sizeof(float)};
+    if (!src.valid() || !weights.valid() || !dst.valid()) return hipErrorInvalidDevicePointer;
+    if (dst.overlaps(src) || dst.overlaps(weights)) return hipErrorInvalidValue;
+
+    // A 262144-token vocabulary already exceeds Vulkan's minimum X limit
+    // by one workgroup. Balance the excess over Z without any extra launches.
+    unsigned groups = (unsigned(cols) + 3) / 4;
+    unsigned gz = (groups + 65534) / 65535;
+    unsigned gx = (groups + gz - 1) / gz;
+    dim3 grid(gx, (rows + 7) / 8, gz);
+#if !defined(__HIP_PLATFORM_AMD__)
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, 0) != hipSuccess || !props.hasShuffle || props.warpSize < 32)
+        return hipLaunchKernelGGL(ggml_shared, dim3(gx, rows, gz), 128, 0, stream,
+                                  x, packed, out, inner, cols, unsigned(stride), beta, bytes);
+#define GGML_STATUS(call) return (call)
+#else
+#define GGML_STATUS(call) do { call; return hipGetLastError(); } while (false)
+#endif
+#define GGML_ARGS grid, 128, 0, stream, x, packed, out, rows, inner, cols, unsigned(stride), beta
+    if (rows == 1) {
+        if (bytes == 18) GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<18, 1>), GGML_ARGS));
+        if (bytes == 34) GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<34, 1>), GGML_ARGS));
+        GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<144, 1>), GGML_ARGS));
+    }
+    if (bytes == 18) GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<18, 8>), GGML_ARGS));
+    if (bytes == 34) GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<34, 8>), GGML_ARGS));
+    GGML_STATUS(hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_linear<144, 8>), GGML_ARGS));
+#undef GGML_ARGS
+#undef GGML_STATUS
+}
+} // namespace
+
+extern "C" hipError_t auroraLinearQ4_0(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream) {
+    return ggml_project(x, packed, out, rows, inner, cols, beta, stream, 18);
+}
+
+extern "C" hipError_t auroraLinearQ8_0(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream) {
+    return ggml_project(x, packed, out, rows, inner, cols, beta, stream, 34);
+}
+
+extern "C" hipError_t auroraLinearQ4_K(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream) {
+    return ggml_project(x, packed, out, rows, inner, cols, beta, stream, 144);
+}

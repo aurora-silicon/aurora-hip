@@ -133,11 +133,11 @@ int main() {
     hipfftHandle plan{};
     EXPECT(hipfftPlan1d(nullptr, 2, HIPFFT_C2C, 1), HIPFFT_INVALID_VALUE);
     EXPECT(hipfftPlan1d(&plan, 0, HIPFFT_C2C, 1), HIPFFT_INVALID_SIZE);
-    EXPECT(hipfftPlan1d(&plan, 3, HIPFFT_C2C, 1), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan1d(&plan, -3, HIPFFT_C2C, 1), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftPlan1d(&plan, 4, HIPFFT_C2C, 0), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftPlan1d(&plan, 1 << 30, HIPFFT_C2C, 2), HIPFFT_INVALID_SIZE);
-    EXPECT(hipfftPlan2d(&plan, 3, 4, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
-    EXPECT(hipfftPlan2d(&plan, 4, 3, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan2d(&plan, 0, 4, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan2d(&plan, 4, 0, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftPlan2d(&plan, 1 << 20, 1 << 12, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftDestroy(nullptr), HIPFFT_INVALID_PLAN);
 

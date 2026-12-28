@@ -169,7 +169,7 @@ void main() {
 '''
 
 # Direct 16x16x16 FP16->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
-# and register-pipelined K prefetch (zero shared memory, zero barriers).
+# and optional register prefetch. Only EDGE variants use shared memory.
 # Supports all four transpose modes (TA, TB), FP16 or FP32 output, and batching.
 H_COOP_DIR = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -208,7 +208,17 @@ layout(push_constant) uniform Params {
     float beta;
     uint tilesM;
     uint tilesN;
+#if EDGE
+    uint m, n;
+#endif
 };
+#if EDGE
+// One subgroup owns the whole tile. Only the last K fragment and
+// partially covered output fragments need shared storage.
+shared INPUT As[16 * 64];
+shared INPUT Bs[16 * 64];
+shared float Cs[16 * 16];
+#endif
 
 #define MA coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -237,6 +247,13 @@ void main() {
 
     uint row = (wgx * SG_M + sg_m) * (16u * RM);
     uint col = (wgy * SG_N + sg_n) * (16u * RN);
+#if EDGE
+    // Slide the final tile inward so every direct load stays in bounds.
+    // Suppress the overlap on store, including when beta is nonzero.
+    uint firstRow = row, firstCol = col;
+    row = min(row, m - 64u);
+    col = min(col, n - 64u);
+#endif
     MC acc[RM * RN];
     for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
 
@@ -284,7 +301,11 @@ void main() {
         for (int i = 0; i < RM; ++i)
             acc[j * RM + i] = coopMatMulAdd(x0[i], y0[j], acc[j * RM + i]);
 #else
+#if EDGE
+    for (uint p = 0u; p < (k & ~15u); p += 16u) {
+#else
     for (uint p = 0u; p < k; p += 16u) {
+#endif
         MA x[RM];
         MB y[RN];
         for (int i = 0; i < RM; ++i) {
@@ -306,9 +327,52 @@ void main() {
                 acc[j * RM + i] = coopMatMulAdd(x[i], y[j], acc[j * RM + i]);
     }
 #endif
+#if EDGE
+    if ((k & 15u) != 0u) {
+        for (uint t = gl_LocalInvocationIndex; t < 1024u; t += gl_WorkGroupSize.x) {
+            uint q = (k & ~15u) + t / 64u;
+            uint r = row + t % 64u, s = col + t % 64u;
+            As[t] = q < k ? a[a0 + (TA != 0 ? r * lda + q : q * lda + r)] : INPUT(0.0);
+            Bs[t] = q < k ? b[b0 + (TB != 0 ? q * ldb + s : s * ldb + q)] : INPUT(0.0);
+        }
+        barrier();
+        MA x[RM];
+        MB y[RN];
+        for (int i = 0; i < RM; ++i)
+            coopMatLoad(x[i], As, i * 16, 64, gl_CooperativeMatrixLayoutColumnMajor);
+        for (int j = 0; j < RN; ++j)
+            coopMatLoad(y[j], Bs, j * 16, 64, gl_CooperativeMatrixLayoutRowMajor);
+        for (int j = 0; j < RN; ++j)
+            for (int i = 0; i < RM; ++i)
+                acc[j * RM + i] = coopMatMulAdd(x[i], y[j], acc[j * RM + i]);
+    }
+#endif
 
     for (int j = 0; j < RN; ++j) {
         for (int i = 0; i < RM; ++i) {
+#if EDGE
+            uint r = row + i * 16u, s = col + j * 16u;
+            if (r + 16u <= firstRow || s + 16u <= firstCol) continue;
+            if (r < firstRow || s < firstCol) {
+                coopMatStore(acc[j * RM + i], Cs, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                barrier();
+                for (uint t = gl_LocalInvocationIndex; t < 256u; t += gl_WorkGroupSize.x) {
+                    uint rr = r + t % 16u, cc = s + t / 16u;
+                    if (rr >= firstRow && cc >= firstCol) {
+                        uint idx = c0 + rr + cc * ldc;
+                        float value = alpha * Cs[t];
+                        if (beta != 0.0) value += beta * float(c[idx]);
+#if C_F32
+                        c[idx] = value;
+#else
+                        c[idx] = float16_t(value);
+#endif
+                    }
+                }
+                barrier();
+                continue;
+            }
+#endif
             uint off = c0 + row + i * 16u + (col + j * 16u) * ldc;
             MC res = acc[j * RM + i] * alpha;
 #if C_F32
@@ -332,7 +396,7 @@ void main() {
 '''
 
 # Direct 8x8x8 FP32->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
-# and register-pipelined K prefetch (zero shared memory, zero barriers).
+# and optional register prefetch. Only EDGE variants use shared memory.
 S_COOP_DIR = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -697,6 +761,9 @@ void main() {
 # All guarded variants use element offsets. Keep the global loads contiguous
 # in the stored orientation, then normalize the layout in shared memory.
 GUARDED = r'''#version 460
+#if TENSOR
+#extension GL_NV_cooperative_matrix2 : require
+#endif
 #if COOP
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -735,7 +802,12 @@ GUARDED = r'''#version 460
 #endif
 #endif
 
+#if TENSOR
+// A fixed size avoids the maintenance4 requirement for LocalSizeId in SPIR-V 1.6.
+layout(local_size_x=64) in;
+#else
 layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+#endif
 layout(binding=0) readonly buffer A { INPUT a[]; };
 layout(binding=1) readonly buffer B { INPUT b[]; };
 layout(binding=2) buffer C { OUTPUT c[]; };
@@ -760,6 +832,76 @@ void writeC(uint c0, uint r, uint col, float sum) {
         if (beta != 0.0) value += beta * float(c[idx]);
         c[idx] = OUTPUT(value);
     }
+}
+'''
+
+# Inspired by the tensor addressing approach in ggml-org/llama.cpp's MIT
+# ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp. Each layout describes
+# physical rows and columns, with a view for column-major logical fragments.
+TENSOR = GUARDED + r'''
+#define MA coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define LAYOUT tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV>
+LAYOUT matrix(uint rows, uint cols, uint pitch) {
+    LAYOUT t = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    t = setTensorLayoutDimensionNV(t, rows, cols);
+    t = setTensorLayoutStrideNV(t, pitch, 1);
+    return setTensorLayoutClampValueNV(t, 0u);
+}
+
+void multiply(uint row, uint col) {
+    uint batch = gl_WorkGroupID.z;
+    uint a0 = baseA + batch * strideA;
+    uint b0 = baseB + batch * strideB;
+    uint c0 = baseC + batch * strideC;
+    tensorViewNV<2, false, 1, 0> transposeView = createTensorViewNV(2, false, 1, 0);
+    LAYOUT la = matrix(TA != 0 ? m : k, TA != 0 ? k : m, lda);
+    LAYOUT lb = matrix(TB != 0 ? k : n, TB != 0 ? n : k, ldb);
+    LAYOUT lc = matrix(n, m, ldc);
+
+    MC acc[4];
+    for (int i = 0; i < 4; ++i) acc[i] = MC(0.0);
+    for (uint p = 0; p < k; p += 16u) {
+        MA x[2];
+        MB y[2];
+        for (int i = 0; i < 2; ++i) {
+            uint r = row + 16u * i;
+            uint s = col + 16u * i;
+#if TA
+            coopMatLoadTensorNV(x[i], a, a0, sliceTensorLayoutNV(la, r, 16, p, 16));
+#else
+            coopMatLoadTensorNV(x[i], a, a0, sliceTensorLayoutNV(la, p, 16, r, 16), transposeView);
+#endif
+#if TB
+            coopMatLoadTensorNV(y[i], b, b0, sliceTensorLayoutNV(lb, p, 16, s, 16));
+#else
+            coopMatLoadTensorNV(y[i], b, b0, sliceTensorLayoutNV(lb, s, 16, p, 16), transposeView);
+#endif
+        }
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 2; ++i)
+                acc[2*j+i] = coopMatMulAdd(x[i], y[j], acc[2*j+i]);
+    }
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            LAYOUT tile = sliceTensorLayoutNV(lc, col + 16u*j, 16, row + 16u*i, 16);
+            MC value = acc[2*j+i] * alpha;
+            if (beta != 0.0) {
+                MC old;
+                coopMatLoadTensorNV(old, c, c0, tile, transposeView);
+                value = value + old * beta;
+            }
+            coopMatStoreTensorNV(value, c, c0, tile, transposeView);
+        }
+    }
+}
+
+void main() {
+    // SPIR-V 1.6 permits a varying subgroup size. Cover exactly two
+    // 32-row tiles even when the driver selects a different wave size.
+    for (uint i = gl_SubgroupID; i < 2u; i += gl_NumSubgroups)
+        multiply(gl_WorkGroupID.x * 64u + i * 32u, gl_WorkGroupID.y * 32u);
 }
 '''
 
@@ -979,6 +1121,12 @@ def main() -> None:
             for tb in (0, 1):
                 mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
                 mode = dict(types, TA=ta, TB=tb)
+                if tag != 's':
+                    specs.append((f"{tag}_coop_edge_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, EDGE=1, PREFETCH=0)))
+                if tag in ('hf', 'bf'):
+                    specs.append((f"{tag}_tensor_{mt}", TENSOR, 'vulkan1.3',
+                                  dict(mode, COOP=1, TENSOR=1)))
                 if tag == 'bf':
                     specs.append((f"bf_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
                                   dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))

@@ -1,7 +1,12 @@
 """Mapped FP32 tensor operations and scaled dot-product attention."""
 import ctypes as c
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 import math
+import os
+from pathlib import Path
+import subprocess
+import weakref
 
 import numpy as np
 
@@ -18,6 +23,7 @@ class _Tensor:
         self.free = _bind(lib, 'miopenDestroyTensorDescriptor', _P)
         self.shape = _bind(lib, 'miopenSet4dTensorDescriptor', _P, _I, _I, _I, _I, _I)
         self.heads = _bind(lib, "auroraPermuteHeads", _P, _P, _P, _P, *([_I] * 5))
+        self.fill = _bind(lib, 'miopenSetTensor', _P, _P, _P, _P)
         self.op = _bind(lib, 'miopenOpTensor', _P, _I, *([_P] * 9))
         self.forward = _bind(lib, 'miopenSoftmaxForward_V2', *([_P] * 7), _I, _I)
         self.backward = _bind(lib, 'miopenSoftmaxBackward_V2', *([_P] * 9), _I, _I)
@@ -197,3 +203,205 @@ def split_heads(src, out, angles=None):
 def merge_heads(src, out, angles=None):
     """Pack heads into tokens, applying the transpose of the optional rotation."""
     return _heads(src, out, angles, True)
+
+
+# The mapped NumPy API above does not depend on PyTorch. The following
+# routines take packed device pointers, including offsets into HIP buffers.
+# Only operations missing from MIOpen need a small runtime-compiled kernel.
+def _kernel(name, params, body):
+    return f"""
+__global__ void {name}({params}, unsigned count) {{
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {{
+        {body}
+    }}
+}}
+"""
+
+
+@lru_cache(None)
+def _compile(source, name):
+    helper = os.environ.get('AURORA_HIPRTC_COMPILER',
+                            Path(__file__).resolve().parents[1] / 'tools/hiprtc-compile')
+    result = subprocess.run([helper], input=source.encode(), capture_output=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors='replace'))
+    lib = c.CDLL(str(_context().directory / 'libaurora_hip.so'))
+    ref = c.POINTER(_P)
+    load = _bind(lib, 'hipModuleLoadData', ref, _P)
+    get = _bind(lib, 'hipModuleGetFunction', ref, _P, c.c_char_p)
+    unload = _bind(lib, 'hipModuleUnload', _P)
+    launch = _bind(lib, 'hipModuleLaunchKernel', _P, *([c.c_uint] * 7), _P, ref, _P)
+    module, fn = _P(), _P()
+    load(c.byref(module), result.stdout)
+    weakref.finalize(fn, unload, module)
+    get(c.byref(fn), module, name.encode())
+    return launch, fn
+
+
+def _launch(name, params, body, count, *args):
+    if not count:
+        return
+    launch, fn = _compile(_kernel(name, params, body), name)
+    values = (*args, c.c_uint(count))
+    argv = (_P * len(values))(*(c.addressof(v) for v in values))
+    launch(fn, min(65535, (count + 255) // 256), 1, 1, 256, 1, 1, 0, None, argv, None)
+
+
+def device_pack(x, out):
+    """Gather a strided view in one dispatch. Shape and strides are push constants."""
+    scalar = {2: 'half', 4: 'unsigned', 8: 'uint2'}[x.element_size()]
+    params = f'const {scalar}* x, {scalar}* y'
+    body = 'unsigned j = i; unsigned offset = 0u;'
+    args = [x._ptr, out._ptr]
+    # Coalesce adjacent packed axes so dispatch cost depends on the number
+    # of stride breaks rather than the number of dimensions.
+    axes = []
+    for n, stride in reversed(list(zip(x.shape, x.stride()))):
+        if n == 1:
+            continue
+        if axes and axes[-1][0] * axes[-1][1] == stride:
+            axes[-1][0] *= n
+        else:
+            axes.append([n, stride])
+    if len(axes) > 12:
+        raise ValueError('too many independent strides for a HIP kernel')
+    for k, (n, stride) in enumerate(axes):
+        params += f', unsigned n{k}, unsigned s{k}'
+        body += f' offset += (j % n{k}) * s{k}; j /= n{k};'
+        args.extend((c.c_uint(n), c.c_uint(stride)))
+    _launch('pack_view', params, body + ' y[i] = x[offset];', x.numel(), *args)
+
+
+def device_cast(x, out):
+    import torch
+    types = {torch.float32: 'float', torch.float16: 'half',
+             torch.bfloat16: 'hip_bfloat16'}
+    src, dst = types[x.dtype], types[out.dtype]
+    value = 'x[i]' if src == 'float' else f'__{src.removeprefix("hip_")}2float(x[i])'
+    if dst != 'float':
+        value = f'__float2{dst.removeprefix("hip_")}_rn({value})'
+    _launch('convert_values', f'const {src}* x, {dst}* y', f'y[i] = {value};',
+            x.numel(), x._ptr, out._ptr)
+
+
+def device_causal(scores, rows, cols):
+    _launch('causal', 'float* x, unsigned rows, unsigned cols',
+            'if (i % cols > (i / cols) % rows) x[i] = __uint_as_float(0xff800000u);',
+            scores.numel(), scores._ptr, c.c_uint(rows), c.c_uint(cols))
+
+
+def device_fill(out, value):
+    if out.numel():
+        with _session() as (api, handle, desc):
+            api.fill(handle, desc((out.numel(),)), out._ptr, c.byref(_F(value)))
+    return out
+
+
+def device_binary(x, y, out, op, alpha=1., other=1.):
+    if not out.numel():
+        return out
+    if isinstance(y, (int, float)):
+        expr = {'add': 'x[i] + v', 'sub': 'x[i] - v', 'mul': 'x[i] * v',
+                'div': 'x[i] / v', 'reciprocal': 'v / x[i]'}[op]
+        _launch('scalar_op', 'const float* x, float* y, float v',
+                f'y[i] = {expr};', x.numel(), x._ptr, out._ptr, _F(y * other))
+    elif op == 'div':
+        _launch('divide', 'const float* x, const float* y, float* z',
+                'z[i] = x[i] / y[i];', x.numel(), x._ptr, y._ptr, out._ptr)
+    else:
+        with _session() as (api, handle, desc):
+            d = desc(x.shape if x.ndim <= 4 else (x.numel(),))
+            b = desc(y.shape) if x.shape != y.shape else d
+            api.op(handle, int(op == 'mul'), c.byref(_F(alpha)), d, x._ptr,
+                   c.byref(_F(-other if op == 'sub' else other)), b, y._ptr,
+                   c.byref(_F(0)), d, out._ptr)
+    return out
+
+
+def device_activation(x, out, mode):
+    from aurora_conv import _miopen
+    gpu = _miopen()
+    with _session() as (_, handle, desc):
+        d, act = desc((x.numel(),)), _P()
+        gpu.create_activation(c.byref(act))
+        try:
+            gpu.set_activation(act, mode, 1., 1., 0.)
+            gpu.activate(handle, act, c.byref(_F(1)), d, x._ptr, c.byref(_F(0)), d, out._ptr)
+        finally:
+            gpu.free_activation(act)
+    return out
+
+
+def device_softmax(x, out, dim, log=False):
+    if x.numel():
+        with _session() as (api, handle, desc):
+            d = desc((math.prod(x.shape[:dim]), x.shape[dim], math.prod(x.shape[dim+1:]), 1))
+            api.forward(handle, c.byref(_F(1)), d, x._ptr, c.byref(_F(0)), d, out._ptr,
+                        2 if log else 1, 1)
+    return out
+
+
+def device_layer_norm(x, shape, weight, bias, eps):
+    from aurora_conv import _miopen
+    width = math.prod(shape)
+    stats = (*x.shape[:-len(shape)], *(1,) * len(shape))
+    out, mean, inv = x._empty(x.shape), x._empty(stats), x._empty(stats)
+    if weight is None:
+        weight = device_fill(x._empty(shape), 1)
+    if bias is None:
+        bias = device_fill(x._empty(shape), 0)
+    with _session() as (_, handle, desc):
+        d, p, s = desc((mean.numel(), width)), desc((width,)), desc((mean.numel(), 1))
+        _miopen().ln_forward(handle, 1, d, x._ptr, p, weight._ptr, p, bias._ptr,
+                             eps, 3, d, out._ptr, s, mean._ptr, s, inv._ptr)
+    return out, mean, inv
+
+
+def device_conv(x, weight, bias, stride, padding, dilation, groups):
+    from aurora_conv import _miopen, _shape
+    out = x._empty(_shape(x, weight, bias, stride, padding, dilation, groups))
+    gpu = _miopen()
+    with _session() as (_, handle, desc):
+        conv = _P()
+        gpu.conv(c.byref(conv))
+        try:
+            gpu.init(conv, 0, *padding, *stride, *dilation)
+            gpu.groups(conv, groups)
+            one, zero = c.byref(_F(1)), c.byref(_F(0))
+            dst = desc(out.shape)
+            gpu.forward(handle, one, desc(x.shape), x._ptr, desc(weight.shape), weight._ptr,
+                        conv, 1, zero, dst, out._ptr, None, 0)
+            if bias is not None:
+                gpu.bias(handle, one, desc((1, bias.numel(), 1, 1)), bias._ptr, zero, dst, out._ptr)
+        finally:
+            gpu.free_conv(conv)
+    return out
+
+
+def device_pool(x, kernel, stride, padding, mode):
+    import torch
+    from aurora_conv import _miopen
+    from aurora_pool import _shape
+    gpu = _miopen()
+    out = x._empty(_shape(x, kernel, stride, padding, mode))
+    mask = x._empty(out.shape, torch.int32) if mode == 0 else None
+    with _session() as (_, handle, desc):
+        pool = _P()
+        gpu.pool(c.byref(pool))
+        try:
+            gpu.set_pool(pool, mode, *kernel, *padding, *stride)
+            if mask is not None:
+                gpu.pool_type(pool, 2)
+                gpu.pool_mode(pool, 1)
+            gpu.pool_forward(handle, pool, c.byref(_F(1)), desc(x.shape), x._ptr,
+                             c.byref(_F(0)), desc(out.shape), out._ptr, mask is not None,
+                             mask._ptr if mask is not None else None, out.nbytes if mask is not None else 0)
+        finally:
+            gpu.free_pool(pool)
+    if mask is None:
+        return out
+    # ATen exposes int64 image indices, while MIOpen emits uint32.
+    indices = x._empty(out.shape, torch.int64)
+    _launch('widen', 'const unsigned* x, unsigned* y',
+            'y[2u*i] = x[i]; y[2u*i+1u] = 0u;', out.numel(), mask._ptr, indices._ptr)
+    return out, indices

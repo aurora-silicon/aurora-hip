@@ -68,10 +68,12 @@ def library_dir():
 def link_libraries(requested):
     if 'rocsolver' in requested:
         requested = requested | {'hipsolver', 'hipblas'}
+    if 'miopen' in requested:
+        requested = requested | {'hipblas'}
     directory = library_dir()
     result = []
     # Place the runtime last so dependencies from either archive resolve.
-    libraries = ['aurora_' + lib for lib in ('hipsolver', 'hipblas', 'hipfft', 'hiprand', 'hipsparse', 'rocprim', 'miopen') if lib in requested]
+    libraries = ['aurora_' + lib for lib in ('hipsolver', 'miopen', 'hipblas', 'hipfft', 'hiprand', 'hipsparse', 'rocprim') if lib in requested]
     needs_rpath = False
     for name in libraries + ['aurora_hip']:
         archive = directory / f'lib{name}.a'

@@ -126,8 +126,8 @@ void check(int n, int batch, bool inplace, hipStream_t stream) {
 
 int main() {
     hipfftHandle plan{};
-    CHECK(hipfftPlan2d(&plan, 4, 7, HIPFFT_R2C) == HIPFFT_INVALID_SIZE);
-    CHECK(hipfftPlan1d(&plan, 7, CUFFT_R2C, 2) == HIPFFT_INVALID_SIZE);
+    CHECK(hipfftPlan2d(&plan, 4, 0, HIPFFT_R2C) == HIPFFT_INVALID_SIZE);
+    CHECK(hipfftPlan1d(&plan, 0, CUFFT_R2C, 2) == HIPFFT_INVALID_SIZE);
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream) == hipSuccess);
     for (int n : {1, 2, 4, 8, 32, 256, 512}) {

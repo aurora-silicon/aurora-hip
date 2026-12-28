@@ -161,7 +161,7 @@ void check(int rows, int cols, bool inplace, hipStream_t stream) {
 int main() {
     hipfftHandle invalid{};
     CHECK(hipfftPlan2d(&invalid, 0, 8, HIPFFT_R2C) == HIPFFT_INVALID_SIZE);
-    CHECK(hipfftPlan2d(&invalid, 8, 3, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
+    CHECK(hipfftPlan2d(&invalid, 8, 0, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
     CHECK(hipfftPlan2d(&invalid, 1 << 20, 1 << 12, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
     int dims[] = {8, 16};
     CHECK(hipfftPlanMany(&invalid, 4, dims, nullptr, 1, 0, nullptr, 1, 0, HIPFFT_R2C, 2)

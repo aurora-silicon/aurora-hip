@@ -19,3 +19,18 @@ extern "C" hipError_t auroraGreedy(const float* logits, const float* embeddings,
 extern "C" hipError_t auroraLinearQ4(const float* x, const unsigned* packed,
     const float* scales, float* out, int rows, int inner, int cols,
     float beta, hipStream_t stream);
+
+// GGML row-major projections, Y[rows,cols] = X[rows,inner] W[cols,inner]^T + beta Y.
+// Block layouts follow ggml-org/llama.cpp (MIT), ggml/src/ggml-common.h.
+// Each W row contains whole little-endian blocks, with no row or block padding.
+// Align packed to four bytes and round only the total allocation up to a word.
+// X and Y are FP32. Y must not overlap either input and is unread when beta is zero.
+// Q4_0: 32 weights per 18 bytes (FP16 d, then 16 low/high nibble pairs offset by 8).
+extern "C" hipError_t auroraLinearQ4_0(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream);
+// Q8_0: 32 weights per 34 bytes (FP16 d, then 32 signed bytes).
+extern "C" hipError_t auroraLinearQ8_0(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream);
+// Q4_K: 256 weights per 144 bytes (FP16 d and dmin, 12 scale/min bytes, 128 codes).
+extern "C" hipError_t auroraLinearQ4_K(const float* x, const unsigned* packed,
+    float* out, int rows, int inner, int cols, float beta, hipStream_t stream);

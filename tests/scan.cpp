@@ -18,7 +18,9 @@ namespace {
 template <class T> void check(size_t n, bool inplace, hipStream_t stream) {
     T *in{}, *out{};
     size_t bytes = 0, exclusiveBytes = 0;
-    const T initial = std::is_signed_v<T> ? T(-17) : T(0xfffffffdu);
+    const T initial = std::is_same_v<T, float> ? T(-17.25f)
+                      : std::is_signed_v<T>    ? T(-17)
+                                               : T(0xfffffffdu);
     CHECK(rocprim::inclusive_scan(nullptr, bytes, in, out, n) == hipSuccess);
     CHECK(rocprim::exclusive_scan(nullptr, exclusiveBytes, in, out, initial, n) == hipSuccess);
     CHECK(bytes > 0 && bytes == exclusiveBytes);
@@ -36,7 +38,10 @@ template <class T> void check(size_t n, bool inplace, hipStream_t stream) {
 
     std::vector<T> values(n);
     for (size_t i = 0; i < n; ++i) {
-        if constexpr (std::is_signed_v<T>)
+        if constexpr (std::is_same_v<T, float>)
+            // Dyadic fractions with bounded partial sums are exact in any tree.
+            values[i] = float(int(i % 19) - 9) * 0.125f;
+        else if constexpr (std::is_signed_v<T>)
             values[i] = int(i % 23) - 10;
         else
             values[i] = unsigned(i) * 0x9e3779b9u + 13u;
@@ -78,14 +83,14 @@ template <class T> void check(size_t n, bool inplace, hipStream_t stream) {
     CHECK(hipFree(scratch) == hipSuccess);
 }
 
-void replay(hipStream_t stream) {
+template <class T> void replay(hipStream_t stream) {
     constexpr size_t n = 65537;
-    unsigned *x{}, *y{};
-    CHECK(hipMallocManaged(&x, n * sizeof(unsigned)) == hipSuccess);
-    CHECK(hipMallocManaged(&y, n * sizeof(unsigned)) == hipSuccess);
+    T *x{}, *y{};
+    CHECK(hipMallocManaged(&x, n * sizeof(T)) == hipSuccess);
+    CHECK(hipMallocManaged(&y, n * sizeof(T)) == hipSuccess);
     size_t bytes = 0;
     CHECK(rocprim::inclusive_scan(nullptr, bytes, x, y, n) == hipSuccess);
-    // 257 first-level totals, two second-level totals and one final sum.
+    // Keep the published storage query independent of the selected kernel.
     CHECK(bytes == (257 + 2 + 1) * sizeof(unsigned));
     void* temporary{};
     CHECK(hipMalloc(&temporary, bytes) == hipSuccess);
@@ -100,8 +105,8 @@ void replay(hipStream_t stream) {
     hipGraphExec_t exec{};
     y[0] = 99;
     CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
-    CHECK(rocprim::exclusive_scan(temporary, bytes, x, y, 5u, n, rocprim::plus<unsigned>{},
-                                  stream) == hipSuccess);
+    CHECK(rocprim::exclusive_scan(temporary, bytes, x, y, T(5), n, rocprim::plus<T>{}, stream) ==
+          hipSuccess);
     CHECK(rocprim::inclusive_scan(temporary, bytes, y, y, n, rocprim::plus<>{}, stream) ==
           hipSuccess);
     CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
@@ -110,10 +115,10 @@ void replay(hipStream_t stream) {
     CHECK(y[0] == 99);
     for (unsigned pass = 1; pass <= 3; ++pass) {
         for (size_t i = 0; i < n; ++i)
-            x[i] = pass + i % 11;
+            x[i] = std::is_same_v<T, float> ? T(int((i + pass) % 11) - 5) : T(pass + i % 11);
         CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
         CHECK(hipStreamSynchronize(stream) == hipSuccess);
-        unsigned prefix = 5, cumulative = 0;
+        T prefix = 5, cumulative = 0;
         for (size_t i = 0; i < n; ++i) {
             cumulative += prefix;
             CHECK(y[i] == cumulative);
@@ -130,11 +135,18 @@ void replay(hipStream_t stream) {
 int main() {
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream) == hipSuccess);
-    for (size_t n : {0, 1, 2, 127, 128, 255, 256, 257, 65536, 65537, 131077}) {
+    for (size_t n : {0, 1, 2, 127, 128, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65536,
+                     65537, 131077}) {
         check<int>(n, true, nullptr);
         check<unsigned>(n, false, stream);
+        check<float>(n, true, stream);
+        check<float>(n, false, nullptr);
     }
-    replay(stream);
+    check<float>(1u << 22, false, stream);
+    check<float>((1u << 22) + 3, true, stream);
+    check<unsigned>(1u << 22, true, stream);
+    replay<unsigned>(stream);
+    replay<float>(stream);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
-    std::puts("rocPRIM integer scans and graph replay matched CPU prefixes");
+    std::puts("rocPRIM integer and float scans and graph replay matched CPU prefixes");
 }

@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Compile HIP device code to Vulkan 1.1 compute shaders and Aurora host C++.
 
-Requires matching Clang 23, Python clang.cindex and libLLVM, ROCm headers
+Requires matching Clang 23, opt, Python clang.cindex and libLLVM, ROCm headers
 and SPIRV-Tools. Run hip_clang_spv.py input.hip output.cpp, then build the
 output as C++17 with Aurora's include path and runtime.
 
-Prototype subset: top-level kernels and direct template launches, 32-bit scalar arguments,
-word-aligned buffer views, static shared memory, inlined C++ helpers and
-structured acyclic control flow. Byte/halfword loads require the enclosing
-word to be accessible. Wide integers use pairs of words (add/sub/mul/bitwise).
-Unsupported IR is diagnosed before writing the host file.
+Handles reducible control flow, inlined C++ helpers, workgroup memory,
+subgroup shuffles and 32-bit atomics. See docs/clang-spv.md for limits.
 """
 
 import argparse
+import math
 import ctypes as ct
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 import struct
 import subprocess
@@ -45,16 +44,18 @@ bind(None, [P], 'ContextDispose DisposeMemoryBuffer DisposeModule DisposeMessage
 bind(P, [S, ct.c_size_t, S], 'CreateMemoryBufferWithMemoryRangeCopy')
 bind(U, [P, P, ct.POINTER(P)], 'ParseBitcodeInContext2')
 bind(P, [P, S], 'GetNamedFunction')
-bind(P, [P], '''GetModuleDataLayout TypeOf GetElementType GetGEPSourceElementType
+bind(P, [P], '''GetModuleDataLayout TypeOf GetElementType GetGEPSourceElementType GetAllocatedType
     GlobalGetValueType GetFirstBasicBlock GetNextBasicBlock GetBasicBlockTerminator
     GetFirstInstruction GetNextInstruction GetPreviousInstruction GetCalledValue GetCondition PrintValueToString
     IsAConstantInt IsAConstantFP IsAGlobalVariable IsAConstantExpr''')
 bind(P, [P, U], '''GetParam GetOperand GetSuccessor GetIncomingValue GetIncomingBlock
     StructGetTypeAtIndex''')
-bind(U, [P], '''GetTypeKind GetIntTypeWidth GetPointerAddressSpace GetInstructionOpcode
+bind(U, [P], '''GetTypeKind GetVectorSize GetIntTypeWidth GetPointerAddressSpace GetInstructionOpcode
     GetNumOperands CountParams GetNumSuccessors GetICmpPredicate GetFCmpPredicate
-    CountIncoming GetAlignment GetVolatile GetOrdering GetConstOpcode''')
+    CountIncoming GetAlignment GetVolatile GetOrdering GetConstOpcode GetAtomicRMWBinOp
+    GetCmpXchgSuccessOrdering GetCmpXchgFailureOrdering IsUndef''')
 bind(S, [P], 'GetValueName')
+bind(ct.POINTER(U), [P], 'GetIndices')
 bind(Q, [P], 'ConstIntGetZExtValue')
 bind(ct.c_double, [P, ct.POINTER(ct.c_int)], 'ConstRealGetDouble')
 bind(Q, [P, P], 'ABISizeOfType')
@@ -84,6 +85,11 @@ def kind(v):
     k = llvm.GetTypeKind(ty)
     if k == 8:
         return f'i{llvm.GetIntTypeWidth(ty)}'
+    if k == 13:
+        element = llvm.GetElementType(ty)
+        if llvm.GetTypeKind(element) == 8:
+            if (llvm.GetVectorSize(ty), llvm.GetIntTypeWidth(element)) in ((4, 8), (2, 16)):
+                return 'packed'
     return {0: 'void', 2: 'float', 3: 'double', 12: 'ptr'}.get(k, 'unsupported')
 
 
@@ -104,7 +110,118 @@ BINARY = {
     23: 'BitwiseAnd', 24: 'BitwiseOr', 25: 'BitwiseXor',
 }
 TYPES = {'i1': '%bool', 'i8': '%u', 'i16': '%u', 'i32': '%u',
-         'i64': '%wide', 'float': '%f'}
+         'i64': '%wide', 'float': '%f', 'packed': '%u'}
+
+
+EXT_INST = {
+    'llvm.fma.f32': 'Fma', 'llvm.fmuladd.f32': 'Fma', 'llvm.exp.f32': 'Exp',
+    'llvm.exp2.f32': 'Exp2', 'llvm.log.f32': 'Log', 'llvm.log2.f32': 'Log2',
+    'llvm.sqrt.f32': 'Sqrt', '__ocml_rsqrt_f32': 'InverseSqrt',
+    '__ocml_sin_f32': 'Sin', '__ocml_cos_f32': 'Cos', 'llvm.sin.f32': 'Sin',
+    'llvm.cos.f32': 'Cos', 'llvm.maxnum.f32': 'NMax', 'llvm.minnum.f32': 'NMin',
+    'llvm.fabs.f32': 'FAbs', 'llvm.floor.f32': 'Floor', 'llvm.ceil.f32': 'Ceil',
+    'llvm.trunc.f32': 'Trunc', 'llvm.nearbyint.f32': 'RoundEven',
+    'llvm.smin.i32': 'SMin', 'llvm.smax.i32': 'SMax', 'llvm.umin.i32': 'UMin',
+    'llvm.umax.i32': 'UMax',
+}
+
+
+class ControlFlow:
+    """Find natural loops and order the acyclic regions between backedges."""
+
+    def __init__(self, fn):
+        self.blocks = list(walk(llvm.GetFirstBasicBlock(fn), llvm.GetNextBasicBlock))
+        self.index = {b: i for i, b in enumerate(self.blocks, 1)}
+        self.index[None] = 0  # A return can leave several nested loops at once.
+        self.succ = {}
+        self.instructions = {}
+        self.phis = {}
+        self.copies = {b: [] for b in self.blocks}
+        pred = {b: set() for b in self.blocks}
+        for b in self.blocks:
+            term = llvm.GetBasicBlockTerminator(b)
+            if llvm.GetInstructionOpcode(term) not in (1, 70, 71):
+                raise ValueError('unsupported terminator ' + describe(term))
+            self.succ[b] = [llvm.GetSuccessor(term, i) for i in range(llvm.GetNumSuccessors(term))]
+            for s in self.succ[b]:
+                pred[s].add(b)
+            self.instructions[b] = []
+            self.phis[b] = []
+            for v in walk(llvm.GetFirstInstruction(b), llvm.GetNextInstruction):
+                if v == term:
+                    break
+                if llvm.GetInstructionOpcode(v) != 44:
+                    self.instructions[b].append(v)
+                    continue
+                if kind(v) not in TYPES and kind(v) != 'ptr':
+                    raise ValueError('unsupported phi ' + describe(v))
+                self.phis[b].append(v)
+                for i in range(llvm.CountIncoming(v)):
+                    self.copies[llvm.GetIncomingBlock(v, i)].append((v, llvm.GetIncomingValue(v, i)))
+
+        # Edge copies use their operands in the predecessor, which may
+        # differ from both the defining block and the phi's own block.
+        self.uses = {}
+        for b in self.blocks:
+            for v in self.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
+                for arg in operands(v):
+                    self.uses.setdefault(arg, set()).add(b)
+            for _, arg in self.copies[b]:
+                self.uses.setdefault(arg, set()).add(b)
+
+        dom = {b: set(self.blocks) for b in self.blocks}
+        dom[self.blocks[0]] = {self.blocks[0]}
+        changed = True
+        while changed:
+            changed = False
+            for b in self.blocks[1:]:
+                if not pred[b]:
+                    raise ValueError('unreachable LLVM block')
+                new = {b} | set.intersection(*(dom[p] for p in pred[b]))
+                if dom[b] != new:
+                    dom[b] = new
+                    changed = True
+
+        self.loops = {}
+        for latch in self.blocks:
+            for header in self.succ[latch]:
+                if header in dom[latch]:
+                    members = self.loops.setdefault(header, {header})
+                    todo = [latch]
+                    while todo:
+                        b = todo.pop()
+                        if b not in members:
+                            members.add(b)
+                            todo.extend(pred[b])
+
+    def region(self, header):
+        # Contract immediate children. Edges to this region's header or
+        # outside it become outcomes, not dependencies in the scheduling DAG.
+        members = self.loops[header] if header else set(self.blocks)
+        nodes = {b: {b} for b in self.blocks if b in members}
+        for h, body in sorted(self.loops.items(), key=lambda pair: -len(pair[1])):
+            if h != header and h in nodes:
+                nodes[h] = body
+                for b in body - {h}:
+                    del nodes[b]
+        edges = {}
+        deps = {b: set() for b in nodes}
+        for b, body in nodes.items():
+            targets = {s for m in body for s in self.succ[m] or [None]}
+            if b in self.loops and b != header:
+                targets -= body
+            edges[b] = targets
+            for s in targets:
+                if s in members and s != header:
+                    if s not in nodes:
+                        raise ValueError('irreducible loop entry')
+                    deps[s].add(b)
+        try:
+            order = list(TopologicalSorter(deps).static_order())
+        except CycleError as exc:
+            raise ValueError('irreducible control flow') from exc
+        for b in order:
+            yield b, nodes[b], edges[b]
 
 
 class Shader:
@@ -116,6 +233,10 @@ class Shader:
         self.values = {}
         self.constants = {}
         self.shared_bytes = 0
+        self.dynamic = False
+        self.min_warp = 0
+        self.subgroup_ops = 0
+        self.native_widths = set()
         self.serial = 0
 
     def fresh(self):
@@ -140,7 +261,45 @@ class Shader:
     def pair(self, lo, hi):
         return self.op('CompositeConstruct', lo, hi, ty='%wide')
 
+    def wide_shift(self, opcode, a, b):
+        # Split off whole-word shifts first. SPIR-V leaves shifts by 32
+        # undefined even when the result will later be masked.
+        lo, hi = self.extract(a, 0), self.extract(a, 1)
+        count = self.extract(b, 0)
+        n = self.op('BitwiseAnd', count, self.const(31))
+        whole = self.op('UGreaterThanEqual', count, self.const(32), ty='%bool')
+        zero = self.op('IEqual', n, self.const(0), ty='%bool')
+        reverse = self.op('BitwiseAnd', self.op('ISub', self.const(0), n), self.const(31))
+        if opcode == 'ShiftLeftLogical':
+            carry = self.op('ShiftRightLogical', lo, reverse)
+            carry = self.op('Select', zero, self.const(0), carry)
+            low = self.op(opcode, lo, n)
+            high = self.op('BitwiseOr', self.op(opcode, hi, n), carry)
+            return self.pair(self.op('Select', whole, self.const(0), low),
+                             self.op('Select', whole, low, high))
+        carry = self.op('ShiftLeftLogical', hi, reverse)
+        carry = self.op('Select', zero, self.const(0), carry)
+        low = self.op('BitwiseOr', self.op('ShiftRightLogical', lo, n), carry)
+        high = self.op(opcode, hi, n)
+        fill = self.op(opcode, hi, self.const(31)) if opcode == 'ShiftRightArithmetic' else self.const(0)
+        return self.pair(self.op('Select', whole, high, low),
+                         self.op('Select', whole, fill, high))
+
+    def wide_compare(self, cmp, a, b):
+        al, ah = self.extract(a, 0), self.extract(a, 1)
+        bl, bh = self.extract(b, 0), self.extract(b, 1)
+        high_equal = self.op('IEqual', ah, bh, ty='%bool')
+        if cmp in ('IEqual', 'INotEqual'):
+            equal = self.op('LogicalAnd', high_equal, self.op('IEqual', al, bl, ty='%bool'),
+                            ty='%bool')
+            return equal if cmp == 'IEqual' else self.op('LogicalNot', equal, ty='%bool')
+        low = self.op('U' + cmp[1:], al, bl, ty='%bool')
+        high = self.op(cmp, ah, bh, ty='%bool')
+        return self.op('Select', high_equal, low, high, ty='%bool')
+
     def wide(self, opcode, a, b):
+        if opcode.startswith('Shift'):
+            return self.wide_shift(opcode, a, b)
         if opcode.startswith('Bitwise'):
             return self.op(opcode, a, b, ty='%wide')
         extended = {'IAdd': 'IAddCarry', 'ISub': 'ISubBorrow', 'IMul': 'UMulExtended'}
@@ -157,23 +316,38 @@ class Shader:
             high = self.op(opcode, self.op(opcode, ah, bh), carry)
         return self.pair(self.extract(product, 0), high)
 
-    def shared(self, v):
-        size = llvm.ABISizeOfType(self.layout, llvm.GlobalGetValueType(v))
-        if not size:
-            raise ValueError('dynamic shared memory is unsupported')
-        words = (size + 3) // 4
-        self.shared_bytes += words * 4
+    def allocation(self, space, words):
         var = self.fresh()
         self.declarations.extend([
             f'{var}_array = OpTypeArray %u {self.const(words)}',
-            f'{var}_ptr = OpTypePointer Workgroup {var}_array',
-            f'{var} = OpVariable {var}_ptr Workgroup',
+            f'{var}_ptr = OpTypePointer {space} {var}_array',
+            f'{var} = OpVariable {var}_ptr {space}',
         ])
-        return Address('Workgroup', var, self.const(0))
+        return Address(space, var, self.const(0))
+
+    def shared(self, v):
+        size = llvm.ABISizeOfType(self.layout, llvm.GlobalGetValueType(v))
+        if not size:
+            # All extern shared declarations alias the same allocation.
+            if not self.dynamic:
+                self.dynamic = True
+                self.decorations.append('OpDecorate %dynamicWords SpecId 3')
+                self.declarations.extend([
+                    '%dynamicWords = OpSpecConstant %u 1',
+                    '%dynamicArray = OpTypeArray %u %dynamicWords',
+                    '%dynamicPtr = OpTypePointer Workgroup %dynamicArray',
+                    '%dynamic = OpVariable %dynamicPtr Workgroup',
+                ])
+            return Address('Workgroup', '%dynamic', self.const(0))
+        words = (size + 3) // 4
+        self.shared_bytes += words * 4
+        return self.allocation('Workgroup', words)
 
     def value(self, v):
         if v in self.values:
             return self.values[v]
+        if llvm.IsUndef(v) and kind(v) in TYPES:
+            return '%undef_' + TYPES[kind(v)][1:]
         if llvm.IsAConstantInt(v) and kind(v) in TYPES:
             n = llvm.ConstIntGetZExtValue(v)
             if kind(v) == 'i1':
@@ -186,6 +360,9 @@ class Shader:
             return self.const(n)
         if llvm.IsAConstantFP(v) and kind(v) == 'float':
             f = llvm.ConstRealGetDouble(v, ct.byref(ct.c_int()))
+            if not math.isfinite(f):
+                bits, = struct.unpack('<I', struct.pack('<f', f))
+                return self.op('Bitcast', self.const(bits), ty='%f')
             constant = self.fresh()
             self.declarations.append(f'{constant} = OpConstant %f {f.hex()}')
             return constant
@@ -229,6 +406,78 @@ class Shader:
             offset = self.op('IAdd', offset, delta)
         return Address(base.space, base.base, offset)
 
+    def word_pointer(self, address, extra=0):
+        index = self.op('ShiftRightLogical', address.offset, self.const(2))
+        if extra:
+            index = self.op('IAdd', index, self.const(extra))
+        prefix = [address.base]
+        if address.space == 'StorageBuffer':
+            prefix.append(self.const(0))
+        return self.op('AccessChain', *prefix, index, ty=f'%{address.space}Word')
+
+    def atomic_retry(self, ptr, scope, op, arg):
+        # Integer CAS compares the bits, so a NaN cannot make FP add spin.
+        relaxed = self.const(0)
+        initial = self.op('AtomicLoad', ptr, scope, relaxed)
+        header, body, latch, done = (self.fresh() for _ in range(4))
+        before, observed = self.current, self.fresh()
+        self.body.append(f'OpBranch {header}')
+        self.label(header)
+        old = self.op('Phi', initial, before, observed, latch)
+        self.body.extend([f'OpLoopMerge {done} {latch} None', f'OpBranch {body}'])
+        self.label(body)
+        if op == 11:  # fadd
+            x = self.op('Bitcast', old, ty='%f')
+            new = self.op('Bitcast', self.op('FAdd', x, arg, ty='%f'))
+        elif op == 15:  # uinc_wrap
+            wrap = self.op('UGreaterThanEqual', old, arg, ty='%bool')
+            new = self.op('Select', wrap, self.const(0), self.op('IAdd', old, self.const(1)))
+        else:  # udec_wrap
+            zero = self.op('IEqual', old, self.const(0), ty='%bool')
+            wrap = self.op('LogicalOr', zero, self.op('UGreaterThan', old, arg, ty='%bool'),
+                           ty='%bool')
+            new = self.op('Select', wrap, arg, self.op('ISub', old, self.const(1)))
+        self.body.append(f'{observed} = OpAtomicCompareExchange %u {ptr} {scope} '
+                         f'{relaxed} {relaxed} {new} {old}')
+        success = self.op('IEqual', observed, old, ty='%bool')
+        self.body.append(f'OpBranchConditional {success} {done} {latch}')
+        self.label(latch)
+        self.body.append(f'OpBranch {header}')
+        self.label(done)
+        return self.op('Bitcast', old, ty='%f') if op == 11 else old
+
+    def atomic(self, v, opcode, args):
+        address = self.value(args[0])
+        ty = kind(args[1])
+        if (not isinstance(address, Address) or address.space == 'Private'
+                or ty not in ('i32', 'float')
+                or llvm.GetAlignment(v) < 4 or llvm.GetVolatile(v)):
+            raise ValueError('expected an aligned 32-bit HIP atomic')
+        ptr = self.word_pointer(address)
+        scope = self.const(2 if address.space == 'Workgroup' else 1)
+        relaxed = self.const(0)
+        arg = self.value(args[1])
+        if opcode == 56:  # cmpxchg returns {previous, exchanged}.
+            if (ty != 'i32' or llvm.GetCmpXchgSuccessOrdering(v) != 2
+                    or llvm.GetCmpXchgFailureOrdering(v) != 2):
+                raise ValueError('expected a relaxed integer CAS')
+            old = self.op('AtomicCompareExchange', ptr, scope, relaxed, relaxed,
+                          self.value(args[2]), arg)
+            return old, self.op('IEqual', old, arg, ty='%bool')
+        op = llvm.GetAtomicRMWBinOp(v)
+        if llvm.GetOrdering(v) != 2:
+            raise ValueError('expected a relaxed atomicrmw')
+        if op in (11, 15, 16):
+            return self.atomic_retry(ptr, scope, op, arg)
+        operations = {0: 'Exchange', 1: 'IAdd', 2: 'ISub', 3: 'And', 5: 'Or', 6: 'Xor',
+                      7: 'SMax', 8: 'SMin', 9: 'UMax', 10: 'UMin'}
+        if op not in operations:
+            raise ValueError('unsupported atomicrmw')
+        if ty == 'float':
+            arg = self.op('Bitcast', arg)
+        old = self.op('Atomic' + operations[op], ptr, scope, relaxed, arg)
+        return self.op('Bitcast', old, ty='%f') if ty == 'float' else old
+
     def memory(self, inst, address, ty, data=None):
         if llvm.GetVolatile(inst) or llvm.GetOrdering(inst):
             raise ValueError('atomic or volatile memory operation')
@@ -239,17 +488,9 @@ class Shader:
         align = llvm.GetAlignment(inst)
         if align < {'i8': 1, 'i16': 2}.get(ty, 4):
             raise ValueError('unaligned access')
-        index = self.op('ShiftRightLogical', address.offset, self.const(2))
-        prefix = [address.base]
-        if address.space == 'StorageBuffer':
-            prefix.append(self.const(0))
-
-        def ptr(i):
-            return self.op('AccessChain', *prefix, i, ty=f'%{address.space}Word')
-
-        p = ptr(index)
+        p = self.word_pointer(address)
         if ty == 'i64':
-            q = ptr(self.op('IAdd', index, self.const(1)))
+            q = self.word_pointer(address, 1)
             if data is None:
                 return self.pair(self.op('Load', p), self.op('Load', q))
             self.body.append(f'OpStore {p} {self.extract(data, 0)}')
@@ -267,8 +508,81 @@ class Shader:
         else:
             raise ValueError(f'unsupported memory operation on {ty}')
 
+    def shuffle(self, args):
+        mode, value, selector, width = args
+        if not llvm.IsAConstantInt(mode) or llvm.ConstIntGetZExtValue(mode) > 3:
+            raise ValueError('invalid shuffle mode')
+        if llvm.IsAConstantInt(width):
+            n = llvm.ConstIntGetZExtValue(width)
+            if n not in (1, 2, 4, 8, 16, 32, 64, 128):
+                raise ValueError('expected a power-of-two shuffle width through 128')
+            self.min_warp = max(self.min_warp, n)
+        elif width not in self.native_widths:
+            raise ValueError('expected a constant shuffle width or warpSize')
+        self.subgroup_ops |= 0x11  # VK_SUBGROUP_FEATURE_BASIC_BIT | SHUFFLE_BIT
+        width = self.value(width)
+        mask = self.op('ISub', width, self.const(1))
+        lane = self.op('Load', '%laneId')
+        base = self.op('BitwiseAnd', lane, self.op('Not', mask))
+        selector = self.value(selector)
+        mode = llvm.ConstIntGetZExtValue(mode)
+        if mode == 0:
+            src = self.op('BitwiseOr', base, self.op('BitwiseAnd', selector, mask))
+        else:
+            op = {1: 'BitwiseXor', 2: 'ISub', 3: 'IAdd'}[mode]
+            src = self.op(op, lane, selector)
+            if mode == 1:
+                # HIP permits XOR reads from earlier partitions.
+                valid = self.op('ULessThan', src, self.op('IAdd', base, width), ty='%bool')
+            else:
+                pos = self.op('ISub', lane, base)
+                distance = pos if mode == 2 else self.op('ISub', mask, pos)
+                valid = self.op('ULessThanEqual', selector, distance, ty='%bool')
+            src = self.op('Select', valid, src, lane)
+        return self.op('GroupNonUniformShuffle', self.const(3), self.value(value), src)
+
+    def round_away(self, x):
+        # GLSL Round allows either tie direction. Truncating before testing
+        # the fraction also avoids rounding the float just below 0.5 up to 1.
+        whole = self.op('ExtInst', '%glsl', 'Trunc', x, ty='%f')
+        fraction = self.op('FSub', x, whole, ty='%f')
+        magnitude = self.op('ExtInst', '%glsl', 'FAbs', fraction, ty='%f')
+        half = self.op('Bitcast', self.const(0x3f000000), ty='%f')
+        away = self.op('FOrdGreaterThanEqual', magnitude, half, ty='%bool')
+        sign = self.op('BitwiseAnd', self.op('Bitcast', x), self.const(0x80000000))
+        unit = self.op('Bitcast', self.op('BitwiseOr', sign, self.const(0x3f800000)), ty='%f')
+        return self.op('Select', away, self.op('FAdd', whole, unit, ty='%f'), whole, ty='%f')
+
+    def packed_dot(self, name, args):
+        # OCKL's gfx11 fallback accumulates the packed product in one
+        # word, then optionally saturates the final add to the accumulator.
+        x, y, acc, saturate = map(self.value, args)
+        signed = name.startswith('__ockl_s')
+        bits = 32 // int(name[-1])
+        dot = self.const(0)
+        for shift in range(0, 32, bits):
+            op = 'BitFieldSExtract' if signed else 'BitFieldUExtract'
+            a = self.op(op, x, self.const(shift), self.const(bits))
+            b = self.op(op, y, self.const(shift), self.const(bits))
+            dot = self.op('IAdd', dot, self.op('IMul', a, b))
+        total = self.op('IAdd', dot, acc)
+        if signed:
+            # Signed overflow flips the sign relative to both operands.
+            flips = self.op('BitwiseAnd', self.op('BitwiseXor', total, dot),
+                            self.op('BitwiseXor', total, acc))
+            overflow = self.op('SLessThan', flips, self.const(0), ty='%bool')
+            limit = self.op('BitwiseXor', self.op('ShiftRightArithmetic', acc, self.const(31)),
+                            self.const(0x7fffffff))
+        else:
+            overflow = self.op('ULessThan', total, acc, ty='%bool')
+            limit = self.const(-1)
+        clamp = self.op('LogicalAnd', saturate, overflow, ty='%bool')
+        return self.op('Select', clamp, limit, total)
+
     def call(self, v):
         name = llvm.GetValueName(llvm.GetCalledValue(v)).decode()
+        if name in ('llvm.lifetime.start.p5', 'llvm.lifetime.end.p5'):
+            return
         if name == 'llvm.amdgcn.implicitarg.ptr':
             return 'implicit'
         if name == 'llvm.amdgcn.s.barrier':
@@ -283,8 +597,27 @@ class Shader:
             if llvm.IsAConstantInt(axis):
                 groups = self.op('Load', '%groups', ty='%xyz')
                 return self.pair(self.extract(groups, llvm.ConstIntGetZExtValue(axis)), self.const(0))
-        if name in ('llvm.fma.f32', 'llvm.fmuladd.f32'):
-            return self.op('ExtInst', '%glsl', 'Fma', *map(self.value, operands(v)[:-1]), ty='%f')
+        args = operands(v)[:-1]
+        if name in ('__ockl_sdot2', '__ockl_sdot4', '__ockl_sdot8',
+                    '__ockl_udot2', '__ockl_udot4', '__ockl_udot8'):
+            return self.packed_dot(name, args)
+        if name == 'aurora_wave_size':
+            self.subgroup_ops |= 1
+            self.native_widths.add(v)
+            return self.op('Load', '%waveSize')
+        if name == 'aurora_shuffle':
+            return self.shuffle(args)
+        if name == 'llvm.round.f32':
+            return self.round_away(self.value(args[0]))
+        if name == 'llvm.ctlz.i32':
+            msb = self.op('ExtInst', '%glsl', 'FindUMsb', self.value(args[0]))
+            return self.op('ISub', self.const(31), msb)
+        if name in ('llvm.ctpop.i32', 'llvm.bitreverse.i32'):
+            return self.op('BitCount' if name == 'llvm.ctpop.i32' else 'BitReverse',
+                           self.value(args[0]))
+        if name in EXT_INST:
+            return self.op('ExtInst', '%glsl', EXT_INST[name], *map(self.value, args),
+                           ty=TYPES[kind(v)])
         raise ValueError(f'unsupported call to {name}')
 
     def cast_int(self, opcode, src, dst, a):
@@ -304,6 +637,37 @@ class Shader:
     def lower(self, v, opcode):
         ty = kind(v)
         args = operands(v)
+        if opcode == 26:
+            if v not in self.cfg.instructions[self.cfg.blocks[0]]:
+                raise ValueError('private allocation outside the entry block')
+            if not llvm.IsAConstantInt(args[0]) or llvm.ConstIntGetZExtValue(args[0]) != 1:
+                raise ValueError('variable-sized private allocation')
+            size = llvm.ABISizeOfType(self.layout, llvm.GetAllocatedType(v))
+            if not size:
+                raise ValueError('empty private allocation')
+            return self.allocation('Private', (size + 3) // 4)
+        if opcode == 41 and {kind(args[0]), ty} == {'packed', 'i32'}:
+            return self.value(args[0])
+        if opcode == 60:  # Keep the underlying allocation across addrspacecast.
+            return self.value(args[0])
+        if opcode == 68 and ty in TYPES:
+            # Freeze must choose one stable value for all uses of undef.
+            if llvm.IsUndef(args[0]):
+                zero = self.fresh()
+                self.declarations.append(f'{zero} = OpConstantNull {TYPES[ty]}')
+                return zero
+            return self.value(args[0])
+        if opcode == 46 and ty == 'ptr':
+            cond, a, b = map(self.value, args)
+            if not isinstance(a, Address) or not isinstance(b, Address) or a.base != b.base:
+                raise ValueError('pointer select across different allocations')
+            return Address(a.space, a.base, self.op('Select', cond, a.offset, b.offset))
+        if opcode in (56, 57):
+            return self.atomic(v, opcode, args)
+        if opcode == 53:  # extractvalue from cmpxchg
+            result = self.value(args[0])
+            if isinstance(result, tuple) and result[0] != 'local_size':
+                return result[llvm.GetIndices(v)[0]]
         if opcode == 45:
             return self.call(v)
         if opcode == 29:
@@ -335,18 +699,28 @@ class Shader:
             return self.op(BINARY[opcode], *values, ty=TYPES[ty])
         if opcode in (30, 31, 32) and kind(args[0]) in TYPES:
             return self.cast_int(opcode, kind(args[0]), ty, values[0])
-        if opcode == 42 and kind(args[0]) == 'i32':
+        if opcode == 42 and kind(args[0]) in ('i32', 'i64'):
             cmp = ('IEqual', 'INotEqual', 'UGreaterThan', 'UGreaterThanEqual',
                    'ULessThan', 'ULessThanEqual', 'SGreaterThan', 'SGreaterThanEqual',
                    'SLessThan', 'SLessThanEqual')[llvm.GetICmpPredicate(v) - 32]
+            if kind(args[0]) == 'i64':
+                return self.wide_compare(cmp, *values)
             return self.op(cmp, *values, ty='%bool')
         if opcode == 43 and kind(args[0]) == 'float':
             pred = llvm.GetFCmpPredicate(v)
+            if pred in (7, 8):
+                nan = self.op('LogicalOr', *(self.op('IsNan', x, ty='%bool') for x in values),
+                              ty='%bool')
+                return nan if pred == 8 else self.op('LogicalNot', nan, ty='%bool')
             if pred in (1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14):
                 cmp = ('Equal', 'GreaterThan', 'GreaterThanEqual', 'LessThan',
                        'LessThanEqual', 'NotEqual')[(pred & 7) - 1]
                 return self.op(('FOrd' if pred < 8 else 'FUnord') + cmp, *values, ty='%bool')
-        if opcode == 46 and ty != 'i64':
+        if opcode == 46:
+            if ty == 'i64':
+                cond, a, b = values
+                return self.pair(*(self.op('Select', cond, self.extract(a, i), self.extract(b, i))
+                                   for i in (0, 1)))
             return self.op('Select', *values, ty=TYPES[ty])
         if opcode in (33, 34, 35, 36, 41, 66) and {kind(args[0]), ty} <= {'float', 'i32'}:
             cast = {33: 'ConvertFToU', 34: 'ConvertFToS', 35: 'ConvertUToF',
@@ -386,61 +760,148 @@ class Shader:
             else:
                 raise ValueError(f'unsupported parameter {arg.declaration}')
 
+    def label(self, name):
+        self.current = name
+        self.body.append(f'{name} = OpLabel')
+
+    def merge_value(self, v, taken, previous, before, after):
+        # Vulkan logical pointers cannot be carried around a loop as ordinary
+        # SSA values. Keep the descriptor constant and merge byte offsets.
+        if kind(v) == 'ptr' and not isinstance(taken, Address):
+            raise ValueError('unsupported implicit pointer phi')
+        if isinstance(taken, Address):
+            if previous is not None and (not isinstance(previous, Address) or
+                                         previous.base != taken.base):
+                raise ValueError('pointer phi across different allocations')
+            old = previous.offset if previous else '%undef_u'
+            offset = self.op('Phi', taken.offset, after, old, before)
+            return Address(taken.space, taken.base, offset)
+        if kind(v) not in TYPES:
+            raise ValueError('unsupported phi value ' + describe(v))
+        ty = TYPES[kind(v)]
+        return self.op('Phi', taken, after, previous or '%undef_' + ty[1:], before, ty=ty)
+
+    def block(self, b):
+        cfg = self.cfg
+        for v in cfg.phis[b]:
+            self.values[v] = self.incoming.pop(v)
+        for v in cfg.instructions[b]:
+            try:
+                self.values[v] = self.lower(v, llvm.GetInstructionOpcode(v))
+            except ValueError as exc:
+                raise ValueError(f'{exc} in {describe(v)}') from exc
+        # Parallel edge copies. Each destination consumes only the last
+        # executed predecessor's copy, even when both arms share a join.
+        for dest, src in cfg.copies[b]:
+            self.incoming[dest] = self.value(src)
+        targets = [self.const(cfg.index[s]) for s in cfg.succ[b] or [None]]
+        if len(targets) == 1:
+            return targets[0]
+        cond = self.value(llvm.GetCondition(llvm.GetBasicBlockTerminator(b)))
+        return self.op('Select', cond, *targets)
+
+    def loop(self, header):
+        entry, body, latch, exit_block = (self.fresh() for _ in range(4))
+        before = self.current
+        self.body.append(f'OpBranch {entry}')
+        self.label(entry)
+        # Reserve the header phis until the backedge values are available.
+        phis = {}
+        for v in self.cfg.phis[header]:
+            initial = self.incoming[v]
+            if kind(v) == 'ptr' and not isinstance(initial, Address):
+                raise ValueError('unsupported implicit pointer phi')
+            dst = self.fresh()
+            phis[v] = (len(self.body), initial, dst)
+            self.body.append(None)
+            self.incoming[v] = (Address(initial.space, initial.base, dst)
+                                if isinstance(initial, Address) else dst)
+        self.body.extend([f'OpLoopMerge {exit_block} {latch} None', f'OpBranch {body}'])
+        self.label(body)
+        target = self.region(header)
+        for v, (pos, initial, dst) in phis.items():
+            back = self.incoming.pop(v)
+            if isinstance(initial, Address):
+                if not isinstance(back, Address) or back.base != initial.base:
+                    raise ValueError('loop changes pointer allocation')
+                back = back.offset
+            ty = '%u' if isinstance(initial, Address) else TYPES[kind(v)]
+            first = initial.offset if isinstance(initial, Address) else initial
+            self.body[pos] = f'{dst} = OpPhi {ty} {first} {before} {back} {latch}'
+        again = self.op('IEqual', target, self.const(self.cfg.index[header]), ty='%bool')
+        self.body.append(f'OpBranchConditional {again} {latch} {exit_block}')
+        self.label(latch)
+        self.body.append(f'OpBranch {entry}')
+        self.label(exit_block)
+        return target
+
+    def region(self, header):
+        # At each point 'pending' contains all possible next blocks. Only
+        # guard a node when some path can skip it. All lanes reconverge at
+        # each guard merge, including before a postdominating barrier.
+        pending = {header or self.cfg.blocks[0]}
+        target = None
+        for b, members, exits in self.cfg.region(header):
+            guarded = len(pending) > 1
+            if guarded:
+                before, taken, merge = self.current, self.fresh(), self.fresh()
+                skipped, incoming = target, self.incoming.copy()
+                test = self.op('IEqual', target, self.const(self.cfg.index[b]), ty='%bool')
+                self.body.extend([f'OpSelectionMerge {merge} None',
+                                  f'OpBranchConditional {test} {taken} {merge}'])
+                self.label(taken)
+            if b != header and b in self.cfg.loops:
+                target = self.loop(b)
+            else:
+                target = self.block(b)
+            if guarded:
+                after = self.current
+                self.body.append(f'OpBranch {merge}')
+                self.label(merge)
+                target = self.op('Phi', target, after, skipped, before)
+                for v, value in self.incoming.items():
+                    if value != incoming.get(v):
+                        self.incoming[v] = self.merge_value(v, value, incoming.get(v), before, after)
+                # A guarded definition no longer dominates subsequent uses.
+                # Phi edge operands were already captured by the copies above.
+                for m in sorted(members, key=self.cfg.index.get):
+                    for v in self.cfg.phis[m] + self.cfg.instructions[m]:
+                        if not self.cfg.uses.get(v, set()) - members:
+                            continue
+                        self.values[v] = self.merge_value(v, self.values[v], None, before, after)
+            pending.remove(b)
+            pending.update(exits)
+        return target
+
     def function(self, fn, args):
-        # Process predecessors first. For a structured diamond the nearest
-        # common postdominator is the Vulkan selection's merge block.
-        blocks = list(walk(llvm.GetFirstBasicBlock(fn), llvm.GetNextBasicBlock))
-        labels = {b: self.fresh() for b in blocks}
-        succ = {}
-        for b in blocks:
-            term = llvm.GetBasicBlockTerminator(b)
-            if llvm.GetInstructionOpcode(term) not in (1, 70, 71):
-                raise ValueError('unsupported terminator ' + describe(term))
-            succ[b] = [llvm.GetSuccessor(term, i) for i in range(llvm.GetNumSuccessors(term))]
-        postdom = {}
-        while len(postdom) < len(blocks):
-            before = len(postdom)
-            for b in reversed(blocks):
-                if b not in postdom and all(s in postdom for s in succ[b]):
-                    common = set.intersection(*(postdom[s] for s in succ[b])) if succ[b] else set()
-                    postdom[b] = common | {b}
-            if len(postdom) == before:
-                raise ValueError('loops remaining after LLVM optimization are unsupported')
-        for b in reversed(postdom):
-            self.body.append(f'{labels[b]} = OpLabel')
-            if b == blocks[0]:
-                self.arguments(fn, args)
-            for v in walk(llvm.GetFirstInstruction(b), llvm.GetNextInstruction):
-                opcode = llvm.GetInstructionOpcode(v)
-                try:
-                    if opcode == 1:
-                        self.body.append('OpReturn')
-                    elif opcode == 70:
-                        self.body.append(f'OpBranch {labels[succ[b][0]]}')
-                    elif opcode == 71:
-                        merge = max(postdom[b] - {b}, key=lambda x: len(postdom[x]), default=None)
-                        if merge is None:
-                            raise ValueError('no common selection merge block')
-                        cond = self.value(llvm.GetCondition(v))
-                        yes, no = (labels[s] for s in succ[b])
-                        self.body.extend([f'OpSelectionMerge {labels[merge]} None',
-                                          f'OpBranchConditional {cond} {yes} {no}'])
-                    elif opcode == 44 and kind(v) in TYPES:
-                        incoming = []
-                        for i in range(llvm.CountIncoming(v)):
-                            val = self.value(llvm.GetIncomingValue(v, i))
-                            incoming.extend([val, labels[llvm.GetIncomingBlock(v, i)]])
-                        self.values[v] = self.op('Phi', *incoming, ty=TYPES[kind(v)])
-                    else:
-                        self.values[v] = self.lower(v, opcode)
-                except ValueError as exc:
-                    raise ValueError(f'{exc} in {describe(v)}') from exc
+        self.cfg = ControlFlow(fn)
+        self.incoming = {}
+        self.label(self.fresh())
+        self.arguments(fn, args)
+        self.region(None)
+        self.body.append('OpReturn')
 
     def assembly(self):
+        subgroup = ''
+        interface = ''
+        decorations = list(self.decorations)
+        declarations = list(self.declarations)
+        if self.subgroup_ops:
+            subgroup = 'OpCapability GroupNonUniform\n'
+            declarations.append('%sgPtr = OpTypePointer Input %u')
+            if self.native_widths:
+                interface += ' %waveSize'
+                decorations.append('OpDecorate %waveSize BuiltIn SubgroupSize')
+                declarations.append('%waveSize = OpVariable %sgPtr Input')
+            if self.subgroup_ops & 16:
+                subgroup += 'OpCapability GroupNonUniformShuffle\n'
+                interface += ' %laneId'
+                decorations.append('OpDecorate %laneId BuiltIn SubgroupLocalInvocationId')
+                declarations.append('%laneId = OpVariable %sgPtr Input')
         return f"""OpCapability Shader
-%glsl = OpExtInstImport "GLSL.std.450"
+{subgroup}%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
-OpEntryPoint GLCompute %main "main" %localId %groupId %groups
+OpEntryPoint GLCompute %main "main" %localId %groupId %groups{interface}
 OpExecutionMode %main LocalSize 1 1 1
 OpDecorate %localId BuiltIn LocalInvocationId
 OpDecorate %groupId BuiltIn WorkgroupId
@@ -452,7 +913,7 @@ OpDecorate %sz SpecId 2
 OpDecorate %words ArrayStride 4
 OpMemberDecorate %block 0 Offset 0
 OpDecorate %block Block
-{chr(10).join(self.decorations)}
+{chr(10).join(decorations)}
 %void = OpTypeVoid
 %fn = OpTypeFunction %void
 %bool = OpTypeBool
@@ -461,6 +922,10 @@ OpDecorate %block Block
 %u = OpTypeInt 32 0
 %f = OpTypeFloat 32
 %wide = OpTypeVector %u 2
+%undef_u = OpUndef %u
+%undef_f = OpUndef %f
+%undef_bool = OpUndef %bool
+%undef_wide = OpUndef %wide
 %result = OpTypeStruct %u %u
 %xyz = OpTypeVector %u 3
 %input = OpTypePointer Input %xyz
@@ -476,8 +941,9 @@ OpDecorate %block Block
 %ssbo = OpTypePointer StorageBuffer %block
 %StorageBufferWord = OpTypePointer StorageBuffer %u
 %WorkgroupWord = OpTypePointer Workgroup %u
+%PrivateWord = OpTypePointer Private %u
 %pcWord = OpTypePointer PushConstant %u
-{chr(10).join(self.declarations)}
+{chr(10).join(declarations)}
 %main = OpFunction %void None %fn
 {chr(10).join(self.body)}
 OpFunctionEnd
@@ -511,7 +977,13 @@ def wrapper(module, cursor, name):
         args.append(hipvk.Argument(decl, param.spelling, '', pointer, False))
     shader = Shader(module)
     shader.function(fn, args)
-    info = hipvk.KernelInfo(shader.shared_bytes, False, 0, False, 0, 0, 0, 0)
+    # LLVM may scalarize a partially used array into a single word. Keep
+    # the launch budget consistent with the kernel's declared static size.
+    declared = sum((c.type.get_size() + 3) // 4 * 4 for c in cursor.walk_preorder()
+                   if c.kind == ci.CursorKind.VAR_DECL and c.type.get_size() > 0
+                   and any(a.kind == ci.CursorKind.CUDASHARED_ATTR for a in c.get_children()))
+    info = hipvk.KernelInfo(max(declared, shader.shared_bytes), shader.dynamic, 0, False,
+                            shader.subgroup_ops, shader.min_warp, 0, 0)
     return hipvk.wrapper(name, args, shader.compile(), info)
 
 
@@ -554,13 +1026,20 @@ def host_code(tu, path, module):
                     symbol = f'hip_spv_{name}_{len(instances)}'
                     instances[fn.mangled_name] = symbol
                     wrappers.append(wrapper(module, fn, symbol))
-                edits.append((ref.extent.start.offset, ref.extent.end.offset,
+                # A macro expansion can have a zero-length cursor extent.
+                # Its spelled argument tokens still locate the specialization.
+                tokens = list(ref.get_tokens())
+                if (not tokens or tokens[0].spelling != name or not tokens[0].location.file
+                        or Path(tokens[0].location.file.name) != path):
+                    raise ValueError('cannot locate template launch ' + name)
+                edits.append((tokens[0].extent.start.offset, tokens[-1].extent.end.offset,
                               instances[fn.mangled_name]))
         edits.append((template.extent.start.offset, template.extent.end.offset,
                       '\n'.join(wrappers)))
     if not kernels:
         raise ValueError('no top-level HIP kernels found')
-    parts = ['#include <hip/hip_runtime.h>\n#define __device__\n#define __host__\n']
+    parts = ['#include <hip/hip_runtime.h>\n#define __device__\n#define __host__\n'
+             '#ifndef HIP_KERNEL_NAME\n#define HIP_KERNEL_NAME(...) __VA_ARGS__\n#endif\n']
     start = 0
     for begin, end, replacement in sorted(edits):
         if begin < start or end <= begin:
@@ -572,22 +1051,58 @@ def host_code(tu, path, module):
     return hipvk.host_launches(host, hipvk.mask_source(host))
 
 
+# Keep HIP's host source intact. Preserve shuffle widths for runtime feature
+# checks before ROCm folds the operations into target-specific lane arithmetic.
+DEVICE_HEADER = """
+extern "C" __attribute__((device, const)) unsigned aurora_wave_size();
+#define __builtin_amdgcn_wavefrontsize() aurora_wave_size()
+#include <hip/hip_runtime.h>
+#undef __builtin_amdgcn_wavefrontsize
+#undef hipLaunchKernelGGL
+const hipError_t& hip_spv_launch_status();
+#define hipLaunchKernelGGL(k,g,b,s,t,...) (k<<<g,b,s,t>>>(__VA_ARGS__), hip_spv_launch_status())
+
+extern "C" __device__ __attribute__((convergent))
+unsigned aurora_shuffle(unsigned, unsigned, unsigned, unsigned);
+template<class T>
+__device__ __forceinline__ T aurora_shuffle_value(unsigned op, T x, unsigned lane,
+                                                  unsigned width = warpSize) {
+    static_assert(sizeof(T) == 4, "expected a 32-bit shuffle value");
+    unsigned y = aurora_shuffle(op, __builtin_bit_cast(unsigned, x), lane, width);
+    return __builtin_bit_cast(T, y);
+}
+// Keep the subtraction unsigned even across the full signed input range.
+template<class T>
+__device__ __forceinline__ unsigned aurora_sad(T x, T y, unsigned z) {
+    return (x > y ? unsigned(x) - unsigned(y) : unsigned(y) - unsigned(x)) + z;
+}
+#define __sad(...) aurora_sad<int>(__VA_ARGS__)
+#define __usad(...) aurora_sad<unsigned>(__VA_ARGS__)
+#define __shfl(...) aurora_shuffle_value(0, __VA_ARGS__)
+#define __shfl_xor(...) aurora_shuffle_value(1, __VA_ARGS__)
+#define __shfl_up(...) aurora_shuffle_value(2, __VA_ARGS__)
+#define __shfl_down(...) aurora_shuffle_value(3, __VA_ARGS__)
+"""
+
+
 def translate(path):
     flags = ['-x', 'hip', '-std=c++17', '--cuda-device-only', '--offload-arch=gfx1151',
              '--rocm-path=/opt/rocm', '-nogpulib']
     with tempfile.TemporaryDirectory() as tmp:
-        if b'hipLaunchKernelGGL' in path.read_bytes():
-            # ROCm's statement macro rejects Aurora hosts checking the result.
-            # This header is visible only to Clang's device compilation.
-            shim = Path(tmp) / 'launch.h'
-            shim.write_text("""#include <hip/hip_runtime.h>
-#undef hipLaunchKernelGGL
-const hipError_t& hip_spv_launch_status();
-#define hipLaunchKernelGGL(k,g,b,s,t,...) (k<<<g,b,s,t>>>(__VA_ARGS__), hip_spv_launch_status())
-""")
-            flags.extend(['-include', str(shim)])
+        shim = Path(tmp) / 'device.h'
+        header = DEVICE_HEADER
+        # Clang also type-checks the host half against ROCm's headers.
+        if b'.hasShuffle' in path.read_bytes():
+            header += '#define hasShuffle arch.hasWarpShuffle\n'
+        shim.write_text(header)
+        flags.extend(['-include', str(shim)])
         bc = subprocess.check_output(['clang++', *flags, '-O2', '-fno-vectorize',
                                       '-fno-slp-vectorize', '-emit-llvm', '-c', path, '-o', '-'])
+        # SROA may leave wide vectors (e.g. a private accumulator array)
+        # even with the loop and SLP vectorizers disabled.
+        bc = subprocess.check_output([
+            'opt', '-passes=function(lower-switch,scalarizer<load-store>,instcombine,loop-simplify)',
+            '-o', '-'], input=bc)
         resource = subprocess.check_output(['clang++', '-print-resource-dir'], text=True).strip()
         tu = ci.Index.create().parse(str(path), args=[*flags, '-resource-dir=' + resource])
     for diag in tu.diagnostics:

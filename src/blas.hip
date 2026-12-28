@@ -21,6 +21,8 @@ constexpr unsigned result_slot = 2 * max_partials; // NRM2 writes two floats per
 struct Context {
     hipStream_t stream = nullptr;
     float* workspace = nullptr;
+    float* planes = nullptr;
+    size_t planeCapacity = 0;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
 };
 
@@ -1061,36 +1063,155 @@ __global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, uns
 
 // Strides and offsets count complex elements. The signs encode conjugation
 // independently of the row and column strides that implement transposition.
+// Each batch contributes three consecutive matrices in the original stored
+// orientation. Keep transpose in SGEMM so both split kernels read contiguously.
+__global__ void complex_split(const float2* src, unsigned offset, unsigned ld, unsigned stride,
+                              float sign, unsigned rows, unsigned cols,
+                              float* dst, unsigned base) {
+    unsigned batch = blockIdx.z;
+    unsigned size = rows * cols;
+    unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned c = blockIdx.y * blockDim.y + threadIdx.y;
+    if (r < rows && c < cols) {
+        float2 v = src[offset + batch * stride + c * ld + r];
+        unsigned i = base + batch * 3u * size + c * rows + r;
+        float im = v.y * sign;
+        dst[i] = v.x;
+        dst[i + size] = im;
+        dst[i + 2u * size] = v.x + im;
+    }
+}
+
+__global__ void complex_join(const float* products, unsigned base, unsigned m, unsigned n,
+                             float ax, float ay, float bx, float by,
+                             float2* c, unsigned c0, unsigned ldc, unsigned stride) {
+    unsigned batch = blockIdx.z;
+    unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned col = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row < m && col < n) {
+        unsigned size = m * n;
+        unsigned i = base + batch * 3u * size + col * m + row;
+        float p1 = products[i], p2 = products[i + size];
+        float real = p1 - p2;
+        float imag = products[i + 2u * size] - p1 - p2;
+        float rx = ax * real - ay * imag;
+        float ry = ax * imag + ay * real;
+        unsigned pos = c0 + batch * stride + col * ldc + row;
+        if (bx != 0.0f || by != 0.0f) {
+            float2 old = c[pos];
+            rx += bx * old.x - by * old.y;
+            ry += bx * old.y + by * old.x;
+        }
+        c[pos] = make_float2(rx, ry);
+    }
+}
+
+// Gauss's three products share a single strided SGEMM launch. Keep the
+// allocation within Vulkan's minimum storage buffer range, and never capture
+// a pointer whose lifetime depends on the handle or a later resize.
+hipError_t complex_gemm(Context* ctx, bool ta, bool tb, unsigned m, unsigned n, unsigned k,
+                        hipComplex alpha, BufferView<hipComplex> a, int lda, unsigned sa, float signA,
+                        BufferView<hipComplex> b, int ldb, unsigned sb, float signB,
+                        hipComplex beta, BufferView<hipComplex> c, int ldc, unsigned sc,
+                        unsigned batches, bool& handled) {
+    if (std::min({m, n, k}) < 64 || batches > 65535 / 3) return hipSuccess;
+    const uint64_t sizeA = uint64_t(m) * k, sizeB = uint64_t(n) * k, sizeC = uint64_t(m) * n;
+    const unsigned count = batches * 3;
+    if (sizeA + sizeB + sizeC > (128u << 20) / sizeof(float) / count) return hipSuccess;
+    hipStreamCaptureStatus capture;
+    auto err = hipStreamIsCapturing(ctx->stream, &capture);
+    if (err != hipSuccess || capture != hipStreamCaptureStatusNone) return err;
+    size_t needed = count * (sizeA + sizeB + sizeC);
+    if (ctx->planeCapacity < needed) {
+        if (auto e = hipFree(ctx->planes)) return e;
+        ctx->planes = nullptr;
+        ctx->planeCapacity = 0;
+        if (auto e = hipMalloc(&ctx->planes, needed * sizeof(float))) return e;
+        ctx->planeCapacity = needed;
+    }
+    unsigned baseB = count * sizeA, baseC = baseB + count * sizeB;
+    auto split = [&](BufferView<hipComplex> v, unsigned ld, unsigned stride, float sign,
+                     unsigned rows, unsigned cols, unsigned base) {
+        dim3 grid(groups(rows, 32), groups(cols, 4), batches);
+        return hipLaunchKernelGGL(complex_split, grid, dim3(32, 4), 0, ctx->stream,
+            v.base, v.offset, ld, stride, sign, rows, cols, ctx->planes, base);
+    };
+    unsigned rowsA = ta ? k : m, rowsB = tb ? n : k;
+    if (auto e = split(a, lda, sa, signA, rowsA, ta ? m : k, 0)) return e;
+    if (auto e = split(b, ldb, sb, signB, rowsB, tb ? k : n, baseB)) return e;
+    err = aurora::fastGemm(HIP_R_32F, false, ta, tb, m, n, k, 1.0f,
+        ctx->planes, 0, rowsA, sizeA, ctx->planes, baseB, rowsB, sizeB,
+        0.0f, ctx->planes, baseC, m, sizeC, count, ctx->stream, handled);
+    if (err != hipSuccess || !handled) return err;
+    dim3 grid(groups(m, 32), groups(n, 4), batches);
+    return hipLaunchKernelGGL(complex_join, grid, dim3(32, 4), 0, ctx->stream,
+        ctx->planes, baseC, m, n, alpha.x, alpha.y, beta.x, beta.y, c.base, c.offset, ldc, sc);
+}
+
+// A 16x8 group accumulates a 32x32 tile without temporary device allocations.
+// All threads participate in both barriers, including on the last partial tile.
 __global__ void cgemm_kernel(unsigned m, unsigned n, unsigned k, float ax, float ay,
                              const float2* a, unsigned a0, unsigned ar, unsigned ac, float signA,
                              const float2* b, unsigned b0, unsigned br, unsigned bc, float signB,
                              float bx, float by, float2* c, unsigned c0, unsigned ldc,
                              unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    __shared__ float xr[256];
+    __shared__ float xi[256];
+    __shared__ float yr[256];
+    __shared__ float yi[256];
+    unsigned tx = threadIdx.x, ty = threadIdx.y;
+    unsigned tid = ty * 16u + tx;
     for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
         unsigned ai = a0 + batch * sa;
         unsigned bi = b0 + batch * sb;
         unsigned ci = c0 + batch * sc;
-        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
-            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
-                float real = 0.0f;
-                float imag = 0.0f;
-                for (unsigned p = 0u; p < k; ++p) {
-                    float2 u = a[ai + row * ar + p * ac];
-                    float2 v = b[bi + p * br + col * bc];
-                    float ui = u.y * signA;
-                    float vi = v.y * signB;
-                    real += u.x * v.x - ui * vi;
-                    imag += u.x * vi + ui * v.x;
+        for (unsigned col0 = blockIdx.y * 32u; col0 < n; col0 += gridDim.y * 32u) {
+            for (unsigned row0 = blockIdx.x * 32u; row0 < m; row0 += gridDim.x * 32u) {
+                float real[8] = {0.0f};
+                float imag[8] = {0.0f};
+                for (unsigned p = 0u; p < k; p += 8u) {
+                    for (unsigned t = tid; t < 256u; t += 128u) {
+                        unsigned r = row0 + t % 32u, q = p + t / 32u;
+                        unsigned s = col0 + t / 8u, l = p + t % 8u;
+                        float2 u = make_float2(0.0f, 0.0f);
+                        float2 v = make_float2(0.0f, 0.0f);
+                        if (r < m && q < k) u = a[ai + r * ar + q * ac];
+                        if (s < n && l < k) v = b[bi + l * br + s * bc];
+                        xr[t] = u.x;
+                        xi[t] = u.y * signA;
+                        yr[t] = v.x;
+                        yi[t] = v.y * signB;
+                    }
+                    __syncthreads();
+                    for (unsigned q = 0u; q < 8u; ++q) {
+                        for (unsigned j = 0u; j < 4u; ++j) {
+                            unsigned y = (ty + j * 8u) * 8u + q;
+                            for (unsigned i = 0u; i < 2u; ++i) {
+                                unsigned x = q * 32u + tx + i * 16u;
+                                real[2u*j+i] += xr[x] * yr[y] - xi[x] * yi[y];
+                                imag[2u*j+i] += xr[x] * yi[y] + xi[x] * yr[y];
+                            }
+                        }
+                    }
+                    __syncthreads();
                 }
-                unsigned i = ci + col * ldc + row;
-                float rx = ax * real - ay * imag;
-                float ry = ax * imag + ay * real;
-                if (bx != 0.0f || by != 0.0f) {
-                    float2 old = c[i];
-                    rx += bx * old.x - by * old.y;
-                    ry += bx * old.y + by * old.x;
+                for (unsigned j = 0u; j < 4u; ++j) {
+                    unsigned col = col0 + ty + j * 8u;
+                    for (unsigned i = 0u; i < 2u; ++i) {
+                        unsigned row = row0 + tx + i * 16u;
+                        if (row < m && col < n) {
+                            unsigned pos = ci + col * ldc + row;
+                            float rx = ax * real[2u*j+i] - ay * imag[2u*j+i];
+                            float ry = ax * imag[2u*j+i] + ay * real[2u*j+i];
+                            if (bx != 0.0f || by != 0.0f) {
+                                float2 old = c[pos];
+                                rx += bx * old.x - by * old.y;
+                                ry += bx * old.y + by * old.x;
+                            }
+                            c[pos] = make_float2(rx, ry);
+                        }
+                    }
                 }
-                c[i] = make_float2(rx, ry);
             }
         }
     }
@@ -1262,10 +1383,18 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
     auto stream = static_cast<Context*>(handle)->stream;
     dim3 grid(groups(m, 16), groups(n, 8), groups(batchCount, 1));
     if constexpr (complex) {
+        float signA = transA == HIPBLAS_OP_C ? -1.f : 1.f;
+        float signB = transB == HIPBLAS_OP_C ? -1.f : 1.f;
+        bool handled = false;
+        auto fast = complex_gemm(static_cast<Context*>(handle), ta, tb, m, n, k, scaleA,
+            va, lda, strideA, signA, vb, ldb, strideB, signB, scaleC, vc, ldc, strideC,
+            batchCount, handled);
+        if (fast != hipSuccess || handled) return status(fast);
+        grid = dim3(groups(m, 32), groups(n, 32), groups(batchCount, 1));
         return status(hipLaunchKernelGGL(kernel, grid, dim3(16, 8), 0, stream, m, n, k,
             scaleA.x, scaleA.y, va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
-            transA == HIPBLAS_OP_C ? -1.f : 1.f, vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
-            transB == HIPBLAS_OP_C ? -1.f : 1.f, scaleC.x, scaleC.y, vc.base, vc.offset, ldc,
+            signA, vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
+            signB, scaleC.x, scaleC.y, vc.base, vc.offset, ldc,
             batchCount, strideA, strideB, strideC));
     } else {
         constexpr auto input = std::is_same_v<T, float> ? HIP_R_32F :
@@ -1310,6 +1439,8 @@ hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     auto ctx = static_cast<Context*>(handle);
     auto err = hipFree(ctx->workspace);
+    auto planes = hipFree(ctx->planes);
+    if (err == hipSuccess) err = planes;
     delete ctx;
     return status(err);
 }
@@ -1317,7 +1448,7 @@ hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
 hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     auto ctx = static_cast<Context*>(handle);
-    if (ctx->stream != stream && ctx->workspace) {
+    if (ctx->stream != stream && (ctx->workspace || ctx->planes)) {
         auto err = hipStreamSynchronize(ctx->stream);
         if (err != hipSuccess) return status(err);
     }

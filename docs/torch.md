@@ -61,6 +61,92 @@ backward agreement with CPU matrix multiplication, and full graph
 capture with the eager backend. CPU staging and fresh allocations limit
 performance. The bridge does not register a general PyTorch device.
 
+## GPU-resident inference
+
+For eager inference, upload inputs and parameters once with
+`to_aurora`. The returned `AuroraDeviceTensor` is a PyTorch wrapper subclass
+that owns HIP memory. PyTorch sees CPU layout metadata for dispatch, so use
+`isinstance(x, AuroraDeviceTensor)` to check residency. Use `to_cpu(x)` or
+`x.cpu()` for an explicit readback. Upload takes a detached snapshot.
+Changes to the original CPU tensor do not update the snapshot.
+
+Build the shared libraries as above, including the neural network and FFT
+targets. Keep the project's `tools/hiprtc-compile` and its compiler dependencies
+available for the first use of strided packing, dtype conversion, causal
+masking, scalar arithmetic, division and pooling indices. The bridge caches
+those kernels in process. Set `AURORA_HIPRTC_COMPILER` to override the helper.
+
+```sh
+cmake --build build-shared --target aurora_miopen aurora_hipfft --parallel 3
+PYTHONPATH=python python3 -B tests/test_torch_resident.py
+```
+
+```python
+import torch
+import aurora_backend as ab
+from torch.nn import functional as F
+
+previous = ab.strict_resident(True)
+try:
+    with ab.to_aurora(torch.randn(8, 32)) as x, ab.to_aurora(torch.randn(16, 32)) as w:
+        ab.reset_transfer_stats()
+        y = F.gelu(F.linear(x, w)).softmax(-1)
+        stats = ab.transfer_stats()
+        assert stats["gpu_ops"] > 0
+        assert stats["h2d_calls"] == stats["d2h_calls"] == stats["cpu_fallbacks"] == 0
+        result = ab.to_cpu(y)
+finally:
+    ab.strict_resident(previous)
+```
+
+The helpers are exported by both `aurora_backend` and `aurora_torch`.
+Strict mode and counters are local to the calling thread. Strict mode
+raises before an unsupported operation or mixed CPU/resident input can
+trigger a readback. With strict mode off (the default), unsupported
+functional operations read back their inputs and return ordinary CPU
+results. In-place and `out=` operations cannot fall back safely and raise.
+Explicit transfers are allowed in either mode.
+
+`transfer_stats()` returns a snapshot without synchronizing. `h2d_calls`,
+`h2d_bytes`, `d2h_calls` and `d2h_bytes` count successful hipMemcpy calls
+through the PyTorch bridge, including the original CPU-returning operators.
+A strided upload copies the span from the first to the last referenced
+element, including gaps. A readback packs on device first. `gpu_ops` counts
+resident operations, including device packing and casts, at the bridge
+level. One operation can launch multiple kernels. `cpu_fallbacks` counts
+resident operations handed back to CPU PyTorch. These counters exclude
+unrelated CPU work, mapped NumPy access and calls outside this bridge.
+
+Views share ownership of an allocation and retain shape, stride and storage
+offset. A noncontiguous reshape or `contiguous()` packs on the GPU. The
+default HIP stream orders kernels, copies and `hipFreeAsync` after the last
+alias is closed or garbage collected. Context exit closes that wrapper.
+Any remaining views stay valid. Readback waits for the queued result.
+
+Supported inference operations include
+
+- FP32, FP16 and BF16 matrix and batched products, matrix-vector products,
+  `addmm` and linear layers. Half storage requires `has_half()`. GemmEx
+  accumulates BF16 and biased half products in FP32. Narrowing runs on device.
+- Regular NCHW 2D convolution, 2D max and average pooling without ceil mode
+  or dilation, layer normalization, softmax, log-softmax, ReLU, SiLU, GELU,
+  sigmoid, tanh and broadcast arithmetic. The bridge promotes low-precision
+  inputs to FP32 for MIOpen operations and rounds results on the GPU.
+- Scaled dot-product attention with equal batch shapes, optional grouped
+  query heads, and an optional upper-left causal mask. Dropout must be zero
+  and no explicit attention mask may be supplied.
+- Power-of-two trailing-axis real FFT pairs and complex64 FFT pairs.
+
+Use the existing CPU operators and graph backend below for training and
+autograd. To compare a four-layer causal Transformer against those
+CPU-returning operators, run
+`PYTHONPATH=python python3 -B tests/test_torch_resident.py --benchmark 6`.
+The benchmark checks both paths against the same CPU reference, warms up
+each path, alternates their order and reports median forward latency. It
+reuses resident weights and includes one input upload and final readback
+per resident pass. The control uses the bridge's usual per-operation
+transfers and CPU residual additions.
+
 ## Using torch.compile
 
 Pass [the backend callable](../python/aurora_backend.py) to
