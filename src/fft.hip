@@ -144,7 +144,9 @@ __global__ void pack_inverse_2d(const float* input, unsigned src, float* output,
          i += blockDim.x * gridDim.x) {
         unsigned u = i / m;
         unsigned k = i % m;
-        unsigned opposite = u == 0u ? 0u : rows - u;
+        // Keep the conjugate partner in the same batched image.
+        unsigned localRow = u % rows;
+        unsigned opposite = localRow == 0u ? u : u - localRow + (rows - localRow);
         unsigned a = src + 2u * (u * (m + 1u) + k);
         unsigned b = src + 2u * (opposite * (m + 1u) + m - k);
         float ar = input[a];
@@ -241,7 +243,15 @@ hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* s
                 auto column = *plan;
                 column.length = plan->rows;
                 column.rows = 1;
-                return realTransform(&column, real, spectrum, true);
+                column.count = column.length;
+                // Consecutive single-column images store full spectra,
+                // whereas a 1D inverse consumes only the positive half.
+                for (unsigned offset = 0; offset < plan->count; offset += column.length) {
+                    auto result = realTransform(&column, real + offset, spectrum + offset, true);
+                    if (result != HIPFFT_SUCCESS)
+                        return result;
+                }
+                return HIPFFT_SUCCESS;
             }
             const unsigned count = plan->count / 2;
             auto err =
@@ -303,6 +313,35 @@ hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type) {
     auto result = hipfftPlan1d(plan, ny, type, nx);
     if (result == HIPFFT_SUCCESS)
         (*plan)->rows = unsigned(nx);
+    return result;
+}
+
+hipfftResult hipfftPlanMany(hipfftHandle* plan, int rank, int* n, int* inembed, int istride,
+                            int idist, int* onembed, int ostride, int odist, hipfftType type,
+                            int batch) {
+    if (!plan || !n)
+        return HIPFFT_INVALID_VALUE;
+    if (rank != 1 && rank != 2)
+        return HIPFFT_NOT_SUPPORTED;
+    if (inembed || onembed)
+        return HIPFFT_NOT_SUPPORTED;
+    // Null embeds select compact layouts. Only accept canonical or
+    // unspecified strides and distances so no custom layout is lost.
+    if (type != HIPFFT_C2C && type != HIPFFT_R2C && type != HIPFFT_C2R)
+        return HIPFFT_INVALID_TYPE;
+    int rows = rank == 2 ? n[0] : 1;
+    int cols = n[rank - 1];
+    if (rows <= 0 || (rows & (rows - 1)) || cols <= 0 || (cols & (cols - 1)) ||
+        batch <= 0 || uint64_t(rows) * cols > uint64_t(INT32_MAX) / batch)
+        return HIPFFT_INVALID_SIZE;
+    int real = rows * cols, bins = rows * (cols / 2 + 1);
+    if ((istride != 0 && istride != 1) || (ostride != 0 && ostride != 1) ||
+        (idist && idist != (type == HIPFFT_C2R ? bins : real)) ||
+        (odist && odist != (type == HIPFFT_R2C ? bins : real)))
+        return HIPFFT_NOT_SUPPORTED;
+    auto result = hipfftPlan1d(plan, cols, type, rows * batch);
+    if (result == HIPFFT_SUCCESS)
+        (*plan)->rows = rows;
     return result;
 }
 

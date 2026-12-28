@@ -27,6 +27,9 @@ hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch
 // Row-major nx by ny matrix. Real transforms store nx by (ny / 2 + 1)
 // complex bins. In-place real rows occupy 2 * (ny / 2 + 1) floats.
 hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type);
+hipfftResult hipfftPlanMany(hipfftHandle* plan, int rank, int* n, int* inembed, int istride,
+                            int idist, int* onembed, int ostride, int odist, hipfftType type,
+                            int batch);
 hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream);
 hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComplex* output,
                            int direction);

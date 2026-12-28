@@ -163,6 +163,18 @@ int main() {
     CHECK(hipfftPlan2d(&invalid, 0, 8, HIPFFT_R2C) == HIPFFT_INVALID_SIZE);
     CHECK(hipfftPlan2d(&invalid, 8, 3, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
     CHECK(hipfftPlan2d(&invalid, 1 << 20, 1 << 12, HIPFFT_C2R) == HIPFFT_INVALID_SIZE);
+    int dims[] = {8, 16};
+    CHECK(hipfftPlanMany(&invalid, 3, dims, nullptr, 1, 0, nullptr, 1, 0, HIPFFT_R2C, 2)
+          == HIPFFT_NOT_SUPPORTED);
+    CHECK(hipfftPlanMany(&invalid, 2, dims, dims, 1, 0, nullptr, 1, 0, HIPFFT_R2C, 2)
+          == HIPFFT_NOT_SUPPORTED);
+    CHECK(hipfftPlanMany(&invalid, 2, dims, nullptr, 1, 128, nullptr, 1, 71, HIPFFT_R2C, 2)
+          == HIPFFT_NOT_SUPPORTED);
+    CHECK(hipfftPlanMany(&invalid, 2, dims, nullptr, 1, 0, nullptr, 1, 0, HIPFFT_C2R, 1 << 25)
+          == HIPFFT_INVALID_SIZE);
+    CHECK(cufftPlanMany(&invalid, 1, dims, nullptr, 1, 8, nullptr, 1, 8, CUFFT_C2C, 3)
+          == CUFFT_SUCCESS);
+    CHECK(cufftDestroy(invalid) == CUFFT_SUCCESS);
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream) == hipSuccess);
     for (const auto& [rows, cols] : std::vector<std::pair<int, int>>{

@@ -26,6 +26,7 @@ inline constexpr auto CUFFT_INVALID_SIZE = HIPFFT_INVALID_SIZE;
 inline constexpr auto CUFFT_NOT_SUPPORTED = HIPFFT_NOT_SUPPORTED;
 
 #define cufftPlan1d hipfftPlan1d
+#define cufftPlanMany hipfftPlanMany
 #define cufftPlan2d hipfftPlan2d
 #define cufftSetStream hipfftSetStream
 #define cufftExecC2C hipfftExecC2C

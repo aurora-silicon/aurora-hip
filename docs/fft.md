@@ -156,3 +156,17 @@ FFT and passes the spectrum directly to `hipblasCgemm` on the same stream.
 The two libraries share the `hipComplex` element type. The example compares
 all 121 entries of a normalized Gram matrix with independently calculated
 time-domain inner products using Parseval's identity.
+
+## Multiple transforms per plan
+
+`hipfftPlanMany` and `cufftPlanMany` support ranks one and two for
+contiguous batches. Set both embedding pointers to null. Strides may
+be zero or one. Distances may be zero or the compact number of elements
+per transform in the corresponding input or output type. Noncanonical
+distances, custom embeddings and higher ranks return an unsupported
+status. In-place real transforms still require padded rows.
+
+The spectral example transforms five independent real images and verifies
+the complex phase of every bin from the location of each impulse. This
+also checks that the inverse reconstruction uses the conjugate partner
+in the same image.

@@ -15,7 +15,51 @@
     std::fprintf(stderr, "%s failed with status %d\n", #call, int(err)); std::exit(1); \
 } } while (false)
 
+// Each image has a different impulse. Verify phase and batch boundaries
+// directly before the inverse, since a round trip can mask two wrong strides.
+void images() {
+    constexpr int batch = 5, rows = 8, cols = 16, size = rows * cols;
+    constexpr int bins = cols / 2 + 1, stored = rows * bins;
+    std::vector<float> x(batch * size), result(x.size());
+    std::vector<hipComplex> spectrum(batch * stored);
+    for (int i = 0; i < batch; ++i)
+        x[i * size + (i + 1) * cols + i * 3] = float(i + 1);
+    float* real{};
+    hipComplex* freq{};
+    CHECK(hipMalloc(&real, x.size() * sizeof(float)));
+    CHECK(hipMalloc(&freq, spectrum.size() * sizeof(hipComplex)));
+    CHECK(hipMemcpy(real, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+    int dims[] = {rows, cols};
+    hipfftHandle forward{}, inverse{};
+    CHECK(hipfftPlanMany(&forward, 2, dims, nullptr, 1, size, nullptr, 1, stored, HIPFFT_R2C, batch));
+    CHECK(hipfftPlanMany(&inverse, 2, dims, nullptr, 1, stored, nullptr, 1, size, HIPFFT_C2R, batch));
+    CHECK(hipfftExecR2C(forward, real, freq));
+    CHECK(hipMemcpy(spectrum.data(), freq, spectrum.size() * sizeof(hipComplex), hipMemcpyDeviceToHost));
+    CHECK(hipfftExecC2R(inverse, freq, real));
+    CHECK(hipMemcpy(result.data(), real, x.size() * sizeof(float), hipMemcpyDeviceToHost));
+    CHECK(hipfftDestroy(inverse));
+    CHECK(hipfftDestroy(forward));
+    CHECK(hipFree(real));
+    CHECK(hipFree(freq));
+    double worst = 0;
+    for (int i = 0; i < batch; ++i) {
+        for (int u = 0; u < rows; ++u) {
+            for (int v = 0; v < bins; ++v) {
+                double phase = -6.283185307179586 * (double(u * (i + 1)) / rows + double(v * i * 3) / cols);
+                auto z = spectrum[i * stored + u * bins + v];
+                auto error = std::abs(std::complex<double>(z.x, z.y) - std::polar(double(i + 1), phase));
+                if (!(error < 8.e-6)) std::exit(1);
+                worst = std::max(worst, error);
+            }
+        }
+    }
+    for (size_t i = 0; i < x.size(); ++i)
+        if (!(std::abs(result[i] / size - x[i]) < 3.e-6)) std::exit(1);
+    std::printf("Spectral impulse batch %d, max bin error %.3g\n", batch, worst);
+}
+
 int main() {
+    images();
     constexpr int channels = 11, length = 256;
     std::vector<hipComplex> signals(length * channels), gram(channels * channels);
     for (int j = 0; j < channels; ++j) {
