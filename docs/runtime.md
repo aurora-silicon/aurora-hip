@@ -81,3 +81,26 @@ still size the array for their own indexing pattern.
 Aurora image version 2 includes the static byte count and a dynamic
 shared array flag for each function. The loader still reads version 1
 images, which lack this metadata.
+
+## Capturing work for replay
+
+See [the graph test](../tests/graph.hip) for a fill, device copy and
+kernel launch captured on one named stream and replayed on another.
+Begin global capture on one thread. Record only kernel launches, aligned
+asynchronous copies between runtime allocations and aligned asynchronous
+fills. End capture on the same stream and thread. Use
+`hipGraphInstantiate` to create a replayable executable. Destroying the
+graph does not invalidate the executable.
+
+The implementation records an ordered list and submits each operation
+on replay. It saves shader words and scalar arguments, so a later host
+variable change has no effect. Replay reads current buffer contents.
+Keep all captured allocations alive. Before submitting the first command
+the runtime checks every allocation generation, including when an address
+has been reused. Kernel execution errors can still occur after submission.
+
+Only one capture can be active per process. Stream synchronization, event
+recording, pageable copies, replay inside capture and work on a second
+stream are unsupported during capture. After invalidation, call
+`hipStreamEndCapture` to clear the state. It returns
+`hipErrorStreamCaptureInvalidated` and no graph.

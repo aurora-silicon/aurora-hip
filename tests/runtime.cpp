@@ -39,10 +39,16 @@ int main() {
     REQUIRE(hipEventCreate(&event) == hipSuccess);
     REQUIRE(hipEventQuery(event) == hipSuccess);
     REQUIRE(hipEventDestroy(event) == hipSuccess);
+    hipEvent_t nextEvent;
+    REQUIRE(!hipEventCreate(&nextEvent));
     REQUIRE(hipEventQuery(event) == hipErrorInvalidResourceHandle);
+    REQUIRE(!hipEventDestroy(nextEvent));
     hipStream_t stream;
     REQUIRE(hipStreamCreate(&stream) == hipSuccess);
     REQUIRE(hipStreamDestroy(stream) == hipSuccess);
+    hipStream_t nextStream;
+    REQUIRE(!hipStreamCreate(&nextStream));
     REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
+    REQUIRE(!hipStreamDestroy(nextStream));
     std::puts("allocation bounds, errors and handles passed");
 }

@@ -25,6 +25,8 @@ enum hipError_t {
     hipErrorNotReady = 600,
     hipErrorLaunchFailure = 719,
     hipErrorNotSupported = 801,
+    hipErrorStreamCaptureUnsupported = 900,
+    hipErrorStreamCaptureInvalidated = 901,
     hipErrorUnknown = 999
 };
 enum hipMemcpyKind {
@@ -33,6 +35,19 @@ enum hipMemcpyKind {
     hipMemcpyDeviceToHost,
     hipMemcpyDeviceToDevice,
     hipMemcpyDefault
+};
+using hipGraph_t = struct ihipGraph_t*;
+using hipGraphExec_t = struct ihipGraphExec_t*;
+using hipGraphNode_t = struct ihipGraphNode_t*;
+enum hipStreamCaptureMode {
+    hipStreamCaptureModeGlobal,
+    hipStreamCaptureModeThreadLocal,
+    hipStreamCaptureModeRelaxed
+};
+enum hipStreamCaptureStatus {
+    hipStreamCaptureStatusNone,
+    hipStreamCaptureStatusActive,
+    hipStreamCaptureStatusInvalidated
 };
 using hipModule_t = struct ihipModule_t*;
 using hipFunction_t = struct ihipFunction_t*;
@@ -64,6 +79,15 @@ struct hipDeviceProp_t {
 };
 
 extern "C" {
+hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode mode);
+hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* graph);
+hipError_t hipStreamIsCapturing(hipStream_t stream, hipStreamCaptureStatus* status);
+hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
+                               hipGraphNode_t* errorNode = nullptr, char* log = nullptr,
+                               size_t logSize = 0);
+hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
+hipError_t hipGraphDestroy(hipGraph_t graph);
+hipError_t hipGraphExecDestroy(hipGraphExec_t exec);
 hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
 hipError_t hipModuleLoad(hipModule_t* module, const char* path);
 hipError_t hipModuleUnload(hipModule_t module);

@@ -407,11 +407,10 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
     });
 }
 
-hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
-                    const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
-                    const uint32_t* code, size_t bytes,
-                    const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) {
+hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                            const uint32_t* code, size_t bytes,
+                            const std::vector<VkDescriptorBufferInfo>& buffers,
+                            const std::vector<uint32_t>& scalars) {
     if (!fits(limits, grid, block))
         return hipErrorInvalidConfiguration;
     if (!code || !bytes || bytes % sizeof(uint32_t) ||
@@ -426,6 +425,16 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
             return hipErrorInvalidValue;
     }
 
+    return hipSuccess;
+}
+
+hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
+                    const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                    const uint32_t* code, size_t bytes,
+                    const std::vector<VkDescriptorBufferInfo>& buffers,
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) {
+    if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
+        return e;
     return enqueue(device, queue, family, [&](Launch& launch, VkCommandBuffer cmd) {
         const auto count = static_cast<uint32_t>(buffers.size());
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,

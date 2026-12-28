@@ -84,3 +84,23 @@ inline constexpr auto cudaHostAllocMapped = hipHostMallocMapped;
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaHostGetFlags hipHostGetFlags
 #define cudaPointerGetAttributes hipPointerGetAttributes
+
+using cudaGraph_t = hipGraph_t;
+using cudaGraphExec_t = hipGraphExec_t;
+using cudaGraphNode_t = hipGraphNode_t;
+using cudaStreamCaptureMode = hipStreamCaptureMode;
+using cudaStreamCaptureStatus = hipStreamCaptureStatus;
+inline constexpr auto cudaStreamCaptureModeGlobal = hipStreamCaptureModeGlobal;
+inline constexpr auto cudaStreamCaptureStatusNone = hipStreamCaptureStatusNone;
+inline constexpr auto cudaStreamCaptureStatusActive = hipStreamCaptureStatusActive;
+inline constexpr auto cudaStreamCaptureStatusInvalidated = hipStreamCaptureStatusInvalidated;
+#define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamEndCapture hipStreamEndCapture
+#define cudaStreamIsCapturing hipStreamIsCapturing
+#define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphDestroy hipGraphDestroy
+#define cudaGraphExecDestroy hipGraphExecDestroy
+inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph,
+                                        unsigned long long flags = 0) {
+    return flags ? hipErrorNotSupported : hipGraphInstantiate(exec, graph);
+}
