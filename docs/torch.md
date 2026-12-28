@@ -322,3 +322,25 @@ process length scale. Each step factors a 41 × 41 covariance matrix,
 whitens the observations and differentiates the marginal likelihood.
 Prediction reuses one factor for a Cholesky solve. The example checks
 the training trajectory, predictions and dispatch counts.
+
+## General linear systems
+
+`torch.linalg.solve(A, B)` uses pivoted LU on nonempty dense CPU FP32
+inputs when A is square with order at most 256. B can be a vector or a
+matrix. For a matrix, `left=False` solves X A = B. The backend also
+handles `torch.linalg.inv(A)` by solving against the identity.
+Batched and larger systems keep their PyTorch implementations. A zero
+pivot raises `torch.linalg.LinAlgError` before the solve.
+
+The forward operator saves the packed factors and one-based pivot
+indices on the CPU. A first derivative uses a transposed solve with
+the saved factors. When building a graph for higher derivatives,
+the adjoint solve refactors the transposed input so that derivatives
+can flow through the coefficient matrix.
+
+Run `PYTHONPATH=python python3 examples/train_pagerank.py` with a shared
+build for a differentiable example. Eleven personalized rankings share a
+factorization. A separate double-precision random walk generates the
+target scores. The test fits a scalar continuation probability, compares
+every step with eager PyTorch, and verifies one factorization and two
+solves per step.

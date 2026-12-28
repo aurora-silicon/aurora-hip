@@ -309,3 +309,34 @@ After 16 updates the Gaussian process objective per sample went from
 matched eager training and issued 17 factorizations, 64 triangular solves
 and one Cholesky solve. Additional mapped checks passed all 16 combinations
 of triangle, side, transpose and diagonal. Python was not run on the Macs.
+
+## 2026-12-28, pivoted LU, block votes and HIPRTC name expressions
+
+At `24999c9` the M1, M4 and M5 Max each passed 68 ARM64 clients and four
+capability overrides on daily41 with Borealis 2084903cff9. The M5 Ultra
+was reserved for other work during these checks. The host validated nine
+Vulkan 1.1 shaders from four images. The HIPRTC image included a template
+histogram loaded by its resolved symbol and checked at block widths
+1, 37 and 128. Compilation took place on Framework. The Macs loaded the
+image without running the compiler.
+
+The interval example encoded 100,003 samples into 11,916 runs, verified
+every reconstructed sample and detected all 11 deliberate changes.
+Integer high-word and 24-bit products covered 225 operand pairs.
+The dense solver checks included rectangular LU, replay with changing
+pivots, transposed systems, invalid pivots and cuSOLVER source wrappers.
+No NVIDIA SDK comparison was performed.
+
+PageRank solved four personalized queries on an 83-node graph and
+compared each result with a 200-step double-precision power iteration.
+Maximum L1 errors were 2.65e-7 on M1, 2.94e-7 on M4 and M5 Max,
+3.35e-7 on Radeon Vulkan and 2.30e-7 on native AMD HIP.
+
+Framework passed 100 shared and 68 static tests. Native AMD HIP ran 18
+clients, including a HIPRTC program resolving two explicit specializations
+and one plain kernel, and syntax-checked 13 other clients. The PyTorch
+PageRank fit recovered 0.8099993 from observations generated with 0.81.
+It used 20 LU factorizations and 40 solves. A separate comparison of
+16 left and right solves up to order 256 against double precision had
+maximum absolute error 9.50e-7. The extended frontend suite passed all
+48 tests both with and without Clang validation.

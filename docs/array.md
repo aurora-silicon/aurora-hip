@@ -204,3 +204,24 @@ Graph replay executes the entire captured sequence. Only capture the
 factor and solve together for known positive definite systems. Refresh
 both inputs before each replay and discard the result on a failed pivot.
 See the [replay tests](../tests/test_mapped_solver.py) for both triangles.
+
+## Reusing a pivoted LU factor
+
+`aurora_solver.lu_factor(a, pivots, info)` overwrites a square row-major
+FP32 matrix of order N up to 256. Allocate N int32 pivots and one int32
+status. The column-major solver sees the transpose of A. The mapped
+array therefore holds the transpose of its packed factors and pivots
+refer to the rows of Aᵀ. Keep both arrays intact for subsequent solves.
+
+`lu_solve(a, pivots, b, info)` solves A x = b, with one right-hand side
+per **row** of b. Use a length-N vector or a K × N array. Set
+`transpose=True` to solve Aᵀ x = b. This layout keeps all state mapped
+without a packing pass and differs from the Cholesky helper's N × K
+right-hand side layout.
+
+Synchronize and check the factor status before solving. A positive
+integer identifies a zero pivot. For known nonsingular inputs, graph
+capture can combine a factorization and several solves. Supply distinct
+status buffers and check each after synchronization. The
+[mapped tests](../tests/test_mapped_solver.py) replay three systems
+whose permutations require different pivots.

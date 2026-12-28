@@ -12,6 +12,32 @@ import hipvk
 
 
 class Frontend(unittest.TestCase):
+    def test_rtc_name_expressions(self):
+        tool = Path(__file__).resolve().parents[1] / 'tools' / 'hiprtc-compile'
+        header = """template<unsigned Width, class T>
+        __global__ void tile(T* x) { x[threadIdx.x] = T(Width); }
+        template<class T> __global__ void unused(T* x) { x[0] = T(1); }
+        """
+        source = 'tiles.h\0' + header + '\0#include "tiles.h"\n'
+
+        def compile_names(*names):
+            return subprocess.run([tool, '--headers=1', *('--name=' + n for n in names)],
+                                  input=source, text=True, capture_output=True)
+
+        result = compile_names('tile<7, unsigned>', '&::tile<7u, unsigned int>', 'tile<9, int>')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, alias, other, version, *kernels = result.stdout.splitlines()
+        self.assertEqual(first, alias)
+        self.assertNotEqual(first, other)
+        self.assertEqual(version, 'AURORA_HIP_6')
+        self.assertEqual([k.split()[0] for k in kernels], [first, other])
+        for bad in ('tile<0, int>', 'tile<7, double>', 'tile<7>', 'tile<7, int>();', 'absent'):
+            with self.subTest(bad=bad):
+                result = compile_names('tile<7, int>', bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_runtime_compiler(self):
         tool = Path(__file__).resolve().parents[1] / 'tools' / 'hiprtc-compile'
 

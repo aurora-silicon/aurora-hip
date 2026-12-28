@@ -70,6 +70,16 @@ class Dense(unittest.TestCase):
             ref = torch.linalg.solve(a, b, left=left)
             self.check(la.solve(a, b, left=left), ref, (a, b))
 
+    def test_lu_workgroup_boundaries(self):
+        torch.manual_seed(293)
+        for n in (1, 2, 17, 127, 128, 129, 255, 256):
+            a = (4 * torch.eye(n) + .02 * torch.randn(n, n)).roll(n // 2, 0)
+            b = torch.randn(n, 5)
+            for left, rhs in [(True, b), (False, b.T)]:
+                solution = la.solve(a, rhs, left=left)
+                reference = torch.linalg.solve(a.double(), rhs.double(), left=left)
+                torch.testing.assert_close(solution.double(), reference, atol=3.e-6, rtol=1.e-5)
+
     def test_lu_reuse(self):
         def model(a, b):
             return torch.linalg.solve(a, b) + torch.linalg.inv(a) @ b

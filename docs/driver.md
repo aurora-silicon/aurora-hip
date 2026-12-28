@@ -153,11 +153,16 @@ ctest --test-dir build -R '^native_hip$' --output-on-failure
 ```
 
 This test compiles and runs the vector addition, attention, vector
-component, bit operation, packed half and kernel template clients without
-any Aurora headers or libraries. Nine library clients receive syntax checks only
+component, integer product, block vote, packed half, BF16 and kernel
+template clients without any Aurora headers or libraries. It also runs
+the HIPRTC name expression client against AMD's runtime compiler.
+The remaining library clients in the syntax-only list skip execution
 because their negative cases exercise Aurora-specific argument checks.
 The Apple GPU runtime has no ROCm SDK dependency.
 
+The interval client combines rocPRIM run-length encoding with a scan
+and a HIP block vote. PageRank links hipSOLVER for pivoted LU and ridge
+regression links hipBLAS and hipSOLVER for Cholesky.
 The native test also links the classifier against AMD hipBLAS and the
 captured attention graph against AMD hipBLAS and MIOpen. Both clients
 check results against double-precision CPU calculations. Their native
@@ -208,6 +213,8 @@ examples directly from a configured build, use the public library names.
 
 ```sh
 tools/hipcc examples/poisson.cpp -lhipsparse -lhipblas -o build/cg
+tools/hipcc examples/pagerank.cpp -lhipsolver -o build/ranking
+tools/hipcc examples/intervals.hip -lrocprim -o build/trace
 tools/hipcc examples/diffusion.cpp -lhipsparse -o build/ring
 tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
 ```
