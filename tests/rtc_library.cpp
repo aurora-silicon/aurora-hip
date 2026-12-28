@@ -77,6 +77,15 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     for (int i = 0; i < 128; ++i) CHECK(y[i] == 5.f - .5f * i);
 #ifndef __HIP_PLATFORM_AMD__
     CHECK(fn == other);
+    hipKernel_t partial[] = {nullptr, nullptr};
+    OK(hipLibraryEnumerateKernels(partial, 1, library));
+    CHECK(partial[0] && !partial[1]);
+    CHECK(hipLibraryEnumerateKernels(nullptr, 1, library) == hipErrorInvalidValue);
+    hipLibrary_t rejected{};
+    hipLibraryOption option = hipLibraryBinaryIsPreserved;
+    CHECK(hipLibraryLoadData(&rejected, image.data(), nullptr, nullptr, 0, &option, nullptr, 1)
+          == hipErrorNotSupported);
+    CHECK(!rejected);
     CHECK(hipModuleUnload(module) == hipErrorNotPermitted);
     CHECK(hipKernelGetParamInfo(blend, 4, &size, nullptr) == hipErrorInvalidValue);
     CHECK(hipLibraryGetKernel(&blend, library, "absent") == hipErrorNotFound);
@@ -104,12 +113,24 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
 #endif
     OK(hipLibraryUnload(library));
 #ifndef __HIP_PLATFORM_AMD__
+    // A second load can reuse the original storage. Every borrowed
+    // handle from the first load must remain invalid.
+    hipLibrary_t fresh{};
+    hipKernel_t current{};
+    OK(hipLibraryLoadData(&fresh, image.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));
+    OK(hipLibraryGetKernel(&current, fresh, "blend"));
+    CHECK(fresh != library && current != blend);
     CHECK(hipLibraryUnload(library) == hipErrorInvalidResourceHandle);
     CHECK(hipKernelGetFunction(&other, blend) == hipErrorInvalidResourceHandle);
     CHECK(hipModuleGetFunction(&other, module, "blend") == hipErrorInvalidResourceHandle);
     CHECK(hipModuleLaunchKernel(fn, 4,1,1, 32,1,1, 0, nullptr, args, nullptr) == hipErrorInvalidResourceHandle);
     CHECK(!hipKernelNameRef(fn));
     CHECK(hipLaunchKernel(blend, 4, 32, args) == hipErrorInvalidDeviceFunction);
+    bias = 23.f;
+    OK(hipLaunchKernel(current, 4, 32, args, 0, stream));
+    OK(hipStreamSynchronize(stream));
+    for (int i = 0; i < 128; ++i) CHECK(y[i] == 23.f - .5f * i);
+    OK(hipLibraryUnload(fresh));
     OK(hipGraphLaunch(exec, stream));
     OK(hipStreamSynchronize(stream));
     for (int i = 0; i < 128; ++i) CHECK(y[i] == 19.f - .5f * i);
