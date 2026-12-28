@@ -573,3 +573,48 @@ A further [cross-library client](../tests/tensor_extrema.cpp) passed
 separately on native AMD HIP, both Aurora host builds, M4 and M5 Max.
 It checks all 510 tensor elements and the one-based indices returned
 after a tied maximum and a unique minimum.
+
+## 2026-12-28, live HIPRTC on four Apple GPUs and INT4 projections
+
+At `b174291` the M1, M4, M5 Max and M5 Ultra each passed 122 ARM64
+programs and four capability overrides on Linux 7.4.0-1-daily41+
+with Vulkan 2084903cff9. The [portable suite](driver.md#packing-arm64-correctness-tests)
+used `--live-rtc`. Each Mac compiled the module fixture locally and
+also loaded its precompiled counterpart. Separate programs checked
+nested virtual headers, macro definitions and lowered names. The
+mixed template converted floats to integers using a read-only load
+and an explicit cast. All four bundles passed host-side SPIR-V
+validation for nine shaders.
+
+The four Macs each passed 55 mapped checks, followed by 56 checks at
+`8ce05dd` with a new 3 × 4099 by 4099 × 1025 projection. For that case
+the inputs and scales are exactly representable binary fractions.
+Every result matched dense FP64 multiplication exactly. This checks
+both tails and accumulation across 129 groups. It does not measure
+the error of rounding arbitrary weights to four bits.
+
+The [streaming example](mapped_attention.md#four-bit-projections)
+matched all 282 decisions of each model's CPU reference on all four
+GPUs. The FP32 run emitted 36 distinct IDs and the packed run emitted
+37. Maximum absolute error for the incremental FP32 block was 2.52e-7.
+Cached attention alone reached 1.99e-7 on M1 and 1.45e-7 on the
+other three. This includes the previously pending M1 and M5 Ultra
+regression checks after an invalidated capture. The sequences and
+weights are synthetic. These are correctness tests.
+
+On gfx1151 the native AMD run passed 33 syntax checks and 48 executions.
+The driver memory and signed-stride rotation clients also passed in
+separate AMD runs. The expanded HIPRTC name-expression test passed
+again with the mixed template. The runner now executes the rotation
+client in place of its syntax check, for 32 syntax checks and 50
+executions on the next complete run.
+
+The installed AMD runtime produced repeated low bytes for captured
+pitched 16- and 32-bit fills. Both calls passed outside capture on
+that machine. The [typed fill test](../tests/typed_fill.cpp) issues
+those two operations directly on AMD and retains the complete graph
+test on Aurora. Single-row typed fills and pitched byte fills were
+captured on both implementations.
+
+Framework passed all 120 static checks with Clang validation and all
+175 shared checks at `8ce05dd`, with native AMD coverage counted separately.
