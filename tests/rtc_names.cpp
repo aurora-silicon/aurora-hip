@@ -31,6 +31,8 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     const char* symbol = nullptr;
     for (auto name : names) CHECK(!hiprtcAddNameExpression(p, name));
 #ifndef __HIP_PLATFORM_AMD__
+    const char* fixed = "convert<float, 3, std::int32_t>";
+    CHECK(!hiprtcAddNameExpression(p, fixed));
     CHECK(!hiprtcAddNameExpression(p, names[0]));
     CHECK(!hiprtcAddNameExpression(p, "&::plus_n<float,7>"));
     CHECK(hiprtcGetLoweredName(p, names[0], &symbol) ==
@@ -74,6 +76,9 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     CHECK(!hipModuleUnload(module));
 #ifndef __HIP_PLATFORM_AMD__
     const char* alias;
+    CHECK(!hiprtcGetLoweredName(p, conversion, &symbol));
+    CHECK(!hiprtcGetLoweredName(p, fixed, &alias));
+    CHECK(!std::strcmp(symbol, alias));
     CHECK(!hiprtcGetLoweredName(p, names[0], &symbol));
     CHECK(!hiprtcGetLoweredName(p, "&::plus_n<float,7>", &alias));
     CHECK(!std::strcmp(symbol, alias));

@@ -138,6 +138,8 @@ It checks every circular shift against a direct spatial calculation.
   checks how changing a sensor matrix affects the gradient.
   [Covariance whitening](examples/mapped_whitening.py) applies a symmetric
   matrix between two triangular solves for eleven signals in one graph.
+  The [robust regression example](examples/mapped_robust.py) reweights five
+  sensor channels with diagonal matrix products and solves by QR on each replay.
   The [mapped decoder](docs/mapped_attention.md) trains a causal transformer
   block with rotary embeddings and grouped-query attention on the GPU.
   [Incremental inference](docs/mapped_attention.md#incremental-inference) reuses a sliding KV cache across graph replays.

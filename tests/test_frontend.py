@@ -1355,6 +1355,83 @@ class Frontend(unittest.TestCase):
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'comma expressions'):
                 hipvk.translate(source, validate=True)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fixed_width_kernel(self, compile_shader):
+        source = (Path(__file__).parent / 'fixed_width.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('const std::int32_t* input, const uint32_t* flags, int32_t* output', host)
+            self.assertIn('std::uint32_t* words, int32_t bias, std::uint32_t mask', host)
+            self.assertIn('aurora::bits(bias), aurora::bits(mask)', host)
+            self.assertIn('256, false, true, 0u', host)
+            self.assertIn('std::int32_t *input, *output;', host)
+            code = compile_shader.call_args.args[0]
+            self.assertNotIn('int32_t', code)
+            self.assertNotIn('std::', code)
+            self.assertIn('int hipvk_fn_shift_value(int v_value, uint v_lane, int v_bias)', code)
+            self.assertIn('int v_bias;\n    uint v_mask;', code)
+            self.assertIn('shared int v_values[32];', code)
+            self.assertIn('shared uint v_tags[32];', code)
+            self.assertIn('int v_pair[2];', code)
+            self.assertIn('v_delta < 0 ? v_delta : int(v_tags[v_lane] >> 28u)', code)
+            self.assertIn('v_tags[v_mirror] ^ uint(v_pair[0])', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fixed_width_specializations(self, compile_shader):
+        source = """
+            template<class T, std::uint32_t N, std::int32_t Bias>
+            __global__ void apply(T* data) {
+                __shared__ T tile[N];
+                std::uint32_t lane = threadIdx.x;
+                tile[lane] = data[lane] + T(Bias);
+                data[lane] = tile[lane];
+            }
+            apply<std::int32_t, 8, 3><<<1, 8>>>(a);
+            apply<int32_t, 8u, 3><<<1, 8>>>(a);
+            apply<int, 8, 3><<<1, 8>>>(a);
+            apply<std :: uint32_t, 8, 3><<<1, 8>>>(b);
+            apply<unsigned, 8, 3><<<1, 8>>>(b);
+        """
+        host = hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        self.assertEqual(host.count('hipvk_spec_apply_int_8u_3(1,'), 3)
+        self.assertEqual(host.count('hipvk_spec_apply_unsigned_8u_3(1,'), 2)
+        signed, unsigned = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertIn('shared int v_tile[8];', signed)
+        self.assertIn('shared uint v_tile[8];', unsigned)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fixed_width_aliases(self, compile_shader):
+        source = """
+            using Signed = std :: int32_t;
+            typedef std::uint32_t Index;
+            __global__ void shift(const Signed* src, Index* dst) {
+                using Value = std::int32_t;
+                typedef std :: uint32_t Word;
+                constexpr std::uint32_t Width = 4;
+                __shared__ Word bytes[Width];
+                Index i = threadIdx.x;
+                Value value = src[i];
+                bytes[i] = (std::uint32_t)static_cast<std::int32_t>(value);
+                dst[i] = bytes[i];
+            }
+        """
+        hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        code = compile_shader.call_args.args[0]
+        self.assertIn('readonly buffer B0 { int v_src[];', code)
+        self.assertIn('buffer B1 { uint v_dst[];', code)
+        self.assertIn('shared uint v_bytes[4];', code)
+        self.assertIn('uint(int(v_value))', code)
+
+    def test_fixed_width_limits(self):
+        for spelling in ['int16_t', 'std::uint16_t', 'std::int64_t', 'vendor::int32_t']:
+            with self.subTest(spelling=spelling), self.assertRaises(ValueError):
+                hipvk.arguments(f'{spelling}* data')
+        with self.assertRaisesRegex(ValueError, 'writable unsigned'):
+            hipvk.shader(hipvk.arguments('std::int32_t* p'), 'atomicInc(p, 5u);')
+        with self.assertRaisesRegex(ValueError, 'out of bounds'):
+            hipvk.shader(hipvk.arguments('int32_t* p'),
+                         '__shared__ std::int32_t s[4]; p[0] = s[4];')
+
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
         source, info = hipvk.shader(args, '''

@@ -11,6 +11,74 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_dgmm_replay(self):
+        rng = np.random.default_rng(511)
+        ctx = ar._context()
+        for m, n in ((1, 13), (7, 1), (13, 137)):
+            with (ar.Array((m, n)) as a, ar.Array(m) as rows, ar.Array(n) as cols,
+                  ar.Array((m, n)) as out):
+                with (patch.object(ctx, 'dgmm', wraps=ctx.dgmm) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.dgmm(a, rows, out), out)
+                    self.assertIs(ar.dgmm(out, cols, out, left=False), out)
+                self.addCleanup(graph.close)
+                self.assertEqual(calls.call_count, 2)
+                for call, mat, vec in zip(calls.call_args_list, (a, out), (rows, cols)):
+                    for slot, arr in ((4, mat), (6, vec), (8, out)):
+                        self.assertEqual(call.args[slot].value, arr.numpy().ctypes.data)
+                for _ in range(3):
+                    for arr in (a, rows, cols):
+                        arr.numpy()[:] = rng.uniform(-2, 2, arr.shape)
+                    before = a.numpy().copy()
+                    out.numpy().fill(np.nan)
+                    expected = before * rows.numpy()[:, None] * cols.numpy()[None, :]
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(a.numpy(), before)
+                graph.close()
+
+    def test_dgmm_in_place(self):
+        with ar.Array((2, 3)) as a, ar.Array(2) as rows, ar.Array(3) as cols:
+            a.numpy()[:] = [[1, 2, 3], [4, 5, 6]]
+            rows.numpy()[:] = [0, -2]
+            cols.numpy()[:] = [-1, 2, .5]
+            ar.dgmm(a, rows, a)
+            ar.dgmm(a, cols, a, left=False)
+            ar.synchronize()
+            np.testing.assert_array_equal(a.numpy(), [[0, 0, 0], [8, -20, -6]])
+
+    def test_dgmm_shared_scale(self):
+        with ar.Array((3, 5)) as a, ar.Array(1) as scale:
+            with ar.capture() as graph:
+                ar.dgmm(a, scale, a, left=False)
+            self.addCleanup(graph.close)
+            data = np.arange(15, dtype=np.float32).reshape(a.shape)
+            for value in (2, 0, -.25):
+                a.numpy()[:] = data
+                scale.numpy()[0] = value
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_array_equal(a.numpy(), value * data)
+
+    def test_dgmm_invalid(self):
+        with (ar.Array((3, 5)) as a, ar.Array(3) as rows, ar.Array(5) as cols,
+              ar.Array((3, 1)) as wrong, ar.Array((5, 3)) as transposed,
+              ar.Array(3, np.int32) as integer, ar.Array(a.shape, np.float16) as half):
+            for args in ((a, rows, transposed), (a, wrong, a), (a, cols, a),
+                         (a, rows, rows), (rows, rows, rows)):
+                with self.assertRaises(ValueError):
+                    ar.dgmm(*args)
+            with self.assertRaises(ValueError):
+                ar.dgmm(a, rows, a, left=False)
+            for args in ((a, integer, a), (half, rows, a), (a, rows, half)):
+                with self.assertRaises(TypeError):
+                    ar.dgmm(*args)
+            cols.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.dgmm(a, cols, a, left=False)
+
     def test_trsm_graph(self):
         rng = np.random.default_rng(254)
         ctx = ar._context()

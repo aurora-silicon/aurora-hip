@@ -20,7 +20,7 @@ def read_source(requests):
         while options and options[0].startswith('--name='):
             expression = options.pop(0)[7:].strip()
             expression = expression.removeprefix('&').strip().removeprefix('::').strip()
-            if not re.fullmatch(r'[a-zA-Z_]\w*(?:\s*<[\w,\s]+>)?', expression):
+            if not re.fullmatch(r'[a-zA-Z_]\w*(?:\s*<(?:[\w,\s]|::)+>)?', expression):
                 raise ValueError(f'unsupported name expression {expression!r}')
             requests.append(expression)
     if count < 0 or any(not opt.startswith(('-D', '-U')) or len(opt) <= 2 for opt in options):

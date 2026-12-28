@@ -594,6 +594,19 @@ __global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigne
     }
 }
 
+// Fold the side into two vector strides. With incx == 0 both strides
+// vanish, so the same device element scales every matrix entry.
+__global__ void sdgmm_kernel(unsigned m, unsigned n, const float* a, unsigned a0, unsigned lda,
+                             const float* x, unsigned x0, unsigned xr, unsigned xc,
+                             float* c, unsigned c0, unsigned ldc) {
+    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+            float value = a[a0 + row + col * lda] * x[x0 + row * xr + col * xc];
+            c[c0 + row + col * ldc] = value;
+        }
+    }
+}
+
 // For AB each output uses a column of B. For BA it uses a row of B
 // and symmetry lets us read the corresponding row of A in either case.
 __global__ void ssymm_kernel(unsigned m, unsigned n, unsigned order, unsigned right, unsigned upper,
@@ -1264,6 +1277,35 @@ hipblasStatus_t hipblasSgemvStridedBatched(
                                      va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
                                      vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
                                      batchCount, strideA, strideX, strideY));
+}
+
+hipblasStatus_t hipblasSdgmm(hipblasHandle_t handle, hipblasSideMode_t side, int m, int n,
+                             const float* a, int lda, const float* x, int incx, float* c, int ldc) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (side != HIPBLAS_SIDE_LEFT && side != HIPBLAS_SIDE_RIGHT) return HIPBLAS_STATUS_INVALID_ENUM;
+    if (m < 0 || n < 0 || lda < m || ldc < m) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    const bool right = side == HIPBLAS_SIDE_RIGHT;
+    // DGMM permits a zero increment, unlike routines that update x.
+    const int length = incx ? (right ? n : m) : 1;
+    const int step = incx ? incx : 1;
+    View va, vx, vc;
+    const auto lastA = last_element(m, n, lda);
+    const auto lastC = last_element(m, n, ldc);
+    if (!view(a, lastA, va) || !view(c, lastC, vc) || !vector_view(x, length, step, vx))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    // Only exact in-place matrix views have a single reader and writer
+    // per element. A diagonal entry may be read by many different lanes.
+    if (va.base == vc.base && va.offset <= vc.offset + lastC && vc.offset <= va.offset + lastA &&
+        (a != c || lda != ldc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    VectorRange diagonal(vx, length, step);
+    if (vx.base == vc.base && diagonal.first <= int64_t(vc.offset + lastC) && vc.offset <= diagonal.last)
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    dim3 grid(groups(m, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(sdgmm_kernel, grid, dim3(16, 8), 0, stream, m, n,
+        va.base, va.offset, lda, vx.base, vx.offset, right ? 0 : incx, right ? incx : 0,
+        vc.base, vc.offset, ldc));
 }
 
 hipblasStatus_t hipblasSsymm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

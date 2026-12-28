@@ -23,7 +23,14 @@ IDENT = r'[a-zA-Z_]\w*'
 BOUNDS = r'__launch_bounds__\s*\([^()]*\)\s*'
 SIGNATURE = re.compile(rf'__global__\s+(?:{BOUNDS})?void\s+(?:{BOUNDS})?'
                        rf'({IDENT})\s*\(([^()]*)\)\s*\{{')
-TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
+FIXED_WIDTH = r'(?:std\s*::\s*)?u?int32_t'
+INTEGER_TYPE = rf'int|unsigned(?:\s+int)?|{FIXED_WIDTH}'
+TYPE = rf'float|{INTEGER_TYPE}'
+SCALAR_TYPES = {
+    'float': 'float', 'int': 'int', 'int32_t': 'int', 'std::int32_t': 'int',
+    'unsigned': 'unsigned', 'unsigned int': 'unsigned',
+    'uint32_t': 'unsigned', 'std::uint32_t': 'unsigned',
+}
 VECTORS = {
     'half2': 'f16vec2', '__half2': 'f16vec2',
     'float2': 'vec2', 'float4': 'vec4', 'int2': 'ivec2',
@@ -314,6 +321,10 @@ class KernelInfo:
     max_threads: int = 0
 
 
+def type_spelling(kind):
+    return re.sub(r'\s*::\s*', '::', ' '.join(kind.split()))
+
+
 def shader_type(kind):
     if kind in VECTORS:
         return VECTORS[kind]
@@ -321,7 +332,8 @@ def shader_type(kind):
         return 'uint16_t'
     if kind in HALF:
         return 'float16_t'
-    return kind if kind in ('float', 'int') else 'uint'
+    scalar = SCALAR_TYPES[type_spelling(kind)]
+    return 'uint' if scalar == 'unsigned' else scalar
 
 
 def arguments(params, *, helper=False):
@@ -414,7 +426,9 @@ def clang_preamble():
         '#define __shared__ __attribute__((shared))',
         '#define __device__ __attribute__((device))',
         '#define __forceinline__ inline',
+        'using int32_t = int;',
         'using uint32_t = unsigned int;',
+        'namespace std { using ::int32_t; using ::uint32_t; }',
         'using uint64_t = unsigned long long;',
         'template<class P> __device__ unsigned long long __ballot(P);',
         'template<class P> __device__ int __any(P);',
@@ -853,7 +867,7 @@ ALIAS_DECL = re.compile(
 
 def alias_binding(declaration):
     name, target, typedef_target, typedef_name = declaration.groups()
-    return name or typedef_name, ' '.join((target or typedef_target).split())
+    return name or typedef_name, type_spelling(target or typedef_target)
 
 
 def resolve_aliases(body, args):
@@ -887,7 +901,7 @@ def resolve_aliases(body, args):
             target = aliases.get(target, target)
             if not re.fullmatch(TYPE, target):
                 raise ValueError(f'{name}: expected a 32-bit scalar alias target')
-            aliases[name] = 'unsigned' if shader_type(target) == 'uint' else target
+            aliases[name] = SCALAR_TYPES[target]
             parts.append(body[start:token.start()])
             start = decl.end()
         elif word in aliases:
@@ -912,7 +926,7 @@ def fold_constants(body, args):
         return body
     constants = {}
     names = {a.name for a in args}
-    decl = re.compile(rf'constexpr\s+(int|unsigned(?:\s+int)?|uint32_t)\s+([^;{{}}]+);')
+    decl = re.compile(rf'constexpr\s+({INTEGER_TYPE})\s+([^;{{}}]+);')
     tokens = re.compile(rf'[{{}}]|\.\s*{IDENT}|\b{IDENT}\b')
     depth = start = 0
     out = []
@@ -936,7 +950,7 @@ def fold_constants(body, args):
                         or name.startswith(('__', 'hipvk_'))):
                     raise ValueError(f'duplicate or reserved constexpr name {name}')
                 value = integer_constant(expr, f'constexpr {name}', constants)
-                constants[name] = value, '' if match[1] == 'int' else 'u'
+                constants[name] = value, '' if shader_type(match[1]) == 'int' else 'u'
                 names.add(name)
             start = match.end()
         elif word in constants:
@@ -1097,7 +1111,7 @@ def sincos_call(body, start, storage, helpers, masks, references):
 
 CAST = re.compile(
     rf'\(\s*((?:(?:const|volatile)\s+)*(?:{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}|'
-    r'bool|double|short|long|char|size_t|int32_t|uint64_t|int64_t|void|signed)'
+    r'bool|double|short|long|char|size_t|uint64_t|int64_t|void|signed)'
     r'(?:\s+(?:short|long|int|char|double|const|volatile)|\s*[*&]\s*(?:const|volatile)?)*)\s*\)')
 CAST_PREFIX = re.compile(r'\s*(?:(?:\+\+|--|[+!~-])\s*)*')
 CAST_POSTFIX = re.compile(r'\s*(\(|\[|\.\s*[xyzw]{1,4}\b|\+\+|--)')
@@ -1134,6 +1148,9 @@ STATIC_CAST = re.compile(rf'\s*<\s*({TYPE})\s*>\s*(?=\()')
 
 
 def scalar_casts(body):
+    # Canonicalize complete device type names before parsing constructor
+    # and chained cast operands. Host identifiers and signatures stay intact.
+    body = re.sub(rf'\b{FIXED_WIDTH}\b', lambda m: SCALAR_TYPES[type_spelling(m[0])], body)
     # Template substitution is already complete. Keep the original operand
     # parentheses and rewrite just the header, even for nested static casts.
     parts = []
@@ -1629,18 +1646,13 @@ def body_end(masked, signature, name):
 
 
 # Canonical spellings must also work as constructor expressions, e.g. T(i).
-TEMPLATE_TYPES = {
-    'int': 'int', 'float': 'float', 'unsigned': 'unsigned',
-    'unsigned int': 'unsigned', 'uint32_t': 'unsigned',
-    'half': '__half', '__half': '__half',
-}
+TEMPLATE_TYPES = {**SCALAR_TYPES, 'half': '__half', '__half': '__half'}
 
 
 def template_parameters(text):
     parameters = {}
     for item in text.split(','):
-        match = re.fullmatch(rf'(typename|class|int|unsigned(?: int)?|uint32_t) ({IDENT})',
-                             ' '.join(item.split()))
+        match = re.fullmatch(rf'(typename|class|{INTEGER_TYPE}) ({IDENT})', type_spelling(item))
         if not match:
             raise ValueError('expected template parameters such as typename T or int N')
         kind, name = match.groups()
@@ -1659,7 +1671,7 @@ def template_arguments(name, parameters, text, *, target='kernel'):
         raise ValueError(f'{name}: expected {len(parameters)} explicit template argument(s)')
     result = []
     for (param, kind), item in zip(parameters.items(), items):
-        spelling = ' '.join(item.split())
+        spelling = type_spelling(item)
         if kind == 'type':
             concrete = TEMPLATE_TYPES.get(spelling)
             if concrete is None:
@@ -1713,7 +1725,7 @@ def infer_launch(masked, call, sig, parameters):
             rf'\*\s*(?:const\s+)?(?:{RESTRICT}\s+)?{arg}\b')
         matches = decl.findall(masked, 0, call.start())
         if matches:
-            candidates.add(TEMPLATE_TYPES[' '.join(matches[-1].split())])
+            candidates.add(TEMPLATE_TYPES[type_spelling(matches[-1])])
     if not candidates:
         raise ValueError(error + ' without a directly declared typed pointer')
     if len(candidates) != 1:

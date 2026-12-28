@@ -62,7 +62,9 @@ For `.cu` files the driver includes [cuda_runtime.h](../include/cuda_runtime.h)
 automatically. Host-only files are accepted too. The header aliases
 common device queries, memory operations, streams, events, error codes
 and synchronization calls to Aurora HIP. The [CUDA test](../tests/cuda.cu)
-shows a triple-chevron launch on a named stream.
+shows a triple-chevron launch on a named stream. The [cuBLAS client](../tests/cublas.cu)
+forms a Gram matrix with `cublasSgemm` and scales its columns in place
+with `cublasSdgmm`.
 
 The same kernel subset and execution limits apply to both file types.
 Device properties expose the fields implemented by Aurora. Diagnostic

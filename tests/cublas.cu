@@ -37,6 +37,11 @@ int main() {
     CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 14 && out[1] == dot && out[2] == dot && out[3] == 77);
 
+    CHECK(cublasSdgmm(handle, CUBLAS_SIDE_RIGHT, 2, 2, gram, 2, x, 3, gram, 2)
+          == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 14 && out[1] == 32 && out[2] == 128 && out[3] == 308);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

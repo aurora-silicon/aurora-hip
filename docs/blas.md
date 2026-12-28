@@ -23,6 +23,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasScnrm2` | Real Euclidean norm of a complex vector | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
+| `hipblasSdgmm` | Scale each row or column of A by a diagonal vector | Signed, zero broadcasts one value |
 | `hipblasSsymm` | Multiply a general matrix by a symmetric matrix on either side | Column-major matrices |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
@@ -58,7 +59,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   skips the old output value for zero β. A zero inner dimension in GEMM
   skips α too. Keep output and input views disjoint except for in-place
   SCAL, the right-hand side of TRSM, identical SAXPY vectors and the
-  exact in-place GEAM cases below.
+  exact in-place DGMM and GEAM cases below.
 - Strided batches use one dispatch with the batch index on the z axis.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
@@ -128,6 +129,36 @@ workspace. Keep that handle alive until the last replay completes and
 serialize use of the workspace or use a separate handle per concurrent
 graph. [The extrema test](../tests/extrema.cpp) checks both modes and
 replays graphs with different winning indices.
+
+## FP32 diagonal matrix multiplication
+
+`hipblasSdgmm` scales an M × N column-major matrix A using a device
+vector x. The result C has the same shape and may have a different
+leading dimension. Use `lda >= M` and `ldc >= M`.
+
+| Side | Operation | Logical length of x |
+| --- | --- | --- |
+| `HIPBLAS_SIDE_LEFT` | C = diag(x) A, scaling each row | M |
+| `HIPBLAS_SIDE_RIGHT` | C = A diag(x), scaling each column | N |
+
+For example, scale the columns in place using a reversed vector.
+
+```cpp
+auto status = hipblasSdgmm(handle, HIPBLAS_SIDE_RIGHT, m, n, a, lda,
+                          x, -1, a, lda);
+```
+
+For a negative increment, pass the lowest address of the vector view.
+An increment of zero repeats x[0] for every row or column, following
+[rocBLAS DGMM addressing](https://github.com/ROCm/rocBLAS/blob/develop/library/src/blas3/rocblas_dgmm_kernels.cpp).
+The diagonal always resides on the device, including in host pointer
+mode. Graph replays read current matrix and diagonal values.
+
+A and C may have the same address when their leading dimensions match.
+Otherwise keep their spans disjoint. The span of x must be separate
+from C, including internal padding. [The DGMM test](../tests/dgmm.cpp)
+checks reversed, repeated and strided inputs, offset matrix views,
+in-place output and replay against a CPU reference.
 
 ## FP32 symmetric matrix multiplication
 

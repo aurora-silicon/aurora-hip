@@ -26,8 +26,8 @@ __global__ void roots(const float* input, float* output, unsigned n) {
 roots<<<(n + 63) / 64, 64>>>(input, output, n);
 ```
 
-- Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
-  `uint32_t`, by value or as pointers. Half and vector parameters must
+- Parameters may be `float` or a [32-bit integer](#fixed-width-integers),
+  by value or as pointers. Half and vector parameters must
   be pointers or arrays. Use `const float* p` or `float const* p` for a
   read-only buffer. Each pointer is a separate storage buffer in set
   zero, in pointer order. Push constants use four bytes per scalar in scalar order,
@@ -118,10 +118,28 @@ indices. The kernel must keep computed indices in bounds. A shared
 array has no device buffer offset. A buffer used inside an index,
 such as `tile[order[i]][column]`, still uses its own subview offset.
 
+## Fixed-width integers
+
+Include `<cstdint>` to use the fixed-width spellings. The same type
+mapping applies to kernel and helper signatures, local variables, scalar
+casts, aliases, template parameters and shared or per-thread arrays.
+
+| HIP source types | Shader type | Bytes per element |
+| --- | --- | --- |
+| `int`, `int32_t`, `std::int32_t` | `int` | 4 |
+| `unsigned`, `unsigned int`, `uint32_t`, `std::uint32_t` | `uint` | 4 |
+
+The mapping preserves signed comparisons and unsigned logical right
+shifts. For example, `static_cast<std::uint32_t>(value) >> 28u` extracts
+the high four bits of a signed word. Equivalent spellings reuse the
+same template specialization. The [fixed-width test](../tests/fixed_width.hip)
+compares a tiled computation against a CPU reference using negative
+integers and unsigned values with the high bit set.
+
 ## Per-thread arrays
 
 Kernels and scalar device helpers can declare one-dimensional local arrays
-of `float`, `int`, `unsigned`, `unsigned int` or `uint32_t`. Each invocation
+of `float` or any supported 32-bit integer type. Each invocation
 has its own elements. These arrays do not consume the block's shared
 memory allowance.
 
@@ -156,8 +174,8 @@ loop indexing and ordered side effects.
 
 ## Scalar casts
 
-Use `(float)`, `(int)`, `(unsigned)`, `(unsigned int)` or `(uint32_t)`
-to convert a scalar expression in a kernel or device helper. A cast takes
+Use `(float)` or a 32-bit integer cast such as `(int)`, `(unsigned int)`
+or `(std::uint32_t)` in a kernel or device helper. A cast takes
 one unary expression, including calls, subscripts and component accesses.
 For example, `(int)-input[order[i]] + 2` converts the negated element
 before adding two. To convert the sum, use `(int)(-input[order[i]] + 2)`.
@@ -179,8 +197,7 @@ chained casts and nested helper calls.
 
 Declare `using Name = Type;` or `typedef Type Name;` at file scope or in
 the outermost block of a kernel or device helper. Both spellings accept
-`float`, `int`, `unsigned`, `unsigned int`, `uint32_t` or an earlier
-visible alias. You can mix the two spellings in a chain. A local alias
+`float`, a supported 32-bit integer type or an earlier visible alias. You can mix the two spellings in a chain. A local alias
 can also name a template type parameter that specializes to one of
 these types.
 
@@ -227,8 +244,8 @@ for shared storage, per-thread arrays and a helper's return value.
 
 ## Local integer constants
 
-Declare `constexpr int`, `constexpr unsigned`, `constexpr unsigned int` or
-`constexpr uint32_t` in the outermost block of a kernel or device helper.
+Declare a `constexpr` of any supported 32-bit integer type in the
+outermost block of a kernel or device helper.
 Use these names in calculations, loops, and static shared or per-thread
 array dimensions. The compiler substitutes the values before calculating
 storage requirements. Constants add no arguments to a launch.
@@ -310,11 +327,11 @@ one-dimensional blocks of `Width` elements. The launch dimensions remain
 independent of template values, so the caller must match them. See
 [templates.hip](../tests/templates.hip) for partial final blocks.
 
-- Type arguments can be `float`, `int`, `unsigned` (also `unsigned int` or
-  `uint32_t`) or `__half` (also `half`). Half values can be local variables
+- Type arguments can be `float`, any supported 32-bit integer type or
+  `__half` (also `half`). Half values can be local variables
   or buffer elements. Shared arrays and by-value arguments require
   supported 32-bit types.
-- Integer parameters can be `int`, `unsigned`, `unsigned int` or `uint32_t`.
+- Integer parameters can use any supported 32-bit integer type.
   Use positive decimal literals within the declared 32-bit range, with
   optional `u` or `U`. The declared type determines signedness. A value
   can serve as a static shared dimension, as in `tile[Width]` or
@@ -643,8 +660,8 @@ __global__ void magnitude_squared(const float* x, const float* y, float* out, un
 ```
 
 Helpers taking only scalar arguments by value return a scalar.
-Supported types are `float`, `int`, `unsigned`, `unsigned int`
-and `uint32_t`. The optional `static`, `inline` and `__forceinline__`
+Use `float` or a supported 32-bit integer type.
+The optional `static`, `inline` and `__forceinline__`
 qualifiers are accepted. The shader compiler controls inlining. Pass
 individual elements to a helper and store the result in the kernel.
 Pointers, shared storage, barriers, atomics, recursion,
@@ -795,8 +812,8 @@ retain their original Vulkan descriptor alignment requirement.
 
 Use `__ldg(ptr)` for the first element, `__ldg(&ptr[index])` for an indexed
 address or `__ldg(ptr + offset)` for an element offset. The pointer must be
-a kernel parameter declared as a pointer to const `float`, `int`, `unsigned`,
-`unsigned int` or `uint32_t`. Parenthesize compound offsets, for example
+a kernel parameter pointing to const `float` or a const 32-bit integer.
+Parenthesize compound offsets, for example
 `__ldg(input + ((i + 1u) % n))`. For a gather, use
 `__ldg(input + __ldg(&order[i]))`. Each buffer retains its own subview
 offset.

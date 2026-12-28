@@ -172,6 +172,14 @@ inline cublasStatus_t cublasSsyrk(cublasHandle_t h, cublasFillMode_t uplo, cubla
         h, uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER,
         aurora::cublas::operation(op), n, k, alpha, a, lda, beta, c, ldc));
 }
+inline cublasStatus_t cublasSdgmm(cublasHandle_t h, cublasSideMode_t side, int m, int n,
+                                  const float* a, int lda, const float* x, int incx, float* c, int ldc) {
+    if (side != CUBLAS_SIDE_LEFT && side != CUBLAS_SIDE_RIGHT) return CUBLAS_STATUS_INVALID_VALUE;
+    return aurora::cublas::status(hipblasSdgmm(
+        h, side == CUBLAS_SIDE_LEFT ? HIPBLAS_SIDE_LEFT : HIPBLAS_SIDE_RIGHT,
+        m, n, a, lda, x, incx, c, ldc));
+}
+
 inline cublasStatus_t cublasStrsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo,
                                   cublasOperation_t op, cublasDiagType_t diag, int m, int n,
                                   const float* alpha, const float* a, int lda, float* b, int ldb) {

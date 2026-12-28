@@ -104,7 +104,9 @@ Pass the returned symbol to `hipModuleGetFunction` after loading the image.
 The program owns this string. Copy it before recompiling or destroying
 the program. Lookup requires the exact registered spelling. Plain kernel
 names and explicit [template arguments](frontend.md) are supported,
-optionally prefixed by `&` and global scope `::`. Namespace members,
+optionally prefixed by `&` and global scope `::`. Fixed-width template
+arguments such as `std::int32_t` resolve to the same symbols as their
+canonical types. Namespace-qualified kernel names,
 variables, overload resolution and arbitrary C++ expressions are outside
 the supported subset. The [name lookup client](../tests/rtc_names.cpp)
 runs on both the Aurora and AMD implementations.

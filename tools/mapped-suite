@@ -31,9 +31,10 @@ python3 -B -s examples/mapped_decoder.py
 python3 -B -s examples/mapped_stream.py
 python3 -B -s examples/mapped_sensitivity.py
 python3 -B -s examples/mapped_whitening.py
+python3 -B -s examples/mapped_robust.py
 RUN
 chmod +x "$scratch/run"
 tar -cf "$scratch/mapped.tar" python/aurora_{array,decode,fft,norm,rand,scan,solver,sort,sparse,tensor}.py \
-    examples/mapped_decoder.py examples/mapped_stream.py examples/mapped_sensitivity.py examples/mapped_whitening.py tests/test_array.py tests/test_mapped_*.py -C "$build" \
+    examples/mapped_decoder.py examples/mapped_stream.py examples/mapped_sensitivity.py examples/mapped_whitening.py examples/mapped_robust.py tests/test_array.py tests/test_mapped_*.py -C "$build" \
     libaurora_{hip,hipblas,hipfft,hiprand,hipsolver,hipsparse,miopen,rocprim}.so -C "$scratch" run
 mv "$scratch/mapped.tar" "$build/mapped.tar"

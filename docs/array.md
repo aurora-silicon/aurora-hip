@@ -101,7 +101,34 @@ with ar.Array((3, 5)) as a, ar.Array(5) as x, ar.Array(3) as out:
     np.testing.assert_array_equal(out.numpy(), [5, 17.5, 30])
 ```
 
-#### Symmetric matrix products
+### Row and column scaling
+
+`ar.dgmm(a, x, out, *, left=True)` applies a diagonal matrix without
+materializing it. Supply an FP32 matrix of shape `(m, n)`, an FP32 vector
+and an FP32 output of the same shape as the matrix. The call returns
+`out`. Use `out=a` to scale in place.
+
+| Setting | Vector length | NumPy equivalent |
+| --- | --- | --- |
+| `left=True` | m | `a * x[:, None]` |
+| `left=False` | n | `a * x[None, :]` |
+
+A length-one vector scales every element by the same mapped value.
+Graph replay reads the current vector contents, so the scales can change
+between launches without recording a new graph.
+
+```python
+with ar.Array((2, 3)) as a, ar.Array(2) as rows, ar.Array(3) as cols:
+    a.numpy()[:] = [[1, 2, 3], [4, 5, 6]]
+    rows.numpy()[:] = [2, -1]
+    cols.numpy()[:] = [0.5, 0, 3]
+    ar.dgmm(a, rows, a)
+    ar.dgmm(a, cols, a, left=False)
+    ar.synchronize()
+    np.testing.assert_array_equal(a.numpy(), [[1, 0, 18], [-2, 0, -18]])
+```
+
+### Symmetric matrix products
 
 `ar.symm(a, b, out, left=True, upper=False, alpha=1, beta=0)` computes
 `alpha * a @ b + beta * out` or, with `left=False`,

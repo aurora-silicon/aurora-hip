@@ -104,6 +104,7 @@ class _Context:
 
         mv = (_FP, _P, _I, _P, _I, _FP, _P, _I)
         self.gemv = _bind(blas, 'hipblasSgemv', _P, _I, _I, _I, *mv)
+        self.dgmm = _bind(blas, 'hipblasSdgmm', _P, _I, _I, _I, _P, _I, _P, _I, _P, _I)
         self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
                           _P, _I, _P, _I, _FP, _P, _I)
         self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
@@ -388,6 +389,25 @@ def symv(a, x, out, *, upper=False, alpha=1, beta=0):
     # Row-major upper is column-major lower, and vice versa.
     ctx.symv(ctx.handle, 122 if upper else 121, n, c.byref(_F(alpha)), matrix.ptr, n,
              src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
+def dgmm(a, x, out, *, left=True):
+    """Scale FP32 rows by x, or columns when left=False. out may be a."""
+    mat, vec, dst = map(_storage, (a, x, out))
+    if any(t.dtype != np.float32 for t in (mat, vec, dst)):
+        raise TypeError('dgmm requires float32 arrays')
+    if len(mat.shape) != 2 or mat.shape != dst.shape:
+        raise ValueError('expected matching input and output matrices')
+    rows, cols = mat.shape
+    length = rows if left else cols
+    if vec.shape not in ((length,), (1,)):
+        raise ValueError(f'expected a scale vector of length {length} or 1')
+    inc = 0 if vec.size == 1 and length > 1 else 1
+    ctx = _context()
+    # Transposing the row-major product moves the diagonal to the other side.
+    ctx.dgmm(ctx.handle, 142 if left else 141, cols, rows, mat.ptr, cols, vec.ptr, inc,
+             dst.ptr, cols)
     return out
 
 
