@@ -833,3 +833,34 @@ and executed a forced device header using -imacros and -include with
 warnings treated as errors. Both headers appeared in the dependency file.
 The driver and downstream package tests passed again on both builds.
 The final forced-include change was checked on Framework only.
+
+### December 28, 2026 – memory queries, integer intrinsics and vector solves
+
+At 70266b4, M4 and M5 Max each passed 155 ARM64 programs, five capability
+overrides, live HIPRTC and 82 mapped tests on daily41 with Vulkan Aurora
+2084903cff9. The expanded mapped suite at 58af422 passed 83 tests on both
+GPUs, including 513-element triangular recurrences. Both decoders matched
+all 282 tokens in each precision. M1 and M5 Ultra were reserved.
+
+The [Gaussian process example](../examples/mapped_posterior.py) conditions
+42 measurements on 137 observations. Both Macs matched the FP64 reference
+over 12 replays with maximum absolute error 2.54e-6. The training example
+on Framework matched eager PyTorch with RMSE 0.013965, 32 matrix and 32
+vector triangular solves. A separate randomized check with seed 8221 and
+orders through 1025 compared 44,624 entries against FP64 products and
+known solutions. Maximum absolute errors were 5.81e-6 and 5.73e-6 or less.
+
+Framework passed 152 static checks with Clang validation and 213 shared
+checks at 70266b4. The updated array, posterior, training and solver checks
+also passed at 58af422. AMD gfx1151 passed 34 SDK syntax checks and 81
+executions. The unmodified AMD header's signed subtraction overflowed on
+the extreme __sad inputs with default compilation. Only the integer math
+test used -fwrapv for the successful batch. Aurora uses unsigned subtraction
+after a signed comparison. AMD ran the triangular vector routines directly
+and Aurora captured them for replay.
+
+An older shared runtime client ran against the extended device property
+library. At 15f2413, a second Vulkan instance independently matched the
+reported UUID and coherent heap capacity on Framework, M4 and M5 Max.
+The memory tests also ran with the Vulkan budget extension disabled.
+Available bytes are estimates and no throughput measurements were taken.
