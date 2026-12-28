@@ -41,12 +41,28 @@ int main() {
     p.srcPos = make_hipPos(0,0,0);
     f.value = 0;
     OK(hipGraphInstantiateWithFlags(&exec, g, 0));
-    OK(hipGraphDestroy(g));
+    OK(hipGraphMemcpyNodeGetParams(copy, &p));
+    CHECK(p.srcPos.x == 3 * sizeof(unsigned) && p.srcPos.y == 2 && p.srcPos.z == 1);
+    CHECK(p.extent.width == 31 * sizeof(unsigned) && p.extent.depth == 5);
+    auto changed = p;
+    changed.srcPos = make_hipPos(0, 0, 0);
+    OK(hipGraphMemcpyNodeSetParams(copy, &changed));
+    OK(hipGraphMemcpyNodeGetParams(copy, &changed));
+    CHECK(changed.srcPos.x == 0 && changed.srcPos.y == 0 && changed.srcPos.z == 0);
     for (unsigned run = 1; run <= 3; ++run) {
         for (size_t i = 0; i < data.size(); ++i) data[i] = unsigned(i) * 17 + run;
         OK(hipMemcpy2D(src.ptr, src.pitch, data.data(), width, width, rows * depth,
                        hipMemcpyHostToDevice));
         OK(hipMemset(dst.ptr, run, result.size() * sizeof(unsigned)));
+        if (run > 1) {
+            p.srcPos = make_hipPos(run * sizeof(unsigned), run, run - 1);
+            OK(hipGraphExecMemcpyNodeSetParams(exec, copy, &p));
+#ifndef __HIP_PLATFORM_AMD__
+            auto bad = p;
+            bad.srcPos.z = depth;
+            CHECK(hipGraphExecMemcpyNodeSetParams(exec, copy, &bad) == hipErrorInvalidValue);
+#endif
+        }
         OK(hipGraphLaunch(exec, nullptr));
         OK(hipDeviceSynchronize());
         OK(hipMemcpy(result.data(), dst.ptr, result.size() * sizeof(unsigned), hipMemcpyDeviceToHost));
@@ -55,10 +71,12 @@ int main() {
                 for (size_t x = 0; x < stride; ++x) {
                     unsigned want = x < cols ? 0xa3a3a3a3u : run * 0x01010101u;
                     if (z >= 2 && y >= 3 && y < 18 && x >= 6 && x < 37)
-                        want = data[((z-1)*rows + y-1)*cols + x-3];
+                        want = data[((z-2+p.srcPos.z)*rows + y-3+p.srcPos.y)*cols
+                                    + x-6+p.srcPos.x/sizeof(unsigned)];
                     CHECK(result[(z*rows+y)*stride+x] == want);
                 }
     }
+    OK(hipGraphDestroy(g));
     OK(hipGraphExecDestroy(exec));
     OK(hipFree(src.ptr));
     OK(hipFree(dst.ptr));
