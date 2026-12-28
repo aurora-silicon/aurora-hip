@@ -143,6 +143,13 @@ The [decoder](../examples/mapped_decoder.py) checks that a forward-only
 clone leaves weights and input gradients untouched before training with
 the original graph.
 
+Use `ar.sequence(first, second, first)` to snapshot fully enabled graphs
+as child nodes, in order, with independent lifetimes. The resulting graph
+retains the same backing arrays. Child wrappers may close immediately.
+Sequences can be nested or cloned. Individual child nodes cannot be
+disabled. To avoid silently losing executable-specific enable settings,
+composition rejects a child with disabled nodes.
+
 ## Sparse products
 
 Build the shared `aurora_hipsparse` target as well as hipBLAS.

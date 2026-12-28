@@ -57,6 +57,8 @@ class _Context:
         self.begin = _bind(runtime, 'hipStreamBeginCapture', _P, _I)
         self.end = _bind(runtime, 'hipStreamEndCapture', _P, ref)
         self.instantiate = _bind(runtime, 'hipGraphInstantiate', ref, _P, ref, _P, c.c_size_t)
+        self.graph_create = _bind(runtime, 'hipGraphCreate', ref, c.c_uint)
+        self.add_child = _bind(runtime, 'hipGraphAddChildGraphNode', ref, _P, ref, c.c_size_t, _P)
         self.graph_clone = _bind(runtime, 'hipGraphClone', ref, _P)
         self.node_count = _bind(runtime, 'auroraCaptureCount', _P, c.POINTER(c.c_size_t))
         self.nodes = _bind(runtime, 'hipGraphGetNodes', _P, ref, c.POINTER(c.c_size_t))
@@ -379,6 +381,7 @@ class Graph:
         self._stream = _P()
         self._release = None
         self._nodes = None
+        self._composite = False
         self._raw = _P()
 
     @staticmethod
@@ -422,18 +425,22 @@ class Graph:
         kind = _I()
         for handle in self._handles():
             ctx.node_type(handle, c.byref(kind))
-            result.append(('kernel', 'memcpy', 'memset')[kind.value])
+            result.append({0: 'kernel', 1: 'memcpy', 2: 'memset', 4: 'graph', 5: 'empty'}[kind.value])
         return tuple(result)
 
     def enabled(self, index):
-        flag = c.c_uint()
         handle = self._handles()[operator.index(index)]
+        if self._composite:
+            return True
+        flag = c.c_uint()
         _context().get_enabled(self._exec, handle, c.byref(flag))
         return bool(flag.value)
 
     def set_enabled(self, index, enabled):
         """Enable or skip an index or slice on subsequent replays."""
         handles = self._handles()
+        if self._composite:
+            raise ValueError('child graph nodes cannot be disabled')
         selected = handles[index] if isinstance(index, slice) else (handles[operator.index(index)],)
         ctx = _context()
         for handle in selected:
@@ -449,6 +456,7 @@ class Graph:
         try:
             other._instantiate(ctx, raw)
             other._refs.update(self._refs)
+            other._composite = self._composite
             for i in range(len(handles)):
                 if not self.enabled(i):
                     other.set_enabled(i, False)
@@ -470,6 +478,35 @@ class Graph:
         if self._release is not None and self._release.alive:
             self._release()
             self._refs.clear()
+
+
+def sequence(*graphs):
+    """Snapshot enabled graphs in order. Children can close after composition."""
+    if not graphs or not all(isinstance(g, Graph) for g in graphs):
+        raise ValueError('expected one or more graphs')
+    ctx = _context()
+    if ctx.capture is not None:
+        raise RuntimeError('compose graphs outside capture')
+    for graph in set(graphs):
+        if any(not graph.enabled(i) for i in range(len(graph._handles()))):
+            raise ValueError('cannot compose a graph with disabled nodes')
+    result = Graph()
+    result._composite = True
+    raw = _P()
+    ctx.graph_create(c.byref(raw), 0)
+    try:
+        previous = None
+        for graph in graphs:
+            current = _P()
+            ctx.add_child(c.byref(current), raw, c.byref(previous) if previous else None,
+                          int(previous is not None), graph._raw)
+            result._refs.update(graph._refs)
+            previous = current
+        result._instantiate(ctx, raw)
+        return result
+    except BaseException:
+        ctx.graph_free(raw)
+        raise
 
 
 @contextmanager

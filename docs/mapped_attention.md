@@ -90,8 +90,9 @@ future and expired history masked. Every output is checked. The example
 synchronizes after each replay to replace the mapped input and read the
 output. A second pass adds a linear projection to 257 synthetic logits,
 selects the highest-scoring ID per row and gathers that embedding into
-the next input. Only the initial inputs come from the host. All 141
-replays queue before a single synchronization. The oracle reconstructs
+the next input. Only the initial inputs come from the host. One parent
+graph runs 141 copies of the captured step, followed by a single explicit
+synchronization. The runtime submits the child commands in order. The oracle reconstructs
 the inputs from the recorded IDs, recomputes the dense block and checks
 every decision from the seed onward. This exercises greedy generation
 with random weights. It has no tokenizer or model checkpoint.

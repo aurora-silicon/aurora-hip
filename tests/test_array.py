@@ -233,6 +233,38 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 other.clone()
 
+    def test_composite_graph(self):
+        with ar.Array(37) as x, ar.Array(37) as ones:
+            x.numpy().fill(1)
+            ones.numpy().fill(1)
+            with ar.capture() as scale:
+                ar.scal(2, x)
+            with ar.capture() as add:
+                ar.axpy(1, ones, x)
+            self.addCleanup(scale.close)
+            self.addCleanup(add.close)
+            pair = ar.sequence(scale, add)
+            self.addCleanup(pair.close)
+            run = ar.sequence(pair, pair, scale)
+            self.addCleanup(run.close)
+            self.assertEqual(run.node_types, ('graph',) * 3)
+            with self.assertRaises(ValueError):
+                run.set_enabled(0, False)
+            scale.set_enabled(0, False)
+            with self.assertRaises(ValueError):
+                ar.sequence(scale)
+            with self.assertRaises(ValueError):
+                ar.sequence()
+            scale.close()
+            add.close()
+            pair.close()
+            cloned = run.clone()
+            self.addCleanup(cloned.close)
+            run.close()
+            cloned.replay()
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), 14)
+
     def test_capture_cleanup(self):
         with ar.Array(4) as a:
             a.numpy().fill(2)

@@ -82,8 +82,12 @@ def main(generate=False, quantized=False):
                 greedy(logits, embedding, cursor, history, x)
         scope.callback(graph.close)
         if generate:
-            for _ in range(steps):
-                graph.replay()
+            # Keep the token feedback loop on device. The composite owns
+            # the child commands and storage after the step wrapper closes.
+            generate_all = ar.sequence(*([graph] * steps))
+            scope.callback(generate_all.close)
+            graph.close()
+            generate_all.replay()
             ar.synchronize()
             ids = history.numpy().copy()
             assert np.all((ids >= 0) & (ids < vocab))
