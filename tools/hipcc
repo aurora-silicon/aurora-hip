@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Compile Aurora HIP source through hipvk and a host C++ compiler."""
+
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+import hipvk
+
+BINDIR = Path(__file__).resolve().parent
+PREFIX = BINDIR.parent
+VERSION = 'Aurora HIP hipcc (experimental, Vulkan 1.1)'
+HELP = """Usage: hipcc [host compiler options] [-c] input.hip ... [-lhipblas] [-o output]
+
+Translate .hip kernels, then compile or link with the host C++ compiler.
+Pass host-only C++ files and object files directly. Link the Aurora HIP
+runtime by default. Add -lhipblas for the Aurora hipBLAS subset.
+
+Environment:
+  CXX                   host C++ compiler (default c++)
+  AURORA_HIP_BUILD_DIR  directory containing the Aurora runtime libraries
+"""
+
+# Preserve option values even if a header, output or macro ends in ".hip".
+WITH_VALUE = {
+    '-o', '-I', '-D', '-U', '-isystem', '-iquote', '-idirafter', '-include',
+    '-imacros', '-isysroot', '--sysroot', '-L', '-l', '-MF', '-MT', '-MQ',
+    '-Xcompiler', '-Xlinker', '-Xpreprocessor', '-Xassembler', '-target', '-B',
+}
+NO_LINK = {'-c', '-S', '-E', '-fsyntax-only', '-M', '-MM'}
+
+
+def library_dir():
+    default = PREFIX / ('build' if BINDIR.name == 'tools' else 'lib')
+    return Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve()
+
+
+def link_libraries(blas):
+    directory = library_dir()
+    result = []
+    for name in (['aurora_hipblas', 'aurora_hip'] if blas else ['aurora_hip']):
+        archive = directory / f'lib{name}.a'
+        shared = directory / f'lib{name}.so'
+        if archive.is_file():
+            result.append(str(archive))
+        elif shared.is_file():
+            result.extend([str(shared), '-Xlinker', '-rpath', '-Xlinker', str(directory)])
+        else:
+            raise ValueError(f'missing {archive} or {shared.name}. Build Aurora HIP or '
+                             'set AURORA_HIP_BUILD_DIR to the library directory')
+    return result + ['-lvulkan']
+
+
+def lower(path, directory):
+    directory.mkdir()
+    target = directory / (path.stem + '.cpp')
+    try:
+        target.write_text(hipvk.translate(path.read_text()))
+    except (ValueError, OSError) as exc:
+        raise ValueError(f'{path}: {exc}') from exc
+    return ['-iquote', str(path.resolve().parent), str(target)]
+
+
+def command(args, temp):
+    compiler = shlex.split(os.environ.get('CXX', 'c++'))
+    if not compiler:
+        raise ValueError('empty CXX command')
+    result = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
+    link = True
+    blas = False
+    output = None
+    sources = []
+    tokens = iter(args)
+    for arg in tokens:
+        if arg == '-lhipblas':
+            blas = True
+        elif arg in WITH_VALUE:
+            value = next(tokens, None)
+            if value is None:
+                raise ValueError(f'{arg} requires a value')
+            if arg == '-l' and value == 'hipblas':
+                blas = True
+                continue
+            if arg == '-o':
+                output = value
+            result.extend([arg, value])
+        elif arg.startswith('-'):
+            if arg in NO_LINK:
+                link = False
+            if arg.startswith('-o') and len(arg) > 2:
+                output = arg[2:]
+            if arg.startswith(('-x', '--offload-arch', '--amdgpu-target')):
+                raise ValueError(f'unsupported option {arg}. Use .hip inputs for Vulkan kernels')
+            result.append(arg)
+        else:
+            path = Path(arg)
+            sources.append(path)
+            if path.suffix == '.hip':
+                result.extend(lower(path, temp / str(len(sources))))
+            else:
+                result.append(arg)
+    if not sources:
+        raise ValueError('no input files')
+    if output and any(Path(output).resolve() == source.resolve() for source in sources):
+        raise ValueError('output would overwrite an input file')
+    if link:
+        result.extend(link_libraries(blas))
+    return result
+
+
+def main(args):
+    if args == ['--version']:
+        print(VERSION)
+        return 0
+    if args in (['-h'], ['--help']):
+        print(HELP, end='')
+        return 0
+    try:
+        with tempfile.TemporaryDirectory(prefix='hipcc-') as directory:
+            return subprocess.run(command(args, Path(directory))).returncode
+    except (ValueError, OSError) as exc:
+        print(f'hipcc: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

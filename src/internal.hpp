@@ -6,9 +6,18 @@
 namespace aurora {
 // The runtime holds its device mutex around all queue operations. Synchronize
 // before touching or freeing any mapped buffer that a dispatch might use.
+// Stream and event markers snapshot the last successful queue submission.
+// A marker remains valid after its fence has been retired.
+uint64_t submitted();
+hipError_t synchronizeThrough(VkDevice device, uint64_t serial);
+hipError_t queryThrough(VkDevice device, uint64_t serial);
 hipError_t synchronize(VkDevice device);
 hipError_t query(VkDevice device);
 void clearPipelines(VkDevice device);
+// The caller checks usage, range and alignment. Null source selects fill.
+hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family,
+                    VkBuffer dst, VkDeviceSize dstOffset, VkBuffer src,
+                    VkDeviceSize srcOffset, VkDeviceSize bytes, uint32_t fillWord);
 hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,

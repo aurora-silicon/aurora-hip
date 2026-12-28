@@ -1,0 +1,77 @@
+"""Exercise hipcc from a working directory outside the source tree."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(build_dir, installed):
+    env = os.environ.copy()
+    if installed:
+        driver = installed.resolve()
+        env.pop('AURORA_HIP_BUILD_DIR', None)
+    else:
+        driver = ROOT / 'tools' / 'hipcc'
+        env['AURORA_HIP_BUILD_DIR'] = str(build_dir.resolve())
+
+    with tempfile.TemporaryDirectory(prefix='hipcc test ') as temp:
+        cwd = Path(temp)
+
+        def run(*args, error=None):
+            proc = subprocess.run(args, env=env, cwd=cwd, text=True, capture_output=True)
+            if error is None:
+                ok = proc.returncode == 0
+            else:
+                ok = proc.returncode != 0 and error in proc.stderr and 'Traceback' not in proc.stderr
+            if not ok:
+                raise RuntimeError(f'{args} returned {proc.returncode}\n{proc.stdout}{proc.stderr}')
+            return proc.stdout
+
+        if 'Aurora HIP' not in run(driver, '--version'):
+            raise RuntimeError('unexpected driver version')
+        run(driver, '-o', error='requires a value')
+        run(driver, 'missing.hip', error='missing.hip')
+        (cwd / 'bad.hip').write_text('__global__ void bad(double* a) {}')
+        run(driver, '-c', 'bad.hip', error='unsupported kernel argument')
+
+        # Single-step translation and linking, including a nontrivial kernel.
+        run(driver, ROOT / 'tests' / 'reduce.hip', '-O2', '-o', 'test reduce')
+        run(cwd / 'test reduce')
+
+        # A quoted include relative to the input file must survive translation.
+        # Link separately to exercise both default object naming and hipBLAS.
+        subdir = cwd / 'source dir'
+        subdir.mkdir()
+        (subdir / 'local.h').write_text('#define EXPECTED 17\n')
+        (subdir / 'driver.hip').write_text(r'''
+#include "local.h"
+#include <hipblas/hipblas.h>
+static_assert(COMPILE_FLAG == EXPECTED);
+__global__ void store(int* out, int value) { out[0] = value; }
+int main() {
+    hipblasHandle_t handle;
+    if (hipblasCreate(&handle) || hipblasDestroy(handle)) return 1;
+    int* out = nullptr;
+    if (hipMalloc(&out, sizeof(int))) return 2;
+    store<<<1, 1>>>(out, EXPECTED);
+    int result = 0;
+    if (hipGetLastError() || hipDeviceSynchronize()) return 3;
+    if (hipMemcpy(&result, out, sizeof(int), hipMemcpyDeviceToHost)) return 4;
+    return hipFree(out) || result != EXPECTED;
+}
+''')
+        run(driver, '-c', '-DCOMPILE_FLAG=17', subdir / 'driver.hip')
+        run(driver, 'driver.o', '-lhipblas', '-o', 'test_driver')
+        run(cwd / 'test_driver')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('build_dir', type=Path)
+    parser.add_argument('installed_hipcc', nargs='?', type=Path)
+    options = parser.parse_args()
+    check(options.build_dir, options.installed_hipcc)

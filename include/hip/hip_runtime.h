@@ -11,16 +11,30 @@ struct dim3 {
 };
 
 enum hipError_t {
-    hipSuccess = 0, hipErrorInvalidValue = 1, hipErrorOutOfMemory = 2,
-    hipErrorInitializationError = 3, hipErrorInvalidConfiguration = 9,
-    hipErrorInvalidDevicePointer = 17, hipErrorInvalidMemcpyDirection = 21,
-    hipErrorNoDevice = 100, hipErrorInvalidDevice = 101,
-    hipErrorInvalidResourceHandle = 400, hipErrorNotReady = 600, hipErrorLaunchFailure = 719, hipErrorNotSupported = 801, hipErrorUnknown = 999
+    hipSuccess = 0,
+    hipErrorInvalidValue = 1,
+    hipErrorOutOfMemory = 2,
+    hipErrorInitializationError = 3,
+    hipErrorInvalidConfiguration = 9,
+    hipErrorInvalidDevicePointer = 17,
+    hipErrorInvalidMemcpyDirection = 21,
+    hipErrorNoDevice = 100,
+    hipErrorInvalidDevice = 101,
+    hipErrorInvalidResourceHandle = 400,
+    hipErrorNotReady = 600,
+    hipErrorLaunchFailure = 719,
+    hipErrorNotSupported = 801,
+    hipErrorUnknown = 999
 };
 enum hipMemcpyKind {
-    hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost,
-    hipMemcpyDeviceToDevice, hipMemcpyDefault
+    hipMemcpyHostToHost,
+    hipMemcpyHostToDevice,
+    hipMemcpyDeviceToHost,
+    hipMemcpyDeviceToDevice,
+    hipMemcpyDefault
 };
+using hipEvent_t = struct ihipEvent_t*;
+constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
 struct hipDeviceProp_t {
     char name[256];
@@ -40,31 +54,38 @@ hipError_t hipFree(void* ptr);
 hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
 hipError_t hipMemset(void* dst, int value, size_t bytes);
 hipError_t hipDeviceSynchronize();
+hipError_t hipEventCreate(hipEvent_t* event);
+hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags);
+hipError_t hipEventDestroy(hipEvent_t event);
+hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr);
+hipError_t hipEventQuery(hipEvent_t event);
+hipError_t hipEventSynchronize(hipEvent_t event);
+hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags);
 hipError_t hipStreamCreate(hipStream_t* stream);
 hipError_t hipStreamDestroy(hipStream_t stream);
 hipError_t hipStreamSynchronize(hipStream_t stream);
 hipError_t hipStreamQuery(hipStream_t stream);
-hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, hipStream_t stream = nullptr);
+hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
+                          hipStream_t stream = nullptr);
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream = nullptr);
 hipError_t hipGetLastError();
 hipError_t hipPeekAtLastError();
 const char* hipGetErrorName(hipError_t error);
 const char* hipGetErrorString(hipError_t error);
 }
-template<class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
+template <class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
     return hipMalloc(reinterpret_cast<void**>(ptr), bytes);
 }
 
 namespace aurora {
-template<class T> uint32_t bits(T value) {
+template <class T> uint32_t bits(T value) {
     static_assert(sizeof(T) == 4);
     uint32_t word;
     std::memcpy(&word, &value, sizeof(word));
     return word;
 }
-hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
-                  const uint32_t* code, size_t bytes,
-                  std::initializer_list<const void*> pointers,
+hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
+                  size_t bytes, std::initializer_list<const void*> pointers,
                   std::initializer_list<uint32_t> scalars);
-}
+} // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

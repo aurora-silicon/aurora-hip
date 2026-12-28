@@ -24,13 +24,25 @@ enum hipblasPointerMode_t { HIPBLAS_POINTER_MODE_HOST, HIPBLAS_POINTER_MODE_DEVI
 extern "C" {
 hipblasStatus_t hipblasCreate(hipblasHandle_t* handle);
 hipblasStatus_t hipblasDestroy(hipblasHandle_t handle);
+hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream);
+hipblasStatus_t hipblasGetStream(hipblasHandle_t handle, hipStream_t* stream);
 hipblasStatus_t hipblasSetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t mode);
 hipblasStatus_t hipblasGetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t* mode);
 
 hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,
                              const float* x, int incx, float* y, int incy);
 
+hipblasStatus_t hipblasScopy(hipblasHandle_t handle, int n, const float* x, int incx,
+                             float* y, int incy);
+hipblasStatus_t hipblasSscal(hipblasHandle_t handle, int n, const float* alpha,
+                             float* x, int incx);
+hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,
+                            const float* y, int incy, float* result);
+
 // Matrices are column-major. Leading dimensions count elements, including padding.
+hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
+                             const float* alpha, const float* a, int lda, const float* x,
+                             int incx, const float* beta, float* y, int incy);
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,

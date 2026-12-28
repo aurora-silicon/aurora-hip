@@ -1,0 +1,48 @@
+#include <cstdio>
+#include <hip/hip_runtime.h>
+#include <thread>
+#define REQUIRE(x)                                                                                 \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            std::fprintf(stderr, "line %d: %s\n", __LINE__, #x);                                   \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+int main() {
+    int count = 0;
+    REQUIRE(hipGetDeviceCount(&count) == hipSuccess && count == 1);
+    REQUIRE(hipSetDevice(1) == hipErrorInvalidDevice);
+    REQUIRE(hipPeekAtLastError() == hipErrorInvalidDevice);
+    hipError_t other = hipErrorUnknown;
+    std::thread worker([&] { other = hipGetLastError(); });
+    worker.join();
+    REQUIRE(other == hipSuccess && hipGetLastError() == hipErrorInvalidDevice);
+    REQUIRE(hipGetLastError() == hipSuccess);
+    char* p;
+    REQUIRE(hipMalloc(&p, 0) == hipSuccess && !p);
+    REQUIRE(hipMalloc(&p, 17) == hipSuccess);
+    void* base;
+    size_t size;
+    REQUIRE(hipMemGetAddressRange(&base, &size, p + 16) == hipSuccess && base == p && size == 17);
+    REQUIRE(hipMemset(p + 16, 42, 2) == hipErrorInvalidValue);
+    REQUIRE(hipMemsetAsync(p + 1, 42, 16) == hipSuccess);
+    char host[16];
+    REQUIRE(hipMemcpy(host, p + 1, 16, hipMemcpyDefault) == hipSuccess);
+    for (auto ch : host)
+        REQUIRE(ch == 42);
+    REQUIRE(hipMemcpy(host, p + 2, 16, hipMemcpyDeviceToHost) == hipErrorInvalidValue);
+    REQUIRE(hipMemcpy(host, p, 1, hipMemcpyHostToDevice) == hipErrorInvalidMemcpyDirection);
+    REQUIRE(hipFree(p + 1) == hipErrorInvalidDevicePointer);
+    REQUIRE(hipFree(p) == hipSuccess && hipFree(nullptr) == hipSuccess);
+    REQUIRE(hipFree(p) == hipErrorInvalidDevicePointer);
+    hipEvent_t event;
+    REQUIRE(hipEventCreate(&event) == hipSuccess);
+    REQUIRE(hipEventQuery(event) == hipSuccess);
+    REQUIRE(hipEventDestroy(event) == hipSuccess);
+    REQUIRE(hipEventQuery(event) == hipErrorInvalidResourceHandle);
+    hipStream_t stream;
+    REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+    REQUIRE(hipStreamDestroy(stream) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
+    std::puts("allocation bounds, errors and handles passed");
+}

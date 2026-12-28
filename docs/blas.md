@@ -1,0 +1,47 @@
+# FP32 hipBLAS subset
+
+Include `<hipblas/hipblas.h>` and link the CMake target `aurora_hipblas`.
+An ordinary C++17 host program can call the library directly. The library's
+kernels are translated from [blas.hip](../src/blas.hip) at build time.
+
+| Routine | Operation | Increments |
+| --- | --- | --- |
+| `hipblasScopy` | y = x | Signed, nonzero |
+| `hipblasSscal` | x = αx | Positive, otherwise a no-op |
+| `hipblasSaxpy` | y = αx + y | Signed, nonzero |
+| `hipblasSdot` | result = xᵀy | Signed, nonzero |
+| `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
+| `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
+
+Create one handle per concurrent caller with `hipblasCreate`. Select a live
+HIP stream with `hipblasSetStream` or use the default stream. Keep the stream
+alive while selected. Use `hipblasGetStream` to query it. Destroy the handle
+with `hipblasDestroy` to release any temporary reduction storage.
+
+## Memory and scalar conventions
+
+- Allocate vectors and matrices with Aurora's `hipMalloc`. Passing pointers
+  into a larger allocation works at float alignment. Matrix leading dimensions
+  count elements between consecutive column starts. For a negative vector
+  increment pass the lowest address of the view. Its first logical element
+  is at offset `(n - 1) * abs(inc)`.
+- `HIPBLAS_OP_N` keeps the matrix order. `HIPBLAS_OP_T` and `HIPBLAS_OP_C`
+  both transpose real matrices. A zero β skips the old output value. A zero α
+  skips the input matrices, and a zero inner dimension in GEMM skips α too.
+  Do not overlap output and input views, except for the in-place SCAL
+  operation or identical SAXPY vectors.
+- `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
+  dot result. The default is `HIPBLAS_POINTER_MODE_HOST`.
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Input scalars in
+  device mode are copied to the host and the stream is synchronized to
+  prepare push constants. A host dot result also waits for its copy.
+- Buffer ranges are checked against the underlying allocation. The full
+  allocation must fit a Vulkan storage buffer descriptor. Shaders use
+  32-bit element indices. The reduction tree can change rounding compared
+  with a sequential CPU implementation.
+
+The implementation covers these source APIs only. It does not load ROCm
+binaries or implement mixed precision. [The tests](../tests/blas.cpp)
+exercise non-square shapes, transposed storage, offsets, padding, signed
+increments, zero coefficients, a multi-pass GPU reduction and both pointer
+modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.

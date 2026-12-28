@@ -4,7 +4,11 @@
 #include <new>
 
 namespace {
+constexpr unsigned max_partials = 512;
+
 struct Context {
+    hipStream_t stream = nullptr;
+    float* workspace = nullptr;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
 };
 
@@ -13,6 +17,7 @@ hipblasStatus_t status(hipError_t result) {
     case hipSuccess: return HIPBLAS_STATUS_SUCCESS;
     case hipErrorOutOfMemory: return HIPBLAS_STATUS_ALLOC_FAILED;
     case hipErrorInvalidValue:
+    case hipErrorInvalidMemcpyDirection:
     case hipErrorInvalidDevicePointer: return HIPBLAS_STATUS_INVALID_VALUE;
     case hipErrorNotSupported: return HIPBLAS_STATUS_NOT_SUPPORTED;
     default: return HIPBLAS_STATUS_EXECUTION_FAILED;
@@ -21,8 +26,11 @@ hipblasStatus_t status(hipError_t result) {
 
 hipblasStatus_t scalar(hipblasHandle_t handle, const float* ptr, float& value) {
     if (!ptr) return HIPBLAS_STATUS_INVALID_VALUE;
-    if (static_cast<Context*>(handle)->mode == HIPBLAS_POINTER_MODE_DEVICE)
-        return status(hipMemcpy(&value, ptr, sizeof(value), hipMemcpyDeviceToHost));
+    auto ctx = static_cast<Context*>(handle);
+    if (ctx->mode == HIPBLAS_POINTER_MODE_DEVICE) {
+        auto err = hipMemcpyAsync(&value, ptr, sizeof(value), hipMemcpyDeviceToHost, ctx->stream);
+        return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+    }
     value = *ptr;
     return HIPBLAS_STATUS_SUCCESS;
 }
@@ -48,19 +56,62 @@ bool view(const float* ptr, uint64_t last, View& result) {
     return true;
 }
 
+// Negative BLAS increments start at the far end of the vector. The shader
+// uses unsigned arithmetic modulo 2^32 after we check both endpoints here.
+bool vector_view(const float* ptr, int n, int inc, View& result) {
+    uint64_t last = uint64_t(n - 1) * (inc < 0 ? -int64_t(inc) : inc);
+    if (!inc || !view(ptr, last, result)) return false;
+    if (inc < 0) result.offset += static_cast<unsigned>(last);
+    return true;
+}
+
 // All Vulkan 1.1 devices support at least 65535 groups per dimension.
 // Grid-stride loops cover longer vectors and tall or wide matrices too.
 unsigned groups(unsigned count, unsigned width) {
     return std::min(65535u, (count + width - 1) / width);
 }
 
-__global__ void saxpy_kernel(unsigned n, float alpha, const float* x, unsigned x0,
-                             unsigned incx, float* y, unsigned y0, unsigned incy) {
+__global__ void transform_kernel(unsigned n, float alpha, const float* x, unsigned x0,
+                                 unsigned incx, float* y, unsigned y0, unsigned incy, unsigned add) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
         unsigned xi = x0 + i * incx;
         unsigned yi = y0 + i * incy;
-        y[yi] = alpha * x[xi] + y[yi];
+        float value = x[xi];
+        if (alpha != 1.0f) value *= alpha;
+        if (add != 0u) value += y[yi];
+        y[yi] = value;
     }
+}
+
+hipblasStatus_t transform(Context* ctx, int n, float scale, const float* x, int incx,
+                          float* y, int incy, bool add) {
+    View vx, vy;
+    if (!vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    return status(hipLaunchKernelGGL(transform_kernel, dim3(groups(n, 128)), dim3(128), 0, ctx->stream,
+                                     n, scale, vx.base, vx.offset, incx, vy.base, vy.offset, incy, add));
+}
+
+// The first launch writes one partial dot product per block. A second launch
+// sums those partials without floating-point atomics or a CPU reduction.
+__global__ void reduce_kernel(unsigned n, const float* x, unsigned x0, unsigned incx,
+                              const float* y, unsigned y0, unsigned incy, unsigned product,
+                              float* result, unsigned start) {
+    __shared__ float sums[128];
+    unsigned lane = threadIdx.x;
+    float sum = 0.0f;
+    for (unsigned i = blockIdx.x * blockDim.x + lane; i < n; i += blockDim.x * gridDim.x) {
+        float term = x[x0 + i * incx];
+        if (product != 0u) term *= y[y0 + i * incy];
+        sum += term;
+    }
+    sums[lane] = sum;
+    __syncthreads();
+    for (unsigned step = 64u; step > 0u; step >>= 1u) {
+        if (lane < step) sums[lane] += sums[lane + step];
+        __syncthreads();
+    }
+    if (lane == 0u) result[start + blockIdx.x] = sums[0];
 }
 
 bool operation(hipblasOperation_t op) {
@@ -74,13 +125,13 @@ uint64_t last_element(int rows, int cols, int ld) {
 __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
                              const float* a, unsigned a0, unsigned ar, unsigned ac,
                              const float* b, unsigned b0, unsigned br, unsigned bc,
-                             float beta, float* c, unsigned c0, unsigned ldc) {
+                             float beta, float* c, unsigned c0, unsigned cr, unsigned ldc) {
     for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
         for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
             float sum = 0.0f;
             for (unsigned p = 0u; p < k; ++p)
                 sum += a[a0 + row * ar + p * ac] * b[b0 + p * br + col * bc];
-            unsigned i = c0 + col * ldc + row;
+            unsigned i = c0 + col * ldc + row * cr;
             // BLAS permits uninitialized C when beta is zero, including NaNs.
             float result = alpha * sum;
             if (beta != 0.0f) result += beta * c[i];
@@ -98,7 +149,27 @@ hipblasStatus_t hipblasCreate(hipblasHandle_t* handle) {
 
 hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
-    delete static_cast<Context*>(handle);
+    auto ctx = static_cast<Context*>(handle);
+    auto err = hipFree(ctx->workspace);
+    delete ctx;
+    return status(err);
+}
+
+hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    auto ctx = static_cast<Context*>(handle);
+    if (ctx->stream != stream && ctx->workspace) {
+        auto err = hipStreamSynchronize(ctx->stream);
+        if (err != hipSuccess) return status(err);
+    }
+    ctx->stream = stream;
+    return HIPBLAS_STATUS_SUCCESS;
+}
+
+hipblasStatus_t hipblasGetStream(hipblasHandle_t handle, hipStream_t* stream) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!stream) return HIPBLAS_STATUS_INVALID_VALUE;
+    *stream = static_cast<Context*>(handle)->stream;
     return HIPBLAS_STATUS_SUCCESS;
 }
 
@@ -126,18 +197,88 @@ hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,
     auto err = scalar(handle, alpha, scale);
     if (err != HIPBLAS_STATUS_SUCCESS || scale == 0) return err;
 
-    // Negative BLAS increments start at the far end of the given allocation.
-    // Unsigned 32-bit addition in the shader implements the signed step modulo
-    // 2^32 after validation of both endpoints here.
-    auto span = [n](int inc) { return uint64_t(n - 1) * (inc < 0 ? -int64_t(inc) : inc); };
-    View vx, vy;
-    if (!view(x, span(incx), vx) || !view(y, span(incy), vy))
+    return transform(static_cast<Context*>(handle), n, scale, x, incx, y, incy, true);
+}
+
+hipblasStatus_t hipblasScopy(hipblasHandle_t handle, int n, const float* x, int incx,
+                             float* y, int incy) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (n <= 0) return HIPBLAS_STATUS_SUCCESS;
+    return transform(static_cast<Context*>(handle), n, 1, x, incx, y, incy, false);
+}
+
+hipblasStatus_t hipblasSscal(hipblasHandle_t handle, int n, const float* alpha, float* x, int incx) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (n <= 0 || incx <= 0) return HIPBLAS_STATUS_SUCCESS;
+    float scale;
+    auto err = scalar(handle, alpha, scale);
+    if (err != HIPBLAS_STATUS_SUCCESS || scale == 1) return err;
+    return transform(static_cast<Context*>(handle), n, scale, x, incx, x, incx, false);
+}
+
+hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,
+                            const float* y, int incy, float* result) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!result) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    bool host = ctx->mode == HIPBLAS_POINTER_MODE_HOST;
+    if (n <= 0) {
+        if (!host) return status(hipMemsetAsync(result, 0, sizeof(float), ctx->stream));
+        *result = 0;
+        return HIPBLAS_STATUS_SUCCESS;
+    }
+    View vx, vy, dst{};
+    if (!vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy) ||
+        (!host && !view(result, 0, dst))) return HIPBLAS_STATUS_INVALID_VALUE;
+    unsigned count = std::min(max_partials, groups(n, 512));
+    if ((host || count > 1) && !ctx->workspace) {
+        auto err = hipMalloc(&ctx->workspace, (max_partials + 1) * sizeof(float));
+        if (err != hipSuccess) return status(err);
+    }
+    if (host) dst = {ctx->workspace, max_partials};
+    View partial = count == 1 ? dst : View{ctx->workspace, 0};
+    auto err = hipLaunchKernelGGL(reduce_kernel, dim3(count), dim3(128), 0, ctx->stream, n,
+                                  vx.base, vx.offset, incx, vy.base, vy.offset, incy, 1,
+                                  partial.base, partial.offset);
+    if (err != hipSuccess) return status(err);
+    if (count > 1) {
+        err = hipLaunchKernelGGL(reduce_kernel, dim3(1), dim3(128), 0, ctx->stream, count,
+                                 partial.base, 0, 1, partial.base, 0, 1, 0, dst.base, dst.offset);
+        if (err != hipSuccess) return status(err);
+    }
+    if (!host) return HIPBLAS_STATUS_SUCCESS;
+    err = hipMemcpyAsync(result, dst.base + dst.offset, sizeof(float), hipMemcpyDeviceToHost, ctx->stream);
+    return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+}
+
+hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
+                             const float* alpha, const float* a, int lda, const float* x,
+                             int incx, const float* beta, float* y, int incy) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(trans)) return HIPBLAS_STATUS_INVALID_ENUM;
+    if (m < 0 || n < 0 || lda < std::max(1, m) || !incx || !incy)
         return HIPBLAS_STATUS_INVALID_VALUE;
-    if (incx < 0) vx.offset += static_cast<unsigned>(span(incx));
-    if (incy < 0) vy.offset += static_cast<unsigned>(span(incy));
-    hipLaunchKernelGGL(saxpy_kernel, dim3(groups(n, 128)), dim3(128), 0, nullptr,
-                       n, scale, vx.base, vx.offset, incx, vy.base, vy.offset, incy);
-    return status(hipGetLastError());
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    float scaleA, scaleY;
+    auto err = scalar(handle, alpha, scaleA);
+    if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    err = scalar(handle, beta, scaleY);
+    if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    if (scaleA == 0 && scaleY == 1) return HIPBLAS_STATUS_SUCCESS;
+
+    bool ta = trans != HIPBLAS_OP_N;
+    int rows = ta ? n : m;
+    int k = scaleA == 0 ? 0 : (ta ? m : n);
+    View vy;
+    if (!vector_view(y, rows, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    View va = vy, vx = vy;
+    if (k && (!view(a, last_element(m, n, lda), va) || !vector_view(x, k, incx, vx)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    // The vector is a single column. Its row stride is the BLAS increment.
+    auto stream = static_cast<Context*>(handle)->stream;
+    return status(hipLaunchKernelGGL(sgemm_kernel, dim3(groups(rows, 128)), dim3(128), 0, stream,
+                                     rows, 1, k, scaleA, va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
+                                     vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0));
 }
 
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
@@ -169,8 +310,9 @@ hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
     if (k && (!view(a, last_element(ta ? k : m, ta ? m : k, lda), va) ||
               !view(b, last_element(tb ? n : k, tb ? k : n, ldb), vb)))
         return HIPBLAS_STATUS_INVALID_VALUE;
-    hipLaunchKernelGGL(sgemm_kernel, dim3(groups(m, 16), groups(n, 8)), dim3(16, 8), 0, nullptr,
-                       m, n, k, scaleA, va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
-                       vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb, scaleC, vc.base, vc.offset, ldc);
-    return status(hipGetLastError());
+    auto stream = static_cast<Context*>(handle)->stream;
+    return status(hipLaunchKernelGGL(sgemm_kernel, dim3(groups(m, 16), groups(n, 8)), dim3(16, 8),
+                                     0, stream, m, n, k, scaleA, va.base, va.offset, ta ? lda : 1,
+                                     ta ? 1 : lda, vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
+                                     scaleC, vc.base, vc.offset, 1, ldc));
 }

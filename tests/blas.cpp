@@ -93,6 +93,58 @@ void gemm(hipblasHandle_t handle, hipblasOperation_t ta, hipblasOperation_t tb, 
     dc.check(c);
 }
 
+void vectors(hipblasHandle_t h) {
+    Buffer x({1, 9, 2, 9, 3}), y({8, 0, 8, 0, 8, 0});
+    const float alpha = -2;
+    CHECK(hipblasScopy(h, 3, x.ptr, -2, y.ptr + 1, 2) == HIPBLAS_STATUS_SUCCESS);
+    y.check({8, 3, 8, 2, 8, 1});
+    CHECK(hipblasSscal(h, 3, &alpha, y.ptr + 1, 2) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSscal(h, 3, &alpha, y.ptr + 1, -2) == HIPBLAS_STATUS_SUCCESS);
+    y.check({8, -6, 8, -4, 8, -2});
+
+    float result = 1;
+    CHECK(hipblasSdot(h, 3, x.ptr, -2, y.ptr + 1, 2, &result) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(result == -28);
+    CHECK(hipblasSdot(h, 0, nullptr, 1, nullptr, 1, &result) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(result == 0);
+
+    // Exceed the number of lanes in the first pass and leave a tail.
+    const int n = 270001;
+    Vector a(n), b(n);
+    float expected = 0;
+    for (int i = 0; i < n; ++i) {
+        a[i] = i % 9 - 3;
+        b[i] = i % 5 - 1;
+        expected += a[i] * b[i];
+    }
+    Buffer da(a), db(b), dst({7, 0, 7});
+    CHECK(hipblasSdot(h, n, da.ptr, 1, db.ptr, 1, &result) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(result == expected);
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_DEVICE) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSdot(h, n, da.ptr, 1, db.ptr, 1, dst.ptr + 1) == HIPBLAS_STATUS_SUCCESS);
+    dst.check({7, expected, 7});
+    CHECK(hipblasSdot(h, 0, nullptr, 1, nullptr, 1, dst.ptr + 1) == HIPBLAS_STATUS_SUCCESS);
+    dst.check({7, 0, 7});
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST) == HIPBLAS_STATUS_SUCCESS);
+}
+
+void gemv(hipblasHandle_t h) {
+    // A = [[1, 3, 5], [2, 4, 6]] with a padding element after each column.
+    Buffer a({1, 2, 9, 3, 4, 9, 5, 6, 9}), x({1, 9, 2, 9, 3}), y({3, 9, 4, 9, 5});
+    const float alpha = -2, beta = 0.5f, zero = 0;
+    CHECK(hipblasSgemv(h, HIPBLAS_OP_N, 2, 3, &alpha, a.ptr, 3, x.ptr, -2,
+                       &beta, y.ptr, -2) == HIPBLAS_STATUS_SUCCESS);
+    y.check({-38.5f, 9, -26, 9, 5});
+    CHECK(hipblasSgemv(h, HIPBLAS_OP_T, 2, 3, &alpha, a.ptr, 3, x.ptr, 2,
+                       &zero, y.ptr, 2) == HIPBLAS_STATUS_SUCCESS);
+    y.check({-10, 9, -22, 9, -34});
+    CHECK(hipblasSgemv(h, HIPBLAS_OP_C, 2, 3, &zero, nullptr, 3, nullptr, 2,
+                       &beta, y.ptr, 2) == HIPBLAS_STATUS_SUCCESS);
+    y.check({-5, 9, -11, 9, -17});
+    CHECK(hipblasSgemv(h, HIPBLAS_OP_N, 2, 3, &alpha, a.ptr, 3, x.ptr, 3,
+                       &zero, y.ptr, 1) == HIPBLAS_STATUS_INVALID_VALUE);
+}
+
 void edge_cases(hipblasHandle_t h) {
     constexpr auto op = HIPBLAS_OP_N;
     constexpr float zero = 0, one = 1, two = 2;
@@ -143,7 +195,16 @@ int main() {
     for (auto ta : {HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_OP_C})
         for (auto tb : {HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_OP_C})
             gemm(handle, ta, tb, ta == tb ? 0.0f : 0.25f);
+    hipStream_t stream, selected;
+    CHECK(hipblasGetStream(handle, &selected) == HIPBLAS_STATUS_SUCCESS && !selected);
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    CHECK(hipblasSetStream(handle, stream) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasGetStream(handle, &selected) == HIPBLAS_STATUS_SUCCESS && selected == stream);
+    vectors(handle);
+    gemv(handle);
     edge_cases(handle);
+    CHECK(hipblasSetStream(handle, nullptr) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
     CHECK(hipblasDestroy(handle) == HIPBLAS_STATUS_SUCCESS);
     std::puts("hipBLAS FP32 checks passed");
 }
