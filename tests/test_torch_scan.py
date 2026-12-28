@@ -71,6 +71,21 @@ class Prefix(unittest.TestCase):
             torch.testing.assert_close(torch.autograd.grad(actual, x, seed),
                                        torch.autograd.grad(ref, x, seed))
 
+    def test_randomized_segments(self):
+        torch.manual_seed(2777)
+        for i in range(48):
+            lengths = torch.randint(0, 170, (1 + i,), dtype=(torch.int32, torch.int64)[i % 2])
+            lengths[0] = i + 1
+            x = torch.randn(i % 5 + 1, int(lengths.sum()), 1 + i % 3).transpose(0, 1)
+            x.requires_grad_()
+            for reduction in ('sum', 'mean'):
+                actual = ops.segment_reduce(x, reduction, lengths=lengths)
+                ref = torch.segment_reduce(x, reduction, lengths=lengths)
+                torch.testing.assert_close(actual, ref, equal_nan=True, atol=4e-5, rtol=2e-5)
+                seed = torch.randn_like(ref)
+                torch.testing.assert_close(torch.autograd.grad(actual, x, seed),
+                                           torch.autograd.grad(ref, x, seed))
+
     def test_segments(self):
         keys = torch.tensor([4, 4, 2, 2, 4, 4, 4, 1], dtype=torch.int32)
         x = torch.arange(8.).requires_grad_()

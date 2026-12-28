@@ -400,3 +400,32 @@ after adding that example. The subsequent 50-case randomized test
 also passed. Maximum relative solution and gradient errors against
 CPU GELS were 1.06e-6 and 4.85e-6, respectively, on the seeded inputs.
 These checks assume full column rank for the solve.
+
+## 2026-12-28, segmented operations and launch bounds
+
+At `c096dd6`, M1, M4, M5 Max and M5 Ultra each passed 86 ARM64
+programs and four capability overrides on daily41, Borealis 2084903cff9.
+The same archive contained three precompiled Triton modules and a
+mixed v7 HIPRTC module. Nine Vulkan shaders passed offline validation.
+The Macs ran the precompiled code. Runtime compilation ran on Framework.
+
+The transpose test covered a 53 × 37 matrix, a padded 16 × 17 shared
+tile, subviews and partial edge blocks. Direct launches enforced the
+product of three block dimensions. The mixed module reported a bound
+of 64 for its affine kernel and rejected a 5 × 13 × 1 block. GEAM,
+scan by key and reduction by key exercised graph replay. Trajectory
+reconstruction matched all 49,161 coordinates across 35 tracks. The
+graph Laplacian matched CPU assembly for 36,868 contributions, 16,595
+distinct entries and all 769 row sums.
+
+Framework passed 86 static Clang checks. The shared run passed 129 tests
+including 29 native AMD HIP executions and 20 additional SDK syntax
+checks. Python tests ran on Radeon Vulkan. The motion example recovered
+all three gains within 1e-6, with final position loss 2.15e-13.
+
+At `e9aaeb9`, 20 targeted checks passed after extending PyTorch
+segment sums and means to feature columns. The variable-length example
+classified 36 of 36 held-out synthetic collections correctly and matched
+the eager training trajectory. A subsequent seeded test compared 96
+segment reductions and their gradients with PyTorch. Maximum absolute
+forward error was 1.91e-5. Empty means were compared as NaNs.
