@@ -5,16 +5,24 @@ Vulkan compute shaders in a C++17 host program. The default backend is
 `hipvk`. Set `AURORA_HIP_CLANG_SPV=1` to select Clang for all HIP inputs in
 a build. CUDA inputs and `--genco` continue to use the default backend.
 
-Use matching LLVM 23 tools (`clang++`, `opt`,
-`libLLVM.so`, Python `clang.cindex` and libclang), ROCm headers under
-`/opt/rocm` and SPIRV-Tools. Build the host with the Aurora headers and
-runtime. Clang targets Vulkan 1.2 and SPIR-V 1.5 by default. The adapter
+## Standalone Linux toolchain
+
+On aarch64 and x86_64 use the native host C++17 compiler, Vulkan SDK,
+SPIRV-Tools and matching LLVM 23 tools. Install `clang++` with the AMDGPU
+target, `llvm-dis`, `opt`, `libLLVM-23.so` or `libLLVM.so`, libclang and
+the matching Python `clang.cindex` bindings. The Clang driver discovers
+the host include paths. Both the bitcode compiler and libclang use
+`-nogpuinc -nogpulib` and force-include the SDK's
+`hip/aurora_device_runtime.h`. Neither HIPRTC nor the Clang backend needs
+a ROCm installation, AMD GPU, device library or `llvm-link` by default.
+
+The shader target defaults to Vulkan 1.2 and SPIR-V 1.5. The adapter
 must support buffer device addresses and shader Int64, plus the scalar
-and subgroup features used by the kernel. Set `ROCM_PATH` to use another
-ROCm installation. From the repository root, run
+and subgroup features used by the kernel. From the repository root, run
 
 ```sh
-cmake -S . -B build
+export ROCM_PATH=/nonexistent
+cmake -S . -B build -DCMAKE_POSITION_INDEPENDENT_CODE=ON
 cmake --build build --target aurora_hip aurora_hipblas
 tools/hipcc --clang-spv -O3 -Iexamples -DNDEBUG examples/flash_attn2_fp16.hip -lhipblas -o build/flash16
 build/flash16
@@ -25,7 +33,7 @@ build/stream
 Set `AURORA_HIP_BUILD_DIR` if the libraries are outside `build/`. The driver
 needs `hip_clang_spv.py` alongside `hipcc`. It forwards `-I`, `-D`, `-U`,
 `-isystem`, `-include` and `-O` options to the device and host compilers.
-The device pass uses ROCm's HIP headers and defaults to `-O2`. At `-O0`
+The device pass defaults to `-O2`. At `-O0`
 LLVM still inlines helpers and promotes stack variables before translation.
 
 For CMake projects compiling HIP as C++, use `-x hip` before `.cc` or
@@ -34,7 +42,11 @@ or archives. Translation units without kernels still compile and link.
 In Clang mode the driver accepts and discards `--offload-arch=...`,
 `--amdgpu-target=...`, `-fgpu-rdc`, `-fno-gpu-rdc` and `-mprintf-kind=...`.
 These options do not enable relocatable device code, select a Vulkan
-adapter or change device printing.
+adapter or change device printing. The driver forwards `-std=`, `-fPIC` and
+`-pthread` to both compilers. Use a PIC runtime when linking a shared
+library with `-shared`. Dependency flags `-MD` and `-MMD` accept `-MT` and
+`-MF` with a single device input. Explicit `-x cuda` still selects the
+CUDA subset handled by hipvk.
 
 For example, run the optional Catch2 cases with a local Catch2 v3 prefix
 in `$catch2` and the Aurora runtime in `build/`.
@@ -70,9 +82,18 @@ The suite builds the programs in `tests/clang_spv/`, selected top-level
 tests and seven examples. It checks device addresses, graph replay, HIPRTC
 module metadata, flag forwarding, globals, 64-bit atomics, the descriptor
 fallback and the FP16, vote and ballot launch guards.
-When `/opt/rocm/bin/hipcc` is present, it repeats the FP16/struct,
-C++17/vote, special math and host-only cases on native ROCm for gfx1151.
-It compiles up to three programs concurrently and runs them serially.
+The GGML fixture combines a quantized block array, pointer-bearing record,
+device row table, signed packed dot products, half2 FMA and two explicit
+32-lane reductions. It compares both rows with a CPU calculation. The
+suite compiles up to three programs concurrently and runs them serially.
+
+### Optional ROCm comparison
+
+Set `AURORA_HIP_USE_ROCM_HEADERS=1` to opt into ROCm HIP headers and OCML
+bitcode. Set `ROCM_PATH` to that installation (default `/opt/rocm`).
+This mode needs `llvm-link` for OCML functions. With a native `bin/hipcc`
+the suite also repeats the FP16/struct, C++17/vote, special math and
+host-only cases on gfx1151. Setting `ROCM_PATH` alone never enables it.
 
 ## Earlier compatibility sweep with the descriptor backend
 
@@ -124,8 +145,10 @@ done
 ## Translation
 
 Clang compiles the device side for gfx1151 with optimization and inlining.
-A temporary device header preserves native subgroup width, votes, ballots
-and shuffle arguments before ROCm can fold them into AMD-specific operations.
+The gfx1151 target supplies LLVM IR on both host architectures. Aurora's
+device header preserves subgroup width, votes, ballots and shuffle
+arguments until shader translation. Vulkan supplies the actual subgroup
+width. Kernels requiring 32 lanes can pass an explicit width of 32.
 LLVM scalarizes vectors and simplifies loops. The translator walks bitcode
 with the LLVM C API and uses its data layout for field offsets
 and pointer arithmetic. Libclang identifies kernel declarations and template
@@ -189,7 +212,7 @@ its existing bundle format.
 ### Vulkan 1.1 fallback
 
 Set `AURORA_HIP_DISABLE_BDA=1` when compiling and running to use logical
-storage buffer descriptors. The standalone translator also accepts
+storage buffer descriptors. Both `hipcc` and the standalone translator accept
 `--no-bda`. Recompile existing shaders when switching modes. The legacy
 path validates for both Vulkan 1.1 and 1.2. It uses 32-bit byte offsets
 within each descriptor, one push constant word per pointer, and a fixed
@@ -239,11 +262,15 @@ or buffers.
   `AURORA_HIP_DISABLE_VOTE=1` and `AURORA_HIP_DISABLE_BALLOT=1` independently
   reject launches requiring the disabled feature with `hipErrorNotSupported`.
 - `__shfl`, `__shfl_xor`, `__shfl_up` and `__shfl_down` handle 32-bit values
-  and native or constant power-of-two widths. `warpSize` comes from Vulkan.
+  and native or constant power-of-two widths. Half, half2 and 64-bit
+  values use one or two 32-bit shuffles. `warpSize` comes from Vulkan.
   The runtime checks subgroup features and the minimum explicit width.
 - Relaxed global and shared 32-bit integer add, subtract, min, max, bitwise
   operations, exchange, CAS and wrapping increment/decrement. FP32 exchange
   preserves bits. FP32 add retries integer CAS, including for NaN inputs.
+  Atomic suffixes `_block` and `_system` use the same Vulkan scopes as
+  the ordinary calls. Shared memory uses workgroup scope and global
+  memory uses device scope. Concurrent host atomics are unsupported.
 - FP32 arithmetic, FMA, rounding, min/max, absolute value, sign copy,
   classification, positive difference and nextafter. Exponentials and
   logarithms include bases 2 and 10, `expm1f` and `log1pf`. Also supported
@@ -266,12 +293,35 @@ or buffers.
   integer operations coexist with native 64-bit address arithmetic.
 - FP64 and 64-bit atomics require the corresponding device features.
 
+## Portable math precision
+
+Global C functions and the corresponding C++ `std::` overloads use
+LLVM intrinsics, GLSL.std.450 instructions and inline arithmetic.
+Double arithmetic, FMA, square root, rounding, min/max, sign and exponent
+operations use FP64. GLSL transcendental functions use FP32. The default
+double overloads for trigonometric, hyperbolic, exponential, logarithmic,
+power, cube root, hypot, error and gamma functions narrow to float and
+widen the result. Expect FP32 range and precision, including overflow,
+underflow and loss of accuracy near poles and on large arguments.
+Half and BF16 math generally evaluates in float and rounds on conversion.
+
+The portable library-math fixture checks positive and negative samples
+from 0.125 through 7.25 in magnitude, plus 256 single-precision samples
+and 32 half pairs. For approximate functions it accepts absolute error
+up to `3e-5 * max(1, abs(reference))` or the original ULP tolerance.
+The exact remainder and nextafter checks remain. The optional OCML run
+retains the extreme FP64 inputs through 1.7e308 and the original ULP
+limits. These are fixture tolerances, not general accuracy guarantees.
+The Bessel J and Y series use FP64 accumulators, and forward recurrence
+can lose accuracy near zero. Device clocks are logical invocation
+counters. Device assertions and printing produce no host diagnostics.
+
 ## Limits
 
 Host and device record layouts must agree. Unions with pointer fields
 have no reliable active-member information and are rejected. Device
 symbol initializers cannot relocate pointers to other symbols. Irreducible
 control flow, non-inlined device calls and some vector operations remain
-unsupported. Host code must parse with ROCm headers and compile with
-Aurora headers. Unsupported LLVM instructions produce a translation
+unsupported. The host code must parse in Clang HIP mode and compile as
+ordinary C++ with Aurora headers. Unsupported LLVM instructions produce a translation
 diagnostic.

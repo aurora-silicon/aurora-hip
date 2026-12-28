@@ -41,7 +41,7 @@ static_assert(Words * 4 <= slotBytes, "an image descriptor must fit its slot");
 } // namespace image
 } // namespace aurora
 
-#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__)
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__))
 namespace aurora {
 namespace image {
 using Slot = const unsigned __attribute__((address_space(4)))*;

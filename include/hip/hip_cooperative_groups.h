@@ -4,7 +4,7 @@
 #include <hip/device_functions.h>
 #include <hip/hip_runtime_api.h>
 
-#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__)
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__))
 #define AURORA_CG __attribute__((device, always_inline)) inline
 #else
 #define AURORA_CG inline
@@ -358,7 +358,7 @@ AURORA_CG coalesced_group labeled_partition(const Group& parent, Label label) {
 }
 
 // HIP reduction functors are also used by host-side reference calculations.
-#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__)
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__))
 #define AURORA_CG_OP __attribute__((host, device))
 #else
 #define AURORA_CG_OP

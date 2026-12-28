@@ -49,7 +49,11 @@ __device__ float __fsqrt_rn(float);
 __device__ float __fsub_rn(float, float);
 __device__ float __saturatef(float);
 #else
+#ifdef __HIP_DEVICE_COMPILE__
+#define AURORA_INTRINSIC __host__ __device__ inline
+#else
 #define AURORA_INTRINSIC inline
+#endif
 #endif
 
 #if defined(__HIP_PLATFORM_AURORA__)

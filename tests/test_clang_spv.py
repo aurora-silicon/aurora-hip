@@ -39,12 +39,16 @@ def check(build, validator):
                    ROOT / 'tests/half.hip', ROOT / 'tests/special_math.hip',
                    fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
+        if env.get('AURORA_HIP_USE_ROCM_HEADERS') != '1':
+            sources.extend([CASES / 'clang_spv_ggml_patterns.hip', CASES / 'clang_spv_device_intrinsics.hip'])
         sources.extend(ROOT / 'examples' / name for name in
                        ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
                         'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))
 
         def build_case(source):
             flags = []
+            if source.stem == 'clang_spv_library_math' and env.get('AURORA_HIP_USE_ROCM_HEADERS') == '1':
+                flags.append('-DAURORA_TEST_OCML')
             if source in (host, launches):
                 flags = ['-x', 'hip', '--offload-arch=gfx1151', '--amdgpu-target=gfx1151',
                          '-fgpu-rdc', '-fno-gpu-rdc', '-mprintf-kind=buffered', '-MMD']
@@ -103,8 +107,8 @@ extern "C" __global__ void past_limit(int* out, Large s) { *out = s.data[30]; }
                 run(exe, AURORA_HIP_DISABLE_BALLOT='1')
             if source == fp16:
                 run(exe, AURORA_HIP_DISABLE_FP16='1')
-            if source in (fp16, cpp17, special, host):
-                native = Path('/opt/rocm/bin/hipcc')
+            if env.get('AURORA_HIP_USE_ROCM_HEADERS') == '1' and source in (fp16, cpp17, special, host):
+                native = Path(env.get('ROCM_PATH', '/opt/rocm')) / 'bin/hipcc'
                 if native.is_file():
                     run(native, '-std=c++17', '-O2', '--offload-arch=gfx1151', '-x', 'hip', source,
                         '-o', work / 'native')
@@ -148,6 +152,23 @@ int main() {
             raise RuntimeError('expected descriptor-based launch with --no-bda')
         run(DRIVER, '--clang-spv', source, *flags, '-o', work / 'legacy', AURORA_HIP_DISABLE_BDA='1')
         run(work / 'legacy', AURORA_HIP_DISABLE_BDA='1')
+
+        depfile = work / 'flags.d'
+        obj = work / 'flags.o'
+        run(DRIVER, '--no-bda', '-fPIC', '-pthread', '-MD', '-MT', 'hip-target', '-MF', depfile,
+            '-x', 'hip', '-c', source, *flags, '-o', obj)
+        if 'hip-target:' not in depfile.read_text() or 'settings.h' not in depfile.read_text():
+            raise RuntimeError('missing original HIP dependencies')
+        run(DRIVER, obj, '-pthread', '-o', work / 'no_bda')
+        run(work / 'no_bda', AURORA_HIP_DISABLE_BDA='1')
+        # A default static build of Aurora may not be PIC. Exercise shared
+        # library linking without pulling that archive into the shared object.
+        plugin = work / 'plugin.cpp'
+        plugin.write_text('extern "C" int answer() { return 42; }')
+        run(DRIVER, '--clang-spv', '-x', 'hip', '-fPIC', '-shared', '-pthread', plugin,
+            '-o', work / 'flags.so')
+        run(DRIVER, '--clang-spv', '-x', 'cuda', ROOT / 'tests/cuda.cu', '-o', work / 'cuda')
+        run(work / 'cuda')
 
         # Storage defined by another object resolves when the program links.
         source.write_text('''

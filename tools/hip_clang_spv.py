@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile HIP device code to Vulkan compute shaders and Aurora host C++.
 
-Requires matching Clang 23, opt, Python clang.cindex and libLLVM, ROCm headers
+Requires matching Clang 23, opt, Python clang.cindex and libLLVM, Aurora headers
 and SPIRV-Tools. Run hip_clang_spv.py input.hip output.cpp, then build the
 output as C++17 with Aurora's include path and runtime.
 
@@ -29,9 +29,26 @@ sys.dont_write_bytecode = True
 import hipvk  # Reuse the host launch syntax, registration and runtime ABI only.
 
 
+SDK = Path(__file__).resolve().parents[1] / 'include'
+USE_ROCM = os.environ.get('AURORA_HIP_USE_ROCM_HEADERS') == '1'
+ROCM = Path(os.environ.get('ROCM_PATH', '/opt/rocm')) if USE_ROCM else None
+# The native loader resolves each architecture's library directory. Bindings
+# normally request libclang.so, but some LLVM packages only ship the soname.
+if not ci.Config.loaded and not ci.Config.library_file and not ci.Config.library_path:
+    try:
+        ct.CDLL('libclang.so')
+    except OSError:
+        from ctypes.util import find_library
+        clang_lib = find_library('clang-23') or find_library('clang')
+        if clang_lib:
+            ci.Config.set_library_file(clang_lib)
+
 # Use the LLVM C API to walk optimized bitcode. In particular, source type
 # spellings are insufficient to compute GEP strides and nested record padding.
-llvm = ct.CDLL('libLLVM.so')
+try:
+    llvm = ct.CDLL('libLLVM-23.so')
+except OSError:
+    llvm = ct.CDLL('libLLVM.so')
 P, U, S, Q = ct.c_void_p, ct.c_uint, ct.c_char_p, ct.c_ulonglong
 
 
@@ -3409,7 +3426,7 @@ def wrapper(module, cursor, name, header=False, specialization=False, *, emit_ke
             element = ty.element_type
             spelling = host_type(element) + '*'
         half = pointer and (element.kind == ci.TypeKind.FLOAT16 or
-                            element.get_declaration().spelling in ('__half', '__hip_bfloat16'))
+                            element.get_declaration().spelling in ('__half', '__hip_bfloat16', 'hip_bfloat16'))
         arg_name = param.spelling or f'__hip_spv_arg_{index}'
         decl = f'{spelling} {arg_name}'
         # A stateless functor can be called through a host pointer. Only
@@ -3652,289 +3669,16 @@ def host_file(tu, path, module, header=False):
     return re.sub(r',\s*/\*hip_spv_empty\*/', '', hipvk.host_launches(host, masked))
 
 
-# Keep HIP's host source intact. Preserve shuffle widths for runtime feature
-# checks before ROCm folds the operations into target-specific lane arithmetic.
-DEVICE_HEADER = """
-extern "C" __attribute__((device, const)) unsigned aurora_wave_size();
-#define __builtin_amdgcn_wavefrontsize() aurora_wave_size()
-// Clang folds mbcnt_hi away for its 32-lane target.
-extern "C" __attribute__((device, const)) unsigned aurora_mbcnt_lo(unsigned, unsigned);
-extern "C" __attribute__((device, const)) unsigned aurora_mbcnt_hi(unsigned, unsigned);
-#define __builtin_amdgcn_mbcnt_lo(mask, count) aurora_mbcnt_lo(mask, count)
-#define __builtin_amdgcn_mbcnt_hi(mask, count) aurora_mbcnt_hi(mask, count)
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <hip/hip_bf16.h>
-#include <hip/hip_image_functions.h>
-#undef __builtin_amdgcn_wavefrontsize
-// Inline compound operations in Clang so LLVM handles the ordinary FP32
-// arithmetic, private output pointers and branches before SPIR-V emission.
-extern "C" {
-__device__ __forceinline__ float __ocml_expm1_f32(float x) {
-    if (fabsf(x) < 0x1p-25f) return x;
-    if (fabsf(x) > 0.5f) return expf(x) - 1.0f;
-    // Taylor through x^9 on [-1/2, 1/2] avoids cancellation at zero.
-    float p = 1.f / 362880;
-    p = fmaf(p, x, 1.f / 40320);
-    p = fmaf(p, x, 1.f / 5040);
-    p = fmaf(p, x, 1.f / 720);
-    p = fmaf(p, x, 1.f / 120);
-    p = fmaf(p, x, 1.f / 24);
-    p = fmaf(p, x, 1.f / 6);
-    return fmaf(x * x, fmaf(p, x, 0.5f), x);
-}
-__device__ __forceinline__ float __ocml_log1p_f32(float x) {
-    if (fabsf(x) < 0x1p-25f) return x;
-    if (x < -1) return __builtin_nanf("");
-    if (x == -1) return -__builtin_inff();
-    if (fabsf(x) > 0.5f) return logf(1 + x);
-    // log(1+x) = 2 atanh(x/(2+x)), with |z| <= 1/3.
-    float z = x / (2 + x), u = z * z;
-    float p = 1.f / 15;
-    p = fmaf(p, u, 1.f / 13);
-    p = fmaf(p, u, 1.f / 11);
-    p = fmaf(p, u, 1.f / 9);
-    p = fmaf(p, u, 1.f / 7);
-    p = fmaf(p, u, 1.f / 5);
-    p = fmaf(p, u, 1.f / 3);
-    return (2 * z) * fmaf(u, p, 1.f);
-}
-__device__ __forceinline__ float __ocml_hypot_f32(float x, float y) {
-    float hi = fmaxf(fabsf(x), fabsf(y)), lo = fminf(fabsf(x), fabsf(y));
-    if (isinf(hi)) return hi;
-    if (isnan(x) || isnan(y)) return x + y;
-    if (hi == 0) return hi;
-    float r = lo / hi;
-    return hi * sqrtf(fmaf(r, r, 1.f));
-}
-__device__ __forceinline__ float __ocml_rhypot_f32(float x, float y) {
-    return 1.f / __ocml_hypot_f32(x, y);
-}
-// RADV's GLSL Asin and Acos lose about 6e-5 near 0.5. Atan2 with
-// a factored radicand also avoids cancellation near the endpoints.
-__device__ __forceinline__ float __ocml_asin_f32(float x) {
-    return atan2f(x, sqrtf((1 - x) * (1 + x)));
-}
-__device__ __forceinline__ float __ocml_acos_f32(float x) {
-    return atan2f(sqrtf((1 - x) * (1 + x)), x);
-}
-__device__ __forceinline__ float __ocml_pow_f32(float x, float y) {
-    if (x == 1 || y == 0 || (x == -1 && isinf(y))) return 1;
-    if (isnan(x) || isnan(y)) return x + y;
-    bool integer = truncf(y) == y;
-    if (x < 0 && isfinite(x) && !integer) return __builtin_nanf("");
-    float p = __builtin_powf(fabsf(x), y);
-    bool odd = integer && isfinite(y) && y != 2 * truncf(0.5f * y);
-    return odd ? copysignf(p, x) : p;
-}
-__device__ __forceinline__ float __ocml_cbrt_f32(float x) {
-    return copysignf(exp2f(log2f(fabsf(x)) / 3.f), x);
-}
-__device__ __forceinline__ float __ocml_rcbrt_f32(float x) {
-    return 1.f / __ocml_cbrt_f32(x);
-}
-__device__ __forceinline__ float __ocml_sinpi_f32(float x) {
-    // Reduce before multiplying by pi, including exact integer zeros.
-    float r = x - 2 * rintf(x * 0.5f);
-    float a = fabsf(r);
-    return copysignf(sinf(0x1.921fb6p1f * fminf(a, 1 - a)), r);
-}
-__device__ __forceinline__ float __ocml_cospi_f32(float x) {
-    float r = fabsf(x - 2 * rintf(x * 0.5f));
-    return sinf(0x1.921fb6p1f * (0.5f - r));
-}
-// Abramowitz and Stegun 7.1.26 approximates the positive erfc tail
-// directly. Computing 1-erf(x) instead would lose that tail for large x.
-__device__ __forceinline__ float aurora_erfc_tail(float a) {
-    float t = 1.f / (1.f + 0.3275911f * a);
-    float p = fmaf(1.061405429f, t, -1.453152027f);
-    p = fmaf(p, t, 1.421413741f);
-    p = fmaf(p, t, -0.284496736f);
-    p = fmaf(p, t, 0.254829592f);
-    return t * p * expf(-a * a);
-}
-__device__ __forceinline__ float __ocml_erf_f32(float x) {
-    if (fabsf(x) < 0.03125f)
-        return 1.128379167f * x * (1.f - x * x / 3.f);
-    return copysignf(1.f - aurora_erfc_tail(fabsf(x)), x);
-}
-__device__ __forceinline__ float __ocml_erfc_f32(float x) {
-    float tail = aurora_erfc_tail(fabsf(x));
-    return x < 0 ? 2.f - tail : tail;
-}
-__device__ __forceinline__ float __ocml_remainder_f32(float x, float y) {
-    if (isinf(y) && isfinite(x)) return x;
-    if (y == 0 || isinf(x)) return __builtin_nanf("");
-    // Reduction modulo 2|y| keeps the quotient parity for exact ties.
-    float d = fabsf(y);
-    float r = d > 0x1.fffffep126f ? fabsf(x) : fmodf(fabsf(x), 2 * d);
-    if (r > d * 0.5f) {
-        r -= d;
-        if (r >= d * 0.5f) r -= d;
-    }
-    return signbit(x) ? -r : r;
-}
-__device__ __forceinline__ float __ocml_modf_f32(float x, __attribute__((address_space(5))) float* i) {
-    *i = truncf(x);
-    return copysignf(isinf(x) ? 0.f : x - *i, x);
-}
-__device__ __forceinline__ int __ocml_ilogb_f32(float x) {
-    if (x == 0 || isnan(x)) return -2147483647 - 1;
-    if (isinf(x)) return 2147483647;
-    int e;
-    frexpf(x, &e);
-    return e - 1;
-}
-__device__ __forceinline__ float __ocml_nextafter_f32(float x, float y) {
-    if (isnan(x) || isnan(y)) return x + y;
-    if (x == y) return y;
-    if (x == 0) return copysignf(0x1p-149f, y);
-    unsigned bits = __builtin_bit_cast(unsigned, x);
-    bits += ((x < y) == (x > 0)) ? 1u : -1u;
-    return __builtin_bit_cast(float, bits);
-}
-__device__ __forceinline__ float __ocml_fdim_f32(float x, float y) {
-    return x <= y ? 0.f : x - y;
-}
-}
-
-// Keep argument evaluation but discard device diagnostics. The variadic
-// fallback (a format string alone) is handled as an ordinary call below.
-template<class... Args>
-__device__ __forceinline__ int printf(const char*, Args...) { return 0; }
-__host__ inline bool operator==(__half x, int y) { return float(x) == y; }
-#undef hipLaunchKernelGGL
-const hipError_t& hip_spv_launch_status();
-// Aurora also provides a typed host overload for mapped allocations.
-template<class T> hipError_t hipHostGetDevicePointer(T**, void*, unsigned);
-#define hipLaunchKernelGGL(k,g,b,s,t,...) (k<<<g,b,s,t>>>(__VA_ARGS__), hip_spv_launch_status())
-
-extern "C" __device__ __attribute__((convergent))
-unsigned aurora_shuffle(unsigned, __attribute__((maybe_undef)) unsigned, unsigned, unsigned);
-template<class T>
-__device__ __forceinline__ T aurora_shuffle_value(unsigned op, __attribute__((maybe_undef)) T x, unsigned lane,
-                                                  unsigned width = warpSize) {
-    if constexpr (sizeof(T) == 2) {
-        unsigned short bits = __builtin_bit_cast(unsigned short, x);
-        bits = aurora_shuffle(op, bits, lane, width);
-        return __builtin_bit_cast(T, bits);
-    } else if constexpr (sizeof(T) == 8) {
-        using U = unsigned long long;
-        U bits = __builtin_bit_cast(U, x);
-        U lo = aurora_shuffle(op, unsigned(bits), lane, width);
-        U hi = aurora_shuffle(op, unsigned(bits >> 32), lane, width);
-        return __builtin_bit_cast(T, (hi << 32) | lo);
-    } else {
-        static_assert(sizeof(T) == 4, "expected a 32- or 64-bit shuffle value");
-        unsigned y = aurora_shuffle(op, __builtin_bit_cast(unsigned, x), lane, width);
-        return __builtin_bit_cast(T, y);
-    }
-}
-// Keep the subtraction unsigned even across the full signed input range.
-template<class T>
-__device__ __forceinline__ unsigned aurora_sad(T x, T y, unsigned z) {
-    return (x > y ? unsigned(x) - unsigned(y) : unsigned(y) - unsigned(x)) + z;
-}
-extern "C" __device__ __attribute__((convergent)) int aurora_any(bool);
-extern "C" __device__ __attribute__((convergent)) int aurora_all(bool);
-extern "C" __device__ __attribute__((convergent)) unsigned long long aurora_ballot(bool);
-#define __any(p) aurora_any(bool(p))
-#define __all(p) aurora_all(bool(p))
-#define __ballot(p) aurora_ballot(bool(p))
-#define __activemask() aurora_ballot(true)
-#define __sad(...) aurora_sad<int>(__VA_ARGS__)
-#define __usad(...) aurora_sad<unsigned>(__VA_ARGS__)
-#define __shfl(...) aurora_shuffle_value(0, __VA_ARGS__)
-#define __shfl_xor(...) aurora_shuffle_value(1, __VA_ARGS__)
-#define __shfl_up(...) aurora_shuffle_value(2, __VA_ARGS__)
-#define __shfl_down(...) aurora_shuffle_value(3, __VA_ARGS__)
-// The AMD inline functions normalize masks for the device compilation
-// target (wave32), which need not match the Vulkan subgroup at dispatch.
-using aurora_mask = unsigned long long;
-__device__ __forceinline__ int aurora_all_sync(aurora_mask mask, bool test) {
-    return (aurora_ballot(test) & mask) == (aurora_ballot(true) & mask);
-}
-template<class T>
-__device__ __forceinline__ aurora_mask aurora_match(aurora_mask mask, T x) {
-    // All lanes perform the same shuffles. Only consume a result for a
-    // source that actually participated, even for divergent masks.
-    mask &= aurora_ballot(true);
-    aurora_mask result = 0;
-    for (unsigned i = 0; i < aurora_wave_size(); ++i) {
-        T y = aurora_shuffle_value(0, x, i);
-        if (x == y) result |= 1ull << i;
-    }
-    return mask & result;
-}
-template<class T>
-__device__ __forceinline__ aurora_mask aurora_match_all(aurora_mask mask, T x, int* pred) {
-    aurora_mask result = aurora_match(mask, x);
-    *pred = result == (mask & aurora_ballot(true));
-    return *pred ? result : 0;
-}
-#define __match_any_sync(m,x) aurora_match(m,x)
-#define __match_all_sync(m,x,p) aurora_match_all(m,x,p)
-#define __ballot_sync(m,x) (aurora_ballot(bool(x)) & (m))
-#define __any_sync(m,x) int(__ballot_sync(m,x) != 0)
-#define __all_sync(m,x) aurora_all_sync(m,bool(x))
-// Masks may be sparse and disjoint within a single subgroup. Walk sources
-// in uniform order and accumulate only the lanes named by each caller.
-template<unsigned Op, class T>
-__device__ __forceinline__ T aurora_reduce(aurora_mask mask, T x) {
-    mask &= aurora_ballot(true);
-    T result = x;
-    bool first = true;
-    for (unsigned i = 0; i < aurora_wave_size(); ++i) {
-        T y = aurora_shuffle_value(0, x, i);
-        if (!(mask & (1ull << i))) continue;
-        if (first) result = y;
-        else if constexpr (Op == 0) result = result + y;
-        else if constexpr (Op == 1) result = result < y ? result : y;
-        else if constexpr (Op == 2) result = result > y ? result : y;
-        else if constexpr (Op == 3) result = result & y;
-        else if constexpr (Op == 4) result = result | y;
-        else result = result ^ y;
-        first = false;
-    }
-    return result;
-}
-#define AURORA_REDUCE(name, op) \
-    template<class M, class T> __device__ __forceinline__ T name(M mask, T x) { \
-        return aurora_reduce<op>(mask, x); \
-    }
-AURORA_REDUCE(aurora_reduce_add, 0)
-AURORA_REDUCE(aurora_reduce_min, 1)
-AURORA_REDUCE(aurora_reduce_max, 2)
-AURORA_REDUCE(aurora_reduce_and, 3)
-AURORA_REDUCE(aurora_reduce_or, 4)
-AURORA_REDUCE(aurora_reduce_xor, 5)
-#undef AURORA_REDUCE
-#define __reduce_add_sync aurora_reduce_add
-#define __reduce_min_sync aurora_reduce_min
-#define __reduce_max_sync aurora_reduce_max
-#define __reduce_and_sync aurora_reduce_and
-#define __reduce_or_sync aurora_reduce_or
-#define __reduce_xor_sync aurora_reduce_xor
-// The invocation and its source must be active and named by the HIP mask.
-// The mask imposes no additional lane remapping on a Vulkan shuffle.
-#define __shfl_sync(mask, ...) ((void)(mask), __shfl(__VA_ARGS__))
-#define __shfl_xor_sync(mask, ...) ((void)(mask), __shfl_xor(__VA_ARGS__))
-#define __shfl_up_sync(mask, ...) ((void)(mask), __shfl_up(__VA_ARGS__))
-#define __shfl_down_sync(mask, ...) ((void)(mask), __shfl_down(__VA_ARGS__))
-"""
-
-
 def host_code(tu, path, module, header_dir):
     if header_dir is not None:
         # Keep pragma-once identity and quoted sibling includes intact. Mirror
         # user headers containing HIP syntax and their including directories
-        # only for this compilation. Never rewrite ROCm or system headers.
+        # only for this compilation. Never rewrite SDK or system headers.
         files = {}
-        rocm_path = Path(os.environ.get('ROCM_PATH', '/opt/rocm'))
         for inc in tu.get_includes():
             header = Path(inc.include.name)
             if (not inc.source or header.is_relative_to('/usr') or
-                    header.is_relative_to('/opt/rocm') or header.is_relative_to(rocm_path) or
+                    header.is_relative_to(SDK) or (ROCM and header.is_relative_to(ROCM)) or
                     not header.is_file()):
                 continue
             if header not in files:
@@ -3953,6 +3697,7 @@ def host_code(tu, path, module, header_dir):
                 else:
                     dest.symlink_to(header.resolve())
     return ('#define __device__\n#define __host__\n#include <hip/hip_runtime.h>\n'
+            '#define __forceinline__ inline\nusing hipLaunchParm = int;\n'
             '#undef __managed__\n#undef __constant__\n#define __managed__\n#define __constant__\n'
             '#ifndef HIP_KERNEL_NAME\n#define HIP_KERNEL_NAME(...) __VA_ARGS__\n#endif\n'
             + host_file(tu, path, module))
@@ -4014,8 +3759,10 @@ def link_library(bitcode, flags, directory):
     # OCML defines the remaining math functions in terms of operations the
     # shader compiler supports. Rename native calls first so linking
     # one library function does not replace every fast path in the program.
-    library = Path(os.environ.get('ROCM_PATH', '/opt/rocm')) / 'amdgcn' / 'bitcode'
     text = subprocess.check_output(['llvm-dis', '-', '-o', '-'], input=bitcode).decode()
+    if not USE_ROCM:
+        return bitcode, inline_options(text)
+    library = ROCM / 'amdgcn' / 'bitcode'
     if (library / 'ocml.bc').is_file():
         # The AMDGPU backend expands these with the same precision.
         text = re.sub(r'@llvm\.(exp|exp2|exp10|log|log2|log10|pow|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh)\.f64\b',
@@ -4052,50 +3799,57 @@ def link_library(bitcode, flags, directory):
 
 
 def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no_bda=False):
-    rocm_path = Path(os.environ.get('ROCM_PATH', '/opt/rocm'))
     flags = ['-x', 'hip', '-std=c++17', '--cuda-device-only', '--offload-arch=gfx1151',
-             f'--rocm-path={rocm_path}', '-nogpulib', '-fno-builtin-printf', '-O2']
+             '-nogpulib', '-fno-builtin-printf', '-O2']
+    if USE_ROCM:
+        flags.append(f'--rocm-path={ROCM}')
+    library_flags = flags.copy()
+    runtime = SDK / 'hip/aurora_device_runtime.h'
     with tempfile.TemporaryDirectory() as tmp:
-        shim = Path(tmp) / 'device.h'
-        header = DEVICE_HEADER
-        # Clang also type-checks the host half against ROCm's headers.
-        source = path.read_bytes()
-        # Clang pre-includes HIP before the source gets to set these switches.
-        for feature in ('HIP_ENABLE_EXTRA_WARP_SYNC_TYPES', 'HIP_ENABLE_WARP_SYNC_BUILTINS'):
-            if re.search(rb'^\s*#\s*define\s+' + feature.encode() + rb'\b', source, re.M):
-                flags.append('-D' + feature + '=')
-        if b'.hasHalf' in source:
-            header += ('struct aurora_props : hipDeviceProp_t { int hasHalf; };\n'
-                       '#define hipDeviceProp_t aurora_props\n')
-        if re.search(rb'\bvolatile\s+(?:__)?half\b', source):
-            # ROCm's conversion operator drops volatile, so host code that
-            # reads volatile half values needs a scalar here. Keep a name of
-            # its own, which host_type() turns back into Aurora's type.
-            header += ('typedef _Float16 aurora_half;\n'
-                       '#define half aurora_half\n#define __half aurora_half\n')
-        for feature in ('Shuffle', 'Vote', 'Ballot'):
-            if f'.has{feature}'.encode() in source:
-                header += f'#define has{feature} arch.hasWarp{feature}\n'
-        shim.write_text(header)
-        # An explicit -I pointing at the Aurora SDK must not shadow the
-        # device headers. Keep the rest of the user's search order intact.
-        headers = Path(tmp) / 'include'
-        headers.mkdir()
-        (headers / 'hip').symlink_to(rocm_path / 'include' / 'hip', target_is_directory=True)
-        # These two portable headers implement collectives with operations
-        # the Vulkan backend can lower. Keep ROCm's other device definitions.
-        overrides = Path(tmp) / 'overrides'
-        sdk = Path(__file__).resolve().parent.parent / 'include'
-        for name in ('hip/hip_cooperative_groups.h', 'hip/cooperative_groups/hip_reduce.h',
-                     'hip/device_functions.h', 'hip/hip_image_functions.h'):
-            if (sdk / name).is_file():
-                dest = overrides / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.symlink_to(sdk / name)
-        flags.extend(['-I', str(overrides), '-I', str(headers), '-include', str(shim), *clang_args])
+        if not USE_ROCM:
+            flags.extend(['-nogpuinc', '-I', str(SDK), '-include', str(runtime)])
+        else:
+            flags.append('-DAURORA_HIP_USE_ROCM_HEADERS=1')
+            shim = Path(tmp) / 'device.h'
+            header = f'#include "{runtime}"\n'
+            # Clang also type-checks the host half against ROCm's headers.
+            source = path.read_bytes()
+            # Clang pre-includes HIP before the source gets to set these switches.
+            for feature in ('HIP_ENABLE_EXTRA_WARP_SYNC_TYPES', 'HIP_ENABLE_WARP_SYNC_BUILTINS'):
+                if re.search(rb'^\s*#\s*define\s+' + feature.encode() + rb'\b', source, re.M):
+                    flags.append('-D' + feature + '=')
+            if b'.hasHalf' in source:
+                header += ('struct aurora_props : hipDeviceProp_t { int hasHalf; };\n'
+                           '#define hipDeviceProp_t aurora_props\n')
+            if re.search(rb'\bvolatile\s+(?:__)?half\b', source):
+                # ROCm's conversion operator drops volatile, so host code that
+                # reads volatile half values needs a scalar here. Keep a name of
+                # its own, which host_type() turns back into Aurora's type.
+                header += ('typedef _Float16 aurora_half;\n'
+                           '#define half aurora_half\n#define __half aurora_half\n')
+            for feature in ('Shuffle', 'Vote', 'Ballot'):
+                if f'.has{feature}'.encode() in source:
+                    header += f'#define has{feature} arch.hasWarp{feature}\n'
+            shim.write_text(header)
+            # An explicit -I pointing at the Aurora SDK must not shadow the
+            # device headers. Keep the rest of the user's search order intact.
+            headers = Path(tmp) / 'include'
+            headers.mkdir()
+            (headers / 'hip').symlink_to(ROCM / 'include' / 'hip', target_is_directory=True)
+            # These portable headers implement collectives with operations
+            # the Vulkan backend can lower. Keep ROCm's other device definitions.
+            overrides = Path(tmp) / 'overrides'
+            for name in ('hip/hip_cooperative_groups.h', 'hip/cooperative_groups/hip_reduce.h',
+                         'hip/device_functions.h', 'hip/hip_image_functions.h'):
+                if (SDK / name).is_file():
+                    dest = overrides / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.symlink_to(SDK / name)
+            flags.extend(['-I', str(overrides), '-I', str(headers), '-include', str(shim)])
+        flags.extend(clang_args)
         bc = subprocess.check_output(['clang++', *flags, '-fno-vectorize',
                                       '-fno-slp-vectorize', '-emit-llvm', '-c', path, '-o', '-'])
-        bc, linked = link_library(bc, flags[:7], Path(tmp))
+        bc, linked = link_library(bc, library_flags, Path(tmp))
         # SROA may leave wide vectors (e.g. a private accumulator array)
         # even with the loop and SLP vectorizers disabled.
         passes = ('pre-isel-intrinsic-lowering,'

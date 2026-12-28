@@ -103,10 +103,11 @@ def device_globals(spv, tu, module):
 def clang_kernels(source, runtime, options, requests, directory, emit, emit_global):
     import hip_clang_spv as spv
     kind = spv.ci.CursorKind
-    # Clang's normal HIP headers need the full libdevice declarations.
     # Switch to RTC mode after the device prelude, before user includes.
     if runtime:
-        source = ('#include <hip/hip_complex.h>\n#include <hip/hip_math_constants.h>\n'
+        source = ('#include <hip/hip_complex.h>\n'
+                  '#if __has_include(<hip/hip_math_constants.h>)\n'
+                  '#include <hip/hip_math_constants.h>\n#endif\n'
                   '#include <hip/hip_bfloat16.h>\n#include <hip/hip_cooperative_groups.h>\n'
                   # HIPRTC predeclares these types too. The header is large.
                   + ('#include <hip/hip_fp8.h>\n' if '__hip_fp8' in source else '') +

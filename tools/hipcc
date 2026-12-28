@@ -27,6 +27,7 @@ Use -E to preprocess, or -M and -MM to report dependencies of original sources.
 Use -MD or -MMD with a single device source to write dependencies during compilation.
 Use --hip-preprocess for macros and device headers. -D and -U enable it too.
 Use --clang-spv for Clang 23 HIP device compilation instead of hipvk.
+Use --no-bda for the Clang descriptor backend (implies --clang-spv).
 Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas, -lrocblas or -lcublas for BLAS, -lhipfft, -lrocfft or
 -lcufft for FFT, -lhiprand, -lrocrand or -lcurand for random numbers, and
@@ -154,7 +155,7 @@ def preprocess_source(path, command, stdin):
     return re.sub(r'^(# [0-9]+ "(?:[^"\\]|\\.)*")([ 0-9]*)\n', transition, proc.stdout, flags=re.M)
 
 
-def lower_clang(path, directory, flags, read, dependencies):
+def lower_clang(path, directory, flags, read, dependencies, no_bda):
     directory.mkdir()
     parent = path.resolve().parent
     if path == Path('-'):
@@ -170,7 +171,7 @@ def lower_clang(path, directory, flags, read, dependencies):
         raise ValueError(f'--clang-spv requires {translator}')
     headers = directory / 'headers'
     status = subprocess.run([sys.executable, '-B', translator, path, target,
-                             '--host-headers', headers,
+                             '--host-headers', headers, *(['--no-bda'] if no_bda else []),
                              *('--clang-arg=' + flag for flag in flags)])
     if status.returncode:
         raise ValueError(f'{path}: Clang SPIR-V translation failed')
@@ -278,9 +279,12 @@ def command(args, temp, dependency_flags=()):
     scan = iter(args)
     preprocess_only = False
     clang_spv = os.environ.get('AURORA_HIP_CLANG_SPV') == '1'
+    no_bda = False
     clang_flags = []
     for option in scan:
-        if option == '--clang-spv':
+        if option == '--no-bda':
+            no_bda = clang_spv = True
+        elif option == '--clang-spv':
             clang_spv = True
         elif option in ('-I', '-D', '-U', '-isystem', '-include', '-iquote'):
             value = next(scan, None)
@@ -289,7 +293,8 @@ def command(args, temp, dependency_flags=()):
             clang_flags.extend([option, value])
         elif option in WITH_VALUE or option == '-x':
             next(scan, None)
-        elif option.startswith(('-I', '-D', '-U', '-isystem', '-include', '-iquote', '-O')):
+        elif option.startswith(('-I', '-D', '-U', '-isystem', '-include', '-iquote',
+                                '-O', '-std=', '-pthread', '-fPIC', '-fpic')):
             clang_flags.append(option)
         elif option in ('-E', '-M', '-MM'):
             preprocess_only = True
@@ -321,7 +326,7 @@ def command(args, temp, dependency_flags=()):
     stdin_seen = False
     tokens = iter(args)
     for arg in tokens:
-        if arg in ('--hip-preprocess', '--clang-spv'):
+        if arg in ('--hip-preprocess', '--clang-spv', '--no-bda'):
             continue
         if arg.startswith('-x'):
             language = arg[2:] or next(tokens, None)
@@ -376,7 +381,7 @@ def command(args, temp, dependency_flags=()):
                 reset_language = True
             elif mode == 'hip' and clang_spv:
                 lowered, headers_dir = lower_clang(path, temp / str(len(sources)), clang_flags,
-                                                   read, dependency_flags)
+                                                   read, dependency_flags, no_bda)
                 if headers_dir.exists():
                     # Mirror the input's include search order ahead of the
                     # original directories, even when -I precedes the input.

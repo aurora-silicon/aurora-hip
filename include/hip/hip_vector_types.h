@@ -68,6 +68,9 @@ template <class T> using integral = std::enable_if_t<std::is_integral_v<T>, int>
 template <typename T, unsigned int rank> struct HIP_vector_type : aurora::vec::storage<T, rank> {
     using base = aurora::vec::storage<T, rank>;
     using value_type = T;
+#ifdef __HIP_DEVICE_COMPILE__
+    using Native_vec_ = T __attribute__((ext_vector_type(rank)));
+#endif
 
     HIP_vector_type() = default;
     // One value sets x and clears the rest. Keep it explicit so a scalar never
@@ -229,7 +232,7 @@ constexpr bool operator!=(U a, const HIP_vector_type<T, N>& b) { return !(a == b
     static_assert(std::is_trivial_v<name##4> && std::is_standard_layout_v<name##4>); \
     static_assert(sizeof(name##1) == sizeof(T) && sizeof(name##2) == 2 * sizeof(T)); \
     static_assert(sizeof(name##3) == 3 * sizeof(T) && sizeof(name##4) == 4 * sizeof(T));
-AURORA_VECTOR_TYPES(char, char)
+AURORA_VECTOR_TYPES(char, signed char)
 AURORA_VECTOR_TYPES(uchar, unsigned char)
 AURORA_VECTOR_TYPES(short, short)
 AURORA_VECTOR_TYPES(ushort, unsigned short)
