@@ -236,6 +236,113 @@ __global__ void getrs(const float* a, const int* pivots, float* b, int* info, un
         __syncthreads();
     }
 }
+
+// Both passes apply H = I - tau v vᵀ to columns right of the pivot.
+// Factorization constructs reflectors from left to right. Forming Q walks
+// backward, consuming each stored reflector before overwriting its column.
+// Column ownership never changes, so only shared v and tau cross lanes.
+__global__ void householder(float* a, float* tau, int* info, unsigned m, unsigned n,
+                            unsigned k, unsigned lda, unsigned generate) {
+    __shared__ float v[256];
+    __shared__ float coefficient[1];
+    unsigned lane = threadIdx.x;
+    if (generate != 0u) {
+        for (unsigned col = lane; col < n; col += blockDim.x) {
+            if (col >= k) {
+                for (unsigned row = 0u; row < m; ++row)
+                    a[col * lda + row] = row == col ? 1.0f : 0.0f;
+            }
+        }
+    }
+    for (unsigned step = 0u; step < k; ++step) {
+        unsigned j = generate != 0u ? k - 1u - step : step;
+        if (lane == j % blockDim.x) {
+            unsigned base = j * lda;
+            float t = 0.0f;
+            if (generate != 0u) {
+                t = tau[j];
+                for (unsigned r = 0u; r < j; ++r) a[base + r] = 0.0f;
+                a[base + j] = 1.0f - t;
+                for (unsigned r = j + 1u; r < m; ++r) {
+                    v[r] = t != 0.0f ? a[base + r] : 0.0f;
+                    a[base + r] = -t * v[r];
+                }
+            } else {
+                float head = a[base + j];
+                float tail = 0.0f;
+                for (unsigned r = j + 1u; r < m; ++r)
+                    tail = fmaxf(tail, fabsf(a[base + r]));
+                // Scaling before squaring avoids overflow and underflow.
+                // Choose the opposite sign to avoid subtractive cancellation.
+                if (tail != 0.0f) {
+                    float scale = fmaxf(tail, fabsf(head));
+                    float x = head / scale;
+                    float sum = x * x;
+                    for (unsigned r = j + 1u; r < m; ++r) {
+                        float y = a[base + r] / scale;
+                        sum += y * y;
+                    }
+                    float beta = head < 0.0f ? sqrtf(sum) : -sqrtf(sum);
+                    t = 1.0f - x / beta;
+                    a[base + j] = scale * beta;
+                    for (unsigned r = j + 1u; r < m; ++r) {
+                        v[r] = (a[base + r] / scale) / (x - beta);
+                        a[base + r] = v[r];
+                    }
+                }
+                tau[j] = t;
+            }
+            coefficient[0] = t;
+        }
+        __syncthreads();
+        float t = coefficient[0];
+        if (t != 0.0f) {
+            for (unsigned col = lane; col < n; col += blockDim.x) {
+                if (col > j) {
+                    unsigned base = col * lda;
+                    float dot = a[base + j];
+                    for (unsigned r = j + 1u; r < m; r += 2u) {
+                        dot += v[r] * a[base + r];
+                        if (r + 1u < m) dot += v[r + 1u] * a[base + r + 1u];
+                    }
+                    float update = t * dot;
+                    a[base + j] -= update;
+                    for (unsigned r = j + 1u; r < m; r += 2u) {
+                        a[base + r] -= v[r] * update;
+                        if (r + 1u < m) a[base + r + 1u] -= v[r + 1u] * update;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0u) info[0] = 0;
+}
+
+hipsolverStatus_t qr_dimensions(hipsolverHandle_t h, int m, int n, int k, int lda, bool generate) {
+    if (!h) return HIPSOLVER_STATUS_NOT_INITIALIZED;
+    if (m < 0 || n < 0 || k < 0 || lda < std::max(1, m) || (generate && (n > m || k > n)))
+        return HIPSOLVER_STATUS_INVALID_VALUE;
+    if (m > 256 || n > 256) return HIPSOLVER_STATUS_NOT_SUPPORTED;
+    return HIPSOLVER_STATUS_SUCCESS;
+}
+
+hipsolverStatus_t qr(hipsolverHandle_t h, int m, int n, int k, float* a, int lda,
+                     float* tau, int lwork, int* info, bool generate) {
+    auto rc = qr_dimensions(h, m, n, k, lda, generate);
+    if (rc != HIPSOLVER_STATUS_SUCCESS) return rc;
+    Span result{info, 1};
+    if (lwork < 0 || !result.valid()) return HIPSOLVER_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(h)->stream;
+    if (!m || !n) return status(hipMemsetAsync(info, 0, sizeof(int), stream));
+    Span matrix{a, uint64_t(n - 1) * lda + m}, coeffs{tau, uint64_t(k)};
+    if (!matrix.valid() || matrix.overlaps(result)) return HIPSOLVER_STATUS_INVALID_VALUE;
+    if (k && (!coeffs.valid() || matrix.overlaps(coeffs) || coeffs.overlaps(result)))
+        return HIPSOLVER_STATUS_INVALID_VALUE;
+    // With k=0 ORGQR writes identity columns and never references tau.
+    return status(hipLaunchKernelGGL(householder, 1, 128, 0, stream, a, k ? tau : a,
+                                     info, m, n, k, lda, unsigned(generate)));
+}
 } // namespace
 
 hipsolverStatus_t hipsolverCreate(hipsolverHandle_t* h) {
@@ -388,4 +495,46 @@ hipsolverStatus_t hipsolverDnSgetrf_bufferSize(hipsolverHandle_t h, int m, int n
 hipsolverStatus_t hipsolverDnSgetrf(hipsolverHandle_t h, int m, int n,
     float* a, int lda, float* work, int* ipiv, int* info) {
     return hipsolverSgetrf(h, m, n, a, lda, work, 0, ipiv, info);
+}
+
+hipsolverStatus_t hipsolverSgeqrf_bufferSize(hipsolverHandle_t h, int m, int n,
+    float*, int lda, int* lwork) {
+    auto rc = qr_dimensions(h, m, n, std::min(m, n), lda, false);
+    if (rc != HIPSOLVER_STATUS_SUCCESS) return rc;
+    if (!lwork) return HIPSOLVER_STATUS_INVALID_VALUE;
+    *lwork = 0;
+    return HIPSOLVER_STATUS_SUCCESS;
+}
+hipsolverStatus_t hipsolverSgeqrf(hipsolverHandle_t h, int m, int n,
+    float* a, int lda, float* tau, float*, int lwork, int* info) {
+    return qr(h, m, n, std::min(m, n), a, lda, tau, lwork, info, false);
+}
+hipsolverStatus_t hipsolverDnSgeqrf_bufferSize(hipsolverHandle_t h, int m, int n,
+    float* a, int lda, int* lwork) {
+    return hipsolverSgeqrf_bufferSize(h, m, n, a, lda, lwork);
+}
+hipsolverStatus_t hipsolverDnSgeqrf(hipsolverHandle_t h, int m, int n,
+    float* a, int lda, float* tau, float* work, int lwork, int* info) {
+    return hipsolverSgeqrf(h, m, n, a, lda, tau, work, lwork, info);
+}
+hipsolverStatus_t hipsolverDnSorgqr_bufferSize(hipsolverHandle_t h, int m, int n, int k,
+    const float*, int lda, const float*, int* lwork) {
+    auto rc = qr_dimensions(h, m, n, k, lda, true);
+    if (rc != HIPSOLVER_STATUS_SUCCESS) return rc;
+    if (!lwork) return HIPSOLVER_STATUS_INVALID_VALUE;
+    *lwork = 0;
+    return HIPSOLVER_STATUS_SUCCESS;
+}
+hipsolverStatus_t hipsolverDnSorgqr(hipsolverHandle_t h, int m, int n, int k,
+    float* a, int lda, const float* tau, float*, int lwork, int* info) {
+    // Only GEQRF writes coefficients. ORGQR shares its launch signature.
+    return qr(h, m, n, k, a, lda, const_cast<float*>(tau), lwork, info, true);
+}
+hipsolverStatus_t hipsolverSorgqr_bufferSize(hipsolverHandle_t h, int m, int n, int k,
+    float* a, int lda, float* tau, int* lwork) {
+    return hipsolverDnSorgqr_bufferSize(h, m, n, k, a, lda, tau, lwork);
+}
+hipsolverStatus_t hipsolverSorgqr(hipsolverHandle_t h, int m, int n, int k,
+    float* a, int lda, float* tau, float* work, int lwork, int* info) {
+    return hipsolverDnSorgqr(h, m, n, k, a, lda, tau, work, lwork, info);
 }

@@ -18,6 +18,7 @@ def main():
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
                    'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
                    'tests/pooling.cpp', 'tests/spmm.cpp', 'tests/cgemm.cpp',
+                   'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
@@ -35,6 +36,7 @@ def main():
             ('examples/mlp.hip', ['-lhipblas']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
+            ('tests/local_array.hip', []), ('examples/least_squares.cpp', ['-lhipsolver', '-lhipblas']),
             ('examples/voxelize.hip', []), ('tests/float_atomic.hip', []),
             ('examples/normalize.cpp', ['-lMIOpen']),
             ('examples/intervals.hip', []),

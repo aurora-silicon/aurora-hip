@@ -59,6 +59,42 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
 
+## Per-thread arrays
+
+Kernels and scalar device helpers can declare one-dimensional local arrays
+of `float`, `int`, `unsigned`, `unsigned int` or `uint32_t`. Each invocation
+has its own elements. These arrays do not consume the block's shared
+memory allowance.
+
+```cpp
+__global__ void weighted_sum(const float* input, float* output) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float weights[4] = {1.0f, 0.5f};
+    float acc[4] = {0};
+    float scratch[4];
+    for (unsigned j = 0u; j < 4u; ++j) {
+        scratch[j] = input[4u * i + j];
+        acc[j] += scratch[j] * weights[j];
+    }
+    output[i] = acc[0] + acc[1] + acc[2] + acc[3];
+}
+```
+
+A brace list evaluates its entries once, from left to right. Omitted
+entries become zero. Both `float x[4]{};` and `float x[4] = {0};`
+initialize all four elements to zero. A declaration such as
+`float scratch[4];` leaves all elements uninitialized. Write each element
+before reading it. Inside a loop, initialization repeats each time the
+declaration executes.
+
+Use a separate declaration for each array in a braced block. The length
+must be a positive decimal literal or an integer template parameter that
+specializes to one. Dynamic indices are allowed. Keep them in bounds.
+Nested lists, multidimensional local arrays, inferred lengths, variable
+lengths and atomic operations on private storage are unsupported. See
+[the local array test](../tests/local_array.hip) for an example with
+loop indexing and ordered side effects.
+
 ## Kernel templates
 
 A kernel template can declare one type parameter (`typename T` or

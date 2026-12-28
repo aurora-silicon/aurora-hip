@@ -678,6 +678,71 @@ class Frontend(unittest.TestCase):
                 with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'two arguments'):
                     hipvk.shader(args, f'out[0] = {name}({params});')
 
+    def test_local_arrays(self):
+        source = (Path(__file__).parent / 'local_array.hip').read_text()
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((info.static_bytes, info.dynamic)))
+        self.assertEqual(kernels, [(0, False)])
+        args = hipvk.arguments('float* out, const unsigned* idx')
+        code, info = hipvk.shader(args, """
+            float raw[3];
+            float acc[4] = {0};
+            uint32_t slots[3] = {};
+            int values[2]{-1, 4,};
+            unsigned int pos[2] = {idx[0], idx[1]};
+            acc[pos[1]] += float(values[0]);
+            out[slots[0]] = acc[0];
+        """)
+        self.assertIn('float v_raw[3];', code)
+        self.assertEqual(code.count('v_raw'), 1)
+        self.assertIn('v_acc[0] = float(0);', code)
+        self.assertIn('hipvk_fill = 1; hipvk_fill < 4;', code)
+        self.assertIn('v_slots[hipvk_fill] = uint(0);', code)
+        self.assertIn('v_values[0] = int(-1);', code)
+        self.assertIn('v_pos[1] = uint(v_idx[hipvk_offset_1 + (1)]);', code)
+        self.assertIn('v_out[hipvk_offset_0 + (v_slots[0])]', code)
+        self.assertNotIn('shared ', code)
+        self.assertEqual(info.static_bytes, 0)
+
+    def test_local_array_expression_order(self):
+        args = hipvk.arguments('int* out')
+        code, _ = hipvk.shader(args, """
+            int i = 3;
+            int a[2] = {i++, i++};
+            out[0] = a[1] - a[0];
+        """)
+        self.assertIn('v_a[0] = int(v_i++);\nv_a[1] = int(v_i++);', code)
+        self.assertNotIn('hipvk_fill', code)
+        host = hipvk.translate("""
+            __device__ float helper(float x) {
+                const float terms[3] = {fmaxf(x, 0.0f), x};
+                return terms[0] + terms[1] + terms[2];
+            }
+            __global__ void k(float* out) { out[0] = helper(out[0]); }
+        """)
+        self.assertIn('hipError_t k', host)
+
+    def test_local_array_limits(self):
+        args = hipvk.arguments('int* out, int n')
+        for body in [
+            'int a[0];', 'int a[] = {1};', 'float a[n];', 'int a[2][2];',
+            'int a[2] = {{1}, {2}};', 'int a[1] = {1, 2};', 'int a[3] = {1,,2};',
+            'float a[2], b[2];', 'const int a[2];', 'half a[2];', 'uint4 a[4];',
+            'int a[2] = n;', 'int a[2147483648];',
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, 'local array'):
+                hipvk.shader(args, body)
+
+    @unittest.skipUnless(shutil.which('clang++'), 'optional Clang HIP validation')
+    def test_local_array_filler_validation(self):
+        # Clang nests these explicit entries in array_filler. They must
+        # receive the same semantic checks as entries of a full list.
+        for size in [1, 3]:
+            source = '__global__ void k(int* out) { int a[%d] = {(1, 2)}; out[0] = a[0]; }' % size
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'comma expressions'):
+                hipvk.translate(source, validate=True)
+
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
         source, info = hipvk.shader(args, '''

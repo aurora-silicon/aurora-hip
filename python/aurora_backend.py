@@ -32,6 +32,13 @@ def _eligible(*args, dtype=torch.float32):
     )
 
 
+def _qr(A, mode='reduced'):
+    if (_eligible(A) and A.ndim == 2 and all(0 < d <= 256 for d in A.shape)
+            and mode in ('reduced', 'complete', 'r')):
+        return torch.return_types.linalg_qr(la.qr(A, mode))
+    return torch.linalg.qr(A, mode=mode)
+
+
 def _square(a):
     return (_eligible(a) and a.ndim == 2 and 0 < a.size(0) <= 256
             and a.size(0) == a.size(1))
@@ -255,6 +262,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
     **FFT_FUNCTIONS,
+    torch.linalg.qr: _qr, torch.ops.aten.linalg_qr.default: _qr,
     torch.sort: sort, torch.argsort: argsort,
     F.batch_norm: batch_norm,
     torch.linalg.solve: _linear_solve, torch.ops.aten.linalg_solve.default: _linear_solve,
@@ -288,6 +296,7 @@ _METHODS = {'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _qr: {'A', 'mode'},
     sort: {'input', 'dim', 'descending', 'stable'},
     argsort: {'input', 'dim', 'descending', 'stable'},
     batch_norm: {"input", "running_mean", "running_var", "weight", "bias", "training", "momentum", "eps"},

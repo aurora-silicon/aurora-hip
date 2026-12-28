@@ -1,11 +1,13 @@
-# hipSOLVER dense Cholesky and LU
+# hipSOLVER dense Cholesky, LU and QR
 
 Include `<hipsolver/hipsolver.h>` and link the installed CMake target
 `AuroraHIP::solver` or pass `-lhipsolver` to Aurora's `hipcc`.
 
 The FP32 routines handle dense matrices with at most 256 rows and 256
-columns. Use Cholesky for symmetric positive definite systems or pivoted LU
-for general systems. A factorization uses a single workgroup. A solve assigns each right-hand side to a workgroup
+columns. Use Cholesky for symmetric positive definite systems, pivoted LU
+for general systems or Householder QR for rectangular matrices.
+A factorization uses a single workgroup. A solve assigns each right-hand
+side to a workgroup
 and performs two triangular substitutions in shared memory. Each call
 enqueues a single kernel on the selected stream. The workspace queries
 return zero, so the routines accept `nullptr, 0` for workspace and length.
@@ -118,6 +120,61 @@ and checks solutions and residuals against double-precision references.
 It covers both solve directions, rectangular matrices, replay with changed
 pivots and singular systems. Run
 `ctest --test-dir build -R '^lu$' --output-on-failure`.
+
+## Householder QR
+
+`hipsolverSgeqrf` factors a column-major M × N matrix A into Q R.
+Tall, square and wide inputs are supported. Use `lda >= max(1, M)` and
+allocate a separate FP32 device array `tau` with K = min(M, N) elements.
+Both GEQRF and ORGQR require a disjoint device status integer. The
+workspace queries `hipsolverSgeqrf_bufferSize` and
+`hipsolverSorgqr_bufferSize` return zero.
+
+On return, the upper trapezoid of A contains R. The strict lower part
+of column j contains the tail of a Householder vector v with an implicit
+one at row j and zeros above it. Each reflector acts as
+`H[j] = I - tau[j] * v * vᵀ`. An already triangular column needs no
+reflection and has a zero coefficient. The kernel scales the column
+before squaring to compute its norm. Rank deficiency is valid input and
+does not produce a positive status code. This routine performs no column
+pivoting or numerical rank estimation.
+
+`hipsolverSorgqr(handle, m, cols, k, A, lda, tau, work, lwork, devInfo)`
+replaces its matrix argument with the first `cols` columns of Q formed
+from the first k reflectors. Use 0 ≤ k ≤ cols ≤ M. For k = 0 the result
+is the first cols columns of the identity, and `tau` may be null.
+
+| Desired output | cols | k | Required matrix storage for ORGQR |
+| --- | --- | --- | --- |
+| Reduced Q | K | K | lda × K floats |
+| Complete Q | M | K | lda × M floats |
+
+To preserve R, copy the first K packed columns into a second device
+matrix before generating Q. Additional output columns are initialized
+by the kernel. For example, given A and Q allocated with full column
+padding, the same leading dimension and the stream selected on the handle,
+enqueue both passes as follows.
+
+```cpp
+const int k = m < n ? m : n;
+const int cols = complete ? m : k;
+auto status = hipsolverSgeqrf(handle, m, n, A, lda, tau, nullptr, 0, factorInfo);
+if (status == HIPSOLVER_STATUS_SUCCESS &&
+    hipMemcpyAsync(Q, A, size_t(k) * lda * sizeof(float), hipMemcpyDeviceToDevice,
+                   stream) == hipSuccess) {
+    status = hipsolverSorgqr(handle, m, cols, k, Q, lda, tau, nullptr, 0, qInfo);
+}
+```
+
+Both passes support stream capture. Restore the input matrix before each
+replay and retain the factor, Q, coefficient and status buffers until the
+stream finishes. The `hipsolverDnSgeqrf` and `hipsolverDnSorgqr` APIs and
+their workspace queries are also available.
+
+[The QR test](../tests/qr.cpp) checks reconstruction, orthogonality, the
+packed reflector convention, reduced and complete Q, rank-deficient inputs
+and very small and large column norms. Run
+`ctest --test-dir build -R '^qr$' --output-on-failure`.
 
 ## Graph capture
 

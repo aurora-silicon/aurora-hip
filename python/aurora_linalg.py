@@ -32,12 +32,47 @@ class _Solver:
         lib = c.CDLL(str(rt.directory / 'libaurora_hipsolver.so'))
         self.create = _bind(lib, 'hipsolverCreate', c.POINTER(P))
         self.destroy = _bind(lib, 'hipsolverDestroy', P)
+        self.geqrf = _bind(lib, 'hipsolverDnSgeqrf', P, I, I, P, I, P, P, I, P)
+        self.orgqr = _bind(lib, 'hipsolverDnSorgqr', P, I, I, I, P, I, P, P, I, P)
         self.getrf = _bind(lib, 'hipsolverDnSgetrf', P, I, I, P, I, P, P, P)
         self.getrs = _bind(lib, 'hipsolverDnSgetrs', P, I, I, I, P, I, P, P, I, P)
         self.factor = _bind(lib, 'hipsolverSpotrf', P, I, I, P, I, P, I, P)
         self.solve = _bind(lib, 'hipsolverDnSpotrs', P, I, I, I, P, I, P, I, P)
         self.trsm = _bind(rt.blas, 'hipblasStrsm', P, I, I, I, I, I, I,
                           c.POINTER(F), P, I, P, I)
+
+    def qr(self, a, mode):
+        m, n = a.shape
+        k = min(m, n)
+        q, r = _qr_outputs(a, mode)
+        with ExitStack() as scope:
+            buffers = _Buffers(self.rt, scope)
+            h = P()
+            self.create(c.byref(h))
+            scope.callback(self.destroy, h)
+            info = buffers.allocate(c.sizeof(I))
+            tau = buffers.allocate(k * a.element_size())
+            matrix = buffers.allocate(max(a.nbytes, q.nbytes))
+            data = a.T.resolve_neg().contiguous()
+            self.rt.copy(matrix, data.data_ptr(), data.nbytes, 1)
+
+            def check():
+                status = I()
+                self.rt.copy(c.byref(status), info, c.sizeof(I), 2)
+                if status.value:
+                    raise torch.linalg.LinAlgError(f'QR returned info {status.value}')
+
+            self.geqrf(h, m, n, matrix, m, tau, None, 0, info)
+            check()
+            # ORGQR overwrites both the triangular factor and the reflectors.
+            packed = _output(a)
+            self.rt.copy(packed.data_ptr(), matrix, packed.nbytes, 2)
+            r.copy_(packed[:r.size(0)]).triu_()
+            if mode != 'r':
+                self.orgqr(h, m, q.size(1), k, matrix, m, tau, None, 0, info)
+                check()
+                self.rt.copy(q.data_ptr(), matrix, q.nbytes, 2)
+        return q, r
 
     def linear(self, a, b, pivots=None, transpose=False):
         """Use a new factorization or reuse the one saved by autograd."""
@@ -257,3 +292,49 @@ def solve(a, b, *, left=True):
     if b.ndim == 1:
         return _solve_lu(a, b[:, None])[0][:, 0]
     return _solve_lu(a, b)[0]
+
+
+def _qr_outputs(a, mode):
+    if (a.ndim != 2 or a.device.type != 'cpu' or a.dtype != torch.float32
+            or a.layout != torch.strided or a.is_nested or not all(0 < d <= 256 for d in a.shape)
+            or mode not in ('reduced', 'complete', 'r')):
+        raise ValueError('expected a CPU FP32 matrix with dimensions 1 to 256 and a QR mode')
+    m, n = a.shape
+    k = m if mode == 'complete' else min(m, n)
+    q = a.new_empty(0) if mode == 'r' else a.new_empty((k, m)).T
+    return q, a.new_empty((n, k)).T
+
+
+@torch.library.custom_op('aurora_hip::qr', mutates_args=())
+def qr(a: torch.Tensor, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
+    return _solver().qr(a, mode)
+
+
+qr.register_fake(_qr_outputs)
+
+
+def _save_qr(ctx, inputs, output):
+    a, ctx.mode = inputs
+    ctx.save_for_backward(a, *output)
+
+
+def _grad_qr(ctx, dq, dr):
+    a, q, r = ctx.saved_tensors
+    m, n = a.shape
+    if ctx.mode == 'r' or (ctx.mode == 'complete' and m > n):
+        raise RuntimeError('QR backward needs reduced Q or a square Q from a wide matrix')
+    # In the wide case A = [X Y], factor the square leading block X
+    # and include the derivative of the trailing block Q^T Y.
+    if m < n:
+        dy = mm(q, dr[:, m:])
+        dq = dq + mm(a[:, m:], dr[:, m:].T)
+        r, dr = r[:, :m], dr[:, :m]
+    # The tangent of Q has skew-symmetric Q^T dQ. The adjoint therefore
+    # mirrors the lower triangle (including the diagonal exactly once).
+    p = mm(r, dr.T) - mm(dq.T, q)
+    symmetric = p.tril() + p.tril(-1).T
+    dx = triangular(r.T, dq + mm(q, symmetric), False, False, False)
+    return (torch.cat((dx, dy), dim=1) if m < n else dx), None
+
+
+qr.register_autograd(_grad_qr, setup_context=_save_qr)

@@ -16,6 +16,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
+| `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
+| `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
@@ -46,9 +48,10 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Except for TRSM, input scalars in
-  device mode are copied to the host and the stream is synchronized to
-  prepare push constants. A host reduction result also waits for its copy.
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. TRSM and SYRK
+  can read device coefficients directly in the kernel. Other routines
+  copy device inputs for α and β to the host and synchronize the stream
+  to prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
   allocation must fit a Vulkan storage buffer descriptor. Shaders use
   32-bit element indices. The reduction tree can change rounding compared
@@ -86,6 +89,47 @@ each vector as a single column and GER uses a reduction length of one.
 [The tests](../tests/gemv.cpp) compare both HIP and CUDA entry points
 with independent CPU references, including signed increments, padded
 storage, subviews, broadcasts, scalar pointer modes and error cases.
+
+## FP32 symmetric rank-k updates
+
+`hipblasSsyrk` computes **C = α op(A) op(A)ᵀ + β C** for the selected
+triangle of an N × N matrix C. Use `HIPBLAS_FILL_MODE_UPPER` for entries
+on and above the diagonal or `HIPBLAS_FILL_MODE_LOWER` for those on and
+below it. The opposite triangle and any padding retain their original
+contents. Choose `ldc >= max(1, N)`.
+
+| Operation | Stored A | Minimum lda |
+| --- | --- | --- |
+| `HIPBLAS_OP_N` | N × K | max(1, N) |
+| `HIPBLAS_OP_T` or `HIPBLAS_OP_C` | K × N | max(1, K) |
+
+For example, if a column-major K × N matrix holds N feature vectors,
+this writes the lower triangle of their Gram matrix.
+
+```cpp
+const float alpha = 1.0f, beta = 0.0f;
+auto result = hipblasSsyrk(handle, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_T,
+                            n, k, &alpha, features, k, &beta, gram, n);
+```
+
+`hipblasSsyrkStridedBatched` accepts `strideA` after `lda`, `strideC`
+after `ldc` and a final batch count. Set `strideA` to zero to reuse one
+input. Keep output matrices disjoint from each other and from inputs,
+including device coefficients. A zero β skips the previous contents of
+the selected triangle. A zero α or K skips the product, and K = 0
+requires no α pointer.
+
+Both calls queue work on the handle's stream and support graph capture.
+Host coefficients are fixed at capture. Device coefficients are read
+on every replay. Keep their allocations and all matrix buffers live
+through the last replay. For K > 0, passing a null A in device pointer
+mode requires a synchronous check that α is zero, which is unavailable
+during capture.
+
+The CUDA adapter provides `cublasSsyrk`. [The SYRK tests](../tests/syrk.cpp)
+compare the entire output allocation with a CPU reference, including
+the unselected triangle and padding. They also check batched broadcasts,
+transposed storage, both pointer modes and graph replay.
 
 ## FP32 triangular solves
 

@@ -100,6 +100,7 @@ int main() {
             ('tests/hipcub.cpp', ['-lhipcub']),
             ('examples/normalize.cpp', ['-lMIOpen']),
             ('examples/intervals.hip', ['-lrocprim']),
+            ('examples/least_squares.cpp', ['-lhipsolver', '-lhipblas']),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),
             ('examples/diffusion.cpp', ['-lhipsparse']),

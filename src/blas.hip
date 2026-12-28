@@ -265,6 +265,42 @@ bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long 
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
+// Each active lane writes a selected entry. The caller may store
+// unrelated data in the opposite triangle.
+__global__ void ssyrk_kernel(unsigned n, unsigned k, unsigned upper, const float* a,
+                             unsigned a0, unsigned ar, unsigned ac, float* c, unsigned c0,
+                             unsigned ldc, unsigned batches, unsigned sa, unsigned sc,
+                             float hostAlpha, float hostBeta, const float* alphaPtr, unsigned x0,
+                             const float* betaPtr, unsigned y0, unsigned device) {
+    float alpha = hostAlpha;
+    float beta = hostBeta;
+    if (device != 0u) {
+        if (k != 0u) alpha = alphaPtr[x0];
+        beta = betaPtr[y0];
+        if (alpha == 0.0f && beta == 1.0f) return;
+    }
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
+                if (upper != 0u ? row <= col : row >= col) {
+                    unsigned pos = ci + row + col * ldc;
+                    float value = 0.0f;
+                    if (alpha != 0.0f) {
+                        float sum = 0.0f;
+                        for (unsigned p = 0u; p < k; ++p)
+                            sum += a[ai + row * ar + p * ac] * a[ai + col * ar + p * ac];
+                        value = alpha * sum;
+                    }
+                    if (beta != 0.0f) value += beta * c[pos];
+                    c[pos] = value;
+                }
+            }
+        }
+    }
+}
+
 // One invocation performs substitution for one independent right-hand
 // side. Previously solved components stay in B and have a single owner.
 // For right-side solves, the host passes strides for the transposed equation.
@@ -648,6 +684,76 @@ hipblasStatus_t hipblasSgemvStridedBatched(
                                      va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
                                      vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
                                      batchCount, strideA, strideX, strideY));
+}
+
+hipblasStatus_t hipblasSsyrk(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, int n, int k, const float* alpha,
+                             const float* a, int lda, const float* beta, float* c, int ldc) {
+    return hipblasSsyrkStridedBatched(handle, uplo, transA, n, k, alpha, a, lda, 0,
+                                       beta, c, ldc, 0, 1);
+}
+
+hipblasStatus_t hipblasSsyrkStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, hipblasOperation_t transA,
+    int n, int k, const float* alpha, const float* a, int lda, hipblasStride strideA,
+    const float* beta, float* c, int ldc, hipblasStride strideC, int batchCount) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER))
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    const bool trans = transA != HIPBLAS_OP_N;
+    if (n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, trans ? k : n) ||
+        ldc < std::max(1, n))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
+    if (!beta || (k && !alpha)) return HIPBLAS_STATUS_INVALID_VALUE;
+
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    float scaleA = 0, scaleC = 0;
+    if (!device) {
+        scaleC = *beta;
+        if (k) scaleA = *alpha;
+        if (scaleA == 0) k = 0;
+        if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
+    } else if (k && !a) {
+        // A null input is legal only when alpha is zero. Its value cannot
+        // be guaranteed for future replays of a captured device pointer.
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        auto result = scalar(handle, alpha, scaleA);
+        if (result != HIPBLAS_STATUS_SUCCESS) return result;
+        if (scaleA != 0) return HIPBLAS_STATUS_INVALID_VALUE;
+        k = 0;
+    }
+
+    View vc;
+    if (!matrix_view(c, n, n, ldc, batchCount, strideC, true, vc))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    const auto lastC = last_element(n, n, ldc) + uint64_t(strideC) * (batchCount - 1);
+    auto overlapsC = [&](View input, uint64_t last) {
+        return input.base == vc.base && input.offset <= vc.offset + lastC &&
+               vc.offset <= input.offset + last;
+    };
+    View va = vc, vx = vc, vy = vc;
+    if (device && (!view(beta, 0, vy) || overlapsC(vy, 0) ||
+                   (k && (!view(alpha, 0, vx) || overlapsC(vx, 0)))))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (k) {
+        const int rows = trans ? k : n;
+        const int cols = trans ? n : k;
+        if (!matrix_view(a, rows, cols, lda, batchCount, strideA, false, va) ||
+            overlapsC(va, last_element(rows, cols, lda) + uint64_t(strideA) * (batchCount - 1)))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+
+    dim3 grid(groups(n, 16), groups(n, 8), groups(batchCount, 1));
+    return status(hipLaunchKernelGGL(ssyrk_kernel, grid, dim3(16, 8), 0, ctx->stream, n, k,
+                                     uplo == HIPBLAS_FILL_MODE_UPPER, va.base, va.offset,
+                                     trans ? lda : 1, trans ? 1 : lda, vc.base, vc.offset, ldc,
+                                     batchCount, strideA, strideC, scaleA, scaleC, vx.base,
+                                     vx.offset, vy.base, vy.offset, device));
 }
 
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

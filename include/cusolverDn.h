@@ -1,6 +1,6 @@
 #pragma once
 
-// Source adapter for the FP32 dense Cholesky and LU routines.
+// Source adapter for the FP32 dense Cholesky, QR and LU routines.
 #include <cublas_v2.h>
 #include <hipsolver/hipsolver.h>
 
@@ -89,4 +89,21 @@ inline cusolverStatus_t cusolverDnSgetrs(cusolverDnHandle_t h, cublasOperation_t
     int n, int nrhs, const float* a, int lda, const int* pivots, float* b, int ldb, int* info) {
     return aurora::cusolver::status(hipsolverDnSgetrs(
         h, aurora::cublas::operation(trans), n, nrhs, a, lda, pivots, b, ldb, info));
+}
+
+inline cusolverStatus_t cusolverDnSgeqrf_bufferSize(cusolverDnHandle_t h,
+    int m, int n, float* a, int lda, int* lwork) {
+    return aurora::cusolver::status(hipsolverDnSgeqrf_bufferSize(h, m, n, a, lda, lwork));
+}
+inline cusolverStatus_t cusolverDnSgeqrf(cusolverDnHandle_t h, int m, int n,
+    float* a, int lda, float* tau, float* workspace, int lwork, int* info) {
+    return aurora::cusolver::status(hipsolverDnSgeqrf(h, m, n, a, lda, tau, workspace, lwork, info));
+}
+inline cusolverStatus_t cusolverDnSorgqr_bufferSize(cusolverDnHandle_t h,
+    int m, int n, int k, const float* a, int lda, const float* tau, int* lwork) {
+    return aurora::cusolver::status(hipsolverDnSorgqr_bufferSize(h, m, n, k, a, lda, tau, lwork));
+}
+inline cusolverStatus_t cusolverDnSorgqr(cusolverDnHandle_t h, int m, int n, int k,
+    float* a, int lda, const float* tau, float* workspace, int lwork, int* info) {
+    return aurora::cusolver::status(hipsolverDnSorgqr(h, m, n, k, a, lda, tau, workspace, lwork, info));
 }

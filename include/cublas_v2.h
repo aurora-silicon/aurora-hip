@@ -136,6 +136,15 @@ inline cublasStatus_t cublasSgemvStridedBatched(
         h, aurora::cublas::operation(op), m, n, alpha, a, lda, strideA, x, incx, strideX,
         beta, y, incy, strideY, count));
 }
+inline cublasStatus_t cublasSsyrk(cublasHandle_t h, cublasFillMode_t uplo, cublasOperation_t op,
+                                  int n, int k, const float* alpha, const float* a, int lda,
+                                  const float* beta, float* c, int ldc) {
+    if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return aurora::cublas::status(hipblasSsyrk(
+        h, uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER,
+        aurora::cublas::operation(op), n, k, alpha, a, lda, beta, c, ldc));
+}
 inline cublasStatus_t cublasStrsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo,
                                   cublasOperation_t op, cublasDiagType_t diag, int m, int n,
                                   const float* alpha, const float* a, int lda, float* b, int ldb) {

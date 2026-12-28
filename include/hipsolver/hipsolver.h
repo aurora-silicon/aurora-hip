@@ -2,7 +2,7 @@
 
 #include <hipblas/hipblas.h>
 
-// Column-major, single-precision dense Cholesky and LU subset.
+// Column-major, single-precision dense Cholesky, LU and QR subset.
 using hipsolverHandle_t = void*;
 using hipsolverDnHandle_t = hipsolverHandle_t;
 using hipsolverOperation_t = hipblasOperation_t;
@@ -71,4 +71,21 @@ hipsolverStatus_t hipsolverDnSgetrf(hipsolverHandle_t handle, int m, int n,
     float* A, int lda, float* work, int* devIpiv, int* devInfo);
 hipsolverStatus_t hipsolverDnSgetrs(hipsolverHandle_t handle, hipblasOperation_t trans,
     int n, int nrhs, const float* A, int lda, const int* devIpiv, float* B, int ldb, int* devInfo);
+
+hipsolverStatus_t hipsolverSgeqrf_bufferSize(hipsolverHandle_t handle,
+    int m, int n, float* A, int lda, int* lwork);
+hipsolverStatus_t hipsolverSgeqrf(hipsolverHandle_t handle,
+    int m, int n, float* A, int lda, float* tau, float* work, int lwork, int* devInfo);
+hipsolverStatus_t hipsolverSorgqr_bufferSize(hipsolverHandle_t handle,
+    int m, int n, int k, float* A, int lda, float* tau, int* lwork);
+hipsolverStatus_t hipsolverSorgqr(hipsolverHandle_t handle,
+    int m, int n, int k, float* A, int lda, float* tau, float* work, int lwork, int* devInfo);
+hipsolverStatus_t hipsolverDnSgeqrf_bufferSize(hipsolverHandle_t handle,
+    int m, int n, float* A, int lda, int* lwork);
+hipsolverStatus_t hipsolverDnSgeqrf(hipsolverHandle_t handle,
+    int m, int n, float* A, int lda, float* tau, float* work, int lwork, int* devInfo);
+hipsolverStatus_t hipsolverDnSorgqr_bufferSize(hipsolverHandle_t handle,
+    int m, int n, int k, const float* A, int lda, const float* tau, int* lwork);
+hipsolverStatus_t hipsolverDnSorgqr(hipsolverHandle_t handle,
+    int m, int n, int k, float* A, int lda, const float* tau, float* work, int lwork, int* devInfo);
 }

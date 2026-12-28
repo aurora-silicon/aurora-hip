@@ -364,7 +364,7 @@ def clang_preamble():
     return '\n'.join(lines) + '\n'
 
 
-def check_ast(node):
+def check_ast(node, array_element=False):
     kind = node.get('kind')
     children = node.get('inner', [])
     if kind not in {
@@ -375,10 +375,12 @@ def check_ast(node):
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
         'IfStmt', 'ForStmt', 'WhileStmt', 'DoStmt', 'BreakStmt', 'ContinueStmt',
-        'CXXBoolLiteralExpr', 'ReturnStmt', 'NullStmt',
+        'CXXBoolLiteralExpr', 'ReturnStmt', 'NullStmt', 'InitListExpr', 'ImplicitValueInitExpr',
     }:
         raise ValueError(f'unsupported HIP AST expression {kind}')
     typ = node.get('type', {}).get('qualType', '')
+    if kind == 'InitListExpr' and not typ.endswith(']'):
+        raise ValueError('initializer lists are only supported for local arrays')
     if kind in ('IntegerLiteral', 'FloatingLiteral') and typ not in ('int', 'unsigned int', 'float'):
         raise ValueError(f'unsupported {typ} literal, use 32-bit values and an f suffix for floats')
     if kind == 'BinaryOperator' and node.get('opcode') == ',':
@@ -389,11 +391,17 @@ def check_ast(node):
     if kind == 'ImplicitCastExpr' and not node.get('isPartOfExplicitCast'):
         cast = node['castKind']
         literal = cast == 'IntegralCast' and children[0].get('kind') == 'IntegerLiteral'
+        # Clang already rejects narrowing list initializers. Accept the
+        # standard float array idiom {0} without relaxing ordinary casts.
+        if array_element and cast in ('IntegralToFloating', 'IntegralCast'):
+            literal = True
         if not literal and cast not in ('LValueToRValue', 'ArrayToPointerDecay',
                                         'FunctionToPointerDecay', 'NoOp', 'VectorSplat'):
             raise ValueError(f'unsupported implicit {cast}, use an explicit constructor conversion')
-    for child in children:
-        check_ast(child)
+    # For partially initialized arrays Clang puts the explicit elements
+    # alongside the implicit filler in array_filler instead of inner.
+    for child in children + node.get('array_filler', []):
+        check_ast(child, kind == 'InitListExpr')
 
 
 def validate_clang(kernel, name, previous, helper):
@@ -583,6 +591,51 @@ def ballot_word(body, start, cast, storage, helpers, masks):
     return f'{kind}({value}.{field})', tail.end()
 
 
+LOCAL_ARRAY = re.compile(
+    rf'(?:(const)\s+)?({TYPE}|bool|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})\s*\['
+)
+
+
+def local_array(body, declaration, storage, helpers, masks):
+    const, kind, name = declaration.groups()
+    if not re.fullmatch(TYPE, kind):
+        raise ValueError(f'{name}: local arrays require 32-bit float or integer elements')
+    prefix = body[:declaration.start()].rstrip()
+    if prefix and prefix[-1] not in ';{}':
+        raise ValueError(f'{name}: local arrays require a standalone declaration in a block')
+    suffix = re.compile(
+        r'\s*([1-9][0-9]{0,9})[uU]?\s*\]\s*(?:(?:=\s*)?\{([^{};]*)\}\s*)?;'
+    ).match(body, declaration.end())
+    if not suffix or int(suffix[1]) > 0x7fffffff:
+        raise ValueError(f'{name}: expected a one-dimensional local array with a positive '
+                         'decimal length and optional brace initializer')
+    size, elements = int(suffix[1]), suffix[2]
+    target = shader_type(kind)
+    lines = [f'{target} v_{name}[{size}];']
+    if elements is None:
+        if const:
+            raise ValueError(f'{name}: const local array requires an initializer')
+        return lines[0], suffix.end()
+    items = []
+    elements = elements.strip()
+    if elements:
+        # Reuse the nested call/subscript parser. A single trailing comma
+        # is legal, but holes between elements are not.
+        items, _ = call_arguments('(' + elements.removesuffix(',') + ')', 0, name)
+        if not all(items) or len(items) > size:
+            raise ValueError(f'{name}: invalid or excess local array initializers')
+    # Separate assignments impose C++ left-to-right evaluation even if two
+    # initializers update the same variable. The loop keeps source size
+    # proportional to the number of explicit elements, not the array bound.
+    for index, item in enumerate(items):
+        expr = lower_body(item, storage, helpers, masks)
+        lines.append(f'v_{name}[{index}] = {target}({expr});')
+    if len(items) < size:
+        lines.append(f'for (int hipvk_fill = {len(items)}; hipvk_fill < {size}; ++hipvk_fill) '
+                     f'v_{name}[hipvk_fill] = {target}(0);')
+    return '\n'.join(lines), suffix.end()
+
+
 def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -609,6 +662,11 @@ def lower_body(body, storage, helpers=(), masks=None):
         if not match:
             raise ValueError(f'unsupported kernel syntax near {body[pos:pos+24]!r}')
         value = match[0]
+        declaration = LOCAL_ARRAY.match(body, pos)
+        if declaration:
+            code, pos = local_array(body, declaration, storage, helpers, masks)
+            output.append(code)
+            continue
         if value in ('uint64_t', 'unsigned', 'auto'):
             declaration = BALLOT_LOCAL.match(body, pos)
             if declaration:

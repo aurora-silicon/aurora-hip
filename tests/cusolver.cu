@@ -98,11 +98,28 @@ int main() {
         }
         CUDA(cudaGraphExecDestroy(exec));
     }
+    float tall[] = {3, 4, 0, 0, 0, 2};
+    CUDA(cudaMemcpy(a, tall, sizeof(tall), cudaMemcpyHostToDevice));
+    SOLVER(cusolverDnSgeqrf_bufferSize(handle, 3, 2, a, 3, &work));
+    CHECK(work == 0);
+    SOLVER(cusolverDnSgeqrf(handle, 3, 2, a, 3, b, nullptr, work, info));
+    SOLVER(cusolverDnSorgqr_bufferSize(handle, 3, 2, 2, a, 3, b, &work));
+    CHECK(work == 0);
+    SOLVER(cusolverDnSorgqr(handle, 3, 2, 2, a, 3, b, nullptr, work, info + 1));
+    CUDA(cudaStreamSynchronize(stream));
+    CUDA(cudaMemcpy(result, info, sizeof(result), cudaMemcpyDeviceToHost));
+    CHECK(result[0] == 0 && result[1] == 0);
+    CUDA(cudaMemcpy(tall, a, sizeof(tall), cudaMemcpyDeviceToHost));
+    const float expected_q[] = {-0.6f, -0.8f, 0, 0, 0, -1};
+    for (int i = 0; i < 6; ++i) {
+        float delta = tall[i] - expected_q[i];
+        CHECK(delta > -1e-6f && delta < 1e-6f);
+    }
     SOLVER(cusolverDnDestroy(handle));
     CUDA(cudaFree(info));
     CUDA(cudaFree(pivots));
     CUDA(cudaFree(b));
     CUDA(cudaFree(a));
     CUDA(cudaStreamDestroy(stream));
-    std::puts("CUDA source cuSOLVER Cholesky, pivoted LU and graph replay checks passed");
+    std::puts("CUDA source cuSOLVER Cholesky, QR, pivoted LU and graph replay checks passed");
 }
