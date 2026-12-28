@@ -99,8 +99,40 @@ Append an installed `hipcc` path to exercise a staged installation.
 
 Use `tools/hipcc --genco examples/vector_add.hip -o build/add.bundle` to
 compile a single source file into an Aurora module without a host C++
-build. This mode accepts the input and an explicit output path. The
+build. This mode requires an input and an explicit output path. The
 generated image contains device kernels and argument metadata. Load it
 with `hipModuleLoad` and select `add` via `hipModuleGetFunction`. The
 target needs only the Aurora runtime and Vulkan. Rebuild modules before
 using a runtime older than their image version.
+
+## Device macros and included kernels
+
+Pass `--hip-preprocess` to expand the translation unit with the host C++
+preprocessor before kernel translation. The driver also selects this path
+when given `-D` or `-U`. Both joined and separate values work. For example,
+
+```sh
+tools/hipcc -I kernels -DTILE=64 main.hip -o build/app
+tools/hipcc --genco -I kernels -DTILE=64 main.hip -o build/app.bundle
+```
+
+This supports conditional compilation, function macros, and device helpers
+and kernels in headers. The selected preprocessor sees the host's target
+and a single set of definitions for both host and device. There is no
+separate AMD device pass. After expansion, all ordinary kernel language
+restrictions still apply. Preprocessing a large host include tree adds
+translation cost. The driver uses a temporary `.ii` file to prevent the
+host compiler from expanding the output a second time. Compiler diagnostics
+can refer to expanded source lines. For dependency generation, invoke the
+host preprocessor on the original file with the same definitions and includes.
+
+[The RMSNorm client](../examples/rmsnorm.cpp) uses an
+[included kernel](../examples/rmsnorm_kernel.h) with a compile-time
+workgroup size. It normalizes 23 rows at widths 1, 29, 1025 and 4096
+and compares every output to a double-precision host computation.
+Rows of zeros and tiny values exercise epsilon handling.
+
+```sh
+tools/hipcc -x hip -DROW_THREADS=128 examples/rmsnorm.cpp -o build/rmsnorm
+build/rmsnorm
+```

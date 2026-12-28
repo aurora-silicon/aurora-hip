@@ -4,8 +4,8 @@ Run `python3 tools/hipvk.py input.hip output.cpp` with `glslc` on PATH.
 Compile the generated C++17 file against `aurora_hip`. The CMake helper
 `hip_source(output.cpp input.hip)` runs the translation during builds.
 
-The frontend recognizes a small source subset by scanning the translation
-unit before C++ preprocessing. It emits a GLSL 450 compute shader for
+The standalone frontend recognizes a small source subset by scanning the translation
+unit before C++ preprocessing. The [hipcc driver](driver.md#device-macros-and-included-kernels) can expand macros and headers first. The frontend emits a GLSL 450 compute shader for
 each kernel, compiles it to Vulkan 1.1 SPIR-V and embeds the words in an
 inline host wrapper. The wrapper takes grid, block, dynamic shared byte
 count, stream and the original typed arguments, in that order.

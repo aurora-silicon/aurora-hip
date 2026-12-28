@@ -683,8 +683,8 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
         emit_host(source[start:], masked[start:])
 
 
-def translate(source, *, validate=False, allow_host_only=False):
-    parts = ['#include <hip/hip_runtime.h>\n']
+def translate(source, *, validate=False, allow_host_only=False, preprocessed=False):
+    parts = [] if preprocessed else ['#include <hip/hip_runtime.h>\n']
 
     def emit_host(text, masked):
         parts.append(host_launches(text, masked))

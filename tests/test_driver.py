@@ -80,6 +80,54 @@ int main() {
         run(driver, ROOT / 'tests' / 'reduce.hip', '-O2', '-o', 'test reduce')
         run(cwd / 'test reduce')
 
+        # The selected C++ preprocessor resolves device headers, branches
+        # and function-like macros before Clang validation and shader lowering.
+        headers = cwd / 'kernel headers'
+        headers.mkdir()
+        (headers / 'compute.h').write_text(r"""
+#pragma once
+#if FACTOR == 7 && !defined(DISABLE)
+#define EVAL(v) ((v) * FACTOR + 1)
+__device__ int scale(int x) { return EVAL(x); }
+#else
+#error wrong branch
+#endif
+""")
+        (cwd / 'macros.hip').write_text(r"""
+#include <compute.h>
+#include <compute.h>
+#define KERNEL __global__
+KERNEL void apply(int* out) {
+#if FACTOR > 1
+    out[0] = scale(6);
+#else
+    out[0] = 0;
+#endif
+}
+int main() {
+    int* result;
+    if (hipMallocManaged(&result, sizeof(int))) return 1;
+    apply<<<1, 1>>>(result);
+    if (hipGetLastError() || hipDeviceSynchronize() || *result != 43) return 2;
+    return hipFree(result);
+}
+""")
+        run(driver, 'macros.hip', '-I', headers, '-D', 'FACTOR=7', '-DDISABLE',
+            '-UDISABLE', '-o', 'macros')
+        run(cwd / 'macros')
+        run(driver, '--genco', '-I', headers, '-DFACTOR=7', 'macros.hip', '-o', 'macros.bundle')
+        if b'\napply p ' not in (cwd / 'macros.bundle').read_bytes():
+            raise RuntimeError('preprocessed module lacks apply')
+        run(driver, 'macros.hip', '-I', headers, '-DFACTOR=3', error='wrong branch')
+        run(driver, '--hip-preprocess', ROOT / 'examples/vector_add.hip', '-o', 'preprocessed')
+        run(cwd / 'preprocessed')
+
+        rmsnorm = ROOT / 'examples/rmsnorm.cpp'
+        for width in (32, 128):
+            run(driver, '-xhip', f'-DROW_THREADS={width}', rmsnorm, '-o', 'rmsnorm')
+            run(cwd / 'rmsnorm')
+        run(driver, '-xhip', '-DROW_THREADS=48', rmsnorm, error='positive power of two')
+
         # A quoted include relative to the input file must survive translation.
         # Link separately to exercise both default object naming and hipBLAS.
         subdir = cwd / 'source dir'
