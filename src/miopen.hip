@@ -285,9 +285,134 @@ __global__ void im2col_same3(const T* x, T* col, int ih, int iw, int pitch) {
     }
 }
 
+// F(2x2,3x3) transforms. One lane prepares a 4x4 input tile or a
+// 3x3 filter. Each of the sixteen coordinates is a separate GEMM.
+__global__ void winograd_in(const float* x, const float* w, float* packed,
+    int h, int width, int channels, int filters, int tiles) {
+    int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    // Skew plane strides by 64 floats to avoid power-of-two cache aliases.
+    int samples = tiles * channels;
+    int stride = samples + 64;
+    int dst = i;
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 b = a;
+    float4 c = a;
+    float4 d = a;
+    if (i < samples) {
+        int tile = i % tiles;
+        int y = tile / (width / 2) * 2 - 1;
+        int u = tile % (width / 2) * 2 - 1;
+        int offset = i / tiles * h * width;
+        float4 r0 = a;
+        float4 r1 = a;
+        float4 r2 = a;
+        float4 r3 = a;
+        for (int r = 0; r < 4; ++r) {
+            int row = y + r;
+            if (row >= 0 && row < h) {
+                int p = offset + row * width + u;
+                float l = u < 0 ? 0.f : x[p];
+                float m = x[p + 1];
+                float n = x[p + 2];
+                float t = u + 3 >= width ? 0.f : x[p + 3];
+                float4 v = make_float4(l - n, m + n, n - m, m - t);
+                if (r == 0) r0 = v;
+                if (r == 1) r1 = v;
+                if (r == 2) r2 = v;
+                if (r == 3) r3 = v;
+            }
+        }
+        a = r0 - r2;
+        b = r1 + r2;
+        c = r2 - r1;
+        d = r1 - r3;
+    } else {
+        int f = i - samples;
+        stride = channels * filters + 64;
+        if (f >= channels * filters) return;
+        dst = (samples + 64) * 16 + f;
+        float l0 = w[f * 9 + 0];
+        float m0 = w[f * 9 + 1];
+        float n0 = w[f * 9 + 2];
+        float4 v0 = make_float4(l0, (l0 + m0 + n0) * 0.5f, (l0 - m0 + n0) * 0.5f, n0);
+        float l1 = w[f * 9 + 3];
+        float m1 = w[f * 9 + 4];
+        float n1 = w[f * 9 + 5];
+        float4 v1 = make_float4(l1, (l1 + m1 + n1) * 0.5f, (l1 - m1 + n1) * 0.5f, n1);
+        float l2 = w[f * 9 + 6];
+        float m2 = w[f * 9 + 7];
+        float n2 = w[f * 9 + 8];
+        float4 v2 = make_float4(l2, (l2 + m2 + n2) * 0.5f, (l2 - m2 + n2) * 0.5f, n2);
+        a = v0;
+        b = (v0 + v1 + v2) * 0.5f;
+        c = (v0 - v1 + v2) * 0.5f;
+        d = v2;
+    }
+    packed[dst + 0 * stride] = a.x;
+    packed[dst + 1 * stride] = a.y;
+    packed[dst + 2 * stride] = a.z;
+    packed[dst + 3 * stride] = a.w;
+    packed[dst + 4 * stride] = b.x;
+    packed[dst + 5 * stride] = b.y;
+    packed[dst + 6 * stride] = b.z;
+    packed[dst + 7 * stride] = b.w;
+    packed[dst + 8 * stride] = c.x;
+    packed[dst + 9 * stride] = c.y;
+    packed[dst + 10 * stride] = c.z;
+    packed[dst + 11 * stride] = c.w;
+    packed[dst + 12 * stride] = d.x;
+    packed[dst + 13 * stride] = d.y;
+    packed[dst + 14 * stride] = d.z;
+    packed[dst + 15 * stride] = d.w;
+}
+
+__global__ void winograd_out(const float* x, const float* w, const float* product, float* y,
+    int h, int width, int channels, int filters, int tiles, float alpha, float beta) {
+    int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = tiles * filters + 64;
+    int tile = i % tiles;
+    if (i >= tiles * filters || tile >= h * width / 4) return;
+    int oc = i / tiles;
+    int row = tile / (width / 2) * 2;
+    int col = tile % (width / 2) * 2;
+    float4 r0 = make_float4(product[i + 0 * stride], product[i + 1 * stride],
+                            product[i + 2 * stride], product[i + 3 * stride]);
+    float4 r1 = make_float4(product[i + 4 * stride], product[i + 5 * stride],
+                            product[i + 6 * stride], product[i + 7 * stride]);
+    float4 r2 = make_float4(product[i + 8 * stride], product[i + 9 * stride],
+                            product[i + 10 * stride], product[i + 11 * stride]);
+    float4 r3 = make_float4(product[i + 12 * stride], product[i + 13 * stride],
+                            product[i + 14 * stride], product[i + 15 * stride]);
+    float4 a = r0 + r1 + r2;
+    float4 b = r1 - r2 - r3;
+    for (int j = 0; j < 4; ++j) {
+        int oy = row + j / 2;
+        int ox = col + j % 2;
+        int index = (oc * h + oy) * width + ox;
+        float4 v = j < 2 ? a : b;
+        float sum = j % 2 == 0 ? v.x + v.y + v.z : v.y - v.z - v.w;
+        // Nonfinite values can contaminate unrelated outputs in a tile.
+        if (!isfinite(sum)) {
+            sum = 0.f;
+            for (int ch = 0; ch < channels; ++ch)
+                for (int r = 0; r < 3; ++r)
+                    for (int s = 0; s < 3; ++s) {
+                        int iy = oy + r - 1;
+                        int ix = ox + s - 1;
+                        if (iy >= 0 && iy < h && ix >= 0 && ix < width)
+                            sum += x[(ch * h + iy) * width + ix] * w[((oc * channels + ch) * 3 + r) * 3 + s];
+                    }
+        }
+        float value = alpha * sum;
+        if (beta != 0.f) value += beta * y[index];
+        y[index] = value;
+    }
+}
+
 // Sum only the incident patches. Each dX element has a single writer,
 // so the residual is applied once and no atomics or pre-clear are needed.
-__global__ void col2im_f32(const float* col, float* dx, int count, int ih, int iw, int oh, int ow,
+template<class T>
+__global__ void col2im(const float* col, T* dx, int count, int ih, int iw, int oh, int ow,
     int kh, int kw, int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < unsigned(count); i += gridDim.x * blockDim.x) {
         int c = int(i) / (ih * iw);
@@ -305,8 +430,8 @@ __global__ void col2im_f32(const float* col, float* dx, int count, int ih, int i
             }
         }
         float value = alpha * sum;
-        if (beta != 0.f) value += beta * dx[i];
-        dx[i] = value;
+        if (beta != 0.f) value += beta * float(dx[i]);
+        dx[i] = T(value);
     }
 }
 
@@ -321,12 +446,12 @@ __global__ void stage_residual(const __half* y, __half* product, unsigned count,
 
 // A lane owns one output, with contiguous lanes traversing the width first.
 // All filters belonging to the same group read the same input channel range.
-template<class T>
+template<class T, class P>
 __global__ void convolution(const T* x, const T* weights, T* y, unsigned elements,
                             int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
                             int kh, int kw, int inputsPerGroup, int outputsPerGroup,
                             int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta,
-                            const T* product, int staged, int parts) {
+                            const P* product, int staged, int parts) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
         // A synthetic zero times a non-finite coefficient can yield a
         // spurious NaN. Only those products need the masked reduction.
@@ -463,11 +588,12 @@ __global__ void add_bias_packed(const unsigned* bias, unsigned* y, unsigned b0, 
 
 // Invert the stride for each candidate filter tap. Only integral output
 // coordinates contributed to this input, including at padded boundaries.
-__global__ void backward_data(const float* dy, const float* weights, float* dx, unsigned elements,
+template<class T>
+__global__ void backward_data(const T* dy, const T* weights, T* dx, unsigned elements,
                               int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
                               int kh, int kw, int inputsPerGroup, int outputsPerGroup,
                               int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta,
-                              const float* product, int staged, int parts) {
+                              const T* product, int staged, int parts) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
         int index = int(i);
         int ix = index % iw;
@@ -486,7 +612,7 @@ __global__ void backward_data(const float* dy, const float* weights, float* dx, 
                             for (int oc = first; oc < first + outputsPerGroup; ++oc) {
                                 int out = ((batch * outputs + oc) * oh + row / sh) * ow + col / sw;
                                 int tap = ((oc * inputsPerGroup + ic % inputsPerGroup) * kh + r) * kw + s;
-                                sum += dy[out] * weights[tap];
+                                sum += float(dy[out]) * float(weights[tap]);
                             }
                         }
                     }
@@ -494,28 +620,30 @@ __global__ void backward_data(const float* dy, const float* weights, float* dx, 
             }
         }
         float value = alpha * sum;
-        if (beta != 0.0f) value += beta * dx[i];
-        dx[i] = value;
+        if (beta != 0.0f) value += beta * float(dx[i]);
+        dx[i] = T(value);
     }
 }
 
 // A filter tap has a unique writer. Accumulate over batches and spatial
 // positions without atomic updates or a separate reduction buffer.
-__global__ void backward_weights(const float* dy, const float* x, float* grad, unsigned elements,
+template<class T, class P>
+__global__ void backward_weights(const T* dy, const T* x, T* grad, unsigned elements,
                                  int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
                                  int kh, int kw, int inputsPerGroup, int outputsPerGroup,
                                  int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta,
-                                 const float* product, int staged, int parts) {
+                                 const P* product, int staged, int parts) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
         // A synthetic zero times a non-finite coefficient can yield a
         // spurious NaN. Only those products need the masked reduction.
         if (staged != 0) {
-            float v = product[i];
-            for (int t = 1; t < parts; ++t) v += product[i + unsigned(t) * elements];
+            float v = float(product[i]);
+            for (int t = 1; t < parts; ++t) v += float(product[i + unsigned(t) * elements]);
             if (!isnan(v)) {
-                if (parts > 1) v *= alpha;
-                if (beta != 0.f) v += beta * grad[i];
-                grad[i] = v;
+                // Zero denotes a single unscaled, batch-wide FP32 sum.
+                if (parts != 1) v *= alpha;
+                if (beta != 0.f) v += beta * float(grad[i]);
+                grad[i] = T(v);
                 continue;
             }
         }
@@ -535,7 +663,7 @@ __global__ void backward_weights(const float* dy, const float* x, float* grad, u
                             if (ix >= 0 && ix < iw) {
                                 int image = ((batch * channels + ic) * ih + iy) * iw + ix;
                                 int out = ((batch * outputs + oc) * oh + oy) * ow + ox;
-                                sum += dy[out] * x[image];
+                                sum += float(dy[out]) * float(x[image]);
                             }
                         }
                     }
@@ -543,8 +671,8 @@ __global__ void backward_weights(const float* dy, const float* x, float* grad, u
             }
         }
         float value = alpha * sum;
-        if (beta != 0.0f) value += beta * grad[i];
-        grad[i] = value;
+        if (beta != 0.0f) value += beta * float(grad[i]);
+        grad[i] = T(value);
     }
 }
 
@@ -580,8 +708,8 @@ bool use_shuffle() {
            props.maxThreadsPerBlock >= 256 && props.maxThreadsDim[0] >= 256;
 }
 
-template<class Kernel, class... Args>
-hipError_t reduce_launch(Kernel shuffle, Kernel shared, unsigned grid, hipStream_t stream, Args... args) {
+template<class Kernel, class Shared, class... Args>
+hipError_t reduce_launch(Kernel shuffle, Shared shared, unsigned grid, hipStream_t stream, Args... args) {
     if (use_shuffle()) return hipLaunchKernelGGL(shuffle, grid, 256, 0, stream, args...);
     return hipLaunchKernelGGL(shared, grid, 128, 0, stream, args...);
 }
@@ -771,10 +899,11 @@ __device__ float gelu_gate(float x) {
 
 // Use the public MIOpen mode numbers in device code. The frontend accepts
 // primitive scalars, so descriptor enums are converted at the call site.
-__global__ void activation_forward(const float* x, float* y, unsigned count, int mode,
+template<class T>
+__global__ void activation_forward(const T* x, T* y, unsigned count, int mode,
                                    float a, float b, float alpha, float beta) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
-        float v = x[i];
+        float v = float(x[i]);
         float f = v;
         if (mode == 1001) f = v * logistic(v);
         if (mode == 1002) f = v * normal_cdf(v);
@@ -802,8 +931,8 @@ __global__ void activation_forward(const float* x, float* y, unsigned count, int
         }
         if (mode == 10) f = v < a ? a : (v > b ? b : v);
         float value = alpha != 0.0f ? alpha * f : 0.0f;
-        if (beta != 0.0f) value += beta * y[i];
-        y[i] = value;
+        if (beta != 0.0f) value += beta * float(y[i]);
+        y[i] = T(value);
     }
 }
 
@@ -924,7 +1053,8 @@ __global__ void pool_backward(const float* dy, const unsigned* mask, float* dx, 
 // keeps the backward recomputation consistent with the training kernel.
 // Pass 0 trains, 1 infers and 2 differentiates. In the last case biasOrDy
 // holds dy, and the running-statistic outputs instead receive parameter gradients.
-__global__ void spatial_bn(const float* x, const float* scale, const float* biasOrDy, float* out,
+template<class T>
+__global__ void spatial_bn(const T* x, const float* scale, const float* biasOrDy, T* out,
                            float* means, float* variances, float* aux1, float* aux2,
                            unsigned count, unsigned channels, unsigned plane, unsigned pass,
                            unsigned stats, unsigned running, float epsilon, float factor,
@@ -939,11 +1069,11 @@ __global__ void spatial_bn(const float* x, const float* scale, const float* bias
         if (pass == 0u || stats == 0u) {
             // Center before summation to retain small differences when the
             // channel has a large common offset. Avoid E[x²] - E[x]².
-            float origin = x[c * plane];
+            float origin = float(x[c * plane]);
             float sum = 0.0f;
             for (unsigned j = lane; j < count; j += blockDim.x) {
                 unsigned i = (j / plane * channels + c) * plane + j % plane;
-                sum += __fsub_rn(x[i], origin);
+                sum += __fsub_rn(float(x[i]), origin);
             }
             partial[lane] = sum;
             __syncthreads();
@@ -956,7 +1086,7 @@ __global__ void spatial_bn(const float* x, const float* scale, const float* bias
             float squared = 0.0f;
             for (unsigned j = lane; j < count; j += blockDim.x) {
                 unsigned i = (j / plane * channels + c) * plane + j % plane;
-                float centered = __fsub_rn(x[i], mean);
+                float centered = __fsub_rn(float(x[i]), mean);
                 squared += centered * centered;
             }
             partial[lane] = squared;
@@ -994,7 +1124,7 @@ __global__ void spatial_bn(const float* x, const float* scale, const float* bias
         if (pass == 2u) {
             for (unsigned j = lane; j < count; j += blockDim.x) {
                 unsigned i = (j / plane * channels + c) * plane + j % plane;
-                float normalized = __fsub_rn(x[i], mean) * inv;
+                float normalized = __fsub_rn(float(x[i]), mean) * inv;
                 db += biasOrDy[i];
                 dg += biasOrDy[i] * normalized;
             }
@@ -1023,15 +1153,15 @@ __global__ void spatial_bn(const float* x, const float* scale, const float* bias
         }
         for (unsigned j = lane; j < count; j += blockDim.x) {
             unsigned i = (j / plane * channels + c) * plane + j % plane;
-            float normalized = __fsub_rn(x[i], mean) * inv;
+            float normalized = __fsub_rn(float(x[i]), mean) * inv;
             float v = 0.0f;
             if (pass == 2u)
                 v = scale[c] * inv * (biasOrDy[i] - (db + normalized * dg) / size);
             else
                 v = scale[c] * normalized + biasOrDy[c];
             float result = alpha * v;
-            if (beta != 0.0f) result += beta * out[i];
-            out[i] = result;
+            if (beta != 0.0f) result += beta * float(out[i]);
+            out[i] = T(result);
         }
         __syncthreads();
     }
@@ -1385,7 +1515,7 @@ struct PackedView {
 struct ConvPlan {
     int pixels{}, pitch{}, depth{}, filters{}, parts = 1;
     size_t columns{}, bytes{};
-    bool gemm{}, staged{};
+    bool gemm{}, staged{}, winograd{}, floatScratch{};
 
     miopenStatus_t init(Pass pass, miopenHandle_t handle, miopenTensorDescriptor_t w,
         miopenTensorDescriptor_t x, miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t y) {
@@ -1394,7 +1524,8 @@ struct ConvPlan {
         auto result = shape(conv, x, w, out);
         if (result != miopenStatusSuccess) return result;
         if (!same_tensor(y, &out)) return miopenStatusBadParm;
-        if (x->type == miopenHalf && pass != Pass::Forward) return miopenStatusNotImplemented;
+        if (x->type == miopenHalf && pass != Pass::Forward && !auroraHasHalf())
+            return miopenStatusNotImplemented;
         pitch = pixels = y->h * y->w;
         if (x->type == miopenHalf &&
             !(aurora::coopMatrixCaps().mask & aurora::CoopMatFP16_16x16x16_F32))
@@ -1406,8 +1537,23 @@ struct ConvPlan {
         if (w->c == 1 || filters < 8 || pixels < 16 || depth > INT32_MAX / pixels)
             return miopenStatusSuccess;
         gemm = true;
-        if (w->h == 1 && w->w == 1 && !conv->ph && !conv->pw && conv->sh == 1 && conv->sw == 1)
+        bool pointwise = w->h == 1 && w->w == 1 && !conv->ph && !conv->pw &&
+                         conv->sh == 1 && conv->sw == 1;
+        if (x->type == miopenHalf && pass != Pass::Forward) {
+            // dX gathers FP32 patch gradients. dW keeps one FP32 sum across
+            // the batch, even for a pointwise convolution with no patches.
+            if (pass == Pass::InputGradient) {
+                if (!pointwise) bytes = columns = size_t(depth) * pixels * sizeof(float);
+            } else {
+                if (!pointwise) columns = size_t(depth) * pixels * sizeof(__half);
+                staged = x->n > 1 || conv->ph || conv->pw;
+                if (staged) columns = (columns + 3) & ~size_t(3);
+                bytes = columns + (staged ? w->elements() * sizeof(float) : 0);
+            }
+            floatScratch = pass == Pass::InputGradient || staged;
             return miopenStatusSuccess;
+        }
+        if (pointwise) return miopenStatusSuccess;
         // Reuse one image/group across the entire batch. A padded product
         // is staged before adding beta so masked NaNs can be repaired
         // without losing the original destination.
@@ -1434,6 +1580,24 @@ struct ConvPlan {
         columns = size_t(depth) * pitch * x->width();
         bytes = columns;
         if (staged) bytes += size_t(parts) * filters * (pass == Pass::Forward ? pitch : depth) * x->width();
+        // Limit the tuned paths to the measured geometry. Preserve the
+        // direct GEMM on devices with native FP32 matrix instructions.
+        if (pass == Pass::Forward && x->n == 1 && conv->groups == 1 &&
+            x->h == 28 && x->w == 28 && w->c == 64 && filters == 128 && w->h == 3 && w->w == 3 &&
+            conv->ph == 1 && conv->pw == 1 && conv->dh == 1 && conv->dw == 1 &&
+            conv->sh == 1 && conv->sw == 1 &&
+            !(aurora::coopMatrixCaps().mask & aurora::CoopMatFP32_8x8x8_F32)) {
+            if (x->type == miopenHalf) {
+                // Three FP32 partials expose more wavefronts without rounding each sum.
+                parts = 3;
+                floatScratch = true;
+                bytes = columns + size_t(parts) * filters * pitch * sizeof(float);
+            } else {
+                winograd = true;
+                pitch = ((pixels / 4 + 63) / 64) * 64;
+                bytes = 16 * sizeof(float) * (pitch * (w->c + filters) + w->c * filters + 3 * 64);
+            }
+        }
         return miopenStatusSuccess;
     }
 };
@@ -1472,6 +1636,10 @@ miopenStatus_t prepare_workspace(miopenHandle_t h, ConvPlan& plan, void*& scratc
         Span work{scratch, plan.bytes, dst.alignment};
         if (!work.valid() || work.overlaps(a) || work.overlaps(b) || work.overlaps(dst))
             return miopenStatusBadParm;
+        // A valid half subview may start two bytes into its allocation.
+        // Use implicit tiles when FP32 partials cannot be stored there.
+        if (plan.floatScratch && reinterpret_cast<uintptr_t>(scratch) % sizeof(float))
+            plan.gemm = false;
         return miopenStatusSuccess;
     }
     // Captured graphs may outlive the handle or replay concurrently. Never
@@ -1524,6 +1692,22 @@ miopenStatus_t gemm_conv(Kernel kernel, Pass pass, miopenHandle_t h, const ConvP
     const int p = plan.pixels, m = plan.pitch, k = plan.depth, f = plan.filters;
     const int image = w->c * x->h * x->w;
     const float zero = 0.f, one = 1.f;
+    if constexpr (std::is_same_v<T, float>) {
+        if (plan.winograd) {
+            int tiles = plan.pitch;
+            int c = w->c;
+            float* weight = col + 16 * (c * tiles + 64);
+            float* product = weight + 16 * (c * f + 64);
+            auto err = hipLaunchKernelGGL(winograd_in, blocks(c * (tiles + f)), 128, 0, h->stream,
+                                          a, b, col, x->h, x->w, c, f, tiles);
+            if (err != hipSuccess) return status(err);
+            auto rc = hipblasSgemmStridedBatched(h->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, tiles, f, c,
+                &one, col, tiles, tiles * c + 64, weight, c, c * f + 64, &zero, product, tiles, tiles * f + 64, 16);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return status(rc);
+            return status(hipLaunchKernelGGL(winograd_out, blocks(tiles * f), 128, 0, h->stream,
+                a, b, product, dst, x->h, x->w, c, f, tiles, alpha, beta));
+        }
+    }
     for (int n = 0; n < x->n; ++n) {
         for (int g = 0; g < d->groups; ++g) {
             int batch = n * d->groups + g;
@@ -1531,7 +1715,7 @@ miopenStatus_t gemm_conv(Kernel kernel, Pass pass, miopenHandle_t h, const ConvP
             const T* right = b + (pass == Pass::WeightGradient ? batch * image : g * f * k);
             T* target = dst + (pass == Pass::WeightGradient ? g * f * k :
                                batch * (pass == Pass::Forward ? p * f : image));
-            T* product = plan.staged ? col + m * k : target;
+            T* product = plan.staged && !plan.floatScratch ? col + m * k : target;
             const float residual = pass == Pass::WeightGradient && n ? one : beta;
             const float accum = plan.staged ? zero : residual;
             const T* matrix = pass == Pass::Forward ? left : right;
@@ -1544,6 +1728,53 @@ miopenStatus_t gemm_conv(Kernel kernel, Pass pass, miopenHandle_t h, const ConvP
             // Y = patches * W, dP = dY * W^T, dW = patches^T * dY.
             hipblasStatus_t rc;
             if constexpr (std::is_same_v<T, __half>) {
+                if (pass == Pass::InputGradient) {
+                    rc = hipblasGemmEx(h->blas, HIPBLAS_OP_N, HIPBLAS_OP_T, p, k, f,
+                        plan.columns ? &one : &alpha, left, HIP_R_16F, p, right, HIP_R_16F, k,
+                        plan.columns ? &zero : &beta, plan.columns ? col : target,
+                        plan.columns ? HIP_R_32F : HIP_R_16F, p, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                    if (rc != HIPBLAS_STATUS_SUCCESS) return status(rc);
+                    if (plan.columns) {
+                        auto err = hipLaunchKernelGGL(col2im<__half>, blocks(image), 128, 0, h->stream,
+                            reinterpret_cast<float*>(col), target, image, x->h, x->w, y->h, y->w,
+                            w->h, w->w, d->ph, d->pw, d->sh, d->sw, d->dh, d->dw, alpha, beta);
+                        if (err != hipSuccess) return status(err);
+                    }
+                    continue;
+                }
+                if (pass == Pass::WeightGradient) {
+                    // Accumulate unscaled, then apply alpha and the old dW
+                    // once. Keep dW intact for recomputation of masked NaNs.
+                    float* sums = plan.staged ? reinterpret_cast<float*>(col + plan.columns / sizeof(__half))
+                                              : nullptr;
+                    void* out = plan.staged ? static_cast<void*>(sums + g * f * k) : target;
+                    rc = hipblasGemmEx(h->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, k, f, p,
+                        plan.staged ? &one : &alpha, matrix, HIP_R_16F, p, left, HIP_R_16F, p,
+                        plan.staged ? (n ? &one : &zero) : &beta, out, plan.staged ? HIP_R_32F : HIP_R_16F,
+                        k, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                    if (rc != HIPBLAS_STATUS_SUCCESS) return status(rc);
+                    if (plan.staged && n == x->n - 1 && g == d->groups - 1) {
+                        return status(hipLaunchKernelGGL(HIP_KERNEL_NAME(backward_weights<__half, float>),
+                            blocks(w->elements()), 128, 0, h->stream, a, b, dst, w->elements(), x->n,
+                            x->c, x->h, x->w, y->c, y->h, y->w, w->h, w->w, w->c, f,
+                            d->ph, d->pw, d->sh, d->sw, d->dh, d->dw, alpha, beta, sums, 1, 0));
+                    }
+                    continue;
+                }
+                if (plan.parts > 1) {
+                    int chunk = k / plan.parts;
+                    auto sums = reinterpret_cast<float*>(col + m * k);
+                    rc = hipblasGemmStridedBatchedEx(h->blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                        m, f, chunk, &one, matrix, HIP_R_16F, m, m * chunk, right, HIP_R_16F, k, chunk,
+                        &zero, sums, HIP_R_32F, m, m * f, plan.parts, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                    if (rc != HIPBLAS_STATUS_SUCCESS) return status(rc);
+                    auto err = hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution<__half, float>),
+                        blocks(p * f), 128, 0, h->stream, left, right, target, p * f, 1, w->c, x->h, x->w,
+                        f, y->h, y->w, w->h, w->w, w->c, f, d->ph, d->pw, d->sh, d->sw, d->dh, d->dw,
+                        alpha, residual, sums, m, plan.parts);
+                    if (err != hipSuccess) return status(err);
+                    continue;
+                }
                 if (plan.staged && residual != 0.f) {
                     auto err = hipLaunchKernelGGL(stage_residual, blocks(m * f), 128, 0, h->stream,
                                                   target, product, m * f, p, m);
@@ -1571,7 +1802,7 @@ miopenStatus_t gemm_conv(Kernel kernel, Pass pass, miopenHandle_t h, const ConvP
                     plan.columns ? &one : &alpha, left, p, right, k, plan.columns ? &zero : &accum,
                     plan.columns ? col : target, p);
                 if (rc == HIPBLAS_STATUS_SUCCESS && plan.columns) {
-                    auto err = hipLaunchKernelGGL(col2im_f32, blocks(image), 128, 0, h->stream,
+                    auto err = hipLaunchKernelGGL(col2im<float>, blocks(image), 128, 0, h->stream,
                         col, target, image, x->h, x->w, y->h, y->w, w->h, w->w, d->ph, d->pw,
                         d->sh, d->sw, d->dh, d->dw, alpha, beta);
                     if (err != hipSuccess) return status(err);
@@ -1647,11 +1878,22 @@ miopenStatus_t launch(Kernel kernel, Pass pass, miopenHandle_t handle, const voi
         m >= 16 && n >= 32 && depth >= 8 &&
         m <= rows * 65535 && n <= cols * 65535 && batch <= 65535) {
         dim3 grid((n + cols - 1) / cols, (m + rows - 1) / rows, batch), block(16, 8);
-        if constexpr (std::is_same_v<T, __half>)
-            return status(hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution_tiled<1, __half>), grid, block,
+        if constexpr (std::is_same_v<T, __half>) {
+            if (pass == Pass::Forward)
+                return status(hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution_tiled<1, __half>), grid, block,
+                    0, handle->stream, left, right, dest, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
+                    yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
+                    conv->sh, conv->sw, scale, residual));
+            if (pass == Pass::InputGradient)
+                return status(hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution_tiled<2, __half>), grid, block,
+                    0, handle->stream, left, right, dest, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
+                    yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
+                    conv->sh, conv->sw, scale, residual));
+            return status(hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution_tiled<3, __half>), grid, block,
                 0, handle->stream, left, right, dest, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
                 yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
                 conv->sh, conv->sw, scale, residual));
+        }
         auto firstData = static_cast<const float*>(a);
         auto secondData = static_cast<const float*>(b);
         auto target = static_cast<float*>(dst);
@@ -1683,11 +1925,11 @@ miopenStatus_t miopenConvolutionForward(miopenHandle_t handle, const void* alpha
     miopenTensorDescriptor_t yDesc, void* y, void* scratch, size_t bytes) {
     if (algo != miopenConvolutionFwdAlgoDirect) return miopenStatusNotImplemented;
     if (xDesc && xDesc->type == miopenHalf) {
-        auto kernel = [](auto... args) { return hipLaunchKernelGGL(convolution<__half>, args...); };
+        auto kernel = [](auto... args) { return hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution<__half, __half>), args...); };
         return launch<__half>(kernel, Pass::Forward, handle, alpha, beta, xDesc, wDesc, yDesc,
                               conv, x, w, y, scratch, bytes);
     }
-    auto kernel = [](auto... args) { return hipLaunchKernelGGL(convolution<float>, args...); };
+    auto kernel = [](auto... args) { return hipLaunchKernelGGL(HIP_KERNEL_NAME(convolution<float, float>), args...); };
     return launch<float>(kernel, Pass::Forward, handle, alpha, beta, xDesc, wDesc, yDesc,
                          conv, x, w, y, scratch, bytes);
 }
@@ -1697,7 +1939,13 @@ miopenStatus_t miopenConvolutionBackwardData(miopenHandle_t handle, const void* 
     miopenConvolutionDescriptor_t conv, miopenConvBwdDataAlgorithm_t algo, const void* beta,
     miopenTensorDescriptor_t dxDesc, void* dx, void* scratch, size_t bytes) {
     if (algo != miopenConvolutionBwdDataAlgoDirect) return miopenStatusNotImplemented;
-    return launch<float>(backward_data, Pass::InputGradient, handle, alpha, beta, dxDesc, wDesc, dyDesc,
+    if (dxDesc && dxDesc->type == miopenHalf) {
+        auto kernel = [](auto... args) { return hipLaunchKernelGGL(backward_data<__half>, args...); };
+        return launch<__half>(kernel, Pass::InputGradient, handle, alpha, beta, dxDesc, wDesc, dyDesc,
+                      conv, dy, w, dx, scratch, bytes);
+    }
+    auto kernel = [](auto... args) { return hipLaunchKernelGGL(backward_data<float>, args...); };
+    return launch<float>(kernel, Pass::InputGradient, handle, alpha, beta, dxDesc, wDesc, dyDesc,
                   conv, dy, w, dx, scratch, bytes);
 }
 
@@ -1706,7 +1954,13 @@ miopenStatus_t miopenConvolutionBackwardWeights(miopenHandle_t handle, const voi
     miopenConvolutionDescriptor_t conv, miopenConvBwdWeightsAlgorithm_t algo, const void* beta,
     miopenTensorDescriptor_t dwDesc, void* dw, void* scratch, size_t bytes) {
     if (algo != miopenConvolutionBwdWeightsAlgoDirect) return miopenStatusNotImplemented;
-    return launch<float>(backward_weights, Pass::WeightGradient, handle, alpha, beta, xDesc, dwDesc, dyDesc,
+    if (xDesc && xDesc->type == miopenHalf) {
+        auto kernel = [](auto... args) { return hipLaunchKernelGGL(HIP_KERNEL_NAME(backward_weights<__half, __half>), args...); };
+        return launch<__half>(kernel, Pass::WeightGradient, handle, alpha, beta, xDesc, dwDesc, dyDesc,
+                      conv, dy, x, dw, scratch, bytes);
+    }
+    auto kernel = [](auto... args) { return hipLaunchKernelGGL(HIP_KERNEL_NAME(backward_weights<float, float>), args...); };
+    return launch<float>(kernel, Pass::WeightGradient, handle, alpha, beta, xDesc, dwDesc, dyDesc,
                   conv, dy, x, dw, scratch, bytes);
 }
 
@@ -1903,10 +2157,16 @@ miopenStatus_t miopenActivationForward(miopenHandle_t handle, miopenActivationDe
     const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
     miopenTensorDescriptor_t yDesc, void* y) {
     if (!handle || !desc || !desc->initialized) return miopenStatusNotInitialized;
-    if (!alpha || !beta || !yDesc) return miopenStatusBadParm;
-    Span out{y, yDesc->elements() * sizeof(float)};
-    if (!out.valid() || !elementwise_input(xDesc, x, yDesc, out)) return miopenStatusBadParm;
-    return status(hipLaunchKernelGGL(activation_forward, blocks(yDesc->elements()), 128, 0, handle->stream,
+    if (!alpha || !beta || !same_tensor(xDesc, yDesc)) return miopenStatusBadParm;
+    Span in = tensor(x, xDesc), out = tensor(y, yDesc);
+    if (!out.valid() || !in.valid() || (x != y && in.overlaps(out))) return miopenStatusBadParm;
+    if (yDesc->type == miopenHalf) {
+        if (!auroraHasHalf()) return miopenStatusNotImplemented;
+        return status(hipLaunchKernelGGL(activation_forward<__half>, blocks(yDesc->elements()), 128, 0, handle->stream,
+            static_cast<const __half*>(x), static_cast<__half*>(y), yDesc->elements(), int(desc->mode),
+            float(desc->a), float(desc->b), *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+    }
+    return status(hipLaunchKernelGGL(activation_forward<float>, blocks(yDesc->elements()), 128, 0, handle->stream,
         static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(), int(desc->mode),
         float(desc->a), float(desc->b), *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
@@ -2066,10 +2326,26 @@ miopenStatus_t miopenPoolingBackward(miopenHandle_t handle, miopenPoolingDescrip
         *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
 
+// Estimated statistics need no reduction. For per-activation mode each
+// (channel, row, column) has its own FP32 parameter tuple.
+__global__ void half_bn_inference(const __half* x, __half* y, const float* scale, const float* bias,
+    const float* mean, const float* variance, unsigned count, unsigned channels, unsigned plane,
+    float epsilon, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned c = i / plane % channels;
+        float z = (float(x[i]) - mean[c]) / sqrtf(variance[c] + epsilon);
+        float result = alpha * (scale[c] * z + bias[c]);
+        if (beta != 0.f) result += beta * float(y[i]);
+        y[i] = __half(result);
+    }
+}
+
 miopenStatus_t miopenDeriveBNTensorDescriptor(miopenTensorDescriptor_t derived,
     miopenTensorDescriptor_t x, miopenBatchNormMode_t mode) {
     if (!derived || !x) return miopenStatusBadParm;
     if (!x->n) return miopenStatusNotInitialized;
+    if (x->type == miopenHalf && mode == miopenBNPerActivation)
+        return miopenSet4dTensorDescriptor(derived, miopenFloat, 1, x->c, x->h, x->w);
     if (mode != miopenBNSpatial) return miopenStatusNotImplemented;
     return miopenSet4dTensorDescriptor(derived, miopenFloat, 1, x->c, 1, 1);
 }
@@ -2083,22 +2359,25 @@ miopenStatus_t batch_norm(miopenHandle_t handle, miopenBatchNormMode_t mode, Bat
     const void* biasOrDy, double epsilon, const void* mean, const void* variance,
     double factor, void* aux1, void* aux2, const void* alphaParam, const void* betaParam) {
     if (!handle) return miopenStatusNotInitialized;
-    if (mode != miopenBNSpatial) return miopenStatusNotImplemented;
-    if (!alpha || !beta || !matching(xDesc, outDesc) || !params || params->type != miopenFloat || params->n != 1 ||
-        params->c != xDesc->c || params->h != 1 || params->w != 1 ||
+    bool half = pass == BatchNormPass::Inference && xDesc && xDesc->type == miopenHalf;
+    bool perActivation = half && mode == miopenBNPerActivation;
+    if (mode != miopenBNSpatial && !perActivation) return miopenStatusNotImplemented;
+    if (!alpha || !beta || !same_tensor(xDesc, outDesc) || (!half && xDesc->type != miopenFloat) ||
+        !params || params->type != miopenFloat || params->n != 1 || params->c != xDesc->c ||
+        params->h != (perActivation ? xDesc->h : 1) || params->w != (perActivation ? xDesc->w : 1) ||
         !std::isfinite(float(epsilon)) || !(float(epsilon) > 0)) return miopenStatusBadParm;
     bool backward = pass == BatchNormPass::Backward;
     bool stats = mean && variance;
     bool running = pass == BatchNormPass::Training && aux1 && aux2;
     if (running && !(factor >= 0 && factor <= 1)) return miopenStatusBadParm;
     if (backward && (!alphaParam || !betaParam || !aux1 || !aux2)) return miopenStatusBadParm;
-    size_t dataBytes = xDesc->elements() * sizeof(float);
-    size_t channelBytes = xDesc->c * sizeof(float);
+    size_t dataBytes = xDesc->bytes();
+    size_t channelBytes = params->bytes();
     // Read-only inputs may alias each other. Keep outputs separate because
     // reductions revisit x and dy and may span several workgroups.
     const Span spans[] = {
-        {x, dataBytes}, {scale, channelBytes}, {biasOrDy, backward ? dataBytes : channelBytes},
-        {mean, channelBytes}, {variance, channelBytes}, {out, dataBytes},
+        tensor(x, xDesc), {scale, channelBytes}, {biasOrDy, backward ? dataBytes : channelBytes},
+        {mean, channelBytes}, {variance, channelBytes}, tensor(out, outDesc),
         {aux1, channelBytes}, {aux2, channelBytes}
     };
     const bool use[] = {true, true, true, stats, stats, true, running || backward, running || backward};
@@ -2110,13 +2389,33 @@ miopenStatus_t batch_norm(miopenHandle_t handle, miopenBatchNormMode_t mode, Bat
             for (unsigned j = 0; j < i; ++j)
                 if (use[j] && spans[i].overlaps(spans[j])) return miopenStatusBadParm;
     }
+    if (half) {
+        if (!auroraHasHalf()) return miopenStatusNotImplemented;
+        int plane = perActivation ? 1 : xDesc->h * xDesc->w;
+        int channels = params->elements();
+        auto src = static_cast<const __half*>(x);
+        auto dst = static_cast<__half*>(out);
+        auto gamma = static_cast<const float*>(scale);
+        auto bias = static_cast<const float*>(biasOrDy);
+        float a = *static_cast<const float*>(alpha), b = *static_cast<const float*>(beta);
+        if (stats)
+            return status(hipLaunchKernelGGL(half_bn_inference, blocks(xDesc->elements()), 128, 0,
+                handle->stream, src, dst, gamma, bias, static_cast<const float*>(mean),
+                static_cast<const float*>(variance), xDesc->elements(), channels, plane, float(epsilon), a, b));
+        // With no estimates, use the same centered reductions as FP32.
+        auto unused = const_cast<float*>(gamma);
+        return status(hipLaunchKernelGGL(spatial_bn<__half>, std::min(channels, 65535), 128, 0,
+            handle->stream, src, gamma, bias, dst, unused, unused, unused, unused,
+            xDesc->n * plane, channels, plane, unsigned(pass), 0u, 0u, float(epsilon), 0.f, a, b, 0.f, 0.f));
+    }
     // Supply a valid descriptor for each inactive optional pair. Uniform
     // flags keep these bindings unused during dispatch and graph replay.
     auto data = static_cast<float*>(out);
     auto savedMean = stats ? static_cast<float*>(const_cast<void*>(mean)) : data;
     auto savedVar = stats ? static_cast<float*>(const_cast<void*>(variance)) : data;
     int plane = xDesc->h * xDesc->w;
-    return status(reduce_launch(spatial_bn_shuffle, spatial_bn, std::min(xDesc->c, 65535), handle->stream,
+    auto shared = [](auto... args) { return hipLaunchKernelGGL(spatial_bn<float>, args...); };
+    return status(reduce_launch(spatial_bn_shuffle, shared, std::min(xDesc->c, 65535), handle->stream,
         static_cast<const float*>(x), static_cast<const float*>(scale), static_cast<const float*>(biasOrDy),
         data, savedMean, savedVar, use[6] ? static_cast<float*>(aux1) : data,
         use[7] ? static_cast<float*>(aux2) : data, xDesc->n * plane, xDesc->c, plane,

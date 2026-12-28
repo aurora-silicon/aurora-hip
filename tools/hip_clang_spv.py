@@ -12,6 +12,7 @@ subgroup shuffles and 32-bit atomics. See docs/clang-spv.md for limits.
 import argparse
 import math
 import ctypes as ct
+import os
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -47,7 +48,9 @@ bind(P, [P, S], 'GetNamedFunction')
 bind(P, [P], '''GetModuleDataLayout TypeOf GetElementType GetGEPSourceElementType GetAllocatedType
     GlobalGetValueType GetFirstBasicBlock GetNextBasicBlock GetBasicBlockTerminator
     GetFirstInstruction GetNextInstruction GetPreviousInstruction GetCalledValue GetCondition PrintValueToString
-    IsAConstantInt IsAConstantFP IsAGlobalVariable IsAConstantExpr''')
+    IsAConstantInt IsAConstantFP IsAGlobalVariable IsAConstantExpr GetTypeAttributeValue''')
+bind(U, [S, ct.c_size_t], 'GetEnumAttributeKindForName')
+bind(P, [P, U, U], 'GetEnumAttributeAtIndex')
 bind(P, [P, U], '''GetParam GetOperand GetSuccessor GetIncomingValue GetIncomingBlock
     StructGetTypeAtIndex''')
 bind(U, [P], '''GetTypeKind GetVectorSize GetIntTypeWidth GetPointerAddressSpace GetInstructionOpcode
@@ -90,7 +93,7 @@ def kind(v):
         if llvm.GetTypeKind(element) == 8:
             if (llvm.GetVectorSize(ty), llvm.GetIntTypeWidth(element)) in ((4, 8), (2, 16)):
                 return 'packed'
-    return {0: 'void', 2: 'float', 3: 'double', 12: 'ptr'}.get(k, 'unsupported')
+    return {0: 'void', 1: 'half', 2: 'float', 3: 'double', 12: 'ptr'}.get(k, 'unsupported')
 
 
 @dataclass(frozen=True)
@@ -110,10 +113,11 @@ BINARY = {
     23: 'BitwiseAnd', 24: 'BitwiseOr', 25: 'BitwiseXor',
 }
 TYPES = {'i1': '%bool', 'i8': '%u', 'i16': '%u', 'i32': '%u',
-         'i64': '%wide', 'float': '%f', 'packed': '%u'}
+         'i64': '%wide', 'float': '%f', 'half': '%h', 'packed': '%u'}
 
 
 EXT_INST = {
+    'llvm.fma.f16': 'Fma', 'llvm.fmuladd.f16': 'Fma', 'llvm.fabs.f16': 'FAbs',
     'llvm.fma.f32': 'Fma', 'llvm.fmuladd.f32': 'Fma', 'llvm.exp.f32': 'Exp',
     'llvm.exp2.f32': 'Exp2', 'llvm.log.f32': 'Log', 'llvm.log2.f32': 'Log2',
     'llvm.sqrt.f32': 'Sqrt', '__ocml_rsqrt_f32': 'InverseSqrt',
@@ -224,6 +228,16 @@ class ControlFlow:
             yield b, nodes[b], edges[b]
 
 
+@dataclass(frozen=True)
+class Parameter(hipvk.Argument):
+    packed_size: int = 0
+    half_buffer: bool = False
+
+    @property
+    def words(self):
+        return (self.packed_size + 3) // 4 if self.packed_size else 1
+
+
 class Shader:
     def __init__(self, module):
         self.layout = llvm.GetModuleDataLayout(module)
@@ -234,6 +248,9 @@ class Shader:
         self.constants = {}
         self.shared_bytes = 0
         self.dynamic = False
+        self.half_buffers = set()
+        self.half_mask = 0
+        self.needs_half = False
         self.min_warp = 0
         self.subgroup_ops = 0
         self.native_widths = set()
@@ -358,13 +375,17 @@ class Shader:
                     f'{pair} = OpConstantComposite %wide {self.const(n)} {self.const(n >> 32)}')
                 return pair
             return self.const(n)
-        if llvm.IsAConstantFP(v) and kind(v) == 'float':
+        if llvm.IsAConstantFP(v) and kind(v) in ('float', 'half'):
             f = llvm.ConstRealGetDouble(v, ct.byref(ct.c_int()))
+            ty = TYPES[kind(v)]
             if not math.isfinite(f):
+                if ty == '%h':
+                    bits, = struct.unpack('<H', struct.pack('<e', f))
+                    return self.to_half(self.const(bits))
                 bits, = struct.unpack('<I', struct.pack('<f', f))
                 return self.op('Bitcast', self.const(bits), ty='%f')
             constant = self.fresh()
-            self.declarations.append(f'{constant} = OpConstant %f {f.hex()}')
+            self.declarations.append(f'{constant} = OpConstant {ty} {f.hex()}')
             return constant
         if llvm.IsAGlobalVariable(v) and llvm.GetPointerAddressSpace(llvm.TypeOf(v)) == 3:
             self.values[v] = self.shared(v)
@@ -411,7 +432,7 @@ class Shader:
         if extra:
             index = self.op('IAdd', index, self.const(extra))
         prefix = [address.base]
-        if address.space == 'StorageBuffer':
+        if address.space in ('StorageBuffer', 'PushConstant'):
             prefix.append(self.const(0))
         return self.op('AccessChain', *prefix, index, ty=f'%{address.space}Word')
 
@@ -449,6 +470,9 @@ class Shader:
     def atomic(self, v, opcode, args):
         address = self.value(args[0])
         ty = kind(args[1])
+        if ty == 'i64':
+            raise ValueError('64-bit atomics (including atomicAdd and atomicCAS) require '
+                             'Vulkan Int64Atomics, which the Aurora runtime does not enable')
         if (not isinstance(address, Address) or address.space == 'Private'
                 or ty not in ('i32', 'float')
                 or llvm.GetAlignment(v) < 4 or llvm.GetVolatile(v)):
@@ -478,6 +502,15 @@ class Shader:
         old = self.op('Atomic' + operations[op], ptr, scope, relaxed, arg)
         return self.op('Bitcast', old, ty='%f') if ty == 'float' else old
 
+    # Clang uses i16 for plain __half copies. Bitcast via a pair to keep
+    # payload bits intact without requiring the optional shaderInt16 feature.
+    def to_half(self, bits):
+        return self.op('CompositeExtract', self.op('Bitcast', bits, ty='%hh'), '0', ty='%h')
+
+    def half_bits(self, value):
+        pair = self.op('CompositeConstruct', value, value, ty='%hh')
+        return self.op('BitwiseAnd', self.op('Bitcast', pair), self.const(65535))
+
     def memory(self, inst, address, ty, data=None):
         if llvm.GetVolatile(inst) or llvm.GetOrdering(inst):
             raise ValueError('atomic or volatile memory operation')
@@ -486,8 +519,19 @@ class Shader:
         if not isinstance(address, Address):
             raise ValueError('unsupported memory address')
         align = llvm.GetAlignment(inst)
-        if align < {'i8': 1, 'i16': 2}.get(ty, 4):
+        if align < {'i8': 1, 'i16': 2, 'half': 2}.get(ty, 4):
             raise ValueError('unaligned access')
+        if address.base in self.half_buffers:
+            if ty not in ('half', 'i16'):
+                raise ValueError(f'unsupported {ty} access through a half buffer')
+            index = self.op('ShiftRightLogical', address.offset, self.const(1))
+            p = self.op('AccessChain', address.base, self.const(0), index, ty='%halfPtr')
+            if data is None:
+                value = self.op('Load', p, ty='%h')
+                return self.half_bits(value) if ty == 'i16' else value
+            value = self.to_half(data) if ty == 'i16' else data
+            self.body.append(f'OpStore {p} {value}')
+            return
         p = self.word_pointer(address)
         if ty == 'i64':
             q = self.word_pointer(address, 1)
@@ -495,10 +539,12 @@ class Shader:
                 return self.pair(self.op('Load', p), self.op('Load', q))
             self.body.append(f'OpStore {p} {self.extract(data, 0)}')
             self.body.append(f'OpStore {q} {self.extract(data, 1)}')
-        elif ty in ('i8', 'i16') and data is None:
+        elif ty in ('i8', 'i16', 'half') and data is None:
             shift = self.op('BitwiseAnd', address.offset, self.const(3))
             shift = self.op('IMul', shift, self.const(8))
-            return self.op('BitFieldUExtract', self.op('Load', p), shift, self.const(int(ty[1:])))
+            bits = self.op('BitFieldUExtract', self.op('Load', p), shift,
+                           self.const(8 if ty == 'i8' else 16))
+            return self.to_half(bits) if ty == 'half' else bits
         elif ty in ('float', 'i32'):
             if data is None:
                 word = self.op('Load', p)
@@ -636,6 +682,7 @@ class Shader:
 
     def lower(self, v, opcode):
         ty = kind(v)
+        self.needs_half |= ty == 'half'
         args = operands(v)
         if opcode == 26:
             if v not in self.cfg.instructions[self.cfg.blocks[0]]:
@@ -648,6 +695,9 @@ class Shader:
             return self.allocation('Private', (size + 3) // 4)
         if opcode == 41 and {kind(args[0]), ty} == {'packed', 'i32'}:
             return self.value(args[0])
+        if opcode == 41 and {kind(args[0]), ty} == {'half', 'i16'}:
+            convert = self.to_half if ty == 'half' else self.half_bits
+            return convert(self.value(args[0]))
         if opcode == 60:  # Keep the underlying allocation across addrspacecast.
             return self.value(args[0])
         if opcode == 68 and ty in TYPES:
@@ -693,7 +743,7 @@ class Shader:
         if ty == 'i1' and opcode in (23, 24, 25):
             return self.op({23: 'LogicalAnd', 24: 'LogicalOr', 25: 'LogicalNotEqual'}[opcode],
                            *values, ty='%bool')
-        if opcode in BINARY and ty in ('i32', 'i64', 'float'):
+        if opcode in BINARY and ty in ('i32', 'i64', 'float', 'half'):
             if ty == 'i64':
                 return self.wide(BINARY[opcode], *values)
             return self.op(BINARY[opcode], *values, ty=TYPES[ty])
@@ -706,7 +756,7 @@ class Shader:
             if kind(args[0]) == 'i64':
                 return self.wide_compare(cmp, *values)
             return self.op(cmp, *values, ty='%bool')
-        if opcode == 43 and kind(args[0]) == 'float':
+        if opcode == 43 and kind(args[0]) in ('float', 'half'):
             pred = llvm.GetFCmpPredicate(v)
             if pred in (7, 8):
                 nan = self.op('LogicalOr', *(self.op('IsNan', x, ty='%bool') for x in values),
@@ -722,41 +772,72 @@ class Shader:
                 return self.pair(*(self.op('Select', cond, self.extract(a, i), self.extract(b, i))
                                    for i in (0, 1)))
             return self.op('Select', *values, ty=TYPES[ty])
-        if opcode in (33, 34, 35, 36, 41, 66) and {kind(args[0]), ty} <= {'float', 'i32'}:
+        if opcode in (37, 38) and {kind(args[0]), ty} == {'float', 'half'}:
+            return self.op('FConvert', values[0], ty=TYPES[ty])
+        if opcode in (33, 34, 35, 36, 41, 66) and {kind(args[0]), ty} <= {'float', 'half', 'i32'}:
             cast = {33: 'ConvertFToU', 34: 'ConvertFToS', 35: 'ConvertUToF',
                     36: 'ConvertSToF', 41: 'Bitcast', 66: 'FNegate'}
             return self.op(cast[opcode], *values, ty=TYPES[ty])
         raise ValueError('unsupported instruction')
 
+    def push_word(self, slot):
+        ptr = self.op('AccessChain', '%pc', self.const(0), self.const(slot), ty='%PushConstantWord')
+        return self.op('Load', ptr)
+
     def arguments(self, fn, args):
         if not args or llvm.CountParams(fn) != len(args):
             raise ValueError('expected one LLVM argument per kernel parameter')
+        # The launch ABI packs scalar words first, then one subview offset
+        # per binding. An array permits indexed loads from byref records.
+        count = sum(arg.words for arg in args)
         self.declarations.extend([
-            f'%params = OpTypeStruct {" ".join(["%u"] * len(args))}',
+            f'%pcArray = OpTypeArray %u {self.const(count)}',
+            '%params = OpTypeStruct %pcArray',
             '%pcPtr = OpTypePointer PushConstant %params',
             '%pc = OpVariable %pcPtr PushConstant',
         ])
-        self.decorations.append('OpDecorate %params Block')
+        self.decorations.extend(['OpDecorate %pcArray ArrayStride 4',
+                                 'OpMemberDecorate %params 0 Offset 0',
+                                 'OpDecorate %params Block'])
         scalar = binding = 0
-        nscalar = sum(not arg.pointer for arg in args)
+        nscalar = sum(arg.words for arg in args if not arg.pointer)
         for i, arg in enumerate(args):
             param = llvm.GetParam(fn, i)
             slot = nscalar + binding if arg.pointer else scalar
-            self.decorations.append(f'OpMemberDecorate %params {slot} Offset {4 * slot}')
-            ptr = self.op('AccessChain', '%pc', self.const(slot), ty='%pcWord')
-            word = self.op('Load', ptr)
+            if not arg.pointer:
+                scalar += arg.words
+            if arg.packed_size and kind(param) == 'ptr':
+                byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
+                attr = llvm.GetEnumAttributeAtIndex(fn, i + 1, byref)
+                if (not attr or
+                        llvm.ABISizeOfType(self.layout, llvm.GetTypeAttributeValue(attr)) != arg.packed_size):
+                    raise ValueError(f'unsupported by-value layout for {arg.declaration}')
+                self.values[param] = Address('PushConstant', '%pc', self.const(4 * slot))
+                continue
+            word = self.push_word(slot)
             if arg.pointer and kind(param) == 'ptr':
                 var = f'%buffer{binding}'
                 self.decorations.extend([f'OpDecorate {var} DescriptorSet 0',
                                          f'OpDecorate {var} Binding {binding}'])
-                self.declarations.append(f'{var} = OpVariable %ssbo StorageBuffer')
-                offset = self.op('IMul', word, self.const(4))
+                if arg.half_buffer:
+                    if binding >= 32:
+                        raise ValueError('half buffer binding exceeds the 32-bit runtime mask')
+                    self.half_buffers.add(var)
+                    self.half_mask |= 1 << binding
+                    self.needs_half = True
+                ssbo = '%halfSsbo' if arg.half_buffer else '%ssbo'
+                self.declarations.append(f'{var} = OpVariable {ssbo} StorageBuffer')
+                offset = self.op('IMul', word, self.const(2 if arg.half_buffer else 4))
                 self.values[param] = Address('StorageBuffer', var, offset)
                 binding += 1
-            elif not arg.pointer and kind(param) in ('i32', 'float'):
+            elif arg.packed_size == 8 and kind(param) == 'i64':
+                self.values[param] = self.pair(word, self.push_word(slot + 1))
+            elif arg.packed_size == 2 and kind(param) == 'half':
+                self.needs_half = True
+                self.values[param] = self.to_half(word)
+            elif not arg.pointer and kind(param) in ('i8', 'i16', 'i32', 'float') and arg.words == 1:
                 self.values[param] = (self.op('Bitcast', word, ty='%f')
                                       if kind(param) == 'float' else word)
-                scalar += 1
             else:
                 raise ValueError(f'unsupported parameter {arg.declaration}')
 
@@ -898,8 +979,24 @@ class Shader:
                 interface += ' %laneId'
                 decorations.append('OpDecorate %laneId BuiltIn SubgroupLocalInvocationId')
                 declarations.append('%laneId = OpVariable %sgPtr Input')
+        half = ''
+        if self.needs_half:
+            half = ('OpCapability Float16\nOpCapability StorageBuffer16BitAccess\n'
+                    'OpExtension "SPV_KHR_16bit_storage"\n')
+            decorations.extend(['OpDecorate %halves ArrayStride 2',
+                                'OpMemberDecorate %halfBlock 0 Offset 0',
+                                'OpDecorate %halfBlock Block'])
+            declarations[:0] = [
+                '%h = OpTypeFloat 16',
+                '%hh = OpTypeVector %h 2',
+                '%undef_h = OpUndef %h',
+                '%halves = OpTypeRuntimeArray %h',
+                '%halfBlock = OpTypeStruct %halves',
+                '%halfSsbo = OpTypePointer StorageBuffer %halfBlock',
+                '%halfPtr = OpTypePointer StorageBuffer %h',
+            ]
         return f"""OpCapability Shader
-{subgroup}%glsl = OpExtInstImport "GLSL.std.450"
+{subgroup}{half}%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
 OpEntryPoint GLCompute %main "main" %localId %groupId %groups{interface}
 OpExecutionMode %main LocalSize 1 1 1
@@ -942,7 +1039,7 @@ OpDecorate %block Block
 %StorageBufferWord = OpTypePointer StorageBuffer %u
 %WorkgroupWord = OpTypePointer Workgroup %u
 %PrivateWord = OpTypePointer Private %u
-%pcWord = OpTypePointer PushConstant %u
+%PushConstantWord = OpTypePointer PushConstant %u
 {chr(10).join(declarations)}
 %main = OpFunction %void None %fn
 {chr(10).join(self.body)}
@@ -954,9 +1051,38 @@ OpFunctionEnd
         for cmd in (['spirv-as', '--target-env', 'vulkan1.1', '-o', '-'],
                     ['spirv-opt', '--target-env=vulkan1.1', '-O', '-', '-o', '-']):
             data = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, check=True).stdout
+        validator = os.environ.get('AURORA_HIP_SPIRV_VAL', 'spirv-val')
         for env in ('vulkan1.1', 'vulkan1.2'):
-            subprocess.run(['spirv-val', '--target-env', env, '-'], input=data, check=True)
+            subprocess.run([validator, '--target-env', env, '-'], input=data, check=True)
         return [w for w, in struct.iter_unpack('<I', data)]
+
+
+def packed_wrapper(name, args, words, info):
+    # Keep hipvk's launch ABI and registration for the flattened function.
+    # An address-based launch cannot describe a record as a single scalar.
+    flat, setup, values = [], [], []
+    for i, arg in enumerate(args):
+        if not arg.packed_size:
+            flat.append(arg)
+            values.append(arg.name)
+            continue
+        data = f'hip_spv_record_{i}'
+        setup.extend([
+            f'    static_assert(sizeof({arg.name}) == {arg.packed_size}, "HIP record layout mismatch");',
+            f'    uint32_t {data}[{arg.words}] = {{}};',
+            f'    std::memcpy({data}, &{arg.name}, sizeof({arg.name}));',
+        ])
+        for j in range(arg.words):
+            word = f'{data}_{j}'
+            flat.append(hipvk.Argument('uint32_t ' + word, word, '', False, False))
+            values.append(f'{data}[{j}]')
+    impl = 'hip_spv_flat_' + name
+    return hipvk.wrapper(impl, flat, words, info) + f"""
+inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
+    size_t hipvk_shared, hipStream_t hipvk_stream, {', '.join(a.declaration for a in args)}) {{
+{chr(10).join(setup)}
+    return {impl}(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream, {', '.join(values)});
+}}"""
 
 
 def wrapper(module, cursor, name):
@@ -968,13 +1094,23 @@ def wrapper(module, cursor, name):
         ty = param.type.get_canonical()
         pointer = ty.kind in (ci.TypeKind.POINTER, ci.TypeKind.INCOMPLETEARRAY,
                               ci.TypeKind.CONSTANTARRAY)
-        if not param.spelling or (not pointer and ty.get_size() != 4):
-            raise ValueError('expected named pointers or 32-bit scalar arguments')
+        packed_size = 0
+        if ty.kind in (ci.TypeKind.RECORD, ci.TypeKind.FLOAT16):
+            packed_size = ty.get_size()
+            if not ty.is_pod() or packed_size <= 0:
+                raise ValueError(f'expected a complete POD record for {param.spelling}')
+        if not param.spelling or not (pointer or packed_size or ty.get_size() == 4):
+            raise ValueError('expected named pointers, POD structs, half or 32-bit scalars')
         spelling = param.type.spelling
+        element = ty.get_pointee()
         if ty.kind in (ci.TypeKind.INCOMPLETEARRAY, ci.TypeKind.CONSTANTARRAY):
-            spelling = ty.element_type.spelling + '*'
+            element = ty.element_type
+            spelling = element.spelling + '*'
+        half = pointer and (element.kind == ci.TypeKind.FLOAT16 or
+                            element.get_declaration().spelling == '__half')
         decl = f'{spelling} {param.spelling}'
-        args.append(hipvk.Argument(decl, param.spelling, '', pointer, False))
+        args.append(Parameter(decl, param.spelling, '', pointer, False,
+                              packed_size=packed_size, half_buffer=half))
     shader = Shader(module)
     shader.function(fn, args)
     # LLVM may scalarize a partially used array into a single word. Keep
@@ -982,9 +1118,11 @@ def wrapper(module, cursor, name):
     declared = sum((c.type.get_size() + 3) // 4 * 4 for c in cursor.walk_preorder()
                    if c.kind == ci.CursorKind.VAR_DECL and c.type.get_size() > 0
                    and any(a.kind == ci.CursorKind.CUDASHARED_ATTR for a in c.get_children()))
-    info = hipvk.KernelInfo(max(declared, shader.shared_bytes), shader.dynamic, 0, False,
+    info = hipvk.KernelInfo(max(declared, shader.shared_bytes), shader.dynamic,
+                            shader.half_mask, shader.needs_half,
                             shader.subgroup_ops, shader.min_warp, 0, 0)
-    return hipvk.wrapper(name, args, shader.compile(), info)
+    emit = packed_wrapper if any(arg.packed_size for arg in args) else hipvk.wrapper
+    return emit(name, args, shader.compile(), info)
 
 
 def host_code(tu, path, module):
@@ -1057,6 +1195,7 @@ DEVICE_HEADER = """
 extern "C" __attribute__((device, const)) unsigned aurora_wave_size();
 #define __builtin_amdgcn_wavefrontsize() aurora_wave_size()
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #undef __builtin_amdgcn_wavefrontsize
 #undef hipLaunchKernelGGL
 const hipError_t& hip_spv_launch_status();
@@ -1085,9 +1224,9 @@ __device__ __forceinline__ unsigned aurora_sad(T x, T y, unsigned z) {
 """
 
 
-def translate(path):
+def translate(path, clang_args=()):
     flags = ['-x', 'hip', '-std=c++17', '--cuda-device-only', '--offload-arch=gfx1151',
-             '--rocm-path=/opt/rocm', '-nogpulib']
+             '--rocm-path=/opt/rocm', '-nogpulib', '-O2']
     with tempfile.TemporaryDirectory() as tmp:
         shim = Path(tmp) / 'device.h'
         header = DEVICE_HEADER
@@ -1095,14 +1234,24 @@ def translate(path):
         if b'.hasShuffle' in path.read_bytes():
             header += '#define hasShuffle arch.hasWarpShuffle\n'
         shim.write_text(header)
-        flags.extend(['-include', str(shim)])
-        bc = subprocess.check_output(['clang++', *flags, '-O2', '-fno-vectorize',
+        # An explicit -I pointing at the Aurora SDK must not shadow the
+        # device headers. Keep the rest of the user's search order intact.
+        headers = Path(tmp) / 'include'
+        headers.mkdir()
+        (headers / 'hip').symlink_to('/opt/rocm/include/hip', target_is_directory=True)
+        flags.extend(['-I', str(headers), '-include', str(shim), *clang_args])
+        bc = subprocess.check_output(['clang++', *flags, '-fno-vectorize',
                                       '-fno-slp-vectorize', '-emit-llvm', '-c', path, '-o', '-'])
         # SROA may leave wide vectors (e.g. a private accumulator array)
         # even with the loop and SLP vectorizers disabled.
-        bc = subprocess.check_output([
-            'opt', '-passes=function(lower-switch,scalarizer<load-store>,instcombine,loop-simplify)',
-            '-o', '-'], input=bc)
+        passes = 'function(lower-switch,scalarizer<load-store>,instcombine,loop-simplify)'
+        opt = ['opt']
+        if next(arg for arg in reversed(flags) if arg.startswith('-O')) == '-O0':
+            # Even unoptimized HIP needs inlining and stack promotion to
+            # eliminate ROCm calls and private pointers before translation.
+            opt.extend(['-force-remove-attribute=optnone', '-force-remove-attribute=noinline'])
+            passes = 'forceattrs,default<O1>,' + passes
+        bc = subprocess.check_output([*opt, '-passes=' + passes, '-o', '-'], input=bc)
         resource = subprocess.check_output(['clang++', '-print-resource-dir'], text=True).strip()
         tu = ci.Index.create().parse(str(path), args=[*flags, '-resource-dir=' + resource])
     for diag in tu.diagnostics:
@@ -1122,15 +1271,36 @@ def translate(path):
         llvm.ContextDispose(context)
 
 
+def device_options(args, parser):
+    # Preserve -D/-U ordering, including interspersed --clang-arg values.
+    # argparse otherwise treats a value beginning with '-' as another option.
+    tokens = iter(args)
+    paired = ('-I', '-D', '-U', '-isystem', '-include')
+    for arg in tokens:
+        if arg in paired or arg == '--clang-arg':
+            value = next(tokens, None)
+            if value is None:
+                parser.error(f'{arg} requires a value')
+            if arg in paired:
+                yield '--clang-arg=' + arg
+            yield '--clang-arg=' + value
+        elif arg.startswith((*paired, '-O')):
+            yield '--clang-arg=' + arg
+        else:
+            yield arg
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog='Accepts -I, -D, -U, -isystem, -include and -O levels.')
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
-    options = parser.parse_args()
+    parser.add_argument('--clang-arg', action='append', default=[], help='one Clang argument (repeatable)')
+    options = parser.parse_intermixed_args(list(device_options(sys.argv[1:], parser)))
     try:
         if options.input.resolve() == options.output.resolve():
             raise ValueError('input and output must be different files')
-        options.output.write_text(translate(options.input.resolve()))
+        options.output.write_text(translate(options.input.resolve(), options.clang_arg))
     except (ValueError, OSError, subprocess.CalledProcessError, ci.TranslationUnitLoadError) as exc:
         parser.exit(1, f'hip_clang_spv: {options.input}: {exc}\n')
 

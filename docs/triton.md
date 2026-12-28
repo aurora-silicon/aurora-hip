@@ -1,10 +1,12 @@
-# Triton pointwise kernels and workgroup reductions
+# Triton kernels on Aurora HIP
 
 The experimental adapter accepts a Triton JIT function and an explicit
 signature. It asks Triton for its typed intermediate representation,
 translates supported instructions into an Aurora HIP kernel and compiles
-the result to SPIR-V. One program maps to one Vulkan workgroup, with one
-invocation per vector element. There is no AMD or NVIDIA driver dependency.
+the result to SPIR-V. Each program maps to one Vulkan workgroup. Vector
+kernels use one invocation per element. Matrix kernels distribute a tile
+across up to 256 invocations. The compiler works offline and execution
+uses the Vulkan driver.
 
 Use an environment with Triton 3.8 and NumPy. The adapter consumes internal
 compiler APIs and may require changes for other Triton releases. Build
@@ -111,21 +113,88 @@ build-shared/triton_rmsnorm build-shared/rms.bundle
 FP32 math lowering covers exponential and logarithm in natural and
 base-two forms, square root and reciprocal square root. The adapter also
 accepts integer-to-FP32 conversions and numeric selection with supported
-comparisons. The launcher still requires one invocation per block element.
+comparisons.
+
+## Tiled matrix multiplication
+
+[The matmul example](../examples/triton_matmul.py) takes row-major
+`A[M,K]` and `B[K,N]` of the same type and writes `C[M,N]` in FP32. The
+default run checks both FP32 and FP16 inputs against NumPy with FP64
+accumulation. It uses M×N×K sizes 256×256×256, 137×193×95 and 512×512×512.
+Select a fused activation to apply it in FP32 after the K loop.
+
+```sh
+python3 examples/triton_matmul.py --benchmark
+python3 examples/triton_matmul.py --activation relu
+python3 examples/triton_matmul.py --activation silu --dtype fp16
+python3 examples/triton_matmul.py --export build-shared/mm.bundle
+python3 examples/triton_matmul.py --dtype fp16 --export build-shared/mm16.bundle
+python3 tests/test_spirv.py spirv-val build-shared/mm.bundle build-shared/mm16.bundle
+```
+
+Export needs no device. The default bundle uses FP32 inputs and no activation.
+Both modules take three pointers followed by signed 32-bit M, N and K.
+Launch 256 threads along x per workgroup with grid
+`(triton.cdiv(M, 32), triton.cdiv(N, 32))`. The vector-add native loader
+has a different argument layout.
+
+Each workgroup computes a 32×32 output tile. The K loop advances by 16
+and carries the accumulator in registers. The compiler flattens each
+tile in row-major order. Lane `t` owns positions `t + p * block`, so a lane
+in this example computes four output elements. Row and column offsets
+broadcast into independent 2D addresses and masks. Loads substitute zero
+outside A and B, and the final store masks both output dimensions.
+
+For each `tl.dot`, lanes stage A and B in shared FP32 arrays, widening
+FP16 inputs first. A barrier makes both tiles visible, then each lane
+uses FP32 fused multiply-adds for its output elements. A second barrier
+protects readers before the next iteration overwrites the tiles.
+The dot uses `4 * BLOCK_K * (BLOCK_M + BLOCK_N)` bytes of shared memory,
+4 KiB here. This path uses scalar arithmetic and IEEE input precision.
+It does not require matrix instructions or call a BLAS library.
+
+### Radeon 8060S measurement
+
+On 2026-12-28, Framework with RADV Mesa 26.3.2 and Triton 3.8.0 ran the
+512×512×512 case with no activation and FP32 output. Each row summarizes
+seven batches of 20 mapped launches after a correctness warmup.
+
+| Input | Median per launch | Range of batch means | TFLOP/s |
+| --- | ---: | ---: | ---: |
+| FP32 | 72.8 µs | 71.6–127.6 µs | 3.687 |
+| FP16 | 79.5 µs | 78.3–134.3 µs | 3.378 |
+
+The example divides `2 * M * N * K` by the median seconds per launch and
+10¹². Wall time includes Python submission and one synchronization per
+batch. Compilation, allocation and NumPy checks are outside the timer.
+These are observations from one run on a shared host. FP16 changes input
+storage while the arithmetic and shared tiles stay FP32.
 
 ## Limits
 
 Use `aurora_triton.Kernel` explicitly. The adapter does not install a
 Triton driver or replace the default `kernel[grid]` launcher. The adapter
-supports one-dimensional masked FP16 and FP32 pointwise arithmetic and a
-subset of 32-bit integer operations, plus the reductions above. Floating
-sums can differ in their last bits due to reduction order. Custom reduction
-bodies beyond the recognized forms, reductions across workgroups, matrix
-operations and general control flow are unsupported.
+supports masked FP16 and FP32 arithmetic, a subset of 32-bit integer
+operations, the vector reductions above and 2D tiles with power-of-two
+dimensions. A matrix kernel can hold up to 64 elements per lane per
+tensor. The compiler rejects kernels exceeding 32 KiB of total static
+shared memory, including reductions and broadcasts of loaded vectors.
+Floating sums can differ in their last bits due to evaluation order.
 
-Use one writable, contiguous NumPy array per pointer and a one-dimensional
-grid. The caller is responsible for indexing and mask bounds. The Python
-launcher copies all arrays in and out for each call, shares identical
+Use positive-step `range` loops with uniform signed 32-bit bounds. Loop
+state can include scalars, tensors and offsets into a fixed pointer base.
+All values yielded at the end of an iteration update simultaneously.
+General branching, custom reduction bodies, cross-workgroup reductions
+and batched rank-three dot operands are unsupported.
+
+Both `run` and `enqueue` accept a positive integer grid or a tuple of
+one to three positive integers. Omitted dimensions default to one.
+`tl.program_id(axis)` and `tl.num_programs(axis)` map axes 0, 1 and 2
+to Vulkan's x, y and z workgroup IDs and counts.
+
+Use one writable, contiguous NumPy array per pointer with `run`. The
+caller is responsible for indexing and mask bounds. This launcher
+copies all arrays in and out for each call, shares identical
 array views, and rejects partial overlaps. Use the kernel as a context
 manager to release its module. Do not pass untrusted code or images.
 

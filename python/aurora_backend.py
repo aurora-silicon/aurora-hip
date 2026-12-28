@@ -1,4 +1,4 @@
-"""A torch.compile backend for selected matrix products and convolutions in CPU graphs.
+"""A torch.compile backend for resident graphs and selected operators in CPU graphs.
 
 Dynamo captures the forward graph. The replacement functions use the Aurora
 custom operators, so autograd applies their registered rules during backward.
@@ -369,8 +369,34 @@ _KEYWORDS = {
 }
 
 
+def _resident_graph(gm):
+    # These functions go directly to ATen. Skip the wrapper's Python
+    # __torch_function__ trampoline for the whole graph. SDPA needs its
+    # high-level interception before CPU mask construction, so any graph
+    # containing it or an unknown call keeps normal subclass dispatch.
+    direct = {F.linear, F.gelu, F.relu, F.silu, F.layer_norm, F.conv2d,
+              torch.relu, torch.sigmoid, torch.tanh, torch.mm, torch.bmm, torch.matmul}
+    for node in gm.graph.nodes:
+        if node.op in ('placeholder', 'output'):
+            continue
+        if node.op != 'call_function' or node.target not in direct:
+            return gm.forward
+
+    def run(*args):
+        with torch._C.DisableTorchFunctionSubclass():
+            return gm.forward(*args)
+
+    return run
+
+
 def backend(gm: torch.fx.GraphModule, example_inputs):
     """Use as torch.compile(model, backend=backend). Other nodes stay in PyTorch."""
+    # The resident wrapper dispatches straight to HIP. Keep its ATen graph
+    # intact, avoiding CPU eligibility checks and CPU-returning custom ops.
+    if any(isinstance(x, AuroraDeviceTensor) for x in example_inputs):
+        if all(isinstance(x, AuroraDeviceTensor) for x in example_inputs):
+            return _resident_graph(gm)
+        return gm.forward
     for node in gm.graph.nodes:
         if node.op == 'call_function':
             target = _FUNCTIONS.get(node.target)
@@ -385,3 +411,12 @@ def backend(gm: torch.fx.GraphModule, example_inputs):
     gm.graph.lint()
     gm.recompile()
     return gm.forward
+
+
+def register_compile_backend():
+    """Enable torch.compile(..., backend='aurora') for this process."""
+    if 'aurora' not in torch._dynamo.list_backends(exclude_tags=()):
+        torch._dynamo.register_backend(backend, name='aurora')
+    elif torch._dynamo.lookup_backend('aurora') is not backend:
+        raise RuntimeError('a different torch.compile backend already owns the name aurora')
+    return backend

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -50,9 +51,10 @@ void run(hipsolverHandle_t h, hipStream_t stream, int n, int nrhs, bool upper) {
     int factorSpace = -1, solveSpace = -1;
     OK(hipsolverSpotrf_bufferSize(h, uplo, n, a.ptr + 1, lda, &factorSpace));
     OK(hipsolverSpotrs_bufferSize(h, uplo, n, nrhs, a.ptr + 1, lda, b.ptr + 3, ldb, &solveSpace));
-    CHECK(factorSpace == 0 && solveSpace == 0);
+    CHECK((factorSpace > 0) == (n > 64) && solveSpace == 0);
+    Buffer<float> work(factorSpace);
     OK(hipsolverDnSpotrf_bufferSize(h, uplo, n, a.ptr + 1, lda, &factorSpace));
-    CHECK(factorSpace == 0);
+    CHECK(factorSpace == int(work.size));
     hipGraph_t graph{};
     hipGraphExec_t exec{};
     HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
@@ -60,7 +62,7 @@ void run(hipsolverHandle_t h, hipStream_t stream, int n, int nrhs, bool upper) {
         OK(hipsolverDnSpotrf(h, uplo, n, a.ptr + 1, lda, nullptr, 0, info.ptr + 1));
         OK(hipsolverDnSpotrs(h, uplo, n, nrhs, a.ptr + 1, lda, b.ptr + 3, ldb, info.ptr + 2));
     } else {
-        OK(hipsolverSpotrf(h, uplo, n, a.ptr + 1, lda, nullptr, factorSpace, info.ptr + 1));
+        OK(hipsolverSpotrf(h, uplo, n, a.ptr + 1, lda, work.ptr, factorSpace, info.ptr + 1));
         OK(hipsolverSpotrs(h, uplo, n, nrhs, a.ptr + 1, lda, b.ptr + 3, ldb,
                            nullptr, solveSpace, info.ptr + 2));
     }
@@ -106,6 +108,19 @@ void run(hipsolverHandle_t h, hipStream_t stream, int n, int nrhs, bool upper) {
                 if (i >= n || (upper ? i > j : i < j)) CHECK(v == -197);
                 else near(v, upper ? l[j * n + i] : l[i * n + j], 8e-6);
             }
+        double error = 0, norm = 0;
+        auto entry = [&](int i, int j) -> double {
+            return factor[1 + (upper ? j + i * lda : i + j * lda)];
+        };
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j <= i; ++j) {
+                double product = 0;
+                for (int t = 0; t <= j; ++t) product += entry(i, t) * entry(j, t);
+                double v = mat[i * n + j], diff = product - v;
+                norm += (i == j ? 1 : 2) * v * v;
+                error += (i == j ? 1 : 2) * diff * diff;
+            }
+        CHECK(std::sqrt(error / norm) < 1e-5);
         for (int col = 0; col < nrhs; ++col)
             for (int i = 0; i < ldb; ++i) {
                 int idx = 3 + col * ldb + i;
@@ -145,7 +160,22 @@ void edges(hipsolverHandle_t h, hipStream_t stream) {
     HIP(hipStreamSynchronize(stream));
     CHECK(info.read() == std::vector<int>({9, 0, 0}));
     int work;
-    CHECK(hipsolverSpotrf_bufferSize(h, lower, 257, nullptr, 257, &work) == HIPSOLVER_STATUS_NOT_SUPPORTED);
+    OK(hipsolverSpotrf_bufferSize(h, lower, 4096, nullptr, 4096, &work));
+    CHECK(work > 0);
+    constexpr int n = 300;
+    Buffer<float> bad(n * n);
+    std::vector<float> matrix(n * n);
+    for (int j = 0; j < n; ++j) matrix[j * (n + 1)] = j == 146 || j == 280 ? -1 : 4;
+    for (auto uplo : {lower, HIPSOLVER_FILL_MODE_UPPER}) {
+        bad.write(matrix);
+        OK(hipsolverSpotrf(h, uplo, n, bad.ptr, n, nullptr, 0, info.ptr));
+        HIP(hipStreamSynchronize(stream));
+        CHECK(info.read()[0] == 147);
+        CHECK(bad.read().back() == 4);
+    }
+    OK(hipsolverSpotrf_bufferSize(h, lower, n, nullptr, n, &work));
+    CHECK(hipsolverSpotrf(h, lower, n, bad.ptr, n, bad.ptr, work, info.ptr)
+          == HIPSOLVER_STATUS_INVALID_VALUE);
     CHECK(hipsolverSpotrf_bufferSize(h, lower, 2, nullptr, 1, &work) == HIPSOLVER_STATUS_INVALID_VALUE);
     CHECK(hipsolverSpotrs_bufferSize(h, lower, 2, -1, nullptr, 2, nullptr, 2, &work)
           == HIPSOLVER_STATUS_INVALID_VALUE);
@@ -155,9 +185,100 @@ void edges(hipsolverHandle_t h, hipStream_t stream) {
     CHECK(hipsolverSpotrs(h, lower, 3, 1, a.ptr, 3, a.ptr, 3, nullptr, 0, info.ptr)
           == HIPSOLVER_STATUS_INVALID_VALUE);
 }
+
+// Opt in with test_solver --bench. Time only the factorization graph with
+// device events. Restore the dense SPD input before every sample.
+void benchmark(hipsolverHandle_t h, hipStream_t stream, int n) {
+    constexpr auto lower = HIPSOLVER_FILL_MODE_LOWER;
+    Buffer<float> a(size_t(n) * n), tau(n);
+    Buffer<int> pivots(n), info(1);
+    std::vector<float> data(a.size);
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i)
+            data[j * n + i] = i == j ? 2.f : float(((i + j + i * j) % 19) - 9) / (10 * n);
+    int chol, qr;
+    OK(hipsolverSpotrf_bufferSize(h, lower, n, a.ptr, n, &chol));
+    OK(hipsolverSgeqrf_bufferSize(h, n, n, a.ptr, n, &qr));
+    Buffer<float> work(std::max(qr, chol));
+    hipEvent_t start{}, stop{};
+    HIP(hipEventCreate(&start));
+    HIP(hipEventCreate(&stop));
+    auto measure = [&](const char* name, double multiplier, auto factor) {
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        OK(factor());
+        HIP(hipStreamEndCapture(stream, &graph));
+        HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        HIP(hipGraphDestroy(graph));
+        std::vector<float> samples;
+        for (int iteration = -2; iteration < 7; ++iteration) {
+            a.write(data);
+            HIP(hipEventRecord(start, stream));
+            HIP(hipGraphLaunch(exec, stream));
+            HIP(hipEventRecord(stop, stream));
+            HIP(hipEventSynchronize(stop));
+            float ms;
+            HIP(hipEventElapsedTime(&ms, start, stop));
+            CHECK(ms > 0 && info.read()[0] == 0);
+            if (iteration >= 0) samples.push_back(ms * 1000);
+        }
+        // A dense projection checks every column without a cubic host
+        // reconstruction at benchmark sizes. The CTests check full norms.
+        auto fact = a.read();
+        std::vector<double> x(n), expected(n), y(n), z(n);
+        for (int i = 0; i < n; ++i) x[i] = std::sin(0.53 * i);
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) expected[i] += data[j * n + i] * x[j];
+        if (multiplier == 1) {
+            for (int j = 0; j < n; ++j)
+                for (int i = j; i < n; ++i) y[j] += fact[j * n + i] * x[i];
+        } else {
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i <= j; ++i) y[i] += fact[j * n + i] * x[j];
+        }
+        if (multiplier == 4) {
+            auto coeff = tau.read();
+            z = y;
+            for (int j = n - 1; j >= 0; --j) {
+                double dot = z[j];
+                for (int i = j + 1; i < n; ++i) dot += fact[j * n + i] * z[i];
+                z[j] -= coeff[j] * dot;
+                for (int i = j + 1; i < n; ++i) z[i] -= coeff[j] * dot * fact[j * n + i];
+            }
+        } else {
+            if (multiplier == 2) {
+                auto ipiv = pivots.read();
+                for (int i = 0; i < n; ++i) {
+                    CHECK(ipiv[i] > i && ipiv[i] <= n);
+                    std::swap(expected[i], expected[ipiv[i] - 1]);
+                }
+            }
+            for (int j = 0; j < n; ++j)
+                for (int i = j; i < n; ++i)
+                    z[i] += (multiplier == 2 && i == j ? 1 : fact[j * n + i]) * y[j];
+        }
+        double norm = 0, error = 0;
+        for (int i = 0; i < n; ++i) {
+            norm += expected[i] * expected[i];
+            error += (z[i] - expected[i]) * (z[i] - expected[i]);
+        }
+        CHECK(std::sqrt(error / norm) < 1e-5);
+        std::sort(samples.begin(), samples.end());
+        double us = samples[samples.size() / 2];
+        std::printf("%s n=%d median %.1f us (%.1f..%.1f), %.2f GFLOP/s, projected error %.3g\n", name, n, us,
+                    samples.front(), samples.back(), multiplier * n * n * n / (3000 * us), std::sqrt(error / norm));
+        HIP(hipGraphExecDestroy(exec));
+    };
+    measure("POTRF", 1, [&] { return hipsolverSpotrf(h, lower, n, a.ptr, n, work.ptr, chol, info.ptr); });
+    measure("GETRF", 2, [&] { return hipsolverSgetrf(h, n, n, a.ptr, n, nullptr, 0, pivots.ptr, info.ptr); });
+    measure("GEQRF", 4, [&] { return hipsolverSgeqrf(h, n, n, a.ptr, n, tau.ptr, work.ptr, qr, info.ptr); });
+    HIP(hipEventDestroy(start));
+    HIP(hipEventDestroy(stop));
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     hipsolverHandle_t h{};
     hipStream_t stream{}, selected{};
     HIP(hipStreamCreate(&stream));
@@ -165,10 +286,23 @@ int main() {
     OK(hipsolverSetStream(h, stream));
     OK(hipsolverDnGetStream(h, &selected));
     CHECK(selected == stream);
+    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
+        hipDeviceProp_t props{};
+        HIP(hipGetDeviceProperties(&props, 0));
+        std::puts(props.name);
+        for (int n : {512, 1024, 4096}) benchmark(h, stream, n);
+        OK(hipsolverDestroy(h));
+        HIP(hipStreamDestroy(stream));
+        return 0;
+    }
     for (bool upper : {false, true}) {
         run(h, stream, 1, 1, upper);
         run(h, stream, 17, 5, upper);
+        run(h, stream, 65, 83, upper);
         run(h, stream, 256, 3, upper);
+        run(h, stream, 300, 17, upper);
+        run(h, stream, upper ? 768 : 512, 17, upper);
+        if (!upper) run(h, stream, 1024, 17, upper);
     }
     edges(h, stream);
     OK(hipsolverDestroy(h));

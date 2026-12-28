@@ -1,0 +1,84 @@
+"""Build and run Clang-generated Vulkan kernels and their host reference checks."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / 'tools/hipcc'
+CASES = ROOT / 'tests/clang_spv'
+
+
+def check(build, validator):
+    env = dict(os.environ, AURORA_HIP_BUILD_DIR=str(build.resolve()),
+               AURORA_HIP_SPIRV_VAL=validator)
+    env.pop('AURORA_HIP_CLANG_SPV', None)
+    env.pop('AURORA_HIP_DISABLE_FP16', None)
+
+    def run(*args, **extra):
+        subprocess.run(args, check=True, env={**env, **extra})
+
+    with tempfile.TemporaryDirectory(prefix='clang spv ') as tmp:
+        work = Path(tmp)
+        fp16 = CASES / 'clang_spv_fp16_structs.hip'
+        sources = [CASES / name for name in ('clang_spv_test.hip', 'clang_spv_loops_atomics.hip',
+                                              'clang_spv_math.hip')] + [fp16]
+        sources.extend(ROOT / 'examples' / name for name in
+                       ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip'))
+        for source in sources:
+            print(f'Checking {source.name}', flush=True)
+            exe = work / source.stem
+            run(DRIVER, '--clang-spv', '-O3', source, '-o', exe)
+            run(exe)
+            if source == fp16:
+                run(exe, AURORA_HIP_DISABLE_FP16='1')
+                native = Path('/opt/rocm/bin/hipcc')
+                if native.is_file():
+                    run(native, '-std=c++17', '-O2', '--offload-arch=gfx1151', source,
+                        '-o', work / 'native')
+                    run(work / 'native')
+                else:
+                    print('Skipping native gfx1151 comparison (no ROCm hipcc)', flush=True)
+
+        # Both parses and the generated host source must see identical
+        # definitions, including options that follow the source filename.
+        system = work / 'system'
+        system.mkdir()
+        (system / 'value.h').write_text('#define VALUE 40\n')
+        (work / 'settings.h').write_text('#include <value.h>\n#define EXPECTED (VALUE + BIAS)\n')
+        source = work / 'flags.hip'
+        source.write_text('''
+#if defined(REMOVED) || EXPECTED != 42
+#error incorrect command line
+#endif
+#include <hip/hip_runtime.h>
+struct Params { int value; };
+__global__ void set_value(int* out, Params p) { *out = VALUE + p.value; }
+int main() {
+    int* out;
+    if (hipMallocManaged(&out, sizeof(int))) return 1;
+    Params p{BIAS};
+    set_value<<<1, 1>>>(out, p);
+    if (hipGetLastError() || hipDeviceSynchronize() || *out != EXPECTED) return 2;
+    return hipFree(out);
+}
+''')
+        flags = ['-I', work, '-I' + str(ROOT / 'include'), '-DREMOVED', '-U', 'REMOVED', '-D', 'BIAS=2',
+                 '-isystem', system, '-include', 'settings.h', '-O0']
+        run(DRIVER, source, *flags, '-lhipblas', '-o', work / 'flags', AURORA_HIP_CLANG_SPV='1')
+        run(work / 'flags')
+        run(ROOT / 'tools/hip_clang_spv.py', *flags,
+            '--clang-arg', '-Werror', source, work / 'flags.cpp')
+
+        for operation in ('atomicAdd(p, 1ull)', 'atomicCAS(p, 0ull, 1ull)'):
+            source.write_text('__global__ void test(unsigned long long* p) { ' + operation + '; }\n')
+            result = subprocess.run([DRIVER, '--clang-spv', source, '-c', '-o', work / 'bad.o'],
+                                    env=env, text=True, capture_output=True)
+            if not result.returncode or '64-bit atomics' not in result.stderr:
+                raise AssertionError(f'{operation}: expected 64-bit atomic diagnostic\n{result.stderr}')
+
+
+if __name__ == '__main__':
+    check(Path(sys.argv[1]), sys.argv[2])

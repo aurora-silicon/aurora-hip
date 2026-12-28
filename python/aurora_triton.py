@@ -1,4 +1,4 @@
-"""Explicit adapter from a one-dimensional Triton JIT function to Aurora Vulkan."""
+"""Explicit adapter from a Triton JIT function to Aurora Vulkan."""
 import ctypes as c
 from contextlib import ExitStack
 import operator
@@ -59,6 +59,23 @@ def _scalar(kind, value):
     raise ValueError(f'unsupported scalar {value!r} for {kind}')
 
 
+def _grid(grid):
+    dims = grid if isinstance(grid, tuple) else (grid,)
+    dims = tuple(map(operator.index, dims))
+    if not 1 <= len(dims) <= 3 or any(not 0 < d < 2**32 for d in dims):
+        raise ValueError('expected one to three positive grid dimensions')
+    return dims + (1,) * (3 - len(dims))
+
+
+def compile_image(source):
+    """Compile without loading a driver so bundles can be exported offline."""
+    helper = os.environ.get('AURORA_HIPRTC_COMPILER', _ROOT / 'tools/hiprtc-compile')
+    result = subprocess.run([helper], input=source.encode(), capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors='replace'))
+    return result.stdout
+
+
 class Kernel:
     """Compile once and explicitly close the module after the final launch."""
 
@@ -67,11 +84,7 @@ class Kernel:
             raise ValueError('signature must be in function argument order')
         self._kinds = [kind for kind in signature.values() if kind != 'constexpr']
         self.source, self.block = lower(fn, signature, constants)
-        helper = os.environ.get('AURORA_HIPRTC_COMPILER', _ROOT / 'tools/hiprtc-compile')
-        result = subprocess.run([helper], input=self.source.encode(), capture_output=True)
-        if result.returncode:
-            raise ValueError(result.stderr.decode(errors='replace'))
-        self.image = result.stdout
+        self.image = compile_image(self.source)
         self._lock = threading.Lock()
         self._lib = _library()
         self._module = _P()
@@ -100,8 +113,8 @@ class Kernel:
         """Launch asynchronously using only persistent aurora_array.Array pointers."""
         import aurora_array as ar
 
-        groups = operator.index(grid)
-        if not 0 < groups < 2**32 or len(args) != len(self._kinds):
+        groups = _grid(grid)
+        if len(args) != len(self._kinds):
             raise ValueError('invalid grid or argument count')
         with self._lock:
             if not self._module:
@@ -120,13 +133,13 @@ class Kernel:
             params = (_P * len(values))(*(c.addressof(v) for v in values))
             graph = ar._context().capture
             stream = graph._stream if graph is not None else None
-            _check(self._lib.hipModuleLaunchKernel(self._fn, groups, 1, 1, self.block, 1, 1,
+            _check(self._lib.hipModuleLaunchKernel(self._fn, *groups, self.block, 1, 1,
                                                    0, stream, params, None))
 
     def run(self, grid, *args):
-        """Launch a 1D grid against contiguous, writable NumPy arrays."""
-        groups = operator.index(grid)
-        if not 0 < groups < 2**32 or len(args) != len(self._kinds):
+        """Launch a 1D, 2D or 3D grid against contiguous, writable NumPy arrays."""
+        groups = _grid(grid)
+        if len(args) != len(self._kinds):
             raise ValueError('invalid grid or argument count')
         lib = self._lib
         with self._lock, ExitStack() as scope:
@@ -153,7 +166,7 @@ class Kernel:
                     arrays[key] = arg, buf
                 values.append(arrays[key][1])
             params = (_P * len(values))(*(c.addressof(v) for v in values))
-            _check(lib.hipModuleLaunchKernel(self._fn, groups, 1, 1, self.block, 1, 1,
+            _check(lib.hipModuleLaunchKernel(self._fn, *groups, self.block, 1, 1,
                                              0, None, params, None))
             _check(lib.hipDeviceSynchronize())
             for array, buf in arrays.values():

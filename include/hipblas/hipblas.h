@@ -52,6 +52,20 @@ inline constexpr auto HIPBLAS_R_16F = HIP_R_16F;
 inline constexpr auto HIPBLAS_R_32F = HIP_R_32F;
 inline constexpr auto HIPBLAS_R_64F = HIP_R_64F;
 inline constexpr auto HIPBLAS_R_16B = HIP_R_16BF;
+inline constexpr auto HIPBLAS_R_8I = HIP_R_8I;
+inline constexpr auto HIPBLAS_R_32I = HIP_R_32I;
+
+// Match hipBLASLt's default, ReLU, GELU and Swish (SiLU) epilogue IDs.
+enum auroraGemmEpilogue_t {
+    AURORA_EPILOGUE_NONE = 1,
+    AURORA_EPILOGUE_RELU = 2,
+    AURORA_EPILOGUE_BIAS = 4,
+    AURORA_EPILOGUE_BIAS_RELU = 6,
+    AURORA_EPILOGUE_GELU = 32,
+    AURORA_EPILOGUE_BIAS_GELU = 36,
+    AURORA_EPILOGUE_SILU = 65536,
+    AURORA_EPILOGUE_BIAS_SILU = 65540
+};
 
 extern "C" {
 hipblasStatus_t hipblasCreate(hipblasHandle_t* handle);
@@ -243,11 +257,23 @@ hipblasStatus_t hipblasHgemmStridedBatched(
     long long strideC, int batchCount);
 
 // Coefficients match the compute type, independently of matrix storage.
+// INT8 inputs use INT32 coefficients and output. On devices without INT8
+// cooperative matrices, pad input allocations to whole words for graph
+// capture. Reading a final partial word otherwise requires a host copy.
 hipblasStatus_t hipblasGemmEx(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
     const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
     int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo);
+// Apply activation(alpha * A B + beta * C + bias[row]) in FP32 before
+// converting to C's storage type. Bias epilogues require m contiguous FP32
+// device values. Other epilogues ignore bias. GELU uses the tanh approximation.
+hipblasStatus_t auroraGemmFusedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
+    int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
+    auroraGemmEpilogue_t epilogue, const float* bias);
 hipblasStatus_t hipblasGemmStridedBatchedEx(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,

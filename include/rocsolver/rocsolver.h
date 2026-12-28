@@ -38,8 +38,9 @@ inline bool triangle(rocblas_fill uplo, hipblasFillMode_t& fill) {
     return true;
 }
 
-// hipSOLVER handles contain only host state. Copy the stream at submission
-// time, leaving the caller's rocBLAS pointer mode and stream unchanged.
+// Copy the rocBLAS stream to a temporary hipSOLVER handle so the caller's
+// rocBLAS pointer mode and stream remain unchanged. Any internal workspace
+// used by blocked routines is retained on captured graphs before destruction.
 template <class Operation> inline rocblas_status submit(rocblas_handle h, int* info, Operation op) {
     hipStream_t stream{};
     auto rc = rocblas_get_stream(h, &stream);
@@ -158,5 +159,29 @@ inline rocblas_status rocsolver_sorgqr(rocblas_handle h, rocblas_int m, rocblas_
         return rocblas_status_invalid_pointer;
     return aurora::rocsolver::submit(h, nullptr, [&](hipsolverHandle_t solver, int* info) {
         return hipsolverSorgqr(solver, m, n, k, a, lda, ipiv, nullptr, 0, info);
+    });
+}
+
+inline rocblas_status rocsolver_sormqr(rocblas_handle h, rocblas_side side,
+                                       rocblas_operation trans, rocblas_int m, rocblas_int n,
+                                       rocblas_int k, float* a, rocblas_int lda, float* tau,
+                                       float* c, rocblas_int ldc) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (side != rocblas_side_left && side != rocblas_side_right)
+        return rocblas_status_invalid_value;
+    hipblasOperation_t op;
+    if (!aurora::rocblas::operation(trans, op))
+        return rocblas_status_invalid_value;
+    const rocblas_int rows = side == rocblas_side_left ? m : n;
+    if (m < 0 || n < 0 || k < 0 || k > rows || lda < rows || ldc < m)
+        return rocblas_status_invalid_size;
+    if (!m || !n || !k)
+        return rocblas_status_success;
+    if (!a || !tau || !c)
+        return rocblas_status_invalid_pointer;
+    const auto which = side == rocblas_side_right ? HIPBLAS_SIDE_RIGHT : HIPBLAS_SIDE_LEFT;
+    return aurora::rocsolver::submit(h, nullptr, [&](hipsolverHandle_t solver, int* info) {
+        return hipsolverSormqr(solver, which, op, m, n, k, a, lda, tau, c, ldc, nullptr, 0, info);
     });
 }

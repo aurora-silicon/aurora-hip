@@ -7,11 +7,13 @@
 
 namespace aurora {
 hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
-                    int m, int n, int k, float alpha,
+                    int m, int n, int k, uint32_t alpha,
                     const void* baseA, unsigned offA, int lda, long long strideA,
                     const void* baseB, unsigned offB, int ldb, long long strideB,
-                    float beta, void* baseC, unsigned offC, int ldc, long long strideC,
-                    int batchCount, hipStream_t stream, bool& handled);
+                    uint32_t beta, void* baseC, unsigned offC, int ldc, long long strideC,
+                    int batchCount, hipStream_t stream, bool& handled,
+                    auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
+                    const float* bias = nullptr, unsigned offBias = 0);
 } // namespace aurora
 
 namespace {
@@ -1139,9 +1141,9 @@ hipError_t complex_gemm(Context* ctx, bool ta, bool tb, unsigned m, unsigned n, 
     unsigned rowsA = ta ? k : m, rowsB = tb ? n : k;
     if (auto e = split(a, lda, sa, signA, rowsA, ta ? m : k, 0)) return e;
     if (auto e = split(b, ldb, sb, signB, rowsB, tb ? k : n, baseB)) return e;
-    err = aurora::fastGemm(HIP_R_32F, false, ta, tb, m, n, k, 1.0f,
+    err = aurora::fastGemm(HIP_R_32F, false, ta, tb, m, n, k, aurora::bits(1.0f),
         ctx->planes, 0, rowsA, sizeA, ctx->planes, baseB, rowsB, sizeB,
-        0.0f, ctx->planes, baseC, m, sizeC, count, ctx->stream, handled);
+        aurora::bits(0.0f), ctx->planes, baseC, m, sizeC, count, ctx->stream, handled);
     if (err != hipSuccess || !handled) return err;
     dim3 grid(groups(m, 32), groups(n, 4), batches);
     return hipLaunchKernelGGL(complex_join, grid, dim3(32, 4), 0, ctx->stream,
@@ -1346,7 +1348,9 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
                      hipblasOperation_t transB, int m, int n, int k,
                      const Scale* alpha, const T* a, int lda, long long strideA,
                      const T* b, int ldb, long long strideB, const Scale* beta,
-                     Output* c, int ldc, long long strideC, int batchCount) {
+                     Output* c, int ldc, long long strideC, int batchCount,
+                     auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
+                     const float* bias = nullptr) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
     bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
@@ -1355,7 +1359,11 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
         return HIPBLAS_STATUS_INVALID_VALUE;
     if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
     constexpr bool complex = std::is_same_v<Scale, hipComplex>;
-    using Coefficient = std::conditional_t<complex, hipComplex, float>;
+    constexpr bool integer = std::is_same_v<T, int8_t>;
+    using Coefficient = std::conditional_t<complex || integer, Scale, float>;
+    View biasView{};
+    if ((epilogue & AURORA_EPILOGUE_BIAS) && !view(bias, m - 1, biasView))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     Coefficient scaleA{}, scaleC;
     auto err = scalar(handle, beta, scaleC);
     if (err != HIPBLAS_STATUS_SUCCESS) return err;
@@ -1368,7 +1376,7 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
         if (!k && scaleC.x == 1 && scaleC.y == 0) return HIPBLAS_STATUS_SUCCESS;
     } else {
         if (scaleA == 0) k = 0;
-        if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
+        if (!k && scaleC == 1 && epilogue == AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_SUCCESS;
     }
 
     BufferView<Output> vc;
@@ -1397,14 +1405,16 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
             signB, scaleC.x, scaleC.y, vc.base, vc.offset, ldc,
             batchCount, strideA, strideB, strideC));
     } else {
-        constexpr auto input = std::is_same_v<T, float> ? HIP_R_32F :
+        constexpr auto input = integer ? HIP_R_8I : std::is_same_v<T, float> ? HIP_R_32F :
                                std::is_same_v<T, __half> ? HIP_R_16F : HIP_R_16BF;
         bool handled = false;
         auto fast = aurora::fastGemm(input, std::is_same_v<Output, __half>, ta, tb,
-                                     m, n, k, scaleA, va.base, va.offset, lda, strideA,
-                                     vb.base, vb.offset, ldb, strideB, scaleC, vc.base,
-                                     vc.offset, ldc, strideC, batchCount, stream, handled);
-        if (handled) return status(fast);
+                                     m, n, k, aurora::bits(scaleA), va.base, va.offset, lda, strideA,
+                                     vb.base, vb.offset, ldb, strideB, aurora::bits(scaleC), vc.base,
+                                     vc.offset, ldc, strideC, batchCount, stream, handled,
+                                     epilogue, biasView.base, biasView.offset);
+        if (handled || fast != hipSuccess) return status(fast);
+        if (epilogue != AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_NOT_SUPPORTED;
         if constexpr (std::is_same_v<T, Output> &&
                       (std::is_same_v<T, float> || std::is_same_v<T, __half>)) {
             // Whole tiles only. Larger grids need the scalar grid-stride loop.
@@ -1421,10 +1431,13 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
                         scaleC, vc.base, vc.offset, ldc));
             }
         }
-        return status(hipLaunchKernelGGL(kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
-            va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
-            vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
-            scaleC, vc.base, vc.offset, 1, ldc, batchCount, strideA, strideB, strideC));
+        if constexpr (integer)
+            return HIPBLAS_STATUS_NOT_SUPPORTED;
+        else
+            return status(hipLaunchKernelGGL(kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
+                va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
+                vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
+                scaleC, vc.base, vc.offset, 1, ldc, batchCount, strideA, strideB, strideC));
     }
 }
 } // namespace
@@ -2087,9 +2100,9 @@ hipblasStatus_t hipblasSgemvStridedBatched(
     // rows for OP_N and along the reduction dimension for OP_T.
     if (incx == 1 && incy == 1 && k >= 64) {
         bool handled = false;
-        auto fast = aurora::fastGemm(HIP_R_32F, false, ta, false, rows, 1, k, scaleA,
+        auto fast = aurora::fastGemm(HIP_R_32F, false, ta, false, rows, 1, k, aurora::bits(scaleA),
                                      va.base, va.offset, lda, strideA, vx.base, vx.offset, k,
-                                     strideX, scaleY, vy.base, vy.offset, rows, strideY,
+                                     strideX, aurora::bits(scaleY), vy.base, vy.offset, rows, strideY,
                                      batchCount, stream, handled);
         if (handled) return status(fast);
     }
@@ -2600,36 +2613,78 @@ hipblasStatus_t hipblasGemmEx(
                                         b, bType, ldb, 0, beta, c, cType, ldc, 0, 1, computeType, algo);
 }
 
+static hipblasStatus_t gemmEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    hipblasStride strideA, const void* b, hipDataType bType, int ldb, hipblasStride strideB,
+    const void* beta, void* c, hipDataType cType, int ldc, hipblasStride strideC,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
+    auroraGemmEpilogue_t epilogue, const float* bias) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (algo != HIPBLAS_GEMM_DEFAULT || aType != bType)
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    if (aType == HIP_R_8I && cType == HIP_R_32I && computeType == HIPBLAS_COMPUTE_32I &&
+        epilogue == AURORA_EPILOGUE_NONE)
+        return gemm(nullptr, handle, transA, transB, m, n, k, static_cast<const int32_t*>(alpha),
+                    static_cast<const int8_t*>(a), lda, strideA, static_cast<const int8_t*>(b),
+                    ldb, strideB, static_cast<const int32_t*>(beta), static_cast<int32_t*>(c),
+                    ldc, strideC, batchCount, epilogue, bias);
+    if (computeType != HIPBLAS_COMPUTE_32F)
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    auto x = static_cast<const float*>(alpha);
+    auto y = static_cast<const float*>(beta);
+    if (aType == HIP_R_32F && cType == HIP_R_32F) {
+        return gemm(sgemm_kernel, handle, transA, transB, m, n, k, x,
+                    static_cast<const float*>(a), lda, strideA,
+                    static_cast<const float*>(b), ldb, strideB, y,
+                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+    }
+    if (aType == HIP_R_16BF && cType == HIP_R_32F)
+        return gemm(bf16_gemm_kernel, handle, transA, transB, m, n, k, x,
+                    static_cast<const __hip_bfloat16*>(a), lda, strideA,
+                    static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
+                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+    if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    auto ha = static_cast<const hipblasHalf*>(a);
+    auto hb = static_cast<const hipblasHalf*>(b);
+    if (cType == HIP_R_16F)
+        return gemm(hgemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                    hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount, epilogue, bias);
+    if (cType == HIP_R_32F)
+        return gemm(mixed_gemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                    hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+    return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+
 hipblasStatus_t hipblasGemmStridedBatchedEx(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
     hipblasStride strideA, const void* b, hipDataType bType, int ldb, hipblasStride strideB,
     const void* beta, void* c, hipDataType cType, int ldc, hipblasStride strideC,
     int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+    return gemmEx(handle, transA, transB, m, n, k, alpha, a, aType, lda, strideA,
+                  b, bType, ldb, strideB, beta, c, cType, ldc, strideC, batchCount,
+                  computeType, algo, AURORA_EPILOGUE_NONE, nullptr);
+}
+
+hipblasStatus_t auroraGemmFusedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
+    int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
+    auroraGemmEpilogue_t epilogue, const float* bias) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
-    if (algo != HIPBLAS_GEMM_DEFAULT || computeType != HIPBLAS_COMPUTE_32F || aType != bType)
-        return HIPBLAS_STATUS_NOT_SUPPORTED;
-    auto x = static_cast<const float*>(alpha);
-    auto y = static_cast<const float*>(beta);
-    if (aType == HIP_R_32F && cType == HIP_R_32F) {
-        return hipblasSgemmStridedBatched(handle, transA, transB, m, n, k, x,
-                                          static_cast<const float*>(a), lda, strideA,
-                                          static_cast<const float*>(b), ldb, strideB, y,
-                                          static_cast<float*>(c), ldc, strideC, batchCount);
+    switch (epilogue) {
+    case AURORA_EPILOGUE_NONE:
+    case AURORA_EPILOGUE_RELU:
+    case AURORA_EPILOGUE_GELU:
+    case AURORA_EPILOGUE_SILU:
+    case AURORA_EPILOGUE_BIAS:
+    case AURORA_EPILOGUE_BIAS_RELU:
+    case AURORA_EPILOGUE_BIAS_GELU:
+    case AURORA_EPILOGUE_BIAS_SILU:
+        return gemmEx(handle, transA, transB, m, n, k, alpha, a, aType, lda, 0,
+                      b, bType, ldb, 0, beta, c, cType, ldc, 0, 1, computeType, algo, epilogue, bias);
+    default: return HIPBLAS_STATUS_INVALID_ENUM;
     }
-    if (aType == HIP_R_16BF && cType == HIP_R_32F)
-        return gemm(bf16_gemm_kernel, handle, transA, transB, m, n, k, x,
-                    static_cast<const __hip_bfloat16*>(a), lda, strideA,
-                    static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
-                    static_cast<float*>(c), ldc, strideC, batchCount);
-    if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
-    auto ha = static_cast<const hipblasHalf*>(a);
-    auto hb = static_cast<const hipblasHalf*>(b);
-    if (cType == HIP_R_16F)
-        return gemm(hgemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
-                    hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount);
-    if (cType == HIP_R_32F)
-        return gemm(mixed_gemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
-                    hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount);
-    return HIPBLAS_STATUS_NOT_SUPPORTED;
 }

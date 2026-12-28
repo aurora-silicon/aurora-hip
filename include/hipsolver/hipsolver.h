@@ -88,4 +88,10 @@ hipsolverStatus_t hipsolverDnSorgqr_bufferSize(hipsolverHandle_t handle,
     int m, int n, int k, const float* A, int lda, const float* tau, int* lwork);
 hipsolverStatus_t hipsolverDnSorgqr(hipsolverHandle_t handle,
     int m, int n, int k, float* A, int lda, const float* tau, float* work, int lwork, int* devInfo);
+hipsolverStatus_t hipsolverSormqr_bufferSize(hipsolverHandle_t handle,
+    hipblasSideMode_t side, hipblasOperation_t trans, int m, int n, int k,
+    float* A, int lda, float* tau, float* C, int ldc, int* lwork);
+hipsolverStatus_t hipsolverSormqr(hipsolverHandle_t handle,
+    hipblasSideMode_t side, hipblasOperation_t trans, int m, int n, int k,
+    float* A, int lda, float* tau, float* C, int ldc, float* work, int lwork, int* devInfo);
 }

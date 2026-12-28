@@ -143,15 +143,20 @@ void checkGemm(hipblasHandle_t h, hipblasOperation_t opA, hipblasOperation_t opB
         const size_t a0 = size_t(offA) + size_t(b) * size_t(strideA);
         const size_t b0 = size_t(offB) + size_t(b) * size_t(strideB);
         const size_t c0 = size_t(offC) + size_t(b) * size_t(strideC);
+        // The input generators repeat every 11 A rows and 9 B columns
+        // in either orientation. Reuse identical dots on large CM2 cases
+        // while still checking every output, including its own beta term.
+        double dots[9][11]{};
         for (int col = 0; col < n; ++col) {
             for (int row = 0; row < m; ++row) {
-                double sum = 0.0;
-                for (int p = 0; p < k; ++p) {
-                    double av = val(hA[a0 + (ta ? size_t(row) * lda + p : size_t(p) * lda + row)]);
-                    double bv = val(hB[b0 + (tb ? size_t(p) * ldb + col : size_t(col) * ldb + p)]);
-                    sum += av * bv;
+                if (row < 11 && col < 9) {
+                    for (int p = 0; p < k; ++p) {
+                        double av = val(hA[a0 + (ta ? size_t(row) * lda + p : size_t(p) * lda + row)]);
+                        double bv = val(hB[b0 + (tb ? size_t(p) * ldb + col : size_t(col) * ldb + p)]);
+                        dots[col][row] += av * bv;
+                    }
                 }
-                double ref = double(alpha) * sum;
+                double ref = double(alpha) * dots[col % 9][row % 11];
                 if (beta != 0.0f) ref += double(beta) * val(hC[c0 + size_t(col) * ldc + row]);
                 double actual = val(got[c0 + size_t(col) * ldc + row]);
                 if (!(std::isfinite(actual) && std::fabs(actual - ref) <= tol)) {
@@ -316,6 +321,12 @@ int main() {
                     64, 64, 64, 0, 0, 0, 2, 0, 0, 0, 1.25f, -0.5f, false, 1e-3, true);
             }
         }
+        // CM2 tensor views and their non-CM2 fallbacks must round only
+        // after FP32 scaling, and ignore poisoned C when beta is zero.
+        checkGemm<hipblasHalf, hipblasHalf>(h, HIPBLAS_OP_N, HIPBLAS_OP_N, 1000, 1000, 1000,
+            1000, 1000, 1000, 0, 0, 0, 1, 0, 0, 0, 0.75f, 0.0f, true, 0.001, true);
+        checkGemm<hipblasHalf, hipblasHalf>(h, HIPBLAS_OP_T, HIPBLAS_OP_N, 513, 769, 127,
+            127, 127, 513, 1, 3, 5, 1, 0, 0, 0, -0.75f, 0.5f, false, 0.001, true);
         // Unaligned NN FP16 with complete tiles.
         checkGemm<hipblasHalf, hipblasHalf>(h, HIPBLAS_OP_N, HIPBLAS_OP_N, 32, 32, 64,
             34, 66, 34, 2, 2, 2, 1, 0, 0, 0, 1.0f, 0.5f, false, 2e-2, false);

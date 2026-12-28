@@ -45,7 +45,7 @@ void closeEnough(double value, double reference, double tolerance) {
 
 void run(hipsolverHandle_t handle, hipStream_t stream, int m, int n,
          hipsolverOperation_t op, bool dense) {
-    const int k = std::min(m, n), lda = m + 3, ldb = n + 4, nrhs = 3;
+    const int k = std::min(m, n), lda = m + 3, ldb = n + 4, nrhs = n == 65 ? 1031 : n > 256 ? 17 : 3;
     const bool solve = m == n;
     Buffer<float> a(n * lda), b(nrhs * ldb);
     Buffer<int> pivots(k), info(2);
@@ -57,8 +57,9 @@ void run(hipsolverHandle_t handle, hipStream_t stream, int m, int n,
     if (solve) {
         OK(hipsolverSgetrs_bufferSize(handle, op, n, nrhs, a.ptr(), lda, pivots.ptr(),
                                       b.ptr(), ldb, &work));
-        CHECK(work == 0);
+        CHECK((work > 0) == (n > 64));
     }
+    Buffer<float> scratch(work);
     hipGraph_t graph{};
     hipGraphExec_t exec{};
     HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
@@ -68,10 +69,10 @@ void run(hipsolverHandle_t handle, hipStream_t stream, int m, int n,
             OK(hipsolverDnSgetrs(handle, op, n, nrhs, a.ptr(), lda, pivots.ptr(), b.ptr(), ldb,
                                  info.ptr() + 1));
     } else {
-        OK(hipsolverSgetrf(handle, m, n, a.ptr(), lda, nullptr, work, pivots.ptr(), info.ptr()));
+        OK(hipsolverSgetrf(handle, m, n, a.ptr(), lda, nullptr, 0, pivots.ptr(), info.ptr()));
         if (solve)
             OK(hipsolverSgetrs(handle, op, n, nrhs, a.ptr(), lda, pivots.ptr(), b.ptr(), ldb,
-                               nullptr, work, info.ptr() + 1));
+                               scratch.ptr(), work, info.ptr() + 1));
     }
     HIP(hipStreamEndCapture(stream, &graph));
     HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -120,6 +121,7 @@ void run(hipsolverHandle_t handle, hipStream_t stream, int m, int n,
             CHECK(order[j] == (j + shift) % m);
         }
         auto factor = a.read();
+        double error = 0, norm = 0;
         CHECK(factor.front() == -799 && factor.back() == -799);
         for (int j = 0; j < n; ++j) {
             for (int i = m; i < lda; ++i) CHECK(factor[1 + i + j * lda] == -799);
@@ -130,9 +132,13 @@ void run(hipsolverHandle_t handle, hipStream_t stream, int m, int n,
                     double u = factor[1 + t + j * lda];
                     reconstructed += l * u;
                 }
-                closeEnough(reconstructed, original[1 + order[i] + j * lda], 1e-5);
+                double v = original[1 + order[i] + j * lda];
+                closeEnough(reconstructed, v, 1e-5);
+                error += (reconstructed - v) * (reconstructed - v);
+                norm += v * v;
             }
         }
+        CHECK(std::sqrt(error / norm) < 1e-5);
         auto answer = b.read();
         CHECK(answer.front() == -801 && answer.back() == -801);
         if (solve) {
@@ -175,7 +181,28 @@ void edges(hipsolverHandle_t h, hipStream_t stream) {
     HIP(hipStreamSynchronize(stream));
     CHECK(info.read()[1] == 0);
     int work;
-    CHECK(hipsolverSgetrf_bufferSize(h, 257, 2, nullptr, 257, &work) == HIPSOLVER_STATUS_NOT_SUPPORTED);
+    OK(hipsolverSgetrf_bufferSize(h, 4096, 4096, nullptr, 4096, &work));
+    constexpr int n = 300;
+    Buffer<float> large(n * n), rhs(n);
+    Buffer<int> ipiv(n);
+    std::vector<float> data(large.size);
+    for (int i = 0; i < n; ++i) data[1 + i * (n + 1)] = i == 137 || i == 272 ? 0 : 1;
+    data[1 + 257] = -1; // Tie with row 1 across two iterations of the reduction.
+    large.write(data);
+    OK(hipsolverSgetrf(h, n, n, large.ptr(), n, nullptr, 0, ipiv.ptr(), info.ptr()));
+    HIP(hipStreamSynchronize(stream));
+    CHECK(info.read()[1] == 138);
+    auto pivots = ipiv.read();
+    for (int i = 1; i <= n; ++i) CHECK(pivots[i] == i);
+    pivots[n] = 0;
+    ipiv.write(pivots);
+    std::vector<float> original(rhs.size, 3);
+    rhs.write(original);
+    for (auto op : {HIPSOLVER_OP_N, HIPSOLVER_OP_T}) {
+        OK(hipsolverDnSgetrs(h, op, n, 1, large.ptr(), n, ipiv.ptr(), rhs.ptr(), n, info.ptr()));
+        HIP(hipStreamSynchronize(stream));
+        CHECK(info.read()[1] == -7 && rhs.read() == original);
+    }
     CHECK(hipsolverSgetrf_bufferSize(h, 3, 2, nullptr, 2, &work) == HIPSOLVER_STATUS_INVALID_VALUE);
     CHECK(hipsolverSgetrf(h, 3, 3, a.ptr(), 3, nullptr, 0, p.ptr() + 2, info.ptr())
           == HIPSOLVER_STATUS_INVALID_VALUE);
@@ -201,6 +228,13 @@ int main() {
         run(h, stream, 17, 17, op, op == HIPSOLVER_OP_T);
     run(h, stream, 256, 256, HIPSOLVER_OP_N, false);
     run(h, stream, 131, 131, HIPSOLVER_OP_T, true);
+    run(h, stream, 65, 65, HIPSOLVER_OP_T, false);
+    run(h, stream, 600, 400, HIPSOLVER_OP_N, false);
+    run(h, stream, 400, 600, HIPSOLVER_OP_N, true);
+    run(h, stream, 300, 300, HIPSOLVER_OP_C, false);
+    run(h, stream, 512, 512, HIPSOLVER_OP_T, true);
+    run(h, stream, 768, 768, HIPSOLVER_OP_N, true);
+    run(h, stream, 1024, 1024, HIPSOLVER_OP_N, false);
     edges(h, stream);
     OK(hipsolverDestroy(h));
     HIP(hipStreamDestroy(stream));

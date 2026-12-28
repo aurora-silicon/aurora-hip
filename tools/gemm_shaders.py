@@ -168,6 +168,36 @@ void main() {
 }
 '''
 
+ACTIVATION = r'''
+#if FUSED
+layout(binding=3) readonly buffer Bias { float bias[]; };
+float activate(float value) {
+    uint activation = epilogue & ~4u;
+    if (activation == 2u) value = max(value, 0.0);
+    if (activation == 32u)
+        value *= 0.5 * (1.0 + tanh(0.7978845608 * value * (1.0 + 0.044715 * value * value)));
+    if (activation == 65536u) value /= 1.0 + exp(-value);
+    return value;
+}
+#endif
+'''
+
+# A column stride of zero broadcasts the same bias vector to every
+# column, independent of how the driver maps matrix elements to lanes.
+FRAGMENT_EPILOGUE = ACTIVATION + r'''
+#if FUSED
+MC finishTile(MC value, uint row) {
+    if ((epilogue & 4u) != 0u) {
+        MC addend;
+        coopMatLoad(addend, bias, baseBias + row, 0, gl_CooperativeMatrixLayoutColumnMajor);
+        value = value + addend;
+    }
+    for (int l = 0; l < value.length(); ++l) value[l] = activate(value[l]);
+    return value;
+}
+#endif
+'''
+
 # Direct 16x16x16 FP16->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
 # and optional register prefetch. Only EDGE variants use shared memory.
 # Supports all four transpose modes (TA, TB), FP16 or FP32 output, and batching.
@@ -208,6 +238,9 @@ layout(push_constant) uniform Params {
     float beta;
     uint tilesM;
     uint tilesN;
+#if FUSED
+    uint m, n, epilogue, baseBias;
+#endif
 #if EDGE
     uint m, n;
 #endif
@@ -225,6 +258,7 @@ shared float Cs[16 * 16];
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
+''' + FRAGMENT_EPILOGUE + r'''
 void main() {
     uint wgx = gl_WorkGroupID.x;
     uint wgy = gl_WorkGroupID.y;
@@ -381,6 +415,9 @@ void main() {
                 coopMatLoad(oldc, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
                 res = res + oldc * beta;
             }
+#if FUSED
+            res = finishTile(res, row + i * 16u);
+#endif
             coopMatStore(res, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
 #else
             if (beta != 0.0) {
@@ -388,6 +425,9 @@ void main() {
                 coopMatLoad(oldh, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
                 res = res + MC(oldh) * beta;
             }
+#if FUSED
+            res = finishTile(res, row + i * 16u);
+#endif
             coopMatStore(MH(res), c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
         }
@@ -422,12 +462,16 @@ layout(push_constant) uniform Params {
     float beta;
     uint tilesM;
     uint tilesN;
+#if FUSED
+    uint m, n, epilogue, baseBias;
+#endif
 };
 
 #define MA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 
+''' + FRAGMENT_EPILOGUE + r'''
 void main() {
     uint wgx = gl_WorkGroupID.x;
     uint wgy = gl_WorkGroupID.y;
@@ -505,6 +549,9 @@ void main() {
                 coopMatLoad(oldc, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
                 res = res + oldc * beta;
             }
+#if FUSED
+            res = finishTile(res, row + i * 8u);
+#endif
             coopMatStore(res, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
         }
     }
@@ -680,11 +727,15 @@ layout(push_constant) uniform Params {
     float beta;
     uint tilesM;
     uint tilesN;
+#if FUSED
+    uint m, n, epilogue, baseBias;
+#endif
 };
 
 shared float As[16][68];
 shared float Bs[64][20];
 
+''' + ACTIVATION + r'''
 void main() {
     uint tx = gl_LocalInvocationID.x;
     uint ty = gl_LocalInvocationID.y;
@@ -753,6 +804,12 @@ void main() {
         if (beta != 0.0) {
             v += beta * vec4(c[ci], c[ci + 1], c[ci + 2], c[ci + 3]);
         }
+#if FUSED
+        for (uint i = 0; i < 4; ++i) {
+            if ((epilogue & 4u) != 0u) v[i] += bias[baseBias + r + i];
+            v[i] = activate(v[i]);
+        }
+#endif
         c[ci + 0] = v.x; c[ci + 1] = v.y; c[ci + 2] = v.z; c[ci + 3] = v.w;
     }
 }
@@ -770,7 +827,13 @@ GUARDED = r'''#version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #pragma use_vulkan_memory_model
 #endif
-#if BF && COOP
+#if I8 && COOP
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#define INPUT int8_t
+#elif I8
+#define INPUT int
+#elif BF && COOP
 #extension GL_EXT_bfloat16 : require
 #define INPUT bfloat16_t
 #elif BF
@@ -785,16 +848,22 @@ GUARDED = r'''#version 460
 #if BF || HALF
 #extension GL_EXT_shader_16bit_storage : require
 #endif
+#if I8
+#define ACC int
+#define OUTPUT int
+#else
+#define ACC float
 #if C_F32
 #define OUTPUT float
 #else
 #define OUTPUT float16_t
 #endif
+#endif
 #if COOP
 #define TILE INPUT
 #define READ(x) (x)
 #else
-#define TILE float
+#define TILE ACC
 #if BF
 #define READ(x) uintBitsToFloat(uint(x) << 16u)
 #else
@@ -815,21 +884,46 @@ layout(push_constant) uniform Params {
     uint k, lda, ldb, ldc;
     uint baseA, baseB, baseC;
     uint strideA, strideB, strideC;
-    float alpha, beta;
+    ACC alpha, beta;
     uint tilesM, tilesN, m, n;
 #if ROWS
     uint transA, transC;
+#elif FUSED
+    uint epilogue, baseBias;
+#elif I8 && !COOP
+    uint endA, lastA, endB, lastB;
 #endif
 };
 
-void writeC(uint c0, uint r, uint col, float sum) {
+#if I8 && !COOP
+// The last allocation word may contain fewer than four bytes. It is
+// supplied separately so a word load never crosses the descriptor range.
+int readA(uint i) {
+    int word = i >= endA ? int(lastA) : a[i >> 2];
+    return bitfieldExtract(word, int(i & 3u) * 8, 8);
+}
+int readB(uint i) {
+    int word = i >= endB ? int(lastB) : b[i >> 2];
+    return bitfieldExtract(word, int(i & 3u) * 8, 8);
+}
+#else
+#define readA(i) READ(a[i])
+#define readB(i) READ(b[i])
+#endif
+
+''' + ACTIVATION + r'''
+void writeC(uint c0, uint r, uint col, ACC sum) {
     if (r < m && col < n) {
         uint idx = c0 + col * ldc + r;
 #if ROWS
         if (transC != 0) idx = c0 + r * ldc + col;
 #endif
-        float value = alpha * sum;
-        if (beta != 0.0) value += beta * float(c[idx]);
+        ACC value = alpha * sum;
+        if (beta != ACC(0)) value += beta * ACC(c[idx]);
+#if FUSED
+        if ((epilogue & 4u) != 0u) value += bias[baseBias + r];
+        value = activate(value);
+#endif
         c[idx] = OUTPUT(value);
     }
 }
@@ -842,6 +936,7 @@ TENSOR = GUARDED + r'''
 #define MA coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define LAYOUT tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV>
 LAYOUT matrix(uint rows, uint cols, uint pitch) {
     LAYOUT t = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
@@ -887,12 +982,21 @@ void multiply(uint row, uint col) {
         for (int i = 0; i < 2; ++i) {
             LAYOUT tile = sliceTensorLayoutNV(lc, col + 16u*j, 16, row + 16u*i, 16);
             MC value = acc[2*j+i] * alpha;
+#if C_F32
             if (beta != 0.0) {
                 MC old;
                 coopMatLoadTensorNV(old, c, c0, tile, transposeView);
                 value = value + old * beta;
             }
             coopMatStoreTensorNV(value, c, c0, tile, transposeView);
+#else
+            if (beta != 0.0) {
+                MH old;
+                coopMatLoadTensorNV(old, c, c0, tile, transposeView);
+                value = value + MC(old) * beta;
+            }
+            coopMatStoreTensorNV(MH(value), c, c0, tile, transposeView);
+#endif
         }
     }
 }
@@ -905,6 +1009,57 @@ void main() {
 }
 '''
 
+# One or two subgroups cover a 64x64 tile with 16x16 fragments.
+I8_DIRECT = GUARDED + r'''
+#define MA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    uint row = gl_WorkGroupID.x * 64u;
+    uint col = gl_WorkGroupID.y * 64u + gl_SubgroupID * (16u * RN);
+    uint a0 = baseA + gl_WorkGroupID.z * strideA;
+    uint b0 = baseB + gl_WorkGroupID.z * strideB;
+    uint c0 = baseC + gl_WorkGroupID.z * strideC;
+    MC acc[4 * RN];
+    for (int i = 0; i < 4 * RN; ++i) acc[i] = MC(0);
+    for (uint p = 0; p < k; p += 16u) {
+        MA x[4];
+        MB y[RN];
+        for (int i = 0; i < 4; ++i) {
+            uint r = row + i * 16u;
+#if TA
+            coopMatLoad(x[i], a, a0 + r * lda + p, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(x[i], a, a0 + p * lda + r, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j) {
+            uint s = col + j * 16u;
+#if TB
+            coopMatLoad(y[j], b, b0 + p * ldb + s, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(y[j], b, b0 + s * ldb + p, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j)
+            for (int i = 0; i < 4; ++i)
+                acc[j*4+i] = coopMatMulAdd(x[i], y[j], acc[j*4+i]);
+    }
+    for (int j = 0; j < RN; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            uint off = c0 + row + i * 16u + (col + j * 16u) * ldc;
+            MC value = acc[j*4+i] * alpha;
+            if (beta != 0) {
+                MC old;
+                coopMatLoad(old, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
+                value = value + old * beta;
+            }
+            coopMatStore(value, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}
+'''
+
 TAIL = GUARDED + r'''
 #define AS (BM + PAD)
 #define BS (BN + PAD)
@@ -913,8 +1068,8 @@ shared TILE Bs[BK * BS];
 #if COOP
 #define MA coopmat<INPUT, gl_ScopeSubgroup, D, D, gl_MatrixUseA>
 #define MB coopmat<INPUT, gl_ScopeSubgroup, D, D, gl_MatrixUseB>
-#define MC coopmat<float, gl_ScopeSubgroup, D, D, gl_MatrixUseAccumulator>
-shared float Cs[BM * BN];
+#define MC coopmat<ACC, gl_ScopeSubgroup, D, D, gl_MatrixUseAccumulator>
+shared ACC Cs[BM * BN];
 #endif
 
 void main() {
@@ -931,11 +1086,16 @@ void main() {
     uint sr = (gl_SubgroupID % 2u) * RM * D;
     uint sc = (gl_SubgroupID / 2u) * RN * D;
     MC acc[RM * RN];
-    for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
+    for (int i = 0; i < RM * RN; ++i) acc[i] = MC(ACC(0));
 #else
     uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
-    vec4 acc[4];
-    for (int i = 0; i < 4; ++i) acc[i] = vec4(0.0);
+#if I8
+#define VEC ivec4
+#else
+#define VEC vec4
+#endif
+    VEC acc[4];
+    for (int i = 0; i < 4; ++i) acc[i] = VEC(0);
 #endif
 
     for (uint p = 0; p < k; p += BK) {
@@ -950,7 +1110,7 @@ void main() {
             // Redirect invalid lanes to a valid address before loading, then
             // zero them. This lets the driver issue the loads together.
             bool valid = row0 + r < m && p + q < k;
-            TILE value = READ(a[a0 + (valid ? ix : 0)]);
+            TILE value = readA(a0 + (valid ? ix : 0));
             As[q * AS + r] = valid ? value : TILE(0.0);
         }
         for (uint i = tid; i < BN * BK; i += nt) {
@@ -962,7 +1122,7 @@ void main() {
             uint ix = (col0 + col) * ldb + p + q;
 #endif
             bool valid = col0 + col < n && p + q < k;
-            TILE value = READ(b[b0 + (valid ? ix : 0)]);
+            TILE value = readB(b0 + (valid ? ix : 0));
             Bs[q * BS + col] = valid ? value : TILE(0.0);
         }
         barrier();
@@ -980,10 +1140,14 @@ void main() {
         }
 #else
         for (uint q = 0; q < BK; ++q) {
-            vec4 x;
+            VEC x;
             for (uint i = 0; i < 4; ++i) x[i] = As[q * AS + tx + i * 16];
             for (uint j = 0; j < 4; ++j)
-                acc[j] = fma(x, vec4(Bs[q * BS + ty + j * 16]), acc[j]);
+#if I8
+                acc[j] += x * Bs[q * BS + ty + j * (BN / 4)];
+#else
+                acc[j] = fma(x, vec4(Bs[q * BS + ty + j * (BN / 4)]), acc[j]);
+#endif
         }
 #endif
         barrier();
@@ -1001,7 +1165,7 @@ void main() {
 #else
     for (uint j = 0; j < 4; ++j)
         for (uint i = 0; i < 4; ++i)
-            writeC(c0, row0 + tx + i * 16, col0 + ty + j * 16, acc[j][i]);
+            writeC(c0, row0 + tx + i * 16, col0 + ty + j * (BN / 4), acc[j][i]);
 #endif
 }
 '''
@@ -1124,7 +1288,6 @@ def main() -> None:
                 if tag != 's':
                     specs.append((f"{tag}_coop_edge_{mt}", H_COOP_DIR, 'vulkan1.2',
                                   dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, EDGE=1, PREFETCH=0)))
-                if tag in ('hf', 'bf'):
                     specs.append((f"{tag}_tensor_{mt}", TENSOR, 'vulkan1.3',
                                   dict(mode, COOP=1, TENSOR=1)))
                 if tag == 'bf':
@@ -1136,6 +1299,34 @@ def main() -> None:
                               dict(mode, COOP=1, **tile)))
                 specs.append((f"{tag}_port_tail_{mt}", TAIL, 'vulkan1.1',
                               dict(mode, COOP=0, BM=64, BN=64, BK=16, PAD=4)))
+
+                if tag == 's':
+                    specs.append((f"s_fused_dir_{mt}", S_COOP_DIR, 'vulkan1.2',
+                                  dict(mode, FUSED=1, SG_M=2, SG_N=2, RM=4, RN=2)))
+                    specs.append((f"s_fused_sm_{mt}", S_PORT_SM, 'vulkan1.1',
+                                  dict(mode, FUSED=1)))
+                else:
+                    specs.append((f"{tag}_fused_dir_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                  dict(mode, FUSED=1, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))
+                    if tag != 'bf':
+                        specs.append((f"{tag}_fused_wave64_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                      dict(mode, FUSED=1, SG_M=1, SG_N=1, RM=4, RN=4, PREFETCH=0)))
+                specs.append((f"{tag}_fused_coop_{mt}", TAIL, 'vulkan1.2',
+                              dict(mode, FUSED=1, COOP=1, **tile)))
+                specs.append((f"{tag}_fused_port_{mt}", TAIL, 'vulkan1.1',
+                              dict(mode, FUSED=1, COOP=0, BM=64, BN=32, BK=16, PAD=4)))
+
+    for ta in (0, 1):
+        for tb in (0, 1):
+            mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
+            mode = dict(I8=1, TA=ta, TB=tb)
+            specs.append((f"i8_coop_dir_{mt}", I8_DIRECT, 'vulkan1.2', dict(mode, COOP=1, RN=2)))
+            if not ta and not tb:
+                specs.append(("i8_coop_wave64", I8_DIRECT, 'vulkan1.2', dict(mode, COOP=1, RN=4)))
+            specs.append((f"i8_coop_tail_{mt}", TAIL, 'vulkan1.2',
+                          dict(mode, COOP=1, D=16, BM=32, BN=64, BK=32, RM=1, RN=2, PAD=16)))
+            specs.append((f"i8_port_tail_{mt}", TAIL, 'vulkan1.1',
+                          dict(mode, COOP=0, BM=64, BN=32, BK=16, PAD=4)))
 
     lines = [
         "// Generated by tools/gemm_shaders.py. Do not edit by hand.",

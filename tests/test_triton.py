@@ -1,14 +1,19 @@
 """Execute actual Triton JIT functions with the Aurora backend."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+
 import numpy as np
 import triton
 import triton.language as tl
-from aurora_triton import Kernel, has_half
+from aurora_triton import Kernel, compile_image, has_half
 from aurora_ttir import lower
-from pathlib import Path
-import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+from triton_matmul import matmul_kernel, signature as matmul_signature, TILE
 from triton_rmsnorm import rms_relu
 
 
@@ -86,9 +91,47 @@ def unsupported_product(x, out, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def unsupported_axis(x, BLOCK: tl.constexpr):
-    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(x + i, i)
+def grid_ids(x):
+    i = tl.program_id(0) + tl.num_programs(0) * (tl.program_id(1) +
+                                                tl.num_programs(1) * tl.program_id(2))
+    tl.store(x + i, tl.program_id(0) + 10 * tl.program_id(1) + 100 * tl.program_id(2)
+             + 1000 * tl.num_programs(2))
+
+
+@triton.jit
+def recurrence(x, n, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    a = tl.load(x + i)
+    b = a + 1
+    for j in range(1, n, 2):
+        a, b = b, a + b + j
+    tl.store(x + i, a * 17 + b)
+
+
+@triton.jit
+def dot_accumulate(x, y, out, count):
+    # Each step consumes an 8x32 and 32x8 matrix and updates an 8x8 tile.
+    i = tl.arange(0, 8)
+    j = tl.arange(0, 32)
+    a = x + i[:, None] * 32 + j[None, :]
+    b = y + j[:, None] * 8 + i[None, :]
+    acc = tl.full((8, 8), 1.25, tl.float32)
+    for _ in range(count):
+        acc = tl.dot(tl.load(a), tl.load(b), acc)
+        a += 256
+        b += 256
+    tl.store(out + i[:, None] * 8 + i[None, :], acc)
+
+
+@triton.jit
+def masked_tile(x, bias, out, m, n, BM: tl.constexpr, BN: tl.constexpr):
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    valid = (rows[:, None] < m) & (cols[None, :] < n)
+    offsets = rows[:, None] * n + cols[None, :]
+    tile = tl.load(x + offsets, valid & (cols[None, :] > 0), other=-3.5)
+    shift = tl.load(bias + rows, rows < m, other=0.0)
+    tl.store(out + offsets, tile.to(tl.float32) + shift[:, None], valid)
 
 
 SIGNATURE = dict(x='*fp32', y='*fp32', out='*fp32', n='i32', BLOCK='constexpr')
@@ -284,10 +327,108 @@ class TestTriton(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 kernel.enqueue(1, x, 1)
 
-    def test_unsupported_axis(self):
-        sig = dict(x='*i32', BLOCK='constexpr')
-        with self.assertRaisesRegex(ValueError, 'program_id'):
-            Kernel(unsupported_axis, sig, {'BLOCK': 32})
+    def test_grid(self):
+        import aurora_array as ar
+        with Kernel(grid_ids, dict(x='*i32'), {}) as kernel:
+            for grid in [(4,), (3, 5), (2, 3, 4)]:
+                shape = grid + (1,) * (3 - len(grid))
+                z, y, x = np.indices(shape[::-1])
+                expected = x + 10 * y + 100 * z + 1000 * shape[2]
+                out = np.full(expected.shape, -1, np.int32)
+                kernel.run(grid, out)
+                np.testing.assert_array_equal(out, expected)
+                with ar.Array(out.shape, np.int32) as mapped:
+                    mapped.numpy().fill(-1)
+                    kernel.enqueue(grid, mapped)
+                    ar.synchronize()
+                    np.testing.assert_array_equal(mapped.numpy(), expected)
+            for invalid in [(), (1, 0), (-1, 2), (2**32,), (1, 1, 1, 1)]:
+                with self.assertRaisesRegex(ValueError, 'grid'):
+                    kernel.run(invalid, out)
+
+    def test_loop_parallel_yield(self):
+        sig = dict(x='*i32', n='i32', BLOCK='constexpr')
+        with Kernel(recurrence, sig, {'BLOCK': 32}) as kernel:
+            for n in (0, 1, 2, 10, 17):
+                x = np.arange(32, dtype=np.int32)
+                a, b = x.copy(), x + 1
+                for j in range(1, n, 2):
+                    a, b = b, a + b + j
+                kernel.run(1, x, n)
+                np.testing.assert_array_equal(x, a * 17 + b)
+
+    def test_masked_tiles(self):
+        m, n = 19, 41
+        for kind, dtype in [('fp32', np.float32), ('fp16', np.float16)]:
+            if kind == 'fp16' and not has_half():
+                continue
+            sig = dict(x='*' + kind, bias='*fp32', out='*' + kind, m='i32', n='i32',
+                       BM='constexpr', BN='constexpr')
+            with Kernel(masked_tile, sig, dict(BM=16, BN=32)) as kernel:
+                x = np.arange(m * n, dtype=dtype).reshape(m, n)
+                bias = np.arange(m, dtype=np.float32) / 7
+                expected = x.astype(np.float32)
+                expected[:, 0] = -3.5
+                expected += bias[:, None]
+                out = np.full(x.size + 3, -71, dtype)
+                kernel.run((2, 2), x, bias, out, m, n)
+                np.testing.assert_array_equal(out[:-3], expected.astype(dtype).ravel())
+                np.testing.assert_array_equal(out[-3:], -71)
+
+    def test_matmul(self):
+        rng = np.random.default_rng(1234)
+        for kind, dtype in [('fp32', np.float32), ('fp16', np.float16)]:
+            if kind == 'fp16' and not has_half():
+                continue
+            for activation in ('none', 'relu', 'silu'):
+                constants = dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=8, ACTIVATION=activation)
+                with Kernel(matmul_kernel, matmul_signature(kind), constants) as kernel:
+                    for m, n, k in ((32, 64, 32), (37, 67, 19), (1, 1, 1)):
+                        with self.subTest(kind=kind, activation=activation, shape=(m, n, k)):
+                            a = rng.normal(size=(m, k)).astype(dtype)
+                            b = rng.normal(size=(k, n)).astype(dtype)
+                            out = np.full(m * n + 7, -101, np.float32)
+                            kernel.run((triton.cdiv(m, 16), triton.cdiv(n, 32)), a, b, out, m, n, k)
+                            ref = a.astype(np.float64) @ b.astype(np.float64)
+                            if activation == 'relu':
+                                ref = np.maximum(ref, 0.0)
+                            elif activation == 'silu':
+                                ref /= 1.0 + np.exp(-ref)
+                            np.testing.assert_allclose(out[:-7], ref.ravel(), atol=5e-6, rtol=3e-6)
+                            np.testing.assert_array_equal(out[-7:], -101)
+
+    def test_dot_pointer_loop(self):
+        sig = dict(x='*fp32', y='*fp32', out='*fp32', count='i32')
+        rng = np.random.default_rng(71)
+        a = rng.integers(-3, 4, size=(3, 8, 32)).astype(np.float32)
+        b = rng.integers(-3, 4, size=(3, 32, 8)).astype(np.float32)
+        with Kernel(dot_accumulate, sig, {}) as kernel:
+            for count in (0, 1, 3):
+                out = np.full((8, 8), np.nan, np.float32)
+                kernel.run(1, a, b, out, count)
+                np.testing.assert_array_equal(out, 1.25 + (a[:count] @ b[:count]).sum(axis=0))
+
+    def test_dot_shared_limit(self):
+        constants = dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=128, ACTIVATION='none')
+        with self.assertRaisesRegex(ValueError, '32 KiB'):
+            lower(matmul_kernel, matmul_signature('fp16'), constants)
+
+    @unittest.skipUnless(shutil.which('spirv-val'), 'spirv-val unavailable')
+    def test_dot_spirv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for kind in ('fp32', 'fp16'):
+                source, block = lower(matmul_kernel, matmul_signature(kind),
+                                      dict(TILE, ACTIVATION='silu'))
+                self.assertEqual(block, 256)
+                image = compile_image(source)
+                fields = image.splitlines()[1].split()
+                self.assertEqual(int(fields[2]), 4 * (TILE['BLOCK_M'] + TILE['BLOCK_N'])
+                                 * TILE['BLOCK_K'])
+                self.assertEqual(int(fields[5]), kind == 'fp16')
+                path = Path(folder) / f'{kind}.bundle'
+                path.write_bytes(image)
+                subprocess.run([sys.executable, '-B', Path(__file__).with_name('test_spirv.py'),
+                                'spirv-val', path], check=True)
 
     def test_saxpy(self):
         sig = dict(x='*fp32', alpha='fp32', y='*fp32', n='i32', BLOCK='constexpr')

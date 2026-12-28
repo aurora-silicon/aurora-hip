@@ -32,7 +32,8 @@ int main() {
     int work = -1;
     CHECK(cusolverDnSpotrf_bufferSize(handle, CUBLAS_FILL_MODE_FULL, 2, a, 2, &work)
           == CUSOLVER_STATUS_INVALID_VALUE);
-    CHECK(cusolverDnSgetrf_bufferSize(handle, 257, 2, a, 257, &work) == CUSOLVER_STATUS_NOT_SUPPORTED);
+    CHECK(cusolverDnSgetrf_bufferSize(handle, 257, 2, a, 257, &work) == CUSOLVER_STATUS_SUCCESS &&
+          work >= 0);
     CHECK(cusolverDnSgetrf_bufferSize(nullptr, 2, 2, a, 2, &work) == CUSOLVER_STATUS_NOT_INITIALIZED);
 
     int result[2]{};

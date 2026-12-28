@@ -80,6 +80,54 @@ void replay(rocblas_handle h, hipStream_t stream) {
     HIP(hipGraphExecDestroy(exec));
 }
 
+// The adapter destroys each temporary solver before capture ends. Its
+// scratch must stay live through graph instantiation and repeated launches.
+void large(rocblas_handle h, hipStream_t stream) {
+    constexpr int n = 300, nrhs = 17;
+    Buffer<float> a(n * n), b(n * nrhs), lu(n * n), x(n * nrhs), q(n * n), tau(n), y(n * nrhs);
+    Buffer<int> info(2), ipiv(n);
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    OK(rocsolver_spotrf(h, rocblas_fill_lower, n, a.ptr, n, info.ptr));
+    OK(rocsolver_spotrs(h, rocblas_fill_lower, n, nrhs, a.ptr, n, b.ptr, n));
+    OK(rocsolver_sgetrf(h, n, n, lu.ptr, n, ipiv.ptr, info.ptr + 1));
+    OK(rocsolver_sgetrs(h, rocblas_operation_none, n, nrhs, lu.ptr, n, ipiv.ptr, x.ptr, n));
+    OK(rocsolver_sgeqrf(h, n, n, q.ptr, n, tau.ptr));
+    OK(rocsolver_sormqr(h, rocblas_side_left, rocblas_operation_none, n, nrhs, n, q.ptr, n,
+                        tau.ptr, y.ptr, n));
+    OK(rocsolver_sorgqr(h, n, n, n, q.ptr, n, tau.ptr));
+    HIP(hipStreamEndCapture(stream, &graph));
+    HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    HIP(hipGraphDestroy(graph));
+    for (float d : {4.f, 9.f}) {
+        std::vector<float> data(n * n), rhs(n * nrhs);
+        for (int j = 0; j < n; ++j) data[j * (n + 1)] = d;
+        for (int i = 0; i < n * nrhs; ++i) rhs[i] = d * ((i % 13) - 6);
+        a.write(data);
+        lu.write(data);
+        data[n - 1] = d;
+        q.write(data);
+        b.write(rhs);
+        x.write(rhs);
+        y.write(rhs);
+        info.write({-1, -1});
+        HIP(hipGraphLaunch(exec, stream));
+        HIP(hipStreamSynchronize(stream));
+        CHECK(info.read() == std::vector<int>({0, 0}));
+        auto chol = b.read(), sol = x.read(), applied = y.read(), full = q.read();
+        CHECK(std::abs(full[0] + std::sqrt(.5f)) < 1e-5);
+        for (int i = 0; i < n * nrhs; ++i) {
+            CHECK(std::abs(chol[i] - rhs[i] / d) < 1e-5 && std::abs(sol[i] - rhs[i] / d) < 1e-5);
+            double expected = 0;
+            for (int j = 0; j < n; ++j)
+                expected += double(full[j * n + i % n]) * rhs[i / n * n + j];
+            CHECK(std::abs(applied[i] - expected) < 2e-5);
+        }
+    }
+    HIP(hipGraphExecDestroy(exec));
+}
+
 void validate(rocblas_handle h) {
     Buffer<float> a(4), b(2);
     Buffer<int> info(1), pivots(2);
@@ -99,7 +147,7 @@ void validate(rocblas_handle h) {
     CHECK(rocsolver_sgeqrf(h, 2, 2, a.ptr + 1, 2, b.ptr) == ptr);
     CHECK(rocsolver_sorgqr(h, 2, 3, 1, a.ptr, 2, b.ptr) == size);
     CHECK(rocsolver_sorgqr(h, 2, 2, 3, a.ptr, 2, b.ptr) == size);
-    CHECK(rocsolver_spotrf(h, lower, 257, a.ptr, 257, info.ptr) == rocblas_status_not_implemented);
+    CHECK(rocsolver_spotrf(h, lower, 257, a.ptr, 257, info.ptr) == ptr);
     a.write({4, 2, 2, 1});
     OK(rocsolver_spotrf(h, lower, 2, a.ptr, 2, info.ptr));
     CHECK(info.read()[0] == 2);
@@ -120,6 +168,7 @@ int main() {
     OK(rocblas_create_handle(&h));
     OK(rocblas_set_stream(h, stream));
     replay(h, stream);
+    large(h, stream);
     OK(rocblas_set_stream(h, nullptr));
     validate(h);
     OK(rocblas_destroy_handle(h));

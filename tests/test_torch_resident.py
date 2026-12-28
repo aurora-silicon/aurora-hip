@@ -29,7 +29,7 @@ def upload(layers):
     return [[tuple(map(to_aurora, pair)) for pair in layer] for layer in layers]
 
 
-def transformer(x, layers, heads, *, bounced=False, causal=True):
+def transformer(x, layers, heads, *, bounced=False, causal=True, probabilities=True):
     # The control calls the existing CPU-returning backend for each layer,
     # including its GPU attention implementation and CPU residual adds.
     linear = ab._linear if bounced else F.linear
@@ -44,7 +44,7 @@ def transformer(x, layers, heads, *, bounced=False, causal=True):
         values = attention(q, k, v, is_causal=causal)
         x = x + linear(values.transpose(1, 2).contiguous().view(batch, length, d), *proj)
         x = x + linear(gelu(linear(norm(x, (d,), *ln2), *up)), *down)
-    return softmax(x, -1)
+    return softmax(x, -1) if probabilities else x
 
 
 def check_resident(y):

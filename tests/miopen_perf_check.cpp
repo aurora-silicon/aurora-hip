@@ -115,7 +115,7 @@ template<class F> void measure(const char* name, int iterations, F run) {
     std::printf("%s %.3f us (%.3f to %.3f)\n", name, samples[4], samples.front(), samples.back());
 }
 
-enum class Workspace { Cached, Provided, Short, Capture, CaptureFallback, Aligned };
+enum class Workspace { Cached, Provided, Short, Capture, CaptureFallback, Aligned, HalfOffset };
 
 template<class T = float>
 void convolution(miopenHandle_t h, int n, int c, int height, int width, int out, int k,
@@ -138,28 +138,37 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
     if (nonfinite) w[0] = dy[0] = poison;
     quantize<T>(x);
     quantize<T>(w);
+    quantize<T>(dy);
     float alpha = zero_alpha ? 0.f : bench ? 1.f : -0.75f;
     float initial = beta ? 0.375f : poison;
     bool aligned = bench || work == Workspace::Aligned;
     Buffer<T> input(x, aligned), weights(w, aligned), output(Values(dy.size(), initial), aligned);
-    Buffer<float> upstream(dy, aligned), dx(Values(x.size(), initial), aligned), dw(Values(w.size(), initial), aligned);
+    Buffer<T> upstream(dy, aligned), dx(Values(x.size(), initial), aligned), dw(Values(w.size(), initial), aligned);
     size_t forwardBytes, dataBytes = 0, filterBytes = 0;
     OK(miopenConvolutionForwardGetWorkSpaceSize(h, W.d, X.d, conv, Y.d, &forwardBytes));
-    if constexpr (dtype<T> == miopenFloat) {
+    bool gradients = dtype<T> == miopenFloat || (!bench && auroraHasHalf());
+    if (gradients) {
         OK(miopenConvolutionBackwardDataGetWorkSpaceSize(h, Y.d, W.d, conv, X.d, &dataBytes));
         OK(miopenConvolutionBackwardWeightsGetWorkSpaceSize(h, Y.d, X.d, conv, W.d, &filterBytes));
     }
     size_t bytes = std::max({forwardBytes, dataBytes, filterBytes});
-    if (k == 1 && stride == 1) CHECK(bytes == 0);
+    if (k == 1 && stride == 1 && (n == 1 || dtype<T> == miopenFloat)) CHECK(bytes == 0);
     if (dtype<T> == miopenHalf && !(aurora::coopMatrixCaps().mask & aurora::CoopMatFP16_16x16x16_F32)) {
         CHECK(bytes == 0);
-    } else if (work == Workspace::Aligned) {
-        // Aligned 64->128, 28x28x3x3 takes the full-tile forward and
-        // split reduction paths used by --bench.
-        CHECK(forwardBytes == sizeof(T) * 832 * (576 + (dtype<T> == miopenFloat ? 3 : 1) * 128));
+    } else if (work == Workspace::Aligned || work == Workspace::HalfOffset) {
+        // Verify the workspace selected for the benchmark geometry.
+        if (dtype<T> == miopenFloat && !(aurora::coopMatrixCaps().mask & aurora::CoopMatFP32_8x8x8_F32))
+            CHECK(forwardBytes == 16 * sizeof(float) * (256 * (64 + 128) + 64 * 128 + 3 * 64));
+        else if (dtype<T> == miopenHalf && !(aurora::coopMatrixCaps().mask & aurora::CoopMatFP32_8x8x8_F32))
+            CHECK(forwardBytes == sizeof(T) * 832 * 576 + sizeof(float) * 832 * 3 * 128);
+        else
+            CHECK(forwardBytes == sizeof(T) * 832 * (576 + (dtype<T> == miopenFloat ? 3 : 1) * 128));
         if constexpr (dtype<T> == miopenFloat) {
             CHECK(dataBytes == sizeof(T) * 784 * 576);
             CHECK(filterBytes == sizeof(T) * 576 * (784 + 7 * 128));
+        } else {
+            CHECK(dataBytes == sizeof(float) * 784 * 576);
+            CHECK(filterBytes == sizeof(T) * 784 * 576 + sizeof(float) * 576 * 128);
         }
     } else if (work != Workspace::Cached && k > 1) {
         size_t columns = size_t(local) * k * k * oh * ow * sizeof(T);
@@ -167,11 +176,16 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
         if constexpr (dtype<T> == miopenFloat) {
             CHECK(dataBytes == columns);
             CHECK(filterBytes == columns + (pad ? sizeof(T) * (out / groups) * local * k * k : 0));
+        } else {
+            CHECK(dataBytes == 2 * columns);
+            CHECK(filterBytes == ((n > 1 || pad) ? ((columns + 3) & ~size_t(3)) + w.size() * sizeof(float) : columns));
         }
     }
-    void* scratch = nullptr;
-    if (bytes && work != Workspace::Cached && work != Workspace::CaptureFallback)
-        HIP(hipMalloc(&scratch, bytes));
+    void* allocation = nullptr;
+    size_t offset = work == Workspace::HalfOffset ? sizeof(__half) : 0;
+    if (bytes && (bench || work != Workspace::Cached) && work != Workspace::CaptureFallback)
+        HIP(hipMalloc(&allocation, bytes + offset));
+    void* scratch = allocation ? static_cast<char*>(allocation) + offset : nullptr;
     if (work == Workspace::Provided) {
         CHECK(miopenConvolutionForward(h, &alpha, X.d, input.ptr(), W.d, weights.ptr(), conv,
             miopenConvolutionFwdAlgoDirect, &beta, Y.d, output.ptr(), output.ptr(), bytes)
@@ -191,8 +205,39 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
             miopenConvolutionBwdWeightsAlgoDirect, &beta, W.d, dw.ptr(), scratch, bytes));
     };
     if (bench) {
-        measure(dtype<T> == miopenHalf ? "Conv2D-f16" : k == 1 ? "Conv2D-1x1" : "Conv2D-3x3", 32, forward);
-        if (dtype<T> == miopenFloat && k == 3) {
+        const char* name = height == 32 ? "Conv2D-32x32" : dtype<T> == miopenHalf ? "Conv2D-f16" :
+                           k == 1 ? "Conv2D-1x1" : "Conv2D-3x3";
+        measure(name, 32, forward);
+        if (k == 3 && scratch && height == 28) {
+            hipStream_t stream{};
+            hipGraph_t graph{};
+            hipGraphExec_t exec{};
+            HIP(hipStreamCreate(&stream));
+            OK(miopenSetStream(h, stream));
+            Tensor B(1, out, 1, 1, dtype<T>);
+            Buffer<T> bias(Values(out, 0.125f), true);
+            HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            forward();
+            OK(miopenConvolutionForwardBias(h, &one, B.d, bias.ptr(), &zero, Y.d, output.ptr()));
+            HIP(hipStreamEndCapture(stream, &graph));
+            OK(miopenSetStream(h, nullptr));
+            size_t count = 0;
+            HIP(hipGraphGetNodes(graph, nullptr, &count));
+            std::vector<hipGraphNode_t> nodes(count);
+            HIP(hipGraphGetNodes(graph, nodes.data(), &count));
+            HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            const char* stages[] = {"input transform", "GEMM", "output transform", "bias"};
+            CHECK(count == 4);
+            for (size_t j = 0; j < count; ++j) {
+                for (size_t i = 0; i < count; ++i)
+                    HIP(hipGraphNodeSetEnabled(exec, nodes[i], i == j));
+                measure(stages[j], 64, [&] { HIP(hipGraphLaunch(exec, nullptr)); });
+            }
+            HIP(hipGraphExecDestroy(exec));
+            HIP(hipGraphDestroy(graph));
+            HIP(hipStreamDestroy(stream));
+        }
+        if (dtype<T> == miopenFloat && k == 3 && height == 28) {
             measure("Conv2D-dX", 32, data);
             measure("Conv2D-dW", 32, filter);
         }
@@ -205,7 +250,7 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
             HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
         }
         forward();
-        if constexpr (dtype<T> == miopenFloat) {
+        if (gradients) {
             data();
             filter();
         }
@@ -215,7 +260,7 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
             HIP(hipStreamEndCapture(stream, &graph));
             size_t nodes = 0;
             HIP(hipGraphGetNodes(graph, nullptr, &nodes));
-            size_t passes = dtype<T> == miopenFloat ? 3 : 1;
+            size_t passes = gradients ? 3 : 1;
             if (work == Workspace::CaptureFallback) CHECK(nodes == passes);
             if (scratch) CHECK(nodes > passes * n * groups);
             HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -253,7 +298,7 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
         for (auto ref : {&y, &gx, &gw})
             for (auto& v : *ref) v = (alpha ? alpha * v : 0.) + (beta ? beta * initial : 0);
         output.check("conv", y);
-        if constexpr (dtype<T> == miopenFloat) {
+        if (gradients) {
             dx.check("conv dx", gx, 2e-5);
             dw.check("conv dw", gw, 2e-5);
         }
@@ -269,7 +314,7 @@ void convolution(miopenHandle_t h, int n, int c, int height, int width, int out,
             y[i] = double(prior[i]) + b[(i / (oh * ow)) % out];
         output.check("conv bias", y, 2e-5);
     }
-    if (scratch) HIP(hipFree(scratch));
+    if (allocation) HIP(hipFree(allocation));
     OK(miopenDestroyConvolutionDescriptor(conv));
 }
 
@@ -382,6 +427,94 @@ void softmax(miopenHandle_t h, int rows, int width, bool logarithmic, bool bench
     y.check("softmax", result, atol, rtol);
     if constexpr (dtype<T> == miopenFloat) dx.check("softmax dx", grad, atol, rtol);
 }
+
+void half_activations(miopenHandle_t h) {
+    Tensor d(2, 3, 13, 17, miopenHalf);
+    auto x = random_values(2 * 3 * 13 * 17, 6);
+    x[0] = 0;
+    x[1] = 0.00025f;
+    quantize<__half>(x);
+    Buffer<__half> input(x);
+    miopenActivationDescriptor_t desc{};
+    OK(miopenCreateActivationDescriptor(&desc));
+    constexpr float a = 0.375f, b = 1.25f, alpha = -0.75f;
+    for (auto mode : {miopenActivationRELU, miopenActivationCLIPPEDRELU, miopenActivationLEAKYRELU,
+                      miopenActivationLOGISTIC, miopenActivationTANH, auroraActivationSiLU,
+                      auroraActivationGELU, auroraActivationGELUTanh}) {
+        OK(miopenSetActivationDescriptor(desc, mode, a, b, 0));
+        for (float beta : {0.f, 0.25f}) {
+            Buffer<__half> y(beta ? x : Values(x.size(), poison));
+            OK(miopenActivationForward(h, desc, &alpha, d.d, beta ? y.ptr() : input.ptr(),
+                                       &beta, d.d, y.ptr()));
+            Reference result(x.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                double v = x[i], f;
+                switch (mode) {
+                case miopenActivationRELU: f = std::max(0., v); break;
+                case miopenActivationCLIPPEDRELU: f = std::clamp(v, 0., double(a)); break;
+                case miopenActivationLEAKYRELU: f = v < 0 ? a * v : v; break;
+                case miopenActivationLOGISTIC: f = 1 / (1 + std::exp(-v)); break;
+                case miopenActivationTANH: f = b * std::tanh(a * v); break;
+                case auroraActivationSiLU: f = v / (1 + std::exp(-v)); break;
+                case auroraActivationGELU: f = v * 0.5 * std::erfc(-v / std::sqrt(2.)); break;
+                case auroraActivationGELUTanh:
+                    f = v * 0.5 * (1 + std::tanh(0.7978845608028654 * v * (1 + 0.044715 * v * v)));
+                    break;
+                default: std::abort();
+                }
+                result[i] = alpha * f + beta * v;
+            }
+            y.check("half activation", result);
+        }
+    }
+    OK(miopenDestroyActivationDescriptor(desc));
+}
+
+void half_batchnorm(miopenHandle_t h, miopenBatchNormMode_t mode) {
+    constexpr int n = 5, c = 3, rows = 13, cols = 17, count = n * c * rows * cols;
+    int plane = mode == miopenBNSpatial ? rows * cols : 1;
+    int params = count / n / plane;
+    Tensor d(n, c, rows, cols, miopenHalf), p(1, 1, 1, 1);
+    OK(miopenDeriveBNTensorDescriptor(p.d, d.d, mode));
+    size_t bytes;
+    OK(miopenGetTensorNumBytes(p.d, &bytes));
+    CHECK(bytes == params * sizeof(float));
+    auto x = random_values(count, 3), g = random_values(params), b = random_values(params);
+    auto mu = random_values(params), var = random_values(params);
+    for (float& v : var) v = 0.125f + std::abs(v);
+    quantize<__half>(x);
+    Buffer<__half> input(x);
+    Buffer<float> gamma(g), bias(b), mean(mu), variance(var);
+    for (bool estimates : {true, false}) {
+        Reference means(mu.begin(), mu.end()), variances(var.begin(), var.end());
+        if (!estimates) {
+            means.assign(params, 0);
+            variances.assign(params, 0);
+            for (int i = 0; i < count; ++i)
+                means[i / plane % params] += double(x[i]) / (n * plane);
+            for (int i = 0; i < count; ++i) {
+                int j = i / plane % params;
+                double delta = x[i] - means[j];
+                variances[j] += delta * delta / (n * plane);
+            }
+        }
+        for (float beta : {0.f, 0.5f}) {
+            float alpha = -0.75f;
+            Buffer<__half> y(Values(count, beta ? 0.25f : poison));
+            OK(miopenBatchNormalizationForwardInference(h, mode, &alpha, &beta, d.d, input.ptr(),
+                d.d, y.ptr(), p.d, gamma.ptr(), bias.ptr(), estimates ? mean.ptr() : nullptr,
+                estimates ? variance.ptr() : nullptr, eps));
+            Reference result(count);
+            for (int i = 0; i < count; ++i) {
+                int j = i / plane % params;
+                double z = (x[i] - means[j]) / std::sqrt(variances[j] + eps);
+                result[i] = alpha * (g[j] * z + b[j]) + beta * 0.25;
+            }
+            y.check("half batchnorm", result);
+        }
+    }
+}
+
 // Channel softmax interleaves spatial positions. Also exercise an
 // in-place affine update of the result with a nonzero residual.
 void half_channels(miopenHandle_t h) {
@@ -426,6 +559,7 @@ int main(int argc, char** argv) {
         if (miopenSet4dTensorDescriptor(probe, miopenHalf, 1, 1, 1, 1) == miopenStatusSuccess)
             convolution<__half>(h, 1, 64, 28, 28, 128, 3, 1, 1, 1, 0, true);
         OK(miopenDestroyTensorDescriptor(probe));
+        convolution(h, 1, 64, 32, 32, 128, 3, 1, 1, 1, 0, true);
         norm(h, 256, 1024, false, true);
         softmax(h, 256, 4096, false, true);
     } else {
@@ -446,7 +580,15 @@ int main(int argc, char** argv) {
         convolution(h, 1, 7, 11, 13, 14, 3, 1, 7, 1, 0);
         convolution(h, 2, 12, 13, 15, 26, 3, 2, 2, 2, 0.5f, false, false, Workspace::Capture, false, false);
         convolution(h, 1, 3, 9, 8, 5, 3, 1, 1, 1, 0);
+        convolution(h, 1, 64, 28, 28, 128, 3, 1, 1, 1, 0, false, true, Workspace::Aligned);
+        convolution(h, 1, 64, 32, 32, 128, 3, 1, 1, 1, 0);
+        convolution(h, 1, 16, 13, 17, 32, 3, 1, 1, 1, 0);
         convolution<__half>(h, 1, 64, 28, 28, 128, 3, 1, 1, 1, 0);
+        convolution<__half>(h, 1, 64, 32, 32, 128, 3, 1, 1, 1, 0);
+        convolution<__half>(h, 1, 64, 28, 28, 128, 3, 1, 1, 1, 0, false, false, Workspace::HalfOffset);
+        convolution<__half>(h, 2, 18, 13, 17, 26, 3, 1, 2, 1, 0.5f, false, false, Workspace::Capture);
+        convolution<__half>(h, 2, 18, 13, 17, 26, 1, 1, 2, 1, 0.5f, false, false, Workspace::Capture);
+        convolution<__half>(h, 1, 16, 13, 17, 32, 3, 1, 1, 1, 0, false, true, Workspace::Short, true);
         convolution<__half>(h, 1, 64, 28, 28, 128, 3, 1, 1, 1, 0.5f, false, false, Workspace::Aligned);
         convolution<__half>(h, 2, 18, 11, 13, 26, 3, 2, 2, 2, 0, false, false, Workspace::Capture);
         convolution<__half>(h, 2, 17, 11, 13, 23, 3, 1, 1, 1, 0, false, false, Workspace::CaptureFallback);
@@ -456,6 +598,9 @@ int main(int argc, char** argv) {
         convolution<__half>(h, 1, 7, 11, 13, 14, 3, 1, 7, 1, 0);
         convolution<__half>(h, 2, 12, 13, 15, 26, 3, 2, 2, 2, 0.5f, false, false, Workspace::Capture, false, false);
         if (props.hasHalf) {
+            half_activations(h);
+            half_batchnorm(h, miopenBNSpatial);
+            half_batchnorm(h, miopenBNPerActivation);
             half_channels(h);
             for (bool mode : {false, true}) {
                 norm<__half>(h, 37, 193, mode);

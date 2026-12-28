@@ -295,11 +295,11 @@ def _span(t):
     return 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
 
 
-def to_aurora(tensor):
-    """Upload a detached snapshot, retaining the CPU input's layout."""
+def to_aurora(tensor, *, requires_grad=False):
+    """Upload a snapshot with the CPU input's layout, optionally as a new autograd leaf."""
     if isinstance(tensor, AuroraDeviceTensor):
         tensor._owner()
-        return tensor
+        return tensor.requires_grad_() if requires_grad else tensor
     if (tensor.device.type != 'cpu' or tensor.layout != torch.strided or tensor.is_nested
             or tensor.dtype not in (*_FLOATS, torch.complex64)):
         raise TypeError('expected a strided CPU float32, float16, bfloat16 or complex64 tensor')
@@ -315,7 +315,7 @@ def to_aurora(tensor):
     out = AuroraDeviceTensor(meta, allocation)
     if size:
         _backend().copy(out._ptr, src.data_ptr(), size * src.element_size(), 1)
-    return out
+    return out.requires_grad_(requires_grad)
 
 
 def to_cpu(tensor):
@@ -354,8 +354,11 @@ _VIEWS = {
 }
 
 
+_TRACING = object()
+
+
 class AuroraDeviceTensor(torch.Tensor):
-    """Inference wrapper with PyTorch layout metadata and no PyTorch data storage."""
+    """Resident wrapper with PyTorch layout metadata and no PyTorch data storage."""
 
     @staticmethod
     def __new__(cls, meta, allocation):
@@ -365,10 +368,20 @@ class AuroraDeviceTensor(torch.Tensor):
         out._meta, out._allocation = meta, allocation
         return out
 
+    def __tensor_flatten__(self):
+        # Dynamo needs layout and dtype, never a live HIP address.
+        return ['_meta'], None
+
+    @staticmethod
+    def __tensor_unflatten__(inner, context, outer_size, outer_stride):
+        return AuroraDeviceTensor(inner['_meta'], _TRACING)
+
     def __repr__(self):
         return f'AuroraDeviceTensor(shape={tuple(self.shape)}, dtype={self.dtype})'
 
     def _owner(self):
+        if self._allocation is _TRACING:
+            raise RuntimeError('a metadata-only tensor has no HIP allocation')
         if self._allocation is None:
             raise RuntimeError('Aurora tensor is closed')
         return self._allocation
@@ -435,7 +448,9 @@ class AuroraDeviceTensor(torch.Tensor):
         if func in (torch.nn.functional.scaled_dot_product_attention,
                     torch.ops.aten.scaled_dot_product_attention.default,
                     torch.ops.aten.scaled_dot_product_attention):
-            return _sdpa(func, *args, **(kwargs or {}))
+            q = args[0] if args else (kwargs or {}).get('query')
+            if not torch.compiler.is_compiling() and getattr(q, '_allocation', None) is not _TRACING:
+                return _sdpa(func, *args, **(kwargs or {}))
         with torch._C.DisableTorchFunctionSubclass():
             return func(*args, **(kwargs or {}))
 
@@ -443,11 +458,31 @@ class AuroraDeviceTensor(torch.Tensor):
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         inputs = [t for t in tree_flatten((args, kwargs))[0] if isinstance(t, torch.Tensor)]
+        if any(isinstance(t, cls) and t._allocation is _TRACING for t in inputs):
+            # Run fake tensors through ATen shape propagation during FX capture.
+            a, k = tree_map(lambda t: t._meta if isinstance(t, cls) else t, (args, kwargs))
+            return tree_map(lambda t: cls(t, _TRACING) if isinstance(t, torch.Tensor) else t,
+                            func(*a, **k))
         if any(not isinstance(t, cls) for t in inputs):
             return _fallback(func, args, kwargs)
         for t in inputs:
             t._owner()
         name = func._schema.name.removeprefix('aten::')
+        if func is torch.ops.aten.squeeze_.dim:
+            # Vector @ matrix squeezes its temporary row in place. Update
+            # both sets of layout metadata without touching the allocation.
+            x, dim = args
+            meta = x._meta.squeeze(dim)
+            with torch._C._DisableTorchDispatch():
+                func(x, dim)
+            x._meta = meta
+            return x
+        if func._schema.is_mutable and func._schema.name.startswith('aten::') and 'out' not in kwargs:
+            if all(t.dtype == torch.float32 for t in inputs):
+                result = _mutate(name, args, kwargs)
+                if result is not NotImplemented:
+                    _counts()['gpu_ops'] += 1
+                    return result
         if func._schema.is_mutable or not func._schema.name.startswith('aten::'):
             return _fallback(func, args, kwargs)
         if name in _COMPOSITES:
@@ -520,7 +555,7 @@ def _gemm(a, b, alpha=1., *, accumulate=False):
     return out._cast(dtype)
 
 
-def _binary(x, y, op, alpha=1., other=1.):
+def _binary(x, y, op, alpha=1., other=1., *, out=None):
     import aurora_tensor as at
     shape = x.shape
     dtype = x.dtype
@@ -535,12 +570,15 @@ def _binary(x, y, op, alpha=1., other=1.):
     elif not isinstance(y, (int, float)):
         return NotImplemented
     x = x._cast(torch.float32)
-    return at.device_binary(x, y, x._empty(shape), op, alpha, other)._cast(dtype)
+    if out is None:
+        out = x._empty(shape)
+    elif out.shape != shape:
+        raise ValueError('in-place operation cannot expand its destination')
+    return at.device_binary(x, y, out, op, alpha, other)._cast(dtype)
 
 
 def _sdpa(func, query, key, value, attn_mask=None, dropout_p=0., is_causal=False,
           *, scale=None, enable_gqa=False):
-    import aurora_tensor as at
     tensors = (query, key, value)
     if (attn_mask is not None or dropout_p or not all(isinstance(t, AuroraDeviceTensor)
             and t.dtype == query.dtype and t.dtype in _FLOATS for t in tensors)
@@ -552,24 +590,190 @@ def _sdpa(func, query, key, value, attn_mask=None, dropout_p=0., is_causal=False
                 and query.size(-3) % key.size(-3) == 0))):
         return _fallback(func, (*tensors, attn_mask, dropout_p, is_causal),
                          dict(scale=scale, enable_gqa=enable_gqa))
-    q, k, v = (t._cast(torch.float32) for t in tensors)
-    factor = q.shape[-1] ** -.5 if scale is None else scale
-    rows, cols = q.size(-2), k.size(-2)
-    # Group adjacent query heads as extra rows of each KV head.
-    q = q._view(q._meta.view(*k.shape[:-2], -1, q.size(-1)))
-    scores = _gemm(q, k._view(k._meta.transpose(-2, -1)), factor)
-    if is_causal:
-        at.device_causal(scores, rows, cols)
-    at.device_softmax(scores, scores, scores.ndim - 1)
-    result = _gemm(scores, v)
-    _counts()['gpu_ops'] += 3 + int(is_causal)
-    shape = (*query.shape[:-1], v.size(-1))
-    return result._view(result._meta.view(shape))._cast(query.dtype)
+    return _Attention.apply(query, key, value, is_causal, scale)
+
+
+class _Attention(torch.autograd.Function):
+    """Keep the causal mask and saved probabilities off the CPU."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, is_causal, scale):
+        import aurora_tensor as at
+        q, k, v = (t._cast(torch.float32) for t in (query, key, value))
+        factor = q.shape[-1] ** -.5 if scale is None else scale
+        rows, cols = q.size(-2), k.size(-2)
+        # Group adjacent query heads as extra rows of each KV head. Backward
+        # then sums shared key/value gradients over the contracting rows.
+        q = q.view(*k.shape[:-2], -1, q.size(-1))
+        scores = _gemm(q, k.transpose(-2, -1), factor)
+        if is_causal:
+            at.device_causal(scores, rows, cols)
+        at.device_softmax(scores, scores, scores.ndim - 1)
+        result = _gemm(scores, v)
+        ctx.save_for_backward(q, k, v, scores)
+        ctx.factor, ctx.shape, ctx.dtype = factor, query.shape, query.dtype
+        _counts()['gpu_ops'] += 3 + int(is_causal)
+        return result.view(*query.shape[:-1], v.size(-1))._cast(query.dtype)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        q, k, v, probs = ctx.saved_tensors
+        dy = grad._cast(torch.float32).view(*q.shape[:-1], v.size(-1))
+        dv = _gemm(probs.transpose(-2, -1), dy)
+        dp = _gemm(dy, v.transpose(-2, -1))
+        ds = torch.ops.aten._softmax_backward_data(dp, probs, -1, torch.float32)
+        dq = _gemm(ds, k, ctx.factor).view(ctx.shape)
+        dk = _gemm(ds.transpose(-2, -1), q, ctx.factor)
+        _counts()['gpu_ops'] += 4
+        return dq._cast(ctx.dtype), dk._cast(ctx.dtype), dv._cast(ctx.dtype), None, None
+
+
+def _mutate(name, args, kwargs):
+    import aurora_tensor as at
+    x, *rest = args
+    if name not in ('zero_', 'fill_', 'copy_', 'add_', 'sub_', 'mul_', 'div_',
+                    'lerp_', 'addcmul_', 'addcdiv_'):
+        return NotImplemented
+    if not x.is_contiguous():
+        # Reject overlapping destinations. Pack once, then scatter back so
+        # other aliases and the autograd version counter see the mutation.
+        span = 1
+        for stride, n in sorted(zip(x.stride(), x.shape)):
+            if n > 1 and stride < span:
+                raise ValueError('overlapping in-place destination')
+            span += (n - 1) * stride
+        dst = x._empty(x.shape) if name in ('zero_', 'fill_', 'copy_') else x._packed()
+        tmp = _mutate(name, (dst, *rest), kwargs)
+        if tmp is NotImplemented:
+            return tmp
+        at.device_pack(x, tmp, scatter=True)
+        return x
+    if name == 'zero_' or name == 'fill_' and isinstance(rest[0], (int, float)):
+        return at.device_fill(x, 0 if name == 'zero_' else rest[0])
+    if name == 'copy_':
+        src = rest[0]
+        if src._owner() is x._owner():
+            src = src._packed(copy=True)
+        at.device_pack(src._view(src._meta.expand(x.shape)), x)
+        return x
+    if name in ('add_', 'sub_', 'mul_', 'div_') and not kwargs.keys() - {'alpha'}:
+        return _binary(x, rest[0], name[:-1], other=kwargs.get('alpha', 1), out=x)
+    if name in ('lerp_', 'addcmul_', 'addcdiv_'):
+        a, b = rest
+        value = kwargs.get('value', 1)
+        if name == 'lerp_':
+            value, b = b, a
+        if not isinstance(value, (int, float)) or x.shape != a.shape or x.shape != b.shape:
+            return NotImplemented
+        return at.device_update(x, a._packed(), b._packed(), name, value)
+    return NotImplemented
+
+
+def _join(tensors, dim, stack):
+    # Unbind and split backward assemble the Q/K/V gradients in one buffer.
+    import aurora_tensor as at
+    op = torch.stack if stack else torch.cat
+    shape = op([t._meta for t in tensors], dim).shape
+    out = tensors[0]._empty(shape)
+    meta = out._meta
+    offset = 0
+    for t in tensors:
+        if not stack and t.shape == (0,):
+            continue
+        if stack:
+            view = meta.select(dim, offset)
+            offset += 1
+        else:
+            view = meta.narrow(dim, offset, t.size(dim))
+            offset += t.size(dim)
+        at.device_pack(out._view(view), t._packed(), scatter=True)
+    return out
+
+
+def _training(name, x, rest, kwargs):
+    import aurora_tensor as at
+    if name in ('select_backward', 'slice_backward'):
+        shape, *index = rest
+        out = at.device_fill(x._empty(shape), 0)
+        op = torch.ops.aten.select.int if name == 'select_backward' else torch.ops.aten.slice.Tensor
+        view = out._view(op(out._meta, *index))
+        if view.shape != x.shape:
+            raise ValueError('invalid view gradient shape')
+        at.device_pack(view, x._packed(), scatter=True)
+        return out
+    if name == 'new_empty_strided' and kwargs.get('dtype') in (None, torch.float32):
+        # AccumulateGrad asks for the leaf layout when its gradient arrives
+        # as a transpose or expansion, then calls copy_ into this buffer.
+        meta = torch.empty_strided(*rest, dtype=x.dtype, device='meta')
+        size = _span(meta)
+        if max(meta.numel(), size) > 2**31 - 1:
+            raise ValueError('tensor exceeds HIP indexing range')
+        return AuroraDeviceTensor(meta, _Allocation(size * x.element_size()))
+    if name in ('zeros_like', 'ones_like', 'empty_like'):
+        if (kwargs.get('dtype') not in (None, torch.float32)
+                or kwargs.get('device') not in (None, torch.device('cpu'))
+                or kwargs.get('layout') not in (None, torch.strided) or kwargs.get('pin_memory')):
+            return NotImplemented
+        out = x._empty(x.shape)
+        return out if name == 'empty_like' else at.device_fill(out, int(name == 'ones_like'))
+    if name == 'sqrt':
+        return at.device_sqrt(x._packed())
+    if name == 'neg':
+        return _binary(x, -1, 'mul')
+    if name == 'pow' and isinstance(rest[0], (int, float)) and rest[0] in (1, 2):
+        return x._packed(copy=True) if rest[0] == 1 else _binary(x, x, 'mul')
+    if name in ('sum', 'mean') and kwargs.get('dtype') in (None, torch.float32):
+        dims = rest[0] if rest and rest[0] else list(range(x.ndim))
+        rank = max(1, x.ndim)
+        if any(not -rank <= d < rank for d in dims) or len(set(d % rank for d in dims)) != len(dims):
+            raise ValueError('invalid reduction dimensions')
+        axes = {d % rank for d in dims} if x.ndim else set()
+        return at.device_reduce(x._packed(), axes, len(rest) > 1 and rest[1], name == 'mean')
+    if name == 'mse_loss':
+        delta = _binary(x, rest[0], 'sub')
+        sq = _binary(delta, delta, 'mul')
+        reduction = rest[1] if len(rest) > 1 else 1
+        if reduction == 0:
+            return sq
+        return at.device_reduce(sq, set(range(sq.ndim)), False, reduction == 1)
+    if name == 'mse_loss_backward':
+        src, target, reduction = rest
+        delta = _binary(src, target, 'sub')
+        scale = 2 / src.numel() if reduction == 1 and src.numel() else 2
+        return _binary(delta, x, 'mul', alpha=scale)
+    if name == 'convolution_backward':
+        src, weight, _, stride, padding, dilation, transposed, output_padding, groups, needs = rest
+        if src.ndim != 4 or weight.ndim != 4 or transposed or any(output_padding):
+            return NotImplemented
+        return at.device_conv_backward(x._packed(), src._packed(), weight._packed(), stride,
+                                       padding, dilation, groups, needs)
+    if name == 'native_layer_norm_backward':
+        src, shape, mean, inv, weight, _, needs = rest
+        w = None if weight is None else weight._packed()
+        return at.device_layer_norm_backward(x._packed(), src._packed(), shape, mean._packed(),
+                                             inv._packed(), w, needs)
+    if name in ('_softmax_backward_data', '_log_softmax_backward_data'):
+        y, dim, dtype = rest
+        if dtype != x.dtype or x.shape != y.shape or not -x.ndim <= dim < x.ndim:
+            return NotImplemented
+        return at.device_softmax(y._packed(), x._empty(x.shape), dim % x.ndim,
+                                 name == '_log_softmax_backward_data', x._packed())
+    modes = dict(sigmoid_backward=1, tanh_backward=2, threshold_backward=3,
+                 silu_backward=1001, gelu_backward=1002)
+    if name in modes:
+        if rest[0].shape != x.shape or name == 'threshold_backward' and rest[1] != 0:
+            return NotImplemented
+        mode = 1003 if kwargs.get('approximate') == 'tanh' else modes[name]
+        return at.device_activation(rest[0]._packed(), x._empty(x.shape), mode, x._packed())
+    return NotImplemented
 
 
 def _dispatch(name, args, kwargs):
     import aurora_tensor as at
     x, *rest = args
+    if name in ('cat', 'stack') and all(t.dtype == torch.float32 for t in x):
+        return _join(x, rest[0] if rest else 0, name == 'stack')
     if name in ('mm', 'bmm'):
         rank = 2 if name == 'mm' else 3
         if x.ndim != rank or rest[0].ndim != rank or kwargs:
@@ -646,6 +850,9 @@ def _dispatch(name, args, kwargs):
         mode = 2 if len(rest) < 5 or rest[4] else 1
         return at.device_pool(x._cast(torch.float32), kernel, stride,
                               padding, mode)._cast(x.dtype)
+    if (isinstance(x, AuroraDeviceTensor) and x.dtype == torch.float32
+            and all(t.dtype == torch.float32 for t in rest if isinstance(t, torch.Tensor))):
+        return _training(name, x, rest, kwargs)
     return NotImplemented
 
 

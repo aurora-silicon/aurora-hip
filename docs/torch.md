@@ -137,9 +137,8 @@ Supported inference operations include
   and no explicit attention mask may be supplied.
 - Power-of-two trailing-axis real FFT pairs and complex64 FFT pairs.
 
-Use the existing CPU operators and graph backend below for training and
-autograd. To compare a four-layer causal Transformer against those
-CPU-returning operators, run
+To compare a four-layer causal Transformer against the CPU-returning
+operators, run
 `PYTHONPATH=python python3 -B tests/test_torch_resident.py --benchmark 6`.
 The benchmark checks both paths against the same CPU reference, warms up
 each path, alternates their order and reports median forward latency. It
@@ -147,7 +146,95 @@ reuses resident weights and includes one input upload and final readback
 per resident pass. The control uses the bridge's usual per-operation
 transfers and CPU residual additions.
 
-## Using torch.compile
+## GPU-resident training
+
+Upload FP32 inputs and targets once. For a trainable leaf, use
+`to_aurora(t, requires_grad=True)` or wrap the uploaded tensor in
+`nn.Parameter`. The new leaf owns its gradient independently of the CPU
+source. Replace the module parameters before constructing the optimizer.
+The following example uses PyTorch 2.11 and the same shared build as above.
+
+```python
+import torch
+from torch import nn
+import aurora_backend as ab
+
+model = nn.Sequential(nn.Linear(32, 48), nn.GELU(), nn.Linear(48, 8))
+for layer in model:
+    if isinstance(layer, nn.Linear):
+        layer.weight = nn.Parameter(ab.to_aurora(layer.weight))
+        layer.bias = nn.Parameter(ab.to_aurora(layer.bias))
+x = ab.to_aurora(torch.randn(16, 32), requires_grad=True)
+target = ab.to_aurora(torch.randn(16, 8))
+opt = torch.optim.AdamW(model.parameters(), lr=0.001)
+ab.register_compile_backend()
+run = torch.compile(model, backend="aurora", fullgraph=True)
+
+previous = ab.strict_resident(True)
+try:
+    for _ in range(5):
+        ab.reset_transfer_stats()
+        opt.zero_grad(set_to_none=True)
+        x.grad = None
+        loss = nn.functional.mse_loss(run(x), target)
+        loss.backward()
+        opt.step()
+        stats = ab.transfer_stats()
+        assert stats["h2d_calls"] == stats["d2h_calls"] == stats["cpu_fallbacks"] == 0
+    print(ab.to_cpu(loss).item())
+finally:
+    ab.strict_resident(previous)
+```
+
+For eager execution use `run = model`. With the named backend, Dynamo
+traces layout metadata and passes the live resident tensors into the FX
+forward graph. Simple graphs such as this MLP skip the extra Python
+`__torch_function__` call for each node. Attention keeps that hook to
+construct its causal mask on the GPU. ATen dispatch, first-order autograd
+and the optimizer still run through PyTorch. The backend does not fuse the
+whole training step or upload ordinary CPU parameters automatically.
+
+The tested FP32 training path covers matrix and batched products, linear
+layers, regular NCHW Conv2D, layer norm, softmax and log-softmax, ReLU,
+GELU, SiLU, sigmoid, tanh, broadcast arithmetic, sum, mean and MSE loss.
+Causal attention keeps its saved probabilities on device for backward.
+SGD with momentum and AdamW update parameters and tensor state in place on
+the GPU. PyTorch handles scheduling and scalar hyperparameters on the host,
+including AdamW's default scalar step counter. Use the default single-tensor
+optimizers. Fused and foreach variants, higher derivatives and mixed-precision
+training are outside this coverage. Read back metrics explicitly after the
+step. A CPU fallback can break residency, so keep strict mode enabled.
+
+Run the [training checks](../tests/test_torch_train_resident.py) directly.
+They compare outputs, losses, gradients, updated parameters and optimizer
+state to CPU PyTorch and reject bridge copies inside the measured step.
+
+```sh
+PYTHONPATH=python python3 -B tests/test_torch_train_resident.py
+OMP_NUM_THREADS=1 PYTHONPATH=python python3 -B tests/test_torch_train_resident.py --benchmark 8
+```
+
+The benchmark alternates a four-layer causal Transformer between the
+CPU-returning bridge and eager resident execution after one warmup per
+path. Both use batch 4, length 128, width 512, eight heads, FP32, MSE and
+SGD with momentum. Each timed step includes gradient clearing, forward,
+backward, parameter updates and GPU completion. Initial uploads and
+validation readbacks are outside the timer.
+
+On 2026-12-28 the Radeon 8060S (RADV, Mesa 26.3.2, PyTorch 2.11.0+cpu,
+one OpenMP thread) took a median 22.85 ms per resident step versus 317.07 ms
+through the CPU-returning bridge, a 13.88× speedup for this workload. The
+bridge made 212 uploads and 120 readbacks per step. Resident steps had zero
+bridge transfers and zero CPU fallbacks. The largest final parameter or
+gradient difference between paths was 1.19e-7. Timings in milliseconds,
+in run order for each path, were
+
+| Path | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU-returning | 328.10 | 317.93 | 319.38 | 316.21 | 314.78 | 318.64 | 310.83 | 310.68 |
+| Resident | 23.93 | 25.10 | 21.03 | 22.78 | 21.07 | 22.92 | 22.05 | 25.11 |
+
+## Using torch.compile with CPU tensors
 
 Pass [the backend callable](../python/aurora_backend.py) to
 `torch.compile` to run a CPU model without rewriting its layers.

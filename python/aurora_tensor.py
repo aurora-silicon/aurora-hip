@@ -247,12 +247,12 @@ def _launch(name, params, body, count, *args):
     launch(fn, min(65535, (count + 255) // 256), 1, 1, 256, 1, 1, 0, None, argv, None)
 
 
-def device_pack(x, out):
-    """Gather a strided view in one dispatch. Shape and strides are push constants."""
+def device_pack(x, out, *, scatter=False):
+    """Gather a strided view, or scatter packed data back into a disjoint view."""
     scalar = {2: 'half', 4: 'unsigned', 8: 'uint2'}[x.element_size()]
     params = f'const {scalar}* x, {scalar}* y'
     body = 'unsigned j = i; unsigned offset = 0u;'
-    args = [x._ptr, out._ptr]
+    args = [out._ptr, x._ptr] if scatter else [x._ptr, out._ptr]
     # Coalesce adjacent packed axes so dispatch cost depends on the number
     # of stride breaks rather than the number of dimensions.
     axes = []
@@ -269,7 +269,8 @@ def device_pack(x, out):
         params += f', unsigned n{k}, unsigned s{k}'
         body += f' offset += (j % n{k}) * s{k}; j /= n{k};'
         args.extend((c.c_uint(n), c.c_uint(stride)))
-    _launch('pack_view', params, body + ' y[i] = x[offset];', x.numel(), *args)
+    store = ' y[offset] = x[i];' if scatter else ' y[i] = x[offset];'
+    _launch('pack_view', params, body + store, x.numel(), *args)
 
 
 def device_cast(x, out):
@@ -318,26 +319,41 @@ def device_binary(x, y, out, op, alpha=1., other=1.):
     return out
 
 
-def device_activation(x, out, mode):
+def device_activation(x, out, mode, grad=None):
     from aurora_conv import _miopen
     gpu = _miopen()
+    if not x.numel():
+        return out
+    if grad is not None and mode == 2:
+        # ATen saves the tanh output, whereas MIOpen expects its input.
+        _launch('tanh_grad', 'const float* y, const float* dy, float* dx',
+                'dx[i] = dy[i] * (1.f - y[i] * y[i]);', x.numel(), x._ptr, grad._ptr, out._ptr)
+        return out
     with _session() as (_, handle, desc):
         d, act = desc((x.numel(),)), _P()
         gpu.create_activation(c.byref(act))
         try:
             gpu.set_activation(act, mode, 1., 1., 0.)
-            gpu.activate(handle, act, c.byref(_F(1)), d, x._ptr, c.byref(_F(0)), d, out._ptr)
+            one, zero = c.byref(_F(1)), c.byref(_F(0))
+            if grad is None:
+                gpu.activate(handle, act, one, d, x._ptr, zero, d, out._ptr)
+            else:
+                # Sigmoid reads y, ReLU only needs its sign, SiLU and GELU read x.
+                gpu.dactivate(handle, act, one, d, x._ptr, d, grad._ptr, d, x._ptr,
+                              zero, d, out._ptr)
         finally:
             gpu.free_activation(act)
     return out
 
 
-def device_softmax(x, out, dim, log=False):
+def device_softmax(x, out, dim, log=False, grad=None):
     if x.numel():
         with _session() as (api, handle, desc):
             d = desc((math.prod(x.shape[:dim]), x.shape[dim], math.prod(x.shape[dim+1:]), 1))
-            api.forward(handle, c.byref(_F(1)), d, x._ptr, c.byref(_F(0)), d, out._ptr,
-                        2 if log else 1, 1)
+            fn = api.backward if grad is not None else api.forward
+            dy = (d, grad._ptr) if grad is not None else ()
+            fn(handle, c.byref(_F(1)), d, x._ptr, *dy, c.byref(_F(0)), d, out._ptr,
+               2 if log else 1, 1)
     return out
 
 
@@ -357,9 +373,27 @@ def device_layer_norm(x, shape, weight, bias, eps):
     return out, mean, inv
 
 
-def device_conv(x, weight, bias, stride, padding, dilation, groups):
-    from aurora_conv import _miopen, _shape
-    out = x._empty(_shape(x, weight, bias, stride, padding, dilation, groups))
+def device_layer_norm_backward(dy, x, shape, mean, inv, weight, needs):
+    from aurora_conv import _miopen
+    width = math.prod(shape)
+    if (not shape or tuple(shape) != x.shape[-len(shape):] or not x.numel()
+            or x.shape != dy.shape or mean.numel() * width != x.numel()
+            or inv.shape != mean.shape or weight is not None and weight.shape != tuple(shape)):
+        raise ValueError('invalid layer norm backward shapes')
+    if weight is None:
+        weight = device_fill(x._empty(shape), 1)
+    # MIOpen writes all three gradients even for non-affine layer norm.
+    dx, dw, db = x._empty(x.shape), x._empty(shape), x._empty(shape)
+    with _session() as (_, handle, desc):
+        d, p, s = desc((mean.numel(), width)), desc((width,)), desc((mean.numel(), 1))
+        _miopen().ln_backward(handle, 1, None, 0, d, dy._ptr, d, x._ptr, p, weight._ptr,
+                              s, mean._ptr, s, inv._ptr, 3, d, dx._ptr, p, dw._ptr, p, db._ptr)
+    return tuple(t if need else None for t, need in zip((dx, dw, db), needs))
+
+
+@contextmanager
+def _convolution(stride, padding, dilation, groups):
+    from aurora_conv import _miopen
     gpu = _miopen()
     with _session() as (_, handle, desc):
         conv = _P()
@@ -367,15 +401,41 @@ def device_conv(x, weight, bias, stride, padding, dilation, groups):
         try:
             gpu.init(conv, 0, *padding, *stride, *dilation)
             gpu.groups(conv, groups)
-            one, zero = c.byref(_F(1)), c.byref(_F(0))
-            dst = desc(out.shape)
-            gpu.forward(handle, one, desc(x.shape), x._ptr, desc(weight.shape), weight._ptr,
-                        conv, 1, zero, dst, out._ptr, None, 0)
-            if bias is not None:
-                gpu.bias(handle, one, desc((1, bias.numel(), 1, 1)), bias._ptr, zero, dst, out._ptr)
+            yield gpu, handle, desc, conv
         finally:
             gpu.free_conv(conv)
+
+
+def device_conv(x, weight, bias, stride, padding, dilation, groups):
+    from aurora_conv import _shape
+    out = x._empty(_shape(x, weight, bias, stride, padding, dilation, groups))
+    with _convolution(stride, padding, dilation, groups) as (gpu, handle, desc, conv):
+        one, zero = c.byref(_F(1)), c.byref(_F(0))
+        dst = desc(out.shape)
+        gpu.forward(handle, one, desc(x.shape), x._ptr, desc(weight.shape), weight._ptr,
+                    conv, 1, zero, dst, out._ptr, None, 0)
+        if bias is not None:
+            gpu.bias(handle, one, desc((1, bias.numel(), 1, 1)), bias._ptr, zero, dst, out._ptr)
     return out
+
+
+def device_conv_backward(dy, x, weight, stride, padding, dilation, groups, needs):
+    from aurora_conv import _shape
+    if dy.shape != _shape(x, weight, None, stride, padding, dilation, groups):
+        raise ValueError('invalid convolution gradient shape')
+    dx = x._empty(x.shape) if needs[0] else None
+    dw = weight._empty(weight.shape) if needs[1] else None
+    db = dy._empty((dy.size(1),)) if needs[2] else None
+    with _convolution(stride, padding, dilation, groups) as (gpu, handle, desc, conv):
+        one, zero = c.byref(_F(1)), c.byref(_F(0))
+        grad = desc(dy.shape)
+        for op, src, dst in ((gpu.data, weight, dx), (gpu.weights, x, dw)):
+            if dst is not None:
+                op(handle, one, grad, dy._ptr, desc(src.shape), src._ptr,
+                   conv, 1, zero, desc(dst.shape), dst._ptr, None, 0)
+        if db is not None:
+            gpu.dbias(handle, one, grad, dy._ptr, zero, desc((1, dy.size(1), 1, 1)), db._ptr)
+    return dx, dw, db
 
 
 def device_pool(x, kernel, stride, padding, mode):
@@ -405,3 +465,53 @@ def device_pool(x, kernel, stride, padding, mode):
     _launch('widen', 'const unsigned* x, unsigned* y',
             'y[2u*i] = x[i]; y[2u*i+1u] = 0u;', out.numel(), mask._ptr, indices._ptr)
     return out, indices
+
+
+def device_reduce(x, dims, keepdim, mean):
+    """Reduce one packed axis at a time with bounded, interleaved partial sums."""
+    shape = [1 if i in dims else n for i, n in enumerate(x.shape)]
+    result = shape if keepdim else [n for i, n in enumerate(shape) if i not in dims]
+    if not x.numel():
+        return device_fill(x._empty(result), math.nan if mean else 0)
+    if len(dims) == x.ndim:
+        axes = [(x.numel(), 1)]
+    else:
+        axes = [(x.size(i), math.prod(shape[i+1:])) for i in sorted(dims, reverse=True)]
+    for axis, (width, inner) in enumerate(axes):
+        scale = 1 / width if mean else 1
+        while True:
+            parts = (width + 127) // 128
+            last = parts == 1 and axis == len(axes) - 1
+            out = x._empty(result if last else (x.numel() // width * parts,))
+            _launch('reduce_axis', 'const float* x, float* y, unsigned width, unsigned inner, '
+                    'unsigned parts, float scale', """
+                unsigned row = i / (parts * inner);
+                unsigned col = i % (parts * inner);
+                float total = 0.f;
+                for (unsigned j = col; j < width * inner; j += parts * inner)
+                    total += x[row * width * inner + j];
+                y[i] = total * scale;
+                """, out.numel(), x._ptr, out._ptr, c.c_uint(width), c.c_uint(inner),
+                    c.c_uint(parts), _F(scale if parts == 1 else 1))
+            x = out
+            if parts == 1:
+                break
+            width = parts
+    return x
+
+
+def device_update(x, a, b, op, value):
+    """Fused optimizer operations on packed, equally shaped FP32 buffers."""
+    expr = {'lerp_': 'x[i] + v * (a[i] - x[i])',
+            'addcmul_': 'x[i] + v * a[i] * b[i]',
+            'addcdiv_': 'x[i] + v * a[i] / b[i]'}[op]
+    _launch('update', 'float* x, const float* a, const float* b, float v',
+            f'x[i] = {expr};', x.numel(), x._ptr, a._ptr, b._ptr, _F(value))
+    return x
+
+
+def device_sqrt(x):
+    out = x._empty(x.shape)
+    _launch('root', 'const float* x, float* y', 'y[i] = sqrtf(x[i]);',
+            x.numel(), x._ptr, out._ptr)
+    return out
