@@ -79,3 +79,6 @@ ctest --test-dir build-shared --output-on-failure
 
 Omit either interpreter to skip its tests. These settings have no effect
 on the interpreter used by the HIP frontend.
+
+See the [validation record](docs/validation.md) for the tested revisions,
+hardware, numerical checks and remaining gaps.
