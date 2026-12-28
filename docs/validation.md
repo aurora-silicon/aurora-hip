@@ -484,3 +484,30 @@ downstream package test after adding the missing example header to its
 fixture. Native AMD validation ran 36 programs and checked 26 additional
 sources against the installed headers. The M1 and M5 Ultra were in use
 elsewhere during this checkpoint.
+
+## 2026-12-28, transformer components and mapped Python on Apple GPUs
+
+The native build at `beff314` passed 106 ARM64 programs and four
+capability overrides on each of M1, M4, M5 Max and M5 Ultra. All used
+daily41 with Borealis `2084903cff9`. Nine shaders in four module
+bundles passed validation before packaging. Tests included nested helper
+references, activation gradients, the previous sparse and solver clients
+and replay of 131,072 log-normal samples. In the 35-token MIOpen client,
+maximum absolute errors against double arithmetic were 1.22e-6 for
+LayerNorm and 8.89e-7 for RMSNorm on M1, and 1.45e-6 and 1.31e-6 on each
+other Mac. The AMD SDK run measured 1.28e-6 and 8.31e-7 respectively.
+
+At `438cd50` each Mac also passed all 39 mapped tests using the existing
+Python 3.14.10 and NumPy 2.5.5. The temporary shared-library package
+covered graph replay, DLPack, BLAS, transforms, dense solvers, sparse
+products, sort, scan, random generation and normalization. A 65,537-row
+check verified reused workgroups on inputs with a large common offset.
+
+Framework passed 106 static tests with Clang validation and 155 shared
+tests including 39 native AMD executions and 28 SDK syntax checks.
+The additional mapped normalization suite and ten related checks passed
+in a targeted rerun. On Radeon Vulkan, 18 decoder updates reduced
+evaluation loss from 2.364355 to 0.620182, with 81.25% accuracy on the
+synthetic cycle task. Maximum absolute difference from eager CPU PyTorch
+across logits, losses, gradients and parameters was 1.43e-6. The Mac
+runs did not include PyTorch.
