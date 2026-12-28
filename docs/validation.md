@@ -103,3 +103,14 @@ DFTs. The pitched test replays a 137-row graph with unequal strides.
 Atomic tests include shared and global memory, signed and unsigned updates
 and contention. The Radeon host passed all 46 shared and 39 static tests.
 The static build enabled Clang validation. The Macs ran precompiled modules.
+
+## 2026-12-28, local revision 92d704f
+
+The Triton 3.8 frontend ran on Framework and exported the same row
+softmax image for all four Macs. The native client ran that image through
+the packed HIP module interface on daily41 with Borealis 2084903cff9.
+Each device checked 9,088 probabilities, 71 row sums and one output guard.
+The maximum absolute error against the double-precision CPU reference
+was 2.95 × 10⁻⁸ on M1 and 2.32 × 10⁻⁸ on M4, M5 Max and M5 Ultra.
+The Radeon produced 2.23 × 10⁻⁸. This was a targeted softmax test.
+It did not run the Triton compiler or Python on the Macs.
