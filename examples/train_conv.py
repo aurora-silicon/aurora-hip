@@ -40,7 +40,7 @@ def main():
     with ExitStack() as scope:
         gpu = _miopen()
         calls = {name: scope.enter_context(patch.object(gpu, name, wraps=getattr(gpu, name)))
-                 for name in ('forward', 'bias', 'data', 'weights', 'dbias')}
+                 for name in ('forward', 'bias', 'data', 'weights', 'dbias', 'activate', 'dactivate')}
         gemm = scope.enter_context(patch.object(_backend(), 'gemm', wraps=_backend().gemm))
         steps = 8
         for step in range(steps):
@@ -69,7 +69,7 @@ def main():
             correct = int((logits.argmax(1) == labels).sum())
             final = nn.functional.cross_entropy(logits, labels).item()
         for name, op in calls.items():
-            expected = 2 * (steps + int(name in ('forward', 'bias')))
+            expected = 2 * (steps + int(name in ('forward', 'bias', 'activate')))
             if op.call_count != expected:
                 raise RuntimeError(f'{name} called {op.call_count} times, expected {expected}')
         if gemm.call_count != steps * 3 + 1:

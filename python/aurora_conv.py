@@ -30,6 +30,11 @@ class _MIOpen:
         self.bias = _bind(self.lib, 'miopenConvolutionForwardBias', P, P, P, P, P, P, P)
         self.softmax = _bind(self.lib, 'miopenSoftmaxForward_V2', P, P, P, P, P, P, P, I, I)
         self.dsoftmax = _bind(self.lib, 'miopenSoftmaxBackward_V2', P, P, P, P, P, P, P, P, P, I, I)
+        self.create_activation = _bind(self.lib, 'miopenCreateActivationDescriptor', ref)
+        self.free_activation = _bind(self.lib, 'miopenDestroyActivationDescriptor', P)
+        self.set_activation = _bind(self.lib, 'miopenSetActivationDescriptor', P, I, *([c.c_double] * 3))
+        self.activate = _bind(self.lib, 'miopenActivationForward', *([P] * 8))
+        self.dactivate = _bind(self.lib, 'miopenActivationBackward', *([P] * 12))
         self.dbias = _bind(self.lib, 'miopenConvolutionBackwardBias', P, P, P, P, P, P, P)
 
     @contextmanager

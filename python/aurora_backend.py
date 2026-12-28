@@ -9,6 +9,7 @@ import operator
 import torch
 from torch.nn import functional as F
 
+from aurora_activation import activation
 from aurora_attention import attention, compatible
 from aurora_conv import conv2d
 from aurora_softmax import softmax
@@ -103,6 +104,28 @@ def _convolution(input, weight, bias, stride, padding, dilation, transposed, out
                                               transposed, output_padding, groups)
 
 
+def _pointwise(input, mode, native):
+    if (_eligible(input) and input.is_contiguous() and 0 < input.numel() <= 2**31 - 1):
+        return activation(input, mode)
+    return native(input)
+
+
+def _sigmoid(input):
+    return _pointwise(input, 1, torch.sigmoid)
+
+
+def _tanh(input):
+    return _pointwise(input, 2, torch.tanh)
+
+
+def _relu(input):
+    return _pointwise(input, 3, torch.relu)
+
+
+def _functional_relu(input, inplace=False):
+    return F.relu(input, inplace=True) if inplace else _relu(input)
+
+
 def _attention(query, key, value, attn_mask=None, dropout_p=0., is_causal=False, *,
                scale=None, enable_gqa=False):
     if (attn_mask is None and dropout_p == 0 and not enable_gqa
@@ -153,6 +176,9 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    torch.sigmoid: _sigmoid, torch.ops.aten.sigmoid.default: _sigmoid,
+    torch.tanh: _tanh, torch.ops.aten.tanh.default: _tanh,
+    torch.relu: _relu, F.relu: _functional_relu, torch.ops.aten.relu.default: _relu,
     F.scaled_dot_product_attention: _attention,
     torch.ops.aten.scaled_dot_product_attention.default: _attention,
     torch.softmax: _softmax, torch.log_softmax: _log_softmax,
@@ -167,9 +193,11 @@ _FUNCTIONS = {
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
-_METHODS = {'softmax': _softmax, 'log_softmax': _log_softmax,
+_METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
+            'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _sigmoid: {'input'}, _tanh: {'input'}, _relu: {'input'}, _functional_relu: {'input', 'inplace'},
     _attention: {'query', 'key', 'value', 'attn_mask', 'dropout_p', 'is_causal', 'scale', 'enable_gqa'},
     _softmax: {'input', 'dim', 'dtype'}, _log_softmax: {'input', 'dim', 'dtype'},
     _functional_softmax: {'input', 'dim', '_stacklevel', 'dtype'},

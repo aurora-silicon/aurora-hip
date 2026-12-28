@@ -1,4 +1,4 @@
-# PyTorch matrix multiplication and convolution
+# PyTorch graph and operator support
 
 The optional [Python bridge](../python/aurora_torch.py) registers
 `torch.ops.aurora_hip.mm` and `torch.ops.aurora_hip.bmm` with autograd
@@ -201,3 +201,22 @@ on the GPU. First-order backward recomputes probabilities, uses MIOpen
 softmax backward and returns gradients for queries, keys and values.
 Higher derivatives use PyTorch expressions. The [test](../tests/test_attention.py)
 counts transfers and library calls as well as checking numerical results.
+
+[The training example](../examples/train_attention.py) learns a running
+mean using three causal attention heads between two linear projections.
+It compares every training step with an eager CPU copy, including input
+gradients and parameter updates. It also checks library call counts and
+requires held-out mean squared error to fall by at least half.
+
+```sh
+PYTHONPATH=python python3 -B examples/train_attention.py
+```
+
+## Activations
+
+The backend maps out-of-place ReLU, sigmoid and tanh on contiguous,
+nonempty CPU FP32 tensors to MIOpen. First-order derivatives run on
+Vulkan. Higher derivatives use PyTorch expressions. In-place operations
+and unsupported layouts stay in PyTorch. The convolution training example
+checks both tanh layers in forward and backward in addition to convolution
+and bias calls.

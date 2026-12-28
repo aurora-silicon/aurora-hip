@@ -56,9 +56,9 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
   and FP16/FP32 matrix products.
-- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, softmax and their gradients.
-- [rocPRIM](docs/scan.md) for device-wide scans and reductions.
-- [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, softmax and gradients.
+- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, activations, softmax and their gradients.
+- [rocPRIM](docs/scan.md) for device-wide scans, reductions and stable selection.
+- [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
 - [hipFFT](docs/fft.md) for batched 1D real and complex transforms
   and 2D complex transforms with power-of-two dimensions.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
@@ -77,8 +77,8 @@ throughput claims.
 ## Optional compiler integrations
 
 [PyTorch graph lowering](docs/torch.md) supports selected CPU FP16 and FP32 matrix
-operations and FP32 convolution through `torch.compile`.
-[The convolution classifier](examples/train_conv.py) checks training against eager PyTorch. A [Triton adapter](docs/triton.md)
+operations, FP32 convolution, activations and attention through `torch.compile`.
+The [convolution classifier](examples/train_conv.py) and [causal attention model](examples/train_attention.py) check training against eager PyTorch. A [Triton adapter](docs/triton.md)
 targets one-dimensional pointwise kernels and row reductions, including
 [softmax](examples/triton_softmax.py). These optional checks can
 use different Python environments.
