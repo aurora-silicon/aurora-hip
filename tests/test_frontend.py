@@ -1197,9 +1197,14 @@ class Frontend(unittest.TestCase):
             self.assertIn('buffer B1 { vec2 v_output[];', code)
             self.assertIn('vec2 v_b = vec2(1.5f, -0.75f);', code)
             for name in hipvk.COMPLEX_OPS:
-                self.assertIn(f'hipvk_complex_{name}(vec2 a', code)
+                self.assertEqual(f'hipvk_complex_{name}(vec2 a' in code, name.startswith('hip'))
             self.assertIn('sqrt(dot(a, a))', code)
             self.assertIn('a.x*b.x - a.y*b.y', code)
+        cuda = source.replace('hipCsqabsf(a)', '0.f').replace('hipC', 'cuC').replace('hipFloatComplex', 'cuFloatComplex')
+        hipvk.translate(cuda, validate=bool(shutil.which('clang++')))
+        code = compile_shader.call_args.args[0]
+        for name in hipvk.COMPLEX_OPS:
+            self.assertEqual(f'hipvk_complex_{name}(vec2 a' in code, name.startswith('cu'))
         args = hipvk.arguments('const hipComplex a[], hipFloatComplex* out')
         code, info = hipvk.shader(args, """
             unsigned i = 0u;
