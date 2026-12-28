@@ -36,7 +36,7 @@ SCALAR_TYPES = {
     'unsigned': 'unsigned', 'unsigned int': 'unsigned',
     'uint32_t': 'unsigned', 'std::uint32_t': 'unsigned',
 }
-COMPLEX_TYPES = ('hipFloatComplex', 'hipComplex')
+COMPLEX_TYPES = ('hipFloatComplex', 'hipComplex', 'cuFloatComplex', 'cuComplex')
 VECTORS = {
     **{name: 'vec2' for name in COMPLEX_TYPES},
     'half2': 'f16vec2', '__half2': 'f16vec2',
@@ -58,6 +58,8 @@ COMPLEX_OPS = {
     'hipCdivf': ('float2', 2, 'vec2(dot(a, b), a.y*b.x - a.x*b.y) / dot(b, b)'),
     'hipCfmaf': ('float2', 3, 'vec2(-a.y*b.y + (a.x*b.x + c.x), a.x*b.y + (b.x*a.y + c.y))'),
 }
+COMPLEX_OPS.update({'cu' + op[3:]: spec for op, spec in COMPLEX_OPS.items()
+                    if op != 'hipCsqabsf'})
 # Packed half2 has the same four-byte stride as a scalar float.
 MASKED_VECTOR_TYPES = set(VECTORS.values()) - {'f16vec2'}
 HALF = ('half', '__half')

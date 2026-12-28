@@ -1,6 +1,14 @@
 // Exercise the CUDA source subset without referencing HIP names.
 #include <cstdio>
 #include <cuda_runtime.h>
+#include <cuComplex.h>
+
+__global__ void correlate(cuFloatComplex* samples) {
+    unsigned i = threadIdx.x;
+    cuComplex z = samples[i];
+    cuComplex w = make_cuComplex(2.f, -1.f);
+    samples[i] = cuCfmaf(z, cuConjf(w), cuCdivf(z, make_cuFloatComplex(0.f, 1.f)));
+}
 
 __global__ void affine(float* data, unsigned n, float scale, float offset) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -72,6 +80,20 @@ int main() {
     CHECK(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost));
     CHECK(cudaEventDestroy(ready));
     CHECK(cudaGraphExecDestroy(exec));
+    cuComplex pairs[32];
+    for (unsigned i = 0; i < 32; ++i)
+        pairs[i] = make_cuComplex(float(i), 3.f - float(i));
+    auto* samples = reinterpret_cast<cuComplex*>(device);
+    CHECK(cudaMemcpy(samples, pairs, sizeof(pairs), cudaMemcpyHostToDevice));
+    correlate<<<1, 32, 0, stream>>>(samples);
+    CHECK(cudaGetLastError());
+    CHECK(cudaStreamSynchronize(stream));
+    CHECK(cudaMemcpy(pairs, samples, sizeof(pairs), cudaMemcpyDeviceToHost));
+    for (unsigned i = 0; i < 32; ++i) {
+        // z * (2+i) + z/i = 2z.
+        if (cuCrealf(pairs[i]) != 2.f * i || cuCimagf(pairs[i]) != 6.f - 2.f * i)
+            return 6;
+    }
     CHECK(cudaFreeAsync(device, stream));
     CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaMemPoolTrimTo(pool, 0));

@@ -4,14 +4,7 @@
 // CUDA and HIP assign different integers to status and operation enums.
 #include <cuda_runtime.h>
 #include <hipblas/hipblas.h>
-
-using cuFloatComplex = hipFloatComplex;
-using cuComplex = cuFloatComplex;
-constexpr cuComplex make_cuComplex(float x, float y) { return {x, y}; }
-constexpr cuFloatComplex make_cuFloatComplex(float x, float y) { return {x, y}; }
-constexpr float cuCrealf(cuComplex z) { return hipCrealf(z); }
-constexpr float cuCimagf(cuComplex z) { return hipCimagf(z); }
-constexpr cuComplex cuConjf(cuComplex z) { return hipConjf(z); }
+#include <cuComplex.h>
 
 using cublasHandle_t = hipblasHandle_t;
 using cublasPointerMode_t = hipblasPointerMode_t;

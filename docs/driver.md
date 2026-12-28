@@ -70,6 +70,11 @@ The vector forms `cublasStrmv` and `cublasStrsv` apply the same operation
 to a reversed row using a negative increment. The `cublasSgbmv` call
 uses the packed lower band of a matrix to compute a transposed product.
 The complex case uses `cublasCgemv` with a conjugate transpose.
+Include `<cuComplex.h>` directly for `cuComplex` and `cuFloatComplex` in
+host and device code. The [CUDA client](../tests/cuda.cu) uses conjugation,
+division and multiply-add on a stream. These helpers share the FP32
+[HIP arithmetic](frontend.md#fp32-complex-numbers) implementation and its
+numerical limitations.
 The client also checks `cublasSsbmv` with the reflected triangle and
 `cublasStbmv` and `cublasStbsv` with the original lower band.
 The packed symmetric operations `cublasSspmv` and `cublasSspr` read
