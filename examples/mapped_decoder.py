@@ -117,7 +117,7 @@ class Decoder:
         scope.callback(self.graph.close)
 
 
-def reference(x, target, w, heads=1, rotary=False):
+def reference(x, target, w, heads=1, rotary=False, window=None):
     """Double precision CPU oracle. Return output, input and parameter gradients."""
     g = {}
     inv = (np.mean(x * x, axis=1, keepdims=True) + 1.e-5) ** -.5
@@ -144,6 +144,8 @@ def reference(x, target, w, heads=1, rotary=False):
     k, v = np.repeat(k, groups, axis=0), np.repeat(v, groups, axis=0)
     logits = (q @ k.swapaxes(1, 2)) * scale
     logits[:, np.triu(np.ones((len(x), len(x)), bool), 1)] = -np.inf
+    if window is not None:
+        logits[:, np.tri(len(x), k=-window, dtype=bool)] = -np.inf
     p = np.exp(logits - logits.max(axis=-1, keepdims=True))
     p /= p.sum(axis=-1, keepdims=True)
     context = pack(p @ v)

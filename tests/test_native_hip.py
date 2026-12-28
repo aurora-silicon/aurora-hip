@@ -23,6 +23,7 @@ def main():
                    'tests/sddmm.cpp', 'tests/rocsolver.cpp', 'tests/spmv_v2.cpp', 'tests/rocsparse.cpp',
                    'tests/rocrand.cpp', 'tests/layernorm.cpp',
                    'tests/op_tensor.cpp',
+                   'tests/tensor_fill.cpp', 'tests/extrema.cpp',
                    'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):
@@ -30,6 +31,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
         # Keep native runtime caches and artifacts private to this run.
         env = dict(os.environ, HOME=directory, XDG_CACHE_HOME=str(Path(directory) / 'cache'))
+        # Build the same incremental attention implementation with AMD HIP.
+        # Expose only our extension declaration, preserving AMD's HIP headers.
+        (Path(directory) / 'aurora').symlink_to(root / 'include/aurora', target_is_directory=True)
+        decoder = Path(directory) / 'cached'
+        subprocess.run([*flags, '-I', directory, root / 'src/decode.hip', root / 'tests/decode.cpp',
+                        '-o', decoder], check=True)
+        subprocess.run([decoder], cwd=directory, env=env, check=True, timeout=60)
         for source, libs in [
             ('examples/vector_add.hip', []), ('examples/attention.hip', []),
             ('tests/vectors.hip', []), ('tests/templates.hip', []),
@@ -50,6 +58,7 @@ def main():
             ('tests/helper_refs.hip', []),
             ('tests/constexpr.hip', []),
             ('tests/casts.hip', []),
+            ('tests/static_casts.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),

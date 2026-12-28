@@ -7,6 +7,16 @@ normalization run on the HIP stream associated with the MIOpen handle.
 
 ## Element-wise tensor operations
 
+`miopenSetTensor(handle, desc, y, &value)` fills every element of a packed
+FP32 tensor with a host float, overwriting the previous contents even if
+they contain NaNs. `miopenScaleTensor(handle, desc, y, &factor)` multiplies
+each element in place by a host float. Use a four-byte-aligned device
+address with room for the full tensor. Both operations enqueue work on
+the handle's stream. A captured graph retains the scalar values and device
+addresses, so keep the storage alive through the last replay. The
+[fill and scale test](../tests/tensor_fill.cpp) replays both operations
+with changing input data and checks the surrounding guard values.
+
 `miopenOpTensor` computes `C = op(alpha1 * A, alpha2 * B) + beta * C`.
 Choose `miopenTensorOpAdd`, `miopenTensorOpMul`, `miopenTensorOpMin` or
 `miopenTensorOpMax`. A and C must have the same packed NCHW shape.

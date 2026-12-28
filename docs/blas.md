@@ -13,6 +13,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSdot` | result = xᵀy | Signed, nonzero |
 | `hipblasSasum` | Sum of absolute values | Positive, otherwise returns zero |
 | `hipblasSnrm2` | Euclidean norm | Positive, otherwise returns zero |
+| `hipblasIsamax` | First index of maximum absolute value | Positive, otherwise returns zero |
+| `hipblasIsamin` | First index of minimum absolute value | Positive, otherwise returns zero |
 | `hipblasCscal` | x = αx for complex FP32 | Positive, otherwise a no-op |
 | `hipblasCaxpy` | y = αx + y for complex FP32 | Signed, nonzero |
 | `hipblasCdotu` | Complex dot product xᵀy | Signed, nonzero |
@@ -74,6 +76,28 @@ binaries. [The tests](../tests/blas.cpp)
 exercise non-square shapes, transposed storage, offsets, padding, signed
 increments, zero coefficients, a multi-pass GPU reduction and both pointer
 modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.
+
+## FP32 magnitude extrema
+
+`hipblasIsamax` and `hipblasIsamin` return a **one-based logical index**
+in an `int`. For example, a vector containing `[-4, 1, 4, -1]` yields
+maximum index 1 and minimum index 2, even if its storage has gaps.
+For nonpositive length or increment the result is zero and the input
+may be null. A valid result pointer is always required.
+
+The GPU compares absolute magnitudes and breaks ties by the smaller
+logical index at every reduction step. Positive and negative zero tie.
+Aurora ranks NaNs behind numeric values for both operations and returns
+1 for an all-NaN vector. This NaN policy is specific to Aurora.
+
+Host results wait for completion and are unsupported during capture.
+Set `HIPBLAS_POINTER_MODE_DEVICE` for asynchronous execution and graph
+capture. Use a separate device `int` for each result. For vectors longer
+than 512 elements, the graph also references the handle's reduction
+workspace. Keep that handle alive until the last replay completes and
+serialize use of the workspace or use a separate handle per concurrent
+graph. [The extrema test](../tests/extrema.cpp) checks both modes and
+replays graphs with different winning indices.
 
 ## FP32 matrix–vector products and rank-one updates
 

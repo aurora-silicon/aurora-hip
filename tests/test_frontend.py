@@ -1229,6 +1229,50 @@ class Frontend(unittest.TestCase):
             self.assertIn('int(hipvk_fn_bias(v_input[hipvk_offset_0 + (v_j)], int((v_i % 5u))))', code)
             self.assertIn('float(int(v_input[hipvk_offset_0 + (v_j)])) * 0.5f', code)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_static_casts(self, compile_shader):
+        source = (Path(__file__).parent / 'static_casts.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('static_cast<int>(i) - 61', host)
+            integer, floating = [call.args[0] for call in compile_shader.call_args_list]
+            for code in (integer, floating):
+                self.assertNotIn('static_cast', code)
+                self.assertIn('return float(v_x * float(v_factor))', code)
+                self.assertIn('uint(gl_WorkGroupID.x)', code)
+                self.assertIn('uint(gl_LocalInvocationID.x)', code)
+                self.assertIn('int(hipvk_fn_aurora_helper_weighted_float(', code)
+            self.assertIn('= int(float(v_whole) + hipvk_fn_', integer)
+            self.assertIn('= float(float(v_whole) + hipvk_fn_', floating)
+
+    def test_mixed_static_casts(self):
+        for source, expected in [
+            ('static_cast < unsigned int > (a[b[i++]])', 'unsigned(a[b[i++]])'),
+            ('static_cast<float>(f(g(x, y), static_cast<int>(z)))', 'float(f(g(x, y), int(z)))'),
+            ('(int)static_cast<float>(a) + b', 'int(float(a)) + b'),
+            ('static_cast<int>((float)-x + y)', 'int(float(-x) + y)'),
+            ('static_cast<uint32_t>(a < b ? 1 : 0)', 'unsigned(a < b ? 1 : 0)'),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(hipvk.scalar_casts(source), expected)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_static_cast_limits(self, compile_shader):
+        for expr in ['static_cast<float*>(a)', 'static_cast<int&>(x)', 'static_cast<double>(x)',
+                     'static_cast<half>(x)', 'static_cast<float2>(x)', 'static_cast<const int>(x)',
+                     'static_cast<T>(x)', 'static_cast<>(x)', 'static_cast<float, int>(x)',
+                     'static_cast(x)', 'static_cast<float>x', 'static_cast<float>()',
+                     'static_cast<int>(x, x)', 'static_cast<int>((x, x))', 'static_cast<int>(a[1)',
+                     'static_cast<int>(&x)', 'static_cast<int>(*a)', 'static_cast<float>(x',
+                     'static_cast<int>(static_cast<double>(x))']:
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, 'static_cast'):
+                hipvk.scalar_casts(expr)
+            # Clang may first diagnose a conversion at the assignment.
+            with self.subTest(expr=expr), self.assertRaises(ValueError):
+                hipvk.translate('__global__ void k(float* a, float x) { a[0] = ' + expr + '; }')
+        compile_shader.assert_not_called()
+
     def test_cast_precedence(self):
         for source, expected in [
             ('(int)-x + y', 'int(-x) + y'),
@@ -1266,7 +1310,7 @@ class Frontend(unittest.TestCase):
             '#ifdef FEATURE\n' + kernel + '\n#endif',
             '#ifndef HEADER\n#define HEADER\n#else\n' + kernel + '\n#endif',
             kernel.replace('float(threadIdx.x)', '(double)threadIdx.x'),
-            kernel.replace('float(threadIdx.x)', 'static_cast<float>(threadIdx.x)'),
+            kernel.replace('float(threadIdx.x)', 'reinterpret_cast<float>(threadIdx.x)'),
             kernel.replace('float(threadIdx.x)', 'sizeof(int)'),
             kernel.replace('a[0]', '\n#if X\na[0]\n#endif\n'),
         ]:

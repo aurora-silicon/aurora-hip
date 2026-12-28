@@ -346,7 +346,7 @@ def validate_source(prefix, kernel):
     """Reject code whose meaning depends on a preprocessing step we skip."""
     if '#' in kernel or '\\\n' in kernel:
         raise ValueError('preprocessing inside a kernel is unsupported')
-    if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
+    if re.search(r'\b(?:(?:dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
         raise ValueError('unsupported kernel expression or named cast')
 
     # Handle the conventional file-wide include guard separately. Other #if
@@ -463,7 +463,8 @@ def check_ast(node, array_element=False, constants=None):
     if kind not in {
         None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
         'CUDAGlobalAttr', 'CUDADeviceAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
-        'CXXFunctionalCastExpr', 'CStyleCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
+        'CXXFunctionalCastExpr', 'CStyleCastExpr', 'CXXStaticCastExpr',
+        'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
         'ExtVectorElementExpr',
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
@@ -935,26 +936,53 @@ CAST_PRIMARY = re.compile(
     rf'{IDENT}|0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?')
 
 
-def cast_group(body, pos, *, call=False):
+def cast_group(body, pos, *, call=False, label='C-style cast'):
     stack = []
+    previous = ''
     for i in range(pos, len(body)):
         ch = body[i]
+        if ch.isspace():
+            continue
         if ch in '([':
-            stack.append(')' if ch == '(' else ']')
+            # Only ordinary function calls can separate arguments with a
+            # comma. A comma inside grouping parentheses is an expression.
+            arguments = call if i == pos else previous.isalnum() or previous == '_'
+            stack.append((')', arguments) if ch == '(' else (']', False))
         elif ch in ')]':
-            if stack.pop() != ch:
+            if stack.pop()[0] != ch:
                 break
             if not stack:
                 if not call and not body[pos + 1:i].strip():
-                    raise ValueError('empty C-style cast operand')
+                    raise ValueError(f'empty {label} operand')
                 return i + 1
-        elif ch in ';{}' or (ch == ',' and len(stack) == 1 and not call):
+        elif ch in ';{}' or (ch == ',' and not stack[-1][1]):
             break
-    raise ValueError('invalid parenthesized expression in C-style cast')
+        previous = ch
+    raise ValueError(f'invalid parenthesized expression in {label}')
+
+
+STATIC_CAST = re.compile(rf'\s*<\s*({TYPE})\s*>\s*(?=\()')
 
 
 def scalar_casts(body):
-    # A C++ cast takes one unary expression, including all postfix calls,
+    # Template substitution is already complete. Keep the original operand
+    # parentheses and rewrite just the header, even for nested static casts.
+    parts = []
+    start = 0
+    for token in re.finditer(r'\bstatic_cast\b', body):
+        header = STATIC_CAST.match(body, token.end())
+        if not header:
+            raise ValueError('expected static_cast<32-bit scalar type>(expression)')
+        end = cast_group(body, header.end(), label='static_cast')
+        if body[header.end() + 1:end - 1].lstrip().startswith(('*', '&')):
+            raise ValueError('static_cast requires a scalar operand')
+        dest = 'unsigned' if shader_type(header[1]) == 'uint' else header[1]
+        parts.extend((body[start:token.start()], dest))
+        start = header.end()
+    if parts:
+        body = ''.join(parts) + body[start:]
+
+    # A C-style cast takes one unary expression, including all postfix calls,
     # subscripts and components. Rewrite rightmost first so a nested cast
     # is already a single constructor call when its enclosing cast is read.
     for match in reversed(list(CAST.finditer(body))):

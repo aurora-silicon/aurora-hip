@@ -207,6 +207,15 @@ inline rocblas_status rocblas_snrm2(rocblas_handle h, rocblas_int n, const float
     return aurora::rocblas::status(hipblasSnrm2(aurora::rocblas::native(h), n, x, ix, result));
 }
 
+inline rocblas_status rocblas_isamax(rocblas_handle h, rocblas_int n, const float* x,
+                                     rocblas_int ix, rocblas_int* result) {
+    return aurora::rocblas::status(hipblasIsamax(aurora::rocblas::native(h), n, x, ix, result));
+}
+inline rocblas_status rocblas_isamin(rocblas_handle h, rocblas_int n, const float* x,
+                                     rocblas_int ix, rocblas_int* result) {
+    return aurora::rocblas::status(hipblasIsamin(aurora::rocblas::native(h), n, x, ix, result));
+}
+
 inline rocblas_status rocblas_sger(rocblas_handle h, rocblas_int m, rocblas_int n,
                                    const float* alpha, const float* x, rocblas_int ix,
                                    const float* y, rocblas_int iy, float* a, rocblas_int lda) {

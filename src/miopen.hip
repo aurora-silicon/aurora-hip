@@ -1613,3 +1613,32 @@ extern "C" miopenStatus_t auroraPermuteHeads(miopenHandle_t handle, const float*
     return status(hipLaunchKernelGGL(permute_heads, blocks(count), 128, 0, handle->stream,
         src, dst, pairs ? angles : src, count, tokens, heads, width, pairs, merge));
 }
+
+namespace {
+// A fill must overwrite even uninitialized or NaN storage without reading it.
+__global__ void tensor_fill(float* y, unsigned count, float value) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        y[i] = value;
+}
+} // namespace
+
+miopenStatus_t miopenSetTensor(miopenHandle_t handle, const miopenTensorDescriptor_t yDesc,
+    void* y, const void* alpha) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!yDesc || !alpha) return miopenStatusBadParm;
+    if (!yDesc->n) return miopenStatusNotInitialized;
+    const unsigned count = yDesc->elements();
+    Span dst{y, count * sizeof(float)};
+    if (!dst.valid()) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(tensor_fill, blocks(count), 128, 0, handle->stream,
+        static_cast<float*>(y), count, *static_cast<const float*>(alpha)));
+}
+
+miopenStatus_t miopenScaleTensor(miopenHandle_t handle, const miopenTensorDescriptor_t yDesc,
+    void* y, const void* alpha) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!yDesc || !alpha) return miopenStatusBadParm;
+    if (!yDesc->n) return miopenStatusNotInitialized;
+    constexpr float zero = 0.0f;
+    return miopenTransformTensor(handle, alpha, yDesc, y, &zero, yDesc, y);
+}

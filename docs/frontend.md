@@ -38,8 +38,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   ternaries, `if`, `else`, `for`, `while`, `do … while`, `break`, `continue`
   and `return`. Conditions can use comparisons, local `bool` variables,
   `true` and `false`. Compare integer results with zero when using them
-  as conditions. Use unsigned indices. Scalar conversions accept both
-  `float(i)` and `(float)i`.
+  as conditions. Use unsigned indices. Scalar conversions accept
+  `float(i)`, `(float)i` and `static_cast<float>(i)`.
 - Declare static workgroup arrays at kernel scope with positive constant
   dimensions, for example `__shared__ float tile[8][8 + 1];`. One
   additional array may take its length from the launch configuration
@@ -160,6 +160,13 @@ to convert a scalar expression in a kernel or device helper. A cast takes
 one unary expression, including calls, subscripts and component accesses.
 For example, `(int)-input[order[i]] + 2` converts the negated element
 before adding two. To convert the sum, use `(int)(-input[order[i]] + 2)`.
+
+The same target types work with `static_cast<T>(expression)`. Use one
+parenthesized scalar expression. It can include nested conversions and
+calls such as `static_cast<int>(fmaxf(a[i], b[i]))`. In a templated kernel
+or helper, `T` can be a type parameter that specializes to a supported
+scalar. See [the template example](../tests/static_casts.hip) for integer
+and floating-point versions of the same kernel.
 
 Float-to-integer conversion truncates toward zero. Keep inputs finite and
 in range for the destination type. Pointer, reference, qualified, vector
@@ -718,8 +725,9 @@ header guards around a file are accepted. Use `hipcc --hip-preprocess`
 to expand includes and conditionals before translation. The standalone
 translator cannot see definitions from compiler arguments or headers.
 
-Avoid overloaded names, pointer arithmetic, named C++ casts and
-block-scoped shared names even after preprocessing. Keep
+Avoid overloaded names, pointer arithmetic and block-scoped shared
+names even after preprocessing. The named C++ casts `reinterpret_cast`,
+`dynamic_cast` and `const_cast` are unsupported. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.
 

@@ -79,3 +79,38 @@ share a KV head occupy successive rows of one matrix. The transposed
 products in backward sum all contributions to the shared gradients.
 This uses the original key and value allocations. Score storage still
 scales with the product of query length and key length.
+
+## Incremental inference
+
+Run `PYTHONPATH=python python3 -B examples/mapped_stream.py` with the
+same shared build. This example feeds two independent sequences of
+141 synthetic vectors through one captured block. A 67-token window
+wraps twice. The CPU check uses full attention matrices with both the
+future and expired history masked. Every output is checked. The example
+synchronizes after each replay to replace the mapped input and read the
+output. It has no tokenizer, vocabulary projection or model checkpoint.
+
+The [decode operation](../python/aurora_decode.py) accepts either packed
+FP32 projection matrices or explicit head axes. Each query head uses
+the KV head at its index divided by the group size. The cache shape is
+`(batch, kv_heads, capacity, depth)`. Depth ranges from 1 to 256 and
+the product of batch and query heads must fit in 65535. The optional
+frequency vector supplies radians per token for adjacent pairs starting
+at channel zero. The default score scale is the inverse square root of
+depth. The [C++ entry point](../include/aurora/decode.h) is an Aurora
+extension in the MIOpen library.
+
+Initialize each int32 cursor to zero. A replay stores the new rotated key
+and raw value at cursor modulo capacity, attends over all valid slots
+including the new one, then increments the cursor. A negative cursor or
+INT32_MAX leaves that sequence's cache and cursor untouched and returns
+zero attention. Save and restore the previous count to resume a paused
+sequence. Resetting to zero starts fresh without clearing the buffers.
+Synchronize before editing cursors from the host. Rotary phases use FP32,
+so large positions can lose precision.
+
+One 64-thread group per query head accumulates the softmax numerator
+and denominator a tile at a time. A new maximum rescales both running
+sums. After the window fills, the group scans physical slots directly
+because reordering key/value pairs preserves the weighted sum. Temporary
+storage per group stays fixed as the window grows.

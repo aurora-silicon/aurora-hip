@@ -1,0 +1,97 @@
+// Replay the same captured sequence through ring wraparound. The CPU oracle
+// keeps full, unrotated history and recomputes all scores independently.
+#include <aurora/decode.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "line %d: %s failed\n", __LINE__, #expr); std::exit(1); \
+} } while (false)
+#define OK(expr) CHECK((expr) == hipSuccess)
+
+template<class T> struct Buffer {
+    T* p{};
+    explicit Buffer(size_t count) { OK(hipMalloc(&p, count * sizeof(T))); }
+    ~Buffer() { OK(hipFree(p)); }
+    Buffer(const Buffer&) = delete;
+    void upload(const T* x, size_t n) { OK(hipMemcpy(p, x, n * sizeof(T), hipMemcpyHostToDevice)); }
+    void read(T* x, size_t n) { OK(hipMemcpy(x, p, n * sizeof(T), hipMemcpyDeviceToHost)); }
+};
+
+int main() {
+    constexpr int steps = 141, capacity = 67, h = 4, kv = 2, d = 19, pairs = 8;
+    constexpr float scale = .25f;
+    Buffer<float> query(h*d), key(kv*d), value(kv*d), out(h*d), freq(pairs);
+    Buffer<float> keys(kv*capacity*d), values(kv*capacity*d);
+    Buffer<int> pos(1);
+    float omega[pairs], x[h*d], y[h*d];
+    std::vector<float> k(steps*kv*d), v(k.size());
+    for (int j = 0; j < pairs; ++j) omega[j] = std::pow(.5f, j);
+    for (size_t i = 0; i < k.size(); ++i) {
+        k[i] = std::sin(i * .123);
+        v[i] = std::cos(i * .013);
+    }
+    freq.upload(omega, pairs);
+    int cursor = 0;
+    pos.upload(&cursor, 1);
+    hipStream_t stream{};
+    OK(hipStreamCreate(&stream));
+    auto launch = [&](float* dst, int width) {
+        return auroraDecode(query.p, key.p, value.p, keys.p, values.p, pos.p, freq.p, dst,
+                            1, h, kv, capacity, width, pairs, scale, stream);
+    };
+    CHECK(launch(query.p, d) == hipErrorInvalidValue);
+    CHECK(launch(out.p, 257) == hipErrorInvalidValue);
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    OK(launch(out.p, d));
+    OK(hipStreamEndCapture(stream, &graph));
+    OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    OK(hipGraphDestroy(graph));
+    double worst = 0;
+    for (int t = 0; t < steps; ++t) {
+        for (int i = 0; i < h*d; ++i) x[i] = std::sin(.17 * i + .13 * t);
+        query.upload(x, h*d);
+        key.upload(k.data() + t*kv*d, kv*d);
+        value.upload(v.data() + t*kv*d, kv*d);
+        OK(hipGraphLaunch(exec, stream));
+        OK(hipStreamSynchronize(stream));
+        out.read(y, h*d);
+        for (int i = 0; i < h; ++i) {
+            int first = std::max(0, t + 1 - capacity);
+            double scores[capacity], peak = -1.e300, mass = 0;
+            for (int j = first; j <= t; ++j) {
+                int base = (j * kv + i / (h / kv)) * d;
+                double dot = 0;
+                // Dot products depend only on the relative position j-t.
+                for (int a = 0; a < pairs; ++a) {
+                    double angle = (j-t) * double(omega[a]);
+                    double s = std::sin(angle), c = std::cos(angle);
+                    double u = k[base+2*a], w = k[base+2*a+1];
+                    dot += x[i*d+2*a] * (u*c - w*s) + x[i*d+2*a+1] * (u*s + w*c);
+                }
+                for (int a = 2*pairs; a < d; ++a) dot += double(x[i*d+a]) * k[base+a];
+                scores[j-first] = dot * scale;
+                peak = std::max(peak, dot * scale);
+            }
+            for (int j = first; j <= t; ++j) mass += std::exp(scores[j-first] - peak);
+            for (int a = 0; a < d; ++a) {
+                double expected = 0;
+                for (int j = first; j <= t; ++j)
+                    expected += std::exp(scores[j-first] - peak) * v[(j*kv+i/(h/kv))*d+a] / mass;
+                CHECK(std::isfinite(y[i*d+a]));
+                worst = std::max(worst, std::abs(y[i*d+a] - expected));
+            }
+        }
+    }
+    pos.read(&cursor, 1);
+    CHECK(cursor == steps);
+    OK(hipGraphExecDestroy(exec));
+    OK(hipStreamDestroy(stream));
+    std::printf("Cached attention %d tokens, %d slots, max error %.3g\n", steps, capacity, worst);
+    CHECK(worst < 1.e-5);
+}

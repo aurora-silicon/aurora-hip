@@ -116,6 +116,10 @@ miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDa
                                          int* dims, int* strides);
 miopenStatus_t miopenGetTensorDescriptorSize(miopenTensorDescriptor_t desc, int* rank);
 miopenStatus_t miopenGetTensorNumBytes(miopenTensorDescriptor_t desc, size_t* bytes);
+miopenStatus_t miopenSetTensor(miopenHandle_t handle, const miopenTensorDescriptor_t yDesc,
+    void* y, const void* alpha);
+miopenStatus_t miopenScaleTensor(miopenHandle_t handle, const miopenTensorDescriptor_t yDesc,
+    void* y, const void* alpha);
 miopenStatus_t miopenOpTensor(miopenHandle_t handle, miopenTensorOp_t op,
     const void* alpha1, miopenTensorDescriptor_t aDesc, const void* a,
     const void* alpha2, miopenTensorDescriptor_t bDesc, const void* b,

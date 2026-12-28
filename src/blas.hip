@@ -254,6 +254,90 @@ hipblasStatus_t reduce(hipblasHandle_t handle, Reduction op, int n, const float*
     return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
 }
 
+// Both passes retain the original logical index, so the tie break is
+// independent of workgroup order and of the vector's storage stride.
+__global__ void extrema_kernel(unsigned n, const float* x, unsigned x0, unsigned incx,
+                               unsigned minimum, unsigned second, const int* partials,
+                               int* result, unsigned start) {
+    __shared__ unsigned keys[128];
+    __shared__ unsigned indices[128];
+    unsigned lane = threadIdx.x;
+    unsigned best = 0u;
+    unsigned index = 0xffffffffu;
+    for (unsigned i = blockIdx.x * blockDim.x + lane; i < n; i += blockDim.x * gridDim.x) {
+        unsigned j = i;
+        if (second != 0u) j = unsigned(partials[i]) - 1u;
+        // Signless IEEE words order magnitudes exactly, including subnormals.
+        // NaNs rank below every number in either operation.
+        unsigned bits = __float_as_uint(x[x0 + j * incx]) & 0x7fffffffu;
+        unsigned key = 0u;
+        if (bits <= 0x7f800000u) key = minimum != 0u ? 0x7f800001u - bits : bits + 1u;
+        if (key > best || (key == best && j < index)) {
+            best = key;
+            index = j;
+        }
+    }
+    keys[lane] = best;
+    indices[lane] = index;
+    __syncthreads();
+    for (unsigned step = 64u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            unsigned key = keys[lane + step];
+            unsigned j = indices[lane + step];
+            if (key > best || (key == best && j < index)) {
+                best = key;
+                index = j;
+                keys[lane] = best;
+                indices[lane] = index;
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0u) result[start + blockIdx.x] = int(index + 1u);
+}
+
+hipblasStatus_t extrema(hipblasHandle_t handle, int n, const float* x, int incx,
+                        int* result, bool minimum) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!result) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool host = ctx->mode == HIPBLAS_POINTER_MODE_HOST;
+    BufferView<int> dst{};
+    if (host) {
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    } else if (!view(result, 0, dst)) {
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    if (n <= 0 || incx <= 0) {
+        if (!host) return status(hipMemsetAsync(result, 0, sizeof(int), ctx->stream));
+        *result = 0;
+        return HIPBLAS_STATUS_SUCCESS;
+    }
+    View vx;
+    if (!vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
+    const unsigned count = std::min(max_partials, groups(n, 512));
+    if ((host || count > 1) && !ctx->workspace) {
+        auto err = hipMalloc(&ctx->workspace, (result_slot + 1) * sizeof(float));
+        if (err != hipSuccess) return status(err);
+    }
+    auto scratch = reinterpret_cast<int*>(ctx->workspace);
+    if (host) dst = {scratch, result_slot};
+    // Store a single one-based index per workgroup. The second pass rereads
+    // only those winning input values, at most max_partials elements.
+    auto partial = count == 1 ? dst : BufferView<int>{scratch, 0};
+    auto err = hipLaunchKernelGGL(extrema_kernel, count, 128, 0, ctx->stream, n, vx.base,
+        vx.offset, incx, unsigned(minimum), 0u, partial.base, partial.base, partial.offset);
+    if (err == hipSuccess && count > 1)
+        err = hipLaunchKernelGGL(extrema_kernel, 1, 128, 0, ctx->stream, count, vx.base,
+            vx.offset, incx, unsigned(minimum), 1u, partial.base, dst.base, dst.offset);
+    if (err != hipSuccess || !host) return status(err);
+    err = hipMemcpyAsync(result, dst.base + dst.offset, sizeof(int), hipMemcpyDeviceToHost, ctx->stream);
+    return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+}
+
 using ComplexView = BufferView<hipComplex>;
 
 __global__ void complex_update(unsigned n, float ax, float ay, const float2* coefficient,
@@ -787,6 +871,14 @@ hipblasStatus_t hipblasSasum(hipblasHandle_t handle, int n, const float* x, int 
 
 hipblasStatus_t hipblasSnrm2(hipblasHandle_t handle, int n, const float* x, int incx, float* result) {
     return reduce(handle, Reduction::Norm, n, x, incx, nullptr, 0, result);
+}
+
+hipblasStatus_t hipblasIsamax(hipblasHandle_t handle, int n, const float* x, int incx, int* result) {
+    return extrema(handle, n, x, incx, result, false);
+}
+
+hipblasStatus_t hipblasIsamin(hipblasHandle_t handle, int n, const float* x, int incx, int* result) {
+    return extrema(handle, n, x, incx, result, true);
 }
 
 hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* alpha,

@@ -86,6 +86,8 @@ hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int i
 
 hipblasStatus_t hipblasSasum(hipblasHandle_t handle, int n, const float* x, int incx, float* result);
 hipblasStatus_t hipblasSnrm2(hipblasHandle_t handle, int n, const float* x, int incx, float* result);
+hipblasStatus_t hipblasIsamax(hipblasHandle_t handle, int n, const float* x, int incx, int* result);
+hipblasStatus_t hipblasIsamin(hipblasHandle_t handle, int n, const float* x, int incx, int* result);
 
 // Matrices are column-major. Leading dimensions count elements, including padding.
 hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* alpha,
