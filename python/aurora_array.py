@@ -104,6 +104,8 @@ class _Context:
 
         self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
                           _FP, _P, _I, _FP, _P, _I, _P, _I)
+        self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
+        self.syr2 = _bind(blas, 'hipblasSsyr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
         self.syrk = _bind(blas, 'hipblasSsyrkStridedBatched', _P, _I, _I, _I, _I,
                           _FP, _P, _I, c.c_longlong, _FP, _P, _I, c.c_longlong, _I)
         self.sbatch = batched('hipblasSgemmStridedBatched', _F)
@@ -350,6 +352,34 @@ def geam(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1, beta=1):
              n, m, c.byref(_F(alpha)), x.ptr, x.shape[1], c.byref(_F(beta)),
              y.ptr, y.shape[1], z.ptr, n)
     return out
+
+
+def _symmetric_update(vectors, out, upper, alpha):
+    inputs = _vectors(*vectors)
+    z = _storage(out)
+    if z.dtype != np.float32:
+        raise TypeError('expected float32 output')
+    n = inputs[0].size
+    if inputs[0].shape != (n,) or z.shape != (n, n):
+        raise ValueError('expected vectors and a matching square matrix')
+    ctx = _context()
+    # Row-major output reverses the BLAS triangle.
+    args = (ctx.handle, 122 if upper else 121, n, c.byref(_F(alpha)))
+    if len(inputs) == 1:
+        ctx.syr(*args, inputs[0].ptr, 1, z.ptr, n)
+    else:
+        ctx.syr2(*args, inputs[0].ptr, 1, inputs[1].ptr, 1, z.ptr, n)
+    return out
+
+
+def syr(x, out, *, upper=False, alpha=1):
+    """Add alpha * outer(x, x) to one triangle of out."""
+    return _symmetric_update((x,), out, upper, alpha)
+
+
+def syr2(x, y, out, *, upper=False, alpha=1):
+    """Add alpha * (outer(x, y) + outer(y, x)) to one triangle of out."""
+    return _symmetric_update((x, y), out, upper, alpha)
 
 
 def syrk(a, out, *, upper=False, transpose=False, alpha=1, beta=0):

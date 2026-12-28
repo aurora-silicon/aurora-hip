@@ -11,6 +11,33 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_symmetric_updates(self):
+        rng = np.random.default_rng(312)
+        for n, upper in itertools.product((1, 37), (True, False)):
+            with ar.Array(n) as x, ar.Array(n) as y, ar.Array((n, n)) as out:
+                with ar.capture() as graph:
+                    ar.syr(x, out, upper=upper, alpha=.5)
+                    ar.syr2(x, y, out, upper=upper, alpha=-.25)
+                self.addCleanup(graph.close)
+                out.numpy()[:] = rng.integers(-8, 9, out.shape)
+                mask = np.tri(n, dtype=bool)
+                for _ in range(3):
+                    a, b = x.numpy(), y.numpy()
+                    a[:] = rng.integers(-7, 8, n)
+                    b[:] = rng.integers(-7, 8, n)
+                    before = out.numpy().copy()
+                    update = .5 * np.outer(a, a) - .25 * (np.outer(a, b) + np.outer(b, a))
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), before + np.where(
+                        mask.T if upper else mask, update, 0))
+                graph.close()
+        with ar.Array(4) as x, ar.Array((4, 4)) as out:
+            with self.assertRaises(ValueError):
+                ar.syr(out, out)
+            with self.assertRaises(ValueError):
+                ar.syr2(x, out, out)
+
     def test_syrk(self):
         rng = np.random.default_rng(352)
         for batch, upper, trans in itertools.product(((), (3,)), (True, False), (True, False)):

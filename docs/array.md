@@ -287,6 +287,13 @@ check permutations and replay with changing keys.
 
 ## Symmetric products and least squares
 
+`ar.syr(x, out, upper=False, alpha=1)` adds the scaled outer product of
+a vector with itself. `ar.syr2(x, y, out, upper=False, alpha=1)` adds
+`alpha * (outer(x, y) + outer(y, x))`. Both take flat FP32 inputs,
+update the selected triangle of a matching square FP32 matrix in place
+and leave the other triangle unchanged. Captures reuse the arrays and
+keep the scalar value from recording time.
+
 `ar.syrk(a, out, upper=False, transpose=False, alpha=1, beta=0)` updates
 the selected triangle of a mapped FP32 matrix. The update is
 α A Aᵀ + β C, or α Aᵀ A + β C with `transpose=True`. The opposite triangle
