@@ -142,6 +142,51 @@ class Frontend(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'launch_bounds'):
             hipvk.translate('__global__ __launch_bounds__(8) void __launch_bounds__(9) k(int* a) {}')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_constexpr_tiling(self, compile_shader):
+        source = (Path(__file__).parent / 'constexpr.hip').read_text()
+        outputs = []
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            kernels = []
+            hipvk.compile_kernels(source, lambda name, args, words, info:
+                                  kernels.append((info.static_bytes, info.dynamic)), validate=validate)
+            self.assertEqual(kernels, [(8 * 9 * 4, False)])
+            outputs.append(compile_shader.call_args.args[0])
+        self.assertEqual(outputs[0], outputs[-1])
+        self.assertIn('shared int v_tile[8][9];', outputs[0])
+        self.assertIn('int v_pair[2];', outputs[0])
+        self.assertIn('int v_local[2];', outputs[0])
+        self.assertIn('gl_WorkGroupID.x * 64u', outputs[0])
+        self.assertNotIn('constexpr', outputs[0])
+
+    def test_constexpr_arithmetic(self):
+        code, info = hipvk.shader(hipvk.arguments('unsigned* out'), """
+            constexpr int a = 2 + 3 * 4, b = (a - 1) / 3;
+            constexpr uint32_t x = (a % 5) << 1, stride = x >> 1;
+            __shared__ unsigned tile[b][(a - b) / 2];
+            int local[stride + 1] = {};
+            out[threadIdx.x] = x + stride;
+        """)
+        self.assertIn('shared uint v_tile[4][5];', code)
+        self.assertEqual(info.static_bytes, 80)
+        self.assertIn('int v_local[5];', code)
+        self.assertIn('gl_LocalInvocationID.x)] = 8u + 4u', code)
+
+    def test_constexpr_limits(self):
+        args = hipvk.arguments('int* out, unsigned n')
+        for value in ['n', 'threadIdx.x', 'next', '2 / 0', '2 % 0', '3u - 5u', '2147483648u',
+                      '65536 * 65536', '1 << 32', '1 << 31', '1 >> 32', '2++2', '04', '3.5f',
+                      '2 +', '(8', '8)', '2 ** 3', 'true', '1, sideEffect()']:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'constexpr'):
+                hipvk.shader(args, f'constexpr unsigned Width = {value}; int x[Width];')
+        for body in ['constexpr float X = 1.0f;', 'constexpr int n = 4;', 'constexpr int X;',
+                     'constexpr int X = 1, X = 2;', '{ constexpr int X = 2; }',
+                     'constexpr int X = 3; X += 1;', 'constexpr int X = 3; { int X = 2; }',
+                     'constexpr int X = 2; __shared__ int a[X]; out[0] = a[X];',
+                     'constexpr int X = 0; int a[X];', 'constexpr int X = 0; __shared__ int a[X];']:
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                hipvk.shader(args, body)
+
     def test_padded_shared_tiles(self):
         source = (Path(__file__).parent / 'tiled.hip').read_text()
         kernels = []
@@ -168,7 +213,7 @@ class Frontend(unittest.TestCase):
 
     def test_shared_tile_limits(self):
         args = hipvk.arguments('int* out, unsigned n')
-        for dimensions in ['[3][0]', '[2][]', '[][4]', '[3][n]', '[3][2 - 1]', '[3][1 + n]',
+        for dimensions in ['[3][0]', '[2][]', '[][4]', '[3][n]', '[3][2 - 2]', '[3][1 + n]',
                            '[0][4]', '[65536][65535 + 1]', '[2][4294967295u + 2u]']:
             with self.subTest(dimensions=dimensions), self.assertRaisesRegex(ValueError, 'shared'):
                 hipvk.shader(args, f'__shared__ int tile{dimensions};')

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import json
 import math
 import os
+import operator
 from pathlib import Path
 import re
 import struct
@@ -442,7 +443,14 @@ def clang_preamble():
     return '\n'.join(lines) + '\n'
 
 
-def check_ast(node, array_element=False):
+def check_ast(node, array_element=False, constants=None):
+    if constants is None:
+        constants = set()
+    if node.get('kind') == 'VarDecl' and node.get('constexpr'):
+        # fold_constants validates the whole initializer and limits both
+        # signed and unsigned values to the range shared by int and uint.
+        constants.add(node['id'])
+        return
     kind = node.get('kind')
     children = node.get('inner', [])
     if kind not in {
@@ -468,7 +476,11 @@ def check_ast(node, array_element=False):
             raise ValueError('pointer arithmetic is unsupported')
     if kind == 'ImplicitCastExpr' and not node.get('isPartOfExplicitCast'):
         cast = node['castKind']
-        literal = cast == 'IntegralCast' and children[0].get('kind') == 'IntegerLiteral'
+        operand = children[0]
+        while operand.get('kind') == 'ParenExpr' or operand.get('castKind') == 'LValueToRValue':
+            operand = operand['inner'][0]
+        literal = cast == 'IntegralCast' and (operand.get('kind') == 'IntegerLiteral'
+                                              or operand.get('referencedDecl', {}).get('id') in constants)
         # Clang already rejects narrowing list initializers. Accept the
         # standard float array idiom {0} without relaxing ordinary casts.
         if array_element and cast in ('IntegralToFloating', 'IntegralCast'):
@@ -479,7 +491,7 @@ def check_ast(node, array_element=False):
     # For partially initialized arrays Clang puts the explicit elements
     # alongside the implicit filler in array_filler instead of inner.
     for child in children + node.get('array_filler', []):
-        check_ast(child, kind == 'InitListExpr')
+        check_ast(child, kind == 'InitListExpr', constants)
 
 
 def validate_clang(kernel, name, previous, helper):
@@ -669,6 +681,105 @@ def ballot_word(body, start, cast, storage, helpers, masks):
     return f'{kind}({value}.{field})', tail.end()
 
 
+# Use C++ precedence and integer division. Restrict every intermediate to
+# nonnegative signed range so signedness never changes the folded result.
+INTEGER_OPS = {
+    '<<': (1, operator.lshift), '>>': (1, operator.rshift),
+    '+': (2, operator.add), '-': (2, operator.sub),
+    '*': (3, operator.mul), '/': (3, operator.floordiv), '%': (3, operator.mod),
+}
+
+
+def integer_constant(text, label, constants=None):
+    tokens = iter(re.findall(rf'\b[0-9]+[uU]?\b|{IDENT}|<<|>>|\+\+|--|\S', text))
+    current = next(tokens, '')
+    error = f'{label}: invalid integer constant expression {text!r}'
+
+    def advance():
+        nonlocal current
+        token, current = current, next(tokens, '')
+        return token
+
+    def expression(minimum=1, depth=0):
+        if depth > 64:
+            raise ValueError(error)
+        token = advance()
+        if token == '(':
+            value = expression(1, depth + 1)
+            if advance() != ')':
+                raise ValueError(error)
+        elif constants and token in constants:
+            value = constants[token][0]
+        elif re.fullmatch(r'(?:0|[1-9][0-9]{0,9})[uU]?', token):
+            value = int(token.rstrip('uU'))
+        else:
+            raise ValueError(error)
+        if value > 0x7fffffff:
+            raise ValueError(error)
+        while current in INTEGER_OPS and INTEGER_OPS[current][0] >= minimum:
+            op = advance()
+            precedence, combine = INTEGER_OPS[op]
+            rhs = expression(precedence + 1, depth + 1)
+            if (op in ('/', '%') and not rhs) or (op in ('<<', '>>') and rhs >= 32):
+                raise ValueError(error)
+            value = combine(value, rhs)
+            if not 0 <= value <= 0x7fffffff:
+                raise ValueError(error)
+        return value
+
+    result = expression()
+    if current:
+        raise ValueError(error)
+    return result
+
+
+def fold_constants(body, args):
+    if not re.search(r'\bconstexpr\b', body):
+        return body
+    constants = {}
+    names = {a.name for a in args}
+    decl = re.compile(rf'constexpr\s+(int|unsigned(?:\s+int)?|uint32_t)\s+([^;{{}}]+);')
+    tokens = re.compile(rf'[{{}}]|\.\s*{IDENT}|\b{IDENT}\b')
+    depth = start = 0
+    out = []
+    for token in tokens.finditer(body):
+        if token.start() < start:
+            continue
+        word = token[0]
+        depth += (word == '{') - (word == '}')
+        if word == 'constexpr':
+            match = decl.match(body, token.start())
+            prefix = body[:token.start()].rstrip()
+            if not match or depth or (prefix and prefix[-1] not in ';}'):
+                raise ValueError('expected a function-scope constexpr integer declaration')
+            out.append(body[start:token.start()])
+            for item in match[2].split(','):
+                binding = re.fullmatch(rf'\s*({IDENT})\s*=\s*(.+)', item, re.S)
+                if not binding:
+                    raise ValueError('expected constexpr name = integer expression')
+                name, expr = binding.groups()
+                if (name in names or name in BUILTINS or name == 'warpSize'
+                        or name.startswith(('__', 'hipvk_'))):
+                    raise ValueError(f'duplicate or reserved constexpr name {name}')
+                value = integer_constant(expr, f'constexpr {name}', constants)
+                constants[name] = value, '' if match[1] == 'int' else 'u'
+                names.add(name)
+            start = match.end()
+        elif word in constants:
+            # Preserve member names such as threadIdx.x. Refuse writes and
+            # shadowing rather than silently changing the meaning of a use.
+            prefix = body[:token.start()].rstrip()
+            if (re.search(rf'\b(?:{TYPE}|bool|half|__half|{VECTOR_TYPE})$|\+\+$|--$', prefix)
+                    or re.match(r'\s*(?:\+\+|--|=(?!=)|(?:[+*/%&|^-]|<<|>>)=)', body[token.end():])):
+                raise ValueError(f'cannot modify or shadow constexpr {word}')
+            value, suffix = constants[word]
+            out.extend((body[start:token.start()], str(value) + suffix))
+            start = token.end()
+        else:
+            names.add(word)
+    return ''.join(out) + body[start:]
+
+
 LOCAL_ARRAY = re.compile(
     rf'(?:(const)\s+)?({TYPE}|bool|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})\s*\['
 )
@@ -682,17 +793,17 @@ def local_array(body, declaration, storage, helpers, masks):
     if prefix and prefix[-1] not in ';{}':
         raise ValueError(f'{name}: local arrays require a standalone declaration in a block')
     suffix = re.compile(
-        r'\s*(?:([1-9][0-9]{0,9})[uU]?)?\s*\]\s*(?:(?:=\s*)?\{([^{};]*)\}\s*)?;'
+        r'([^\[\];{}]*)\]\s*(?:(?:=\s*)?\{([^{};]*)\}\s*)?;'
     ).match(body, declaration.end())
-    if not suffix or (suffix[1] and int(suffix[1]) > 0x7fffffff):
+    if not suffix:
         raise ValueError(f'{name}: expected a one-dimensional local array with a positive '
-                         'decimal length and optional brace initializer')
+                         'constant length and optional brace initializer')
     elements = suffix[2]
     items = []
     if elements is not None and elements.strip():
         # Split before inferring the extent so nested calls count once.
         items, _ = call_arguments('(' + elements.strip().removesuffix(',') + ')', 0, name)
-    size = int(suffix[1]) if suffix[1] else len(items)
+    size = integer_constant(suffix[1], f'{name}: local array') if suffix[1].strip() else len(items)
     if not size or not all(items) or len(items) > size:
         raise ValueError(f'{name}: invalid or excess local array initializers')
     target = shader_type(kind)
@@ -714,13 +825,10 @@ def local_array(body, declaration, storage, helpers, masks):
 
 
 def shared_extent(name, text):
-    # Fold only literal padding after template substitution. The value
-    # used in the GLSL declaration must exactly match byte accounting.
-    match = re.fullmatch(r'([1-9][0-9]{0,9})[uU]?(?:\s*\+\s*(0|[1-9][0-9]{0,9})[uU]?)?', text)
-    if not match:
-        raise ValueError(f'{name}: expected a positive decimal shared dimension '
-                         f'with optional literal padding, got {text!r}')
-    return int(match[1]) + int(match[2] or 0)
+    size = integer_constant(text, f'{name}: shared dimension')
+    if not size:
+        raise ValueError(f'{name}: expected a positive shared dimension')
+    return size
 
 
 def check_shared_access(body, pos, name, storage):
@@ -994,6 +1102,7 @@ def lower_helper(name, result, args, body, helpers):
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
+    body = fold_constants(body, args)
     refs = {a.name: a.shader_type for a in args if a.reference}
     if refs:
         if result != 'void' or re.search(r'\breturn\b(?!\s*;)', body):
@@ -1013,6 +1122,7 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
+    body = fold_constants(body, args)
     # Give only float atomic targets a uint view. Every access to a given
     # argument then uses the same descriptor and subview offset.
     add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))

@@ -40,7 +40,7 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   `true` and `false`. Compare integer results with zero when using them
   as conditions. Use unsigned indices and constructor-style conversions
   such as `float(i)` and `int(threadIdx.x)`.
-- Declare static workgroup arrays at kernel scope with positive decimal
+- Declare static workgroup arrays at kernel scope with positive constant
   dimensions, for example `__shared__ float tile[8][8 + 1];`. One
   additional array may take its length from the launch configuration
   using `extern __shared__ float scratch[];`. Both forms support the
@@ -103,10 +103,9 @@ __syncthreads();
 output[j] = tile[threadIdx.x][threadIdx.y];
 ```
 
-Each static dimension accepts a positive decimal literal, optionally
-plus a nonnegative decimal padding amount. Either term can come from
-integer template specialization. The compiler folds the dimensions
-before emitting GLSL and computing the launch requirement. The array
+Each static dimension accepts a positive integer constant expression.
+The compiler folds the dimensions before emitting GLSL and computing
+the launch requirement. The array
 above reserves 16 × 17 × 4 = 1,088 bytes per block, including the padded
 column. Multiple static arrays contribute the sum of their sizes.
 An additional dynamically sized array must be one-dimensional.
@@ -147,13 +146,37 @@ before reading it. Inside a loop, initialization repeats each time the
 declaration executes.
 
 Use a separate declaration for each array in a braced block. The length
-must be a positive decimal literal or an integer template parameter that
-specializes to one. You can omit it with a nonempty initializer such as
+must be a positive integer constant expression. You can omit it with a nonempty initializer such as
 `int order[] = {2, 0, 1};`. Dynamic indices are allowed. Keep them in bounds.
 Nested lists, multidimensional local arrays, variable
 lengths and atomic operations on private storage are unsupported. See
 [the local array test](../tests/local_array.hip) for an example with
 loop indexing and ordered side effects.
+
+## Local integer constants
+
+Declare `constexpr int`, `constexpr unsigned`, `constexpr unsigned int` or
+`constexpr uint32_t` in the outermost block of a kernel or device helper.
+Use these names in calculations, loops, and static shared or per-thread
+array dimensions. The compiler substitutes the values before calculating
+storage requirements. Constants add no arguments to a launch.
+
+```cpp
+constexpr unsigned Width = 1u << 3, Area = Width * Width;
+constexpr int Padding = 1;
+__shared__ int tile[Width][Width + Padding];
+int scratch[Area / Width];
+```
+
+Initializers and array dimensions can combine decimal literals with
+optional `u` or `U`, integer template arguments, earlier constants,
+parentheses, and binary `+`, `-`, `*`, `/`, `%`, `<<` and `>>`. Integer
+division truncates. Keep values and all intermediate results between
+zero and 2,147,483,647 inclusive, shift counts below 32, and array
+dimensions positive. Use unique names and declare them before use.
+Runtime inputs, shadowing, nested constant declarations, and calls to
+`constexpr` functions are unsupported. The [tiled example](../tests/constexpr.hip)
+uses one template argument to derive several sizes.
 
 ## Kernel templates
 
