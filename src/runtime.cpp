@@ -101,21 +101,24 @@ struct Graph {
 // Executables outlive the graph and keep their own enable state.
 struct GraphView {
     std::shared_ptr<Graph> data;
-    size_t inherited;
+    std::vector<hipGraphNode_t> inherited;
     hipGraph_t parent;
     std::vector<hipGraphNode_t> nodes;
-    explicit GraphView(std::shared_ptr<Graph> g, hipGraph_t origin = nullptr)
-        : data(std::move(g)), inherited(data->commands.size()), parent(origin), nodes(data->commands.size()) {
+    explicit GraphView(std::shared_ptr<Graph> g, hipGraph_t origin = nullptr,
+                       std::vector<hipGraphNode_t> ids = {})
+        : data(std::move(g)), inherited(std::move(ids)), parent(origin), nodes(data->commands.size()) {
         for (auto& n : nodes) n = aurora::newHandle<hipGraphNode_t>();
     }
-    size_t index(hipGraphNode_t node) const {
+    static size_t lookup(const std::vector<hipGraphNode_t>& nodes, hipGraphNode_t node) {
         auto it = std::lower_bound(nodes.begin(), nodes.end(), node, std::less<hipGraphNode_t>{});
         return it != nodes.end() && *it == node ? size_t(it - nodes.begin()) : SIZE_MAX;
     }
+    size_t index(hipGraphNode_t node) const { return lookup(nodes, node); }
 };
 struct Executable {
     std::shared_ptr<const Graph> data;
     hipGraph_t source;
+    std::vector<hipGraphNode_t> nodes;
     std::vector<unsigned char> disabled;
 };
 
@@ -1475,7 +1478,7 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, hipGraphN
         if (it == r.graphs.end())
             return hipErrorInvalidResourceHandle;
         auto handle = aurora::newHandle<hipGraphExec_t>();
-        r.executables.emplace(handle, Executable{it->second.data, graph, {}});
+        r.executables.emplace(handle, Executable{it->second.data, graph, it->second.nodes, {}});
         *exec = handle;
         return hipSuccess;
     });
@@ -1531,6 +1534,51 @@ hipError_t neighbors(hipGraphNode_t node, hipGraphNode_t* out, size_t* count, bo
     });
 }
 
+hipError_t rebuildInputs(Graph& next) {
+    next.allocations.clear();
+    next.events.clear();
+    for (const auto& cmd : next.commands) {
+        if (cmd.event) next.events.insert(cmd.event);
+        if (cmd.child) next.events.insert(cmd.child->events.begin(), cmd.child->events.end());
+        for (auto [address, id] : cmd.refs) {
+            auto [entry, added] = next.allocations.emplace(address, id);
+            if (!added && entry->second != id) return hipErrorInvalidDevicePointer;
+        }
+    }
+    return hipSuccess;
+}
+
+hipError_t rebuildEdges(Graph& next, const std::set<std::pair<size_t, size_t>>& edges) {
+    next.edges.clear();
+    next.roots.clear();
+    next.order.clear();
+    size_t n = next.commands.size();
+    std::vector<size_t> indegree(n);
+    std::vector<std::vector<size_t>> successors(n);
+    bool backward = false;
+    for (auto [b, a] : edges) {
+        next.edges.emplace_back(a, b);
+        successors[a].push_back(b);
+        ++indegree[b];
+        backward |= a > b;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (!indegree[i]) next.roots.push_back(i);
+    if (backward) {
+        std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready(
+            next.roots.begin(), next.roots.end());
+        while (!ready.empty()) {
+            size_t i = ready.top();
+            ready.pop();
+            next.order.push_back(i);
+            for (auto j : successors[i])
+                if (!--indegree[j]) ready.push(j);
+        }
+        if (next.order.size() != n) return hipErrorInvalidValue;
+    }
+    return hipSuccess;
+}
+
 hipError_t editEdges(hipGraph_t graph, const hipGraphNode_t* from,
                      const hipGraphNode_t* to, size_t count, bool add) {
     if (count && (!from || !to)) return record(hipErrorInvalidValue);
@@ -1549,33 +1597,7 @@ hipError_t editEdges(hipGraph_t graph, const hipGraphNode_t* from,
                 return hipErrorInvalidValue;
         }
         auto next = std::make_shared<Graph>(*view.data);
-        next->edges.clear();
-        next->roots.clear();
-        next->order.clear();
-        size_t n = view.nodes.size();
-        std::vector<size_t> indegree(n);
-        std::vector<std::vector<size_t>> successors(n);
-        bool backward = false;
-        for (auto [b, a] : edges) {
-            next->edges.emplace_back(a, b);
-            successors[a].push_back(b);
-            ++indegree[b];
-            backward |= a > b;
-        }
-        for (size_t i = 0; i < n; ++i)
-            if (!indegree[i]) next->roots.push_back(i);
-        if (backward) {
-            std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready(
-                next->roots.begin(), next->roots.end());
-            while (!ready.empty()) {
-                size_t i = ready.top();
-                ready.pop();
-                next->order.push_back(i);
-                for (auto j : successors[i])
-                    if (!--indegree[j]) ready.push(j);
-            }
-            if (next->order.size() != n) return hipErrorInvalidValue;
-        }
+        if (auto rc = rebuildEdges(*next, edges)) return rc;
         view.data = std::move(next);
         return hipSuccess;
     });
@@ -1589,7 +1611,8 @@ hipError_t nodeEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* flag,
         auto& instance = it->second;
         auto graph = r.graphs.find(instance.source);
         if (graph == r.graphs.end()) return hipErrorInvalidValue;
-        auto i = graph->second.index(node);
+        if (graph->second.index(node) == SIZE_MAX) return hipErrorInvalidValue;
+        auto i = GraphView::lookup(instance.nodes, node);
         if (i >= instance.data->commands.size() ||
             instance.data->commands[i].type > hipGraphNodeTypeMemset) return hipErrorInvalidValue;
         if (update) {
@@ -1603,6 +1626,29 @@ hipError_t nodeEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* flag,
     });
 }
 } // namespace
+
+hipError_t hipGraphDestroyNode(hipGraphNode_t node) {
+    return locked([&](Runtime& r) {
+        for (auto& [handle, view] : r.graphs) {
+            const size_t i = view.index(node);
+            if (i == SIZE_MAX) continue;
+            // A removed dependency can make a formerly blocked node ready
+            // earlier. Recompute the order even if the old order is legal.
+            auto next = std::make_shared<Graph>(*view.data);
+            next->commands.erase(next->commands.begin() + i);
+            std::set<std::pair<size_t, size_t>> edges;
+            for (auto [a, b] : view.data->edges)
+                if (a != i && b != i) edges.emplace(b - (b > i), a - (a > i));
+            if (auto rc = rebuildEdges(*next, edges)) return rc;
+            if (auto rc = rebuildInputs(*next)) return rc;
+            view.nodes.erase(view.nodes.begin() + i);
+            if (i < view.inherited.size()) view.inherited.erase(view.inherited.begin() + i);
+            view.data = std::move(next);
+            return hipSuccess;
+        }
+        return hipErrorInvalidValue;
+    });
+}
 
 hipError_t hipGraphAddDependencies(hipGraph_t graph, const hipGraphNode_t* from,
                                     const hipGraphNode_t* to, size_t count) {
@@ -1658,7 +1704,7 @@ hipError_t hipGraphClone(hipGraph_t* clone, hipGraph_t original) {
         auto it = r.graphs.find(original);
         if (it == r.graphs.end()) return hipErrorInvalidValue;
         auto handle = aurora::newHandle<hipGraph_t>();
-        r.graphs.try_emplace(handle, it->second.data, original);
+        r.graphs.try_emplace(handle, it->second.data, original, it->second.nodes);
         *clone = handle;
         return hipSuccess;
     });
@@ -1670,8 +1716,9 @@ hipError_t hipGraphNodeFindInClone(hipGraphNode_t* out, hipGraphNode_t node, hip
         if (it == r.graphs.end()) return hipErrorInvalidValue;
         auto origin = r.graphs.find(it->second.parent);
         if (origin == r.graphs.end()) return hipErrorInvalidValue;
-        auto i = origin->second.index(node);
-        if (i >= it->second.inherited) return hipErrorInvalidValue;
+        if (origin->second.index(node) == SIZE_MAX) return hipErrorInvalidValue;
+        auto i = GraphView::lookup(it->second.inherited, node);
+        if (i == SIZE_MAX) return hipErrorInvalidValue;
         *out = it->second.nodes[i];
         return hipSuccess;
     });
@@ -1798,6 +1845,7 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             if (target && handle != target->source) continue;
             auto i = view.index(node);
             if (i == SIZE_MAX) continue;
+            if (target) i = GraphView::lookup(target->nodes, node);
             const Graph& old = target ? *target->data : *view.data;
             if (i >= old.commands.size() || old.commands[i].type != type)
                 return hipErrorInvalidValue;
@@ -1808,16 +1856,7 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
                 return hipErrorInvalidValue;
             auto next = std::make_shared<Graph>(old);
             next->commands[i] = std::move(command);
-            next->allocations.clear();
-            next->events.clear();
-            for (const auto& cmd : next->commands) {
-                if (cmd.event) next->events.insert(cmd.event);
-                if (cmd.child) next->events.insert(cmd.child->events.begin(), cmd.child->events.end());
-                for (auto [address, id] : cmd.refs) {
-                    auto [entry, added] = next->allocations.emplace(address, id);
-                    if (!added && entry->second != id) return hipErrorInvalidDevicePointer;
-                }
-            }
+            if (auto rc = rebuildInputs(*next)) return rc;
             if (target) target->data = std::move(next);
             else view.data = std::move(next);
             return hipSuccess;

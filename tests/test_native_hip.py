@@ -73,6 +73,7 @@ def main():
             ('tests/symbol.hip', []),
             ('tests/launch_config.hip', []),
             ('tests/graph_events.cpp', []),
+            ('tests/graph_remove.cpp', []),
             ('tests/graph_params.hip', []),
             ('tests/graph_volume.cpp', []),
             ('tests/graph_nodes.hip', []),

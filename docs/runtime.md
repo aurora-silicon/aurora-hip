@@ -376,6 +376,12 @@ chain and two-branch pipeline](../tests/explicit_graph.hip).
 - `hipGraphAddChildGraphNode` takes a snapshot of a graph, including
   captured kernels. Its original handle can then be destroyed.
 
+`hipGraphDestroyNode` removes one node and its incident edges. It does
+not add edges between its predecessors and successors. Surviving node
+handles retain their identities in clone lookups and executable edits.
+Existing executables still run the original commands, so keep their
+buffers and events alive. See [node removal](../tests/graph_remove.cpp).
+
 Appending nodes preserves earlier clones and executables. A node added
 later cannot be used to control an earlier executable. Updating an
 executable also checks dependency edges and the structure of child

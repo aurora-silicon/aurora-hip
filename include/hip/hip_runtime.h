@@ -309,6 +309,7 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph,
                                         unsigned long long flags);
 hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNode_t* errorNode,
                               hipGraphExecUpdateResult* result);
+hipError_t hipGraphDestroyNode(hipGraphNode_t node);
 hipError_t hipGraphDestroy(hipGraph_t graph);
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec);
 hipError_t hipFuncGetAttributes(hipFuncAttributes* attr, const void* func);
