@@ -354,3 +354,15 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND AURORA_ROCM_HIPCC)
   add_test(NAME native_hip COMMAND Python3::Interpreter -B
            "${PROJECT_SOURCE_DIR}/tests/test_native_hip.py" "${AURORA_ROCM_HIPCC}" "${AURORA_ROCM_ARCH}")
 endif()
+
+# Keep SDK names outside the main CMake search path so installing AuroraHIP
+# alongside AMD's SDK does not silently redirect existing consumers.
+function(aurora_roc_package package targets)
+  configure_file(cmake/roc-client-config.cmake.in "${package}-config.cmake" @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${package}-config.cmake"
+          DESTINATION share/aurora-hip/rocm/lib/cmake/${package})
+endfunction()
+aurora_roc_package(rocblas AuroraHIP::blas)
+aurora_roc_package(rocfft AuroraHIP::fft)
+aurora_roc_package(rocsparse AuroraHIP::sparse)
+aurora_roc_package(rocsolver "AuroraHIP::solver;AuroraHIP::blas")

@@ -28,3 +28,26 @@ target_link_libraries(add PRIVATE AuroraHIP::runtime AuroraHIP::blas AuroraHIP::
     run('cmake', '--build', source / 'build', '--parallel', '2')
     run(source / 'build' / 'add')
     run(sys.executable, '-B', root / 'tests/test_driver.py', build, prefix / 'bin/hipcc')
+
+    # Separate project with conventional SDK targets and no Aurora imports.
+    client = source / 'clients'
+    client.mkdir()
+    (client / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.20)
+project(clients LANGUAGES CXX)
+foreach(lib rocsolver rocsparse rocblas rocfft)
+  find_package(${lib} CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${compat}")
+endforeach()
+add_executable(restore restore.cpp)
+target_link_libraries(restore PRIVATE roc::rocsolver roc::rocsparse)
+add_executable(covariance rocblas_covariance.cpp)
+target_link_libraries(covariance PRIVATE roc::rocblas)
+add_executable(volume rocfft_volume.cpp)
+target_link_libraries(volume PRIVATE roc::rocfft)
+''')
+    for name in ('device_buffer.hpp', 'restore.cpp', 'rocblas_covariance.cpp', 'rocfft_volume.cpp'):
+        (client / name).write_bytes((root / 'examples' / name).read_bytes())
+    run('cmake', '-S', client, '-B', client / 'build',
+        f'-Dcompat={prefix}/share/aurora-hip/rocm')
+    run('cmake', '--build', client / 'build', '--parallel', '2')
+    for name in ('restore', 'covariance', 'volume'):
+        run(client / 'build' / name)

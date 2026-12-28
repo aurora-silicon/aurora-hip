@@ -235,3 +235,20 @@ tools/hipcc examples/rocblas_covariance.cpp -lrocblas -o build/covariance
 tools/hipcc examples/rocfft_volume.cpp -lrocfft -o build/impulses
 tools/hipcc examples/register_volume.hip -lhipfft -lhipblas -o build/registration
 ```
+
+For downstream C++ projects that already use ROCm CMake targets, set
+`CMAKE_PREFIX_PATH` to `<prefix>/share/aurora-hip/rocm` in a fresh
+build directory. This opt-in prefix provides `roc::rocblas`,
+`roc::rocfft`, `roc::rocsparse` and `roc::rocsolver`. For example,
+
+```cmake
+find_package(rocsolver CONFIG REQUIRED)
+find_package(rocsparse CONFIG REQUIRED)
+add_executable(restore restore.cpp)
+target_link_libraries(restore PRIVATE roc::rocsolver roc::rocsparse)
+```
+
+The solver target also links BLAS. These package files expose the
+supported C++ headers and Aurora runtime dependencies. They do not
+advertise an AMD SDK version or enable CMake's native HIP language.
+Use one provider per build directory.
