@@ -81,3 +81,44 @@ def greedy(logits, embeddings, positions, history, out):
     ctx.greedy(scores.ptr, table.ptr, pos.ptr, tokens.ptr, dst.ptr, batch, vocab, width,
                steps, ctx.capture._stream if ctx.capture else None)
     return out
+
+
+def pack_q4(weights):
+    """Quantize a host [inner, cols] matrix to signed INT4 and FP32 group scales."""
+    a = np.asarray(weights)
+    if a.ndim != 2 or not all(a.shape) or a.dtype != np.float32 or not np.isfinite(a).all():
+        raise ValueError('expected a finite nonempty float32 matrix')
+    inner, cols = a.shape
+    packed = np.zeros(((inner + 7) // 8, cols), np.uint32)
+    scales = np.empty(((inner + 31) // 32, cols), np.float32)
+    for g, begin in enumerate(range(0, inner, 32)):
+        block = a[begin:begin + 32]
+        peak = np.abs(block).max(axis=0)
+        scales[g] = np.where(peak == 0, 1, np.maximum(peak / 7, np.finfo(np.float32).tiny))
+        codes = np.rint(block / scales[g]).clip(-7, 7).astype(np.int32)
+        for j, row in enumerate(codes):
+            packed[4*g + j//8] |= (row & 15).astype(np.uint32) << (4 * (j % 8))
+    return packed, scales
+
+
+def linear_q4(x, packed, scales, out, *, beta=0):
+    """Compute x @ dequantize(packed, scales) + beta * out without expanded weights."""
+    a, p, s, y = map(_storage, (x, packed, scales, out))
+    if p.dtype != np.uint32 or any(t.dtype != np.float32 for t in (a, s, y)):
+        raise TypeError('expected uint32 packed weights and float32 data')
+    if len(a.shape) != 2 or len(y.shape) != 2:
+        raise ValueError('expected matrices')
+    rows, inner = a.shape
+    cols = y.shape[1]
+    beta = _F(beta).value
+    if (y.shape[0] != rows or p.shape != ((inner + 7) // 8, cols)
+            or s.shape != ((inner + 31) // 32, cols) or rows > 65535
+            or cols > 64 * 65535 or y in (a, s) or not math.isfinite(beta)):
+        raise ValueError('invalid Q4 projection shapes, alias or beta')
+    ctx = _context()
+    if not hasattr(ctx, 'linear_q4'):
+        lib = c.CDLL(str(ctx.directory / 'libaurora_miopen.so'))
+        ctx.linear_q4 = _bind(lib, 'auroraLinearQ4', *([_P] * 4), _I, _I, _I, _F, _P)
+    ctx.linear_q4(a.ptr, p.ptr, s.ptr, y.ptr, rows, inner, cols, beta,
+                  ctx.capture._stream if ctx.capture else None)
+    return out

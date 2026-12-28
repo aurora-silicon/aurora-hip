@@ -146,6 +146,31 @@ __global__ void greedy_kernel(const float* logits, const float* embeddings,
         next[b * width + j] = embeddings[token * width + j];
 }
 
+// Adjacent lanes read adjacent packed words for distinct output columns.
+// A partial last word contributes only the remaining input channels.
+__global__ void linear_q4(const float* x, const unsigned* packed, const float* scales,
+    float* out, unsigned inner, unsigned cols, float beta) {
+    unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned row = blockIdx.y;
+    if (col >= cols) return;
+    float sum = 0.0f;
+    for (unsigned start = 0u; start < inner; start += 32u) {
+        float partial = 0.0f;
+        for (unsigned off = start; off < start + 32u && off < inner; off += 8u) {
+            unsigned word = packed[(off / 8u) * cols + col];
+            for (unsigned j = 0u; j < 8u && off + j < inner; ++j) {
+                int q = int((word & 15u) ^ 8u) - 8;
+                partial += x[row * inner + off + j] * float(q);
+                word >>= 4u;
+            }
+        }
+        sum += partial * scales[(start / 32u) * cols + col];
+    }
+    unsigned i = row * cols + col;
+    if (beta != 0.0f) sum += beta * out[i];
+    out[i] = sum;
+}
+
 struct Range {
     const void* ptr;
     size_t length;
@@ -222,5 +247,26 @@ extern "C" hipError_t auroraGreedy(const float* logits, const float* embeddings,
     }
     return DECODE_LAUNCH(greedy_kernel, batch, 128, 0, stream, logits, embeddings,
                          positions, history, next, vocab, width, steps);
+}
+
+extern "C" hipError_t auroraLinearQ4(const float* x, const unsigned* packed,
+    const float* scales, float* out, int rows, int inner, int cols,
+    float beta, hipStream_t stream) {
+    if (rows < 1 || rows > 65535 || inner < 1 || cols < 1 || cols > 64 * 65535 ||
+        rows > INT32_MAX / inner || rows > INT32_MAX / cols || !std::isfinite(beta))
+        return hipErrorInvalidValue;
+    size_t words = (size_t(inner) + 7) / 8;
+    if (words * cols > INT32_MAX) return hipErrorInvalidValue;
+    Range dst{out, size_t(rows) * cols * sizeof(float)};
+    if (!dst.valid()) return hipErrorInvalidDevicePointer;
+    const Range inputs[] = {{x, size_t(rows) * inner * sizeof(float)},
+                            {packed, words * cols * sizeof(unsigned)},
+                            {scales, ((words + 3) / 4) * cols * sizeof(float)}};
+    for (auto input : inputs) {
+        if (!input.valid()) return hipErrorInvalidDevicePointer;
+        if (dst.overlaps(input)) return hipErrorInvalidValue;
+    }
+    return DECODE_LAUNCH(linear_q4, dim3((cols + 63) / 64, rows), 64, 0, stream,
+                         x, packed, scales, out, inner, cols, beta);
 }
 #undef DECODE_LAUNCH

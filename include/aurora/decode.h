@@ -12,3 +12,10 @@ extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* 
 extern "C" hipError_t auroraGreedy(const float* logits, const float* embeddings,
     const int* positions, int* history, float* next, int batch, int vocab,
     int width, int steps, hipStream_t stream);
+
+// Row-major FP32 [rows, inner] times packed signed INT4 [inner, cols].
+// Each word stores eight successive input channels, least significant first.
+// One FP32 scale per 32 input channels and output column.
+extern "C" hipError_t auroraLinearQ4(const float* x, const unsigned* packed,
+    const float* scales, float* out, int rows, int inner, int cols,
+    float beta, hipStream_t stream);

@@ -127,3 +127,27 @@ Positions outside the history leave the input row and history untouched.
 Size history for the full run even when the KV window is shorter.
 The maximum uses signed scores, chooses the lowest ID for a tie, skips
 NaNs and returns ID zero for a row of NaNs. No softmax is required.
+
+## Four-bit projections
+
+The last pass through [mapped_stream.py](../examples/mapped_stream.py)
+stores all seven decoder matrices and the vocabulary projection as signed
+four-bit weights. Embeddings, activations, normalization parameters and KV
+storage remain FP32. The oracle rounds the original matrices on the CPU
+without reading the packed words. It checks decisions against the same
+quantized model. Quantization can change the sequence from the FP32 run.
+
+For a row-major matrix with K inputs and N outputs, `pack_q4` returns
+`uint32[ceil(K/8), N]` and `float32[ceil(K/32), N]`. Each word holds eight
+two's-complement nibbles along K with the first in the low four bits.
+Each column has its own scale for each 32-channel group. The host uses
+nearest-even rounding with a symmetric range of -7 to 7, unit scale for
+an all-zero group and a minimum normal float scale. The GPU also accepts
+-8. The final word can contain padding in its unused high bits.
+
+Upload the two arrays once and call `linear_q4(x, packed, scales, out,
+beta=0)` in a capture. Each GPU thread accumulates one FP32 output,
+applying each scale after its group dot product. A nonzero beta adds
+the scaled prior output for residuals. No expanded weight matrix is
+allocated on the GPU. The C++ entry point is `auroraLinearQ4` in the
+same library as decode. This is an Aurora storage layout.

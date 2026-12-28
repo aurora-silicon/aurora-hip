@@ -21,6 +21,43 @@ template<class T> struct Buffer {
     void read(T* x, size_t n) { OK(hipMemcpy(x, p, n * sizeof(T), hipMemcpyDeviceToHost)); }
 };
 
+static void projection(hipStream_t stream) {
+    constexpr int rows = 3, inner = 67, cols = 131;
+    constexpr int words = (inner + 7) / 8, groups = (inner + 31) / 32;
+    Buffer<float> x(rows * inner), scales(groups * cols), y(rows * cols);
+    Buffer<unsigned> packed(words * cols);
+    std::vector<float> input(rows * inner), factors(groups * cols), out(rows * cols);
+    std::vector<unsigned> q(words * cols, 0u);
+    for (int i = 0; i < rows * inner; ++i) input[i] = float(i % 19 - 9) / 8.f;
+    for (int i = 0; i < groups * cols; ++i) factors[i] = float(i % 11) / 32.f;
+    for (int i = 0; i < words * 8; ++i)
+        for (int j = 0; j < cols; ++j)
+            q[(i / 8) * cols + j] |= unsigned((i * 3 + j) % 16) << (4 * (i % 8));
+    x.upload(input.data(), input.size());
+    scales.upload(factors.data(), factors.size());
+    packed.upload(q.data(), q.size());
+    auto run = [&](float* dst, float beta) {
+        return auroraLinearQ4(x.p, packed.p, scales.p, dst, rows, inner, cols, beta, stream);
+    };
+    CHECK(run(y.p + 1, 0) == hipErrorInvalidDevicePointer);
+    OK(run(y.p, 0));
+    OK(run(y.p, .5f));
+    OK(hipStreamSynchronize(stream));
+    y.read(out.data(), out.size());
+    for (int row = 0; row < rows; ++row) {
+        for (int j = 0; j < cols; ++j) {
+            double ref = 0.;
+            for (int i = 0; i < inner; ++i) {
+                int code = (i * 3 + j) % 16;
+                ref += input[row * inner + i] * (code < 8 ? code : code - 16)
+                     * factors[(i / 32) * cols + j];
+            }
+            CHECK(out[row * cols + j] == 1.5 * ref);
+        }
+    }
+    std::puts("Signed Q4 projection and residual passed");
+}
+
 int main() {
     constexpr int steps = 141, capacity = 67, h = 4, kv = 2, d = 19, pairs = 8;
     constexpr float scale = .25f;
@@ -109,6 +146,7 @@ int main() {
     CHECK(token == 127);
     next.read(y, 3);
     for (int i = 0; i < 3; ++i) CHECK(y[i] == float(token * 3 + i));
+    projection(stream);
     OK(hipStreamDestroy(stream));
     std::printf("Cached attention %d tokens, %d slots, max error %.3g\n", steps, capacity, worst);
     CHECK(worst < 1.e-5);

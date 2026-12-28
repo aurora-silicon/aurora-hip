@@ -24,6 +24,7 @@ def main():
                    'tests/rocrand.cpp', 'tests/layernorm.cpp',
                    'tests/op_tensor.cpp',
                    'tests/tensor_fill.cpp', 'tests/extrema.cpp',
+                   'tests/rotation.cpp', 'tests/transform_tensor.cpp',
                    'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):
@@ -59,6 +60,7 @@ def main():
             ('tests/constexpr.hip', []),
             ('tests/casts.hip', []),
             ('tests/static_casts.hip', []),
+            ('tests/ldg.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),
