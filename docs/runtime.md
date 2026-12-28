@@ -543,6 +543,9 @@ same validation as the typed functions. Reserved fields and copy flags
 must be zero. Use `hipGraphNodeSetParams` to change a graph or
 `hipGraphExecNodeSetParams` for one executable. The type must match
 the existing node. Child replacements must preserve topology.
+The test also wraps the graph in a second graph with an empty node and
+two events. For portability use `hipGraphAddEmptyNode` for the empty
+node. The installed AMD SDK rejected its generic form on gfx1151.
 
 Start with `hipGraphCreate(&graph, 0)`. Add independent roots with zero
 dependencies, then pass an array of existing nodes to each dependent

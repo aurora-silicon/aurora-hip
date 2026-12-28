@@ -71,9 +71,53 @@ int main() {
     CHECK(hipGraphAddNode(&copy, graph, nullptr, 0, nullptr) == hipErrorInvalidValue);
 #endif
     OK(hipGraphExecDestroy(exec));
+    // Wrap the unmodified graph in an event chain. The child snapshot
+    // must retain amount=3 even though the earlier executable used 47.
+    hipGraph_t parent{};
+    hipGraphNode_t root{}, wait{}, child{}, record{};
+    hipEvent_t ready{}, done{}, observed{};
+    OK(hipGraphCreate(&parent, 0));
+    OK(hipEventCreate(&ready));
+    OK(hipEventCreate(&done));
+    hipGraphNodeParams empty{}, before{}, nested{}, after{};
+    empty.type = hipGraphNodeTypeEmpty;
+    before.type = hipGraphNodeTypeWaitEvent;
+    before.eventWait.event = ready;
+    nested.type = hipGraphNodeTypeGraph;
+    nested.graph.graph = graph;
+    after.type = hipGraphNodeTypeEventRecord;
+    after.eventRecord.event = done;
+#ifdef __HIP_PLATFORM_AMD__
+    // The local AMD runtime rejects a tagged empty node.
+    OK(hipGraphAddEmptyNode(&root, parent, nullptr, 0));
+#else
+    OK(hipGraphAddNode(&root, parent, nullptr, 0, &empty));
+#endif
+    OK(hipGraphAddNode(&wait, parent, &root, 1, &before));
+    OK(hipGraphAddNode(&child, parent, &wait, 1, &nested));
+    OK(hipGraphAddNode(&record, parent, &child, 1, &after));
+    OK(hipGraphEventWaitNodeGetEvent(wait, &observed));
+    CHECK(observed == ready);
+    OK(hipGraphEventRecordNodeGetEvent(record, &observed));
+    CHECK(observed == done);
     OK(hipGraphDestroy(graph));
+    OK(hipGraphInstantiate(&exec, parent, nullptr, nullptr, 0));
+    OK(hipGraphDestroy(parent));
+    OK(hipMemsetAsync(b, 0, bytes, stream));
+    OK(hipEventRecord(ready, stream));
+    OK(hipGraphLaunch(exec, stream));
+    OK(hipEventSynchronize(done));
+    OK(hipMemcpy(result, b, bytes, hipMemcpyDeviceToHost));
+    for (unsigned i = 0; i < n; ++i) CHECK(result[i] == 26 + i);
+    OK(hipGraphExecDestroy(exec));
+    OK(hipEventDestroy(ready));
+    OK(hipEventDestroy(done));
     OK(hipStreamDestroy(stream));
     OK(hipFree(a));
     OK(hipFree(b));
-    std::puts("Generic graph descriptors filled, dispatched, copied and updated kernel arguments");
+#ifdef __HIP_PLATFORM_AMD__
+    std::puts("Generic graph descriptors passed six tagged node types and a typed empty node");
+#else
+    std::puts("Generic graph descriptors passed all seven node types and kernel updates");
+#endif
 }
