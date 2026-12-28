@@ -33,3 +33,24 @@ The M4 checks did not run Python, PyTorch, the Triton frontend or the
 runtime compiler process on the Mac. No other Apple GPU generation
 was tested at this revision. These are correctness observations,
 with no performance comparison or claim of general ROCm compatibility.
+
+## 2026-12-28, local revision 1f180ca
+
+The M4 MacBook Air and M5 Max MacBook Pro each passed 26 ARM64 programs
+on daily41 with Borealis 2084903cff9. The set comprised the 23 clients
+above plus test_half, test_hgemm and test_gemm_ex. Both devices reported
+32 lanes per subgroup and native FP16 support. The runtime-loaded image
+also checked mixed half and float subviews with odd element offsets.
+
+The half conversion checks compare 22 bit patterns for both temporary
+round trips and stores. They include both signs of zero, subnormal and
+normal transitions, ties and overflow. GEMM coverage includes FP16
+storage with FP32 accumulation, strided batches, transposes, subviews,
+and FP32 coefficients and output through GemmEx. Both Macs ran the
+exported FP32 Triton vector addition example. The Triton FP16 adapter
+was exercised on Framework only.
+
+The shared Release build on Framework passed 33 CTest entries including
+the Python integrations, compiler-image handling with FP16 disabled,
+and independent SPIR-V validation. This was a correctness run. No
+throughput or device-to-device performance comparison was made.
