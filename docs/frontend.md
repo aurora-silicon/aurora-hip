@@ -1165,8 +1165,12 @@ For example, `amd_mixed_dot(0x11111111u, 0x22222222u, 3u, false)`
 returns 19. Passing `true` clamps the final result to the destination
 integer range. Passing `false` retains the low 32 bits.
 
-The shader uses 32-bit bitfield extraction and arithmetic. The SDK
-overloads for short pairs, byte vectors and half pairs are unsupported.
+Integer shaders use 32-bit bitfield extraction and arithmetic. On FP16
+devices, `amd_mixed_dot(half2, half2, float, bool)` widens the lanes to
+FP32 for the dot product and addition. Both flag values preserve finite
+out-of-unit-range results on the tested gfx1151 device. Aurora follows
+that behavior. Nonfinite inputs and overflow are unverified. Short-pair
+and byte-vector overloads are unsupported.
 The [packed dot test](../tests/intrinsics.hip) checks both signednesses
 and both saturation modes against a CPU reference with wide accumulators.
 

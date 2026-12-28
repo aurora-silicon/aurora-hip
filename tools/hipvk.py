@@ -625,6 +625,7 @@ def clang_preamble():
                   '#define half2(...) make_half2(__VA_ARGS__)'])
     for name, (result, params, _) in PACKED_OPS.items():
         lines.append(f'__device__ {result} {name}({", ".join(params)});')
+    lines.append('__device__ float amd_mixed_dot(half2, half2, float, bool);')
     for kind in ('int', 'unsigned'):
         lines.append(f'__device__ {kind} amd_mixed_dot({kind}, {kind}, {kind}, bool);')
     for name in ATOMICS:
@@ -1826,6 +1827,12 @@ def shader(args, body, helpers=None):
     if any('hipvk_fsub_rn(' in line for line in lines):
         lines.insert(2, 'float hipvk_fsub_rn(float a, float b) { precise float d = a - b; return d; }')
     needs_half = any(re.search(r'\b(?:float16_t|f16vec2)\b', line) for line in lines)
+    if needs_half and any('hipvk_mixed_dot(' in line for line in lines):
+        # Match the native finite dot2 results with either flag. Keep
+        # FP16 declarations out of integer-only shaders.
+        lines.insert(2, '''float hipvk_mixed_dot(f16vec2 a, f16vec2 b, float acc, bool saturate) {
+    return dot(vec2(a), vec2(b)) + acc;
+}''')
     # Only reachable helper definitions contribute feature requirements.
     lanes = {pair for line in lines for pair in
              re.findall(r'\bhipvk_lane_(index|xor|up|down)_(native|\d+)\(', line)}

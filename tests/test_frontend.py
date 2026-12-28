@@ -739,6 +739,7 @@ class Frontend(unittest.TestCase):
                               kernels.append((name, info.needs_half, info.half_mask,
                                               info.vec2_mask, info.vec4_mask)))
         self.assertEqual(kernels, [('packed_math', True, 0, 4, 0),
+                                   ('dot_pairs', True, 0, 2, 0),
                                    ('round_pairs', True, 0, 1, 0)])
         args = hipvk.arguments('half2* a, const __half2* b, half* c, float2* d, uint4* e')
         code, info = hipvk.shader(args, 'a[0] = b[1] + b[2];')
@@ -1738,6 +1739,17 @@ class Frontend(unittest.TestCase):
             self.assertEqual(code.count(f'v_{name}++'), 1)
         plain, _ = hipvk.shader(args, 'out[0] = 0u;')
         self.assertNotIn('hipvk_mixed_dot', plain)
+
+    def test_mixed_dot_half_features(self):
+        code, info = hipvk.shader(hipvk.arguments('int* x'),
+                                  'x[0] = amd_mixed_dot(x[0], x[1], 0, false);')
+        self.assertFalse(info.needs_half)
+        self.assertNotIn('f16vec2', code)
+        code, info = hipvk.shader(hipvk.arguments('half2* a, float* out'),
+                                  'out[0] = amd_mixed_dot(a[0], a[1], 1.0f, true);')
+        self.assertTrue(info.needs_half)
+        self.assertIn('float hipvk_mixed_dot(f16vec2', code)
+        self.assertIn('dot(vec2(a), vec2(b)) + acc', code)
 
     def test_packed_dot_arity(self):
         args = hipvk.arguments('unsigned* out')
