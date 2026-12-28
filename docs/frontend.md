@@ -417,7 +417,7 @@ and unsigned limits, subviews, counter wraparound and concurrent
 ticket allocation in global and shared memory. The
 [reduction test](../tests/reduce.hip) combines partial sums across blocks.
 
-## FP32 atomic addition
+## FP32 atomic addition and exchange
 
 `atomicAdd` accepts a writable `float*` device buffer or the address of
 a directly indexed element. It returns the value held at that address
@@ -433,7 +433,7 @@ __global__ void accumulate(float* totals, const unsigned* bins,
 }
 ```
 
-The compiler uses an integer compare-and-swap loop on the FP32 bit
+The compiler implements addition with a compare-and-swap loop on the FP32 bit
 pattern, so no Vulkan floating-point atomic extension is required.
 It evaluates the index and delta once and compares bits during retries
 so a NaN cannot prevent termination. Addition follows device FP32 rules,
@@ -446,8 +446,14 @@ atomic writes. Compound assignments and increments on that buffer,
 read-only targets and other float atomic operations are unsupported. See [the FP32 atomic test](../tests/float_atomic.hip)
 for contention, subviews, ordinary accesses, signed zero and NaN.
 
+`atomicExch(p, x)` replaces the word at `p` and returns the previous
+float. It uses integer exchange with bit casts, preserving signed zero
+and NaN payloads. The [exchange test](../tests/float_exchange.hip)
+checks that all submitted values occur exactly once among the returned
+values and the final stored word.
+
 One-dimensional static and dynamic FP32 shared arrays also support
-`atomicAdd`. All dynamic aliases use the same workgroup array, including
+`atomicAdd` and `atomicExch`. All dynamic aliases use the same workgroup array, including
 when an unsigned view initializes the bits. Use a block barrier between
 plain accesses and concurrent atomic updates. The [shared atomic test](../tests/shared_atomic.hip)
 checks the old values returned to 128 contending threads and the totals

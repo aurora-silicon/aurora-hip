@@ -1428,13 +1428,20 @@ class Frontend(unittest.TestCase):
         self.assertEqual(code.count('v_i++'), 1)
         self.assertEqual(code.count('hipvk_atomic_add_raw('), 3)
 
+    def test_float_exchange(self):
+        args = hipvk.arguments('float* out, float* state')
+        code, _ = hipvk.shader(args, 'unsigned i=0u; out[0] = atomicExch(&state[i++], -0.f);')
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertIn('uintBitsToFloat(atomicExchange(v_state[hipvk_offset_1 + uint(v_i++)]', code)
+        self.assertNotIn('atomicCompSwap', code)
+
     def test_float_atomic_rejections(self):
         args = hipvk.arguments('const float* src, float* a')
         for statement in [
             'atomicAdd(src, 1.0f);',
             '__shared__ float tile[1][2]; atomicAdd(&tile[0][1], 1.0f);',
             '__shared__ float tile[1]; atomicAdd(&tile[1], 1.0f);',
-            'atomicAdd(a, 1.0f); atomicExch(a, 0.0f);',
+            'atomicExch(src, 0.0f);',
             'atomicAdd(a, 1.0f); atomicCAS(a, 0.0f, 1.0f);',
             'atomicAdd(a, 1.0f); a[0] += 2.0f;',
             'atomicAdd(a, 1.0f); a[0]++;',

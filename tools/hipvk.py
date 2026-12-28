@@ -543,6 +543,7 @@ def clang_preamble():
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
         '__device__ float atomicAdd(float*, float);',
+        '__device__ float atomicExch(float*, float);',
     ]
     for kind in ('float', 'int', 'unsigned'):
         lines.append(f'__device__ {kind} __ldg(const {kind}*);')
@@ -811,12 +812,16 @@ def atomic_call(body, start, name, storage, helpers, masks):
                     for expr in [*indices, args[1]]]
         return f'{ATOMICS[name]}_{pointer}({", ".join(operands)})', end
     if target.shader_type == 'float':
-        if name != 'atomicAdd' or not target.float_atomic or target.readonly:
-            raise ValueError(f'{name}: expected atomicAdd on a writable float buffer or 1D shared array')
+        if name not in ('atomicAdd', 'atomicExch') or not target.float_atomic or target.readonly:
+            raise ValueError(f'{name}: expected atomicAdd or atomicExch on a writable float buffer or 1D shared array')
         pointer = address.split('[', 1)[0].strip()
         index, = checked_indices(address, len(pointer), pointer, target)
         index = lower_body(index, storage, helpers, masks)
         delta = lower_body(args[1], storage, helpers, masks)
+        if name == 'atomicExch':
+            offset = f'{target.offset} + ' if target.offset else ''
+            raw = f'v_{target.shared_name or pointer}[{offset}uint({index})]'
+            return f'uintBitsToFloat(atomicExchange({raw}, floatBitsToUint(float({delta}))))', end
         return f'hipvk_atomic_add_{target.shared_name or pointer}(uint({index}), float({delta}))', end
     if target.readonly or target.shader_type not in ('int', 'uint'):
         raise ValueError(f'{name} requires a writable 32-bit integer address')
@@ -1553,6 +1558,8 @@ def shader(args, body, helpers=None):
     # Give only float atomic targets a uint view. Every access to a given
     # argument then uses the same descriptor and subview offset.
     add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))
+    exchange_targets = set(re.findall(rf'\batomicExch\s*\(\s*&?\s*({IDENT})\b', body))
+    atomic_targets = add_targets | exchange_targets
     block_votes = any(re.search(rf'\b{name}\b', body) for name in BLOCK_VOTES)
     half_mask = vec2_mask = vec4_mask = 0
     scalars = []
@@ -1569,7 +1576,7 @@ def shader(args, body, helpers=None):
                     vec2_mask |= 1 << binding
                 else:
                     vec4_mask |= 1 << binding
-            float_atomic = arg.shader_type == 'float' and arg.name in add_targets and not arg.readonly
+            float_atomic = arg.shader_type == 'float' and arg.name in atomic_targets and not arg.readonly
             storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly,
                                         float_atomic=float_atomic)
             element = 'uint' if float_atomic else arg.shader_type
@@ -1585,7 +1592,7 @@ def shader(args, body, helpers=None):
     scalars.extend(f'    uint {item.offset};' for item in storage.values())
     lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
     for name, item in storage.items():
-        if item.float_atomic:
+        if item.float_atomic and name in add_targets:
             lines.append(float_atomic_helper(name, item.offset))
     # Workgroup arrays are module-scoped in GLSL. Preserve their launch
     # requirements even if the shader compiler removes unused storage.
@@ -1626,14 +1633,14 @@ def shader(args, body, helpers=None):
         static_bytes += 4 * math.prod(extents)
         if static_bytes > 0xffffffff:
             raise ValueError('static shared storage exceeds 32-bit size')
-        atomic = shader_type(kind) == 'float' and name in add_targets
+        atomic = shader_type(kind) == 'float' and name in atomic_targets
         if atomic and len(extents) != 1:
-            raise ValueError('float atomicAdd requires a one-dimensional shared array')
+            raise ValueError('FP32 atomics require a one-dimensional shared array')
         storage[name] = Storage(shader_type(kind), extents=extents, float_atomic=atomic,
                                 shared_name=name, encoded_shared=atomic)
         element = 'uint' if atomic else shader_type(kind)
         lines.append(f'shared {element} v_{name}{dimensions};')
-        if atomic:
+        if atomic and name in add_targets:
             lines.append(float_atomic_helper(name, '0u'))
         return ''
 
@@ -1643,7 +1650,7 @@ def shader(args, body, helpers=None):
         # HIP gives every extern array the same byte base. Keep a typed
         # lvalue for homogeneous declarations, including signed atomics.
         kinds = {storage[name].shader_type for name in dynamic_names}
-        atomic = any(name in add_targets and storage[name].shader_type == 'float'
+        atomic = any(name in atomic_targets and storage[name].shader_type == 'float'
                      for name in dynamic_names)
         kind = next(iter(kinds)) if len(kinds) == 1 and not atomic else 'uint'
         base = dynamic_names[0]
@@ -1652,7 +1659,8 @@ def shader(args, body, helpers=None):
         # the actual nonzero word count after checking device limits.
         lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 16384u;')
         lines.append(f'shared {kind} v_{base}[hipvk_dynamic_words];')
-        if atomic:
+        if atomic and any(name in add_targets and storage[name].shader_type == 'float'
+                          for name in dynamic_names):
             lines.append(float_atomic_helper(base, '0u'))
         for name in dynamic_names:
             storage[name] = replace(storage[name], shared_name=base,

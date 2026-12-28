@@ -92,6 +92,7 @@ def main():
             ('tests/compiler_guard.hip', []),
             ('tests/memory_info.cpp', []),
             ('tests/shared_atomic.hip', []),
+            ('tests/float_exchange.hip', []),
             ('tests/driver_graph.cpp', []),
             ('tests/shared_signed.hip', []), ('tests/driver_volume.cpp', []),
             ('tests/packed_symmetric.cpp', ['-lhipblas', '-lrocblas']),
