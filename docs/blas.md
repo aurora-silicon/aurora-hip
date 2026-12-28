@@ -26,6 +26,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSdgmm` | Scale each row or column of A by a diagonal vector | Signed, zero broadcasts one value |
 | `hipblasSsymm` | Multiply a general matrix by a symmetric matrix on either side | Column-major matrices |
+| `hipblasSspmv` | y = αAx + βy for a packed symmetric matrix | Signed, nonzero |
+| `hipblasSspr` | A += αxxᵀ in packed symmetric storage | Signed, nonzero |
 | `hipblasSsbmv` | y = αAx + βy for a symmetric band matrix | Signed, nonzero |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
@@ -233,6 +235,27 @@ the current coefficients.
 [The SYMM test](../tests/symm.cpp) checks both sides and triangles
 against dense CPU products. It fills the unused triangle with NaNs
 and checks the padding, including for matrices of order one.
+
+## FP32 packed symmetric operations
+
+`hipblasSspmv` computes **y = αAx + βy**. `hipblasSspr` updates the
+packed triangle in place with **A += αxxᵀ**. Store the selected triangle
+column by column, including its diagonal, in `n * (n + 1) / 2` contiguous
+elements. Use 64-bit arithmetic for the allocation size. For a 3 × 3
+matrix, the two orders in zero-based notation are
+
+| Triangle | Packed entries |
+| --- | --- |
+| Upper | A00, A01, A11, A02, A12, A22 |
+| Lower | A00, A10, A20, A11, A21, A22 |
+
+There is no leading dimension. Both routines accept signed nonzero
+increments and take the lowest address of each vector view. Keep the
+output separate from the other operands, including device coefficients.
+Host coefficients are captured by value. Device coefficients are read
+on each replay. Zero α skips the product or update, and zero β suppresses
+reads of y. The [packed tests](../tests/packed_symmetric.cpp) compare
+both layouts to dense products and rank-one updates.
 
 ## FP32 symmetric band matrix–vector products
 

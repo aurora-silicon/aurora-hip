@@ -85,6 +85,15 @@ int main() {
     CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 14 && out[1] == 32);
 
+    // Packed [[1,2],[2,3]] times [14,32], then add the outer product.
+    CHECK(cublasSspmv(handle, CUBLAS_FILL_MODE_UPPER, 2, &one, x, gram, 1,
+                      &zero, gram + 2, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[2] == 78 && out[3] == 124);
+    CHECK(cublasSspr(handle, CUBLAS_FILL_MODE_UPPER, 2, &one, gram, 1, x) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, x, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 197 && out[1] == 450 && out[2] == 1027 && out[3] == 4);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

@@ -256,7 +256,39 @@ enum hipMemoryType {
     hipMemoryTypeUnregistered,
     hipMemoryTypeHost,
     hipMemoryTypeDevice,
-    hipMemoryTypeManaged
+    hipMemoryTypeManaged,
+    hipMemoryTypeArray = 10,
+    hipMemoryTypeUnified = 11
+};
+struct hip_Memcpy2D {
+    size_t srcXInBytes, srcY;
+    hipMemoryType srcMemoryType;
+    const void* srcHost;
+    hipDeviceptr_t srcDevice;
+    hipArray_t srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes, dstY;
+    hipMemoryType dstMemoryType;
+    void* dstHost;
+    hipDeviceptr_t dstDevice;
+    hipArray_t dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes, Height;
+};
+struct HIP_MEMCPY3D {
+    size_t srcXInBytes, srcY, srcZ, srcLOD;
+    hipMemoryType srcMemoryType;
+    const void* srcHost;
+    hipDeviceptr_t srcDevice;
+    hipArray_t srcArray;
+    size_t srcPitch, srcHeight;
+    size_t dstXInBytes, dstY, dstZ, dstLOD;
+    hipMemoryType dstMemoryType;
+    void* dstHost;
+    hipDeviceptr_t dstDevice;
+    hipArray_t dstArray;
+    size_t dstPitch, dstHeight;
+    size_t WidthInBytes, Height, Depth;
 };
 constexpr unsigned hipHostMallocDefault = 0, hipHostMallocMapped = 2;
 enum hipPointer_attribute {
@@ -287,6 +319,8 @@ struct hipPointerAttribute_t {
     unsigned allocationFlags;
 };
 using hipDevice_t = int;
+using hipCtx_t = struct ihipCtx_t*;
+hipError_t hipCtxGetCurrent(hipCtx_t* ctx);
 enum hipDeviceAttribute_t {
     hipDeviceAttributeCanMapHostMemory = 3,
     hipDeviceAttributeIntegrated = 16,
@@ -339,6 +373,13 @@ hipError_t hipExtLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args
 hipError_t hipGraphExecChildGraphNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
                                                hipGraph_t child);
 hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams* params);
+hipError_t hipDrvGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
+                                     const hipGraphNode_t* deps, size_t count,
+                                     const HIP_MEMCPY3D* params, hipCtx_t ctx);
+hipError_t hipDrvGraphMemcpyNodeGetParams(hipGraphNode_t node, HIP_MEMCPY3D* params);
+hipError_t hipDrvGraphMemcpyNodeSetParams(hipGraphNode_t node, const HIP_MEMCPY3D* params);
+hipError_t hipDrvGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                              const HIP_MEMCPY3D* params, hipCtx_t ctx);
 hipError_t hipGraphMemcpyNodeGetParams(hipGraphNode_t node, hipMemcpy3DParms* params);
 hipError_t hipGraphMemsetNodeGetParams(hipGraphNode_t node, hipMemsetParams* params);
 hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
@@ -482,6 +523,11 @@ hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);
 hipError_t hipMalloc3D(hipPitchedPtr* dst, hipExtent extent);
+hipError_t hipMemcpyParam2D(const hip_Memcpy2D* copy);
+hipError_t hipMemcpyParam2DAsync(const hip_Memcpy2D* copy, hipStream_t stream = nullptr);
+hipError_t hipDrvMemcpy2DUnaligned(const hip_Memcpy2D* copy);
+hipError_t hipDrvMemcpy3D(const HIP_MEMCPY3D* copy);
+hipError_t hipDrvMemcpy3DAsync(const HIP_MEMCPY3D* copy, hipStream_t stream);
 hipError_t hipMemcpy3D(const hipMemcpy3DParms* params);
 hipError_t hipMemcpy3DAsync(const hipMemcpy3DParms* params, hipStream_t stream = nullptr);
 hipError_t hipMemset3D(hipPitchedPtr dst, int value, hipExtent extent);

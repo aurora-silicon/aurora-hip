@@ -864,9 +864,18 @@ This needs four bytes per thread. Use explicit index offsets to keep
 regions separate. With one element type, aliases support the same
 operations as a single dynamic array. With mixed types, the shader
 stores unsigned words. Use plain assignments for float and signed
-integer stores, and use the unsigned view for integer atomics.
+integer stores. Integer atomics return the previous value with the
+signedness of the addressed view. For signed `atomicMin` and `atomicMax`,
+a compare-and-swap loop compares signed values and retries if another
+thread changes the word. The index and operand are evaluated once.
+Signed addition, subtraction, bitwise operations, exchange and CAS use
+the same underlying 32 bits directly. `atomicInc` and `atomicDec` still
+require an unsigned target.
+
 The [alias test](../tests/shared_alias.hip) checks cross-thread reads
-through four names at three allocation sizes.
+through four names at three allocation sizes. The [signed atomic
+test](../tests/shared_signed.hip) checks return values, signed limits
+and concurrent updates observed through the unsigned view.
 
 The frontend counts static array bytes from the declared dimensions.
 It emits specialization ID 3 for the dynamic length in 32-bit words.

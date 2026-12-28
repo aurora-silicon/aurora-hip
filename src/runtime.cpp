@@ -17,6 +17,8 @@
 #include <utility>
 #include <variant>
 
+struct ihipCtx_t {};
+static ihipCtx_t primaryContext;
 struct ihipStream_t {
     unsigned flags{};
     uint64_t tail{};
@@ -533,6 +535,12 @@ hipError_t hipGetDeviceCount(int* count) {
     *count = runtime().status == hipSuccess;
     return hipInit(0);
 }
+hipError_t hipCtxGetCurrent(hipCtx_t* ctx) {
+    if (!ctx) return record(hipErrorInvalidValue);
+    if (auto rc = hipInit(0)) return rc;
+    *ctx = &primaryContext;
+    return hipSuccess;
+}
 hipError_t hipGetDevice(int* device) {
     if (!device)
         return record(hipErrorInvalidValue);
@@ -1009,6 +1017,68 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
     });
 }
 } // namespace
+
+// Driver descriptors use separate host and device fields. Normalize once so
+// range checks, stream ordering and captured parameters match runtime copies.
+template<class Copy>
+static hipError_t driverParams(const Copy* c, hipMemcpy3DParms& p) {
+    if (!c) return record(hipErrorInvalidValue);
+    p.extent = {c->WidthInBytes, c->Height, 1};
+    p.srcPos = {c->srcXInBytes, c->srcY, 0};
+    p.dstPos = {c->dstXInBytes, c->dstY, 0};
+    if constexpr (std::is_same_v<Copy, HIP_MEMCPY3D>) {
+        if (c->srcLOD || c->dstLOD) return record(hipErrorInvalidValue);
+        p.extent.depth = c->Depth;
+        p.srcPos.z = c->srcZ;
+        p.dstPos.z = c->dstZ;
+        p.srcPtr.ysize = c->srcHeight;
+        p.dstPtr.ysize = c->dstHeight;
+    }
+    auto endpoint = [&](hipPitchedPtr& ptr, hipPos pos, hipMemoryType type,
+                        const void* host, void* device, size_t pitch) {
+        switch (type) {
+        case hipMemoryTypeHost: ptr.ptr = const_cast<void*>(host); break;
+        case hipMemoryTypeDevice: ptr.ptr = device; break;
+        case hipMemoryTypeArray:
+        case hipMemoryTypeUnified:
+        case hipMemoryTypeManaged: return hipErrorNotSupported;
+        default: return hipErrorInvalidValue;
+        }
+        ptr.pitch = ptr.xsize = pitch;
+        // A single plane needs no explicit distance to the next slice.
+        if (!ptr.ysize && !pos.z && p.extent.depth == 1) {
+            if (pos.y > SIZE_MAX - p.extent.height) return hipErrorInvalidValue;
+            ptr.ysize = pos.y + p.extent.height;
+        }
+        return hipSuccess;
+    };
+    if (auto rc = endpoint(p.srcPtr, p.srcPos, c->srcMemoryType, c->srcHost, c->srcDevice,
+                           c->srcPitch)) return record(rc);
+    if (auto rc = endpoint(p.dstPtr, p.dstPos, c->dstMemoryType, c->dstHost, c->dstDevice,
+                           c->dstPitch)) return record(rc);
+    bool fromHost = c->srcMemoryType == hipMemoryTypeHost;
+    bool toHost = c->dstMemoryType == hipMemoryTypeHost;
+    p.kind = fromHost ? (toHost ? hipMemcpyHostToHost : hipMemcpyHostToDevice)
+                      : (toHost ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice);
+    return hipSuccess;
+}
+
+template<class Copy>
+static hipError_t driverCopy(const Copy* c, bool async, hipStream_t stream) {
+    hipMemcpy3DParms p{};
+    if (auto rc = driverParams(c, p)) return rc;
+    return volumeTransfer(p, false, 0, async, stream);
+}
+
+hipError_t hipMemcpyParam2D(const hip_Memcpy2D* c) { return driverCopy(c, false, nullptr); }
+hipError_t hipDrvMemcpy2DUnaligned(const hip_Memcpy2D* c) { return hipMemcpyParam2D(c); }
+hipError_t hipMemcpyParam2DAsync(const hip_Memcpy2D* c, hipStream_t stream) {
+    return driverCopy(c, true, stream);
+}
+hipError_t hipDrvMemcpy3D(const HIP_MEMCPY3D* c) { return driverCopy(c, false, nullptr); }
+hipError_t hipDrvMemcpy3DAsync(const HIP_MEMCPY3D* c, hipStream_t stream) {
+    return driverCopy(c, true, stream);
+}
 
 hipError_t hipMemcpy3D(const hipMemcpy3DParms* p) {
     return p ? volumeTransfer(*p, false, 0, false, nullptr) : record(hipErrorInvalidValue);
@@ -2598,6 +2668,46 @@ hipError_t hipGraphMemcpyNodeSetParams(hipGraphNode_t node,
 hipError_t hipGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
                                         hipMemcpy3DParms* params) {
     return replaceNode(&exec, node, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
+}
+
+hipError_t hipDrvGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
+                                     const hipGraphNode_t* deps, size_t count,
+                                     const HIP_MEMCPY3D* params, hipCtx_t ctx) {
+    if (ctx != &primaryContext) return record(hipErrorInvalidValue);
+    hipMemcpy3DParms p{};
+    if (auto rc = driverParams(params, p)) return rc;
+    return hipGraphAddMemcpyNode(node, graph, deps, count, &p);
+}
+
+hipError_t hipDrvGraphMemcpyNodeSetParams(hipGraphNode_t node, const HIP_MEMCPY3D* params) {
+    hipMemcpy3DParms p{};
+    if (auto rc = driverParams(params, p)) return rc;
+    return hipGraphMemcpyNodeSetParams(node, &p);
+}
+
+hipError_t hipDrvGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                              const HIP_MEMCPY3D* params, hipCtx_t ctx) {
+    if (ctx != &primaryContext) return record(hipErrorInvalidValue);
+    hipMemcpy3DParms p{};
+    if (auto rc = driverParams(params, p)) return rc;
+    return hipGraphExecMemcpyNodeSetParams(exec, node, &p);
+}
+
+hipError_t hipDrvGraphMemcpyNodeGetParams(hipGraphNode_t node, HIP_MEMCPY3D* params) {
+    if (!params) return record(hipErrorInvalidValue);
+    hipMemcpy3DParms p{};
+    if (auto rc = hipGraphMemcpyNodeGetParams(node, &p)) return rc;
+    // Captured default copies always bind two GPU-visible allocations.
+    const bool sh = p.kind == hipMemcpyHostToDevice || p.kind == hipMemcpyHostToHost;
+    const bool dh = p.kind == hipMemcpyDeviceToHost || p.kind == hipMemcpyHostToHost;
+    *params = {
+        p.srcPos.x, p.srcPos.y, p.srcPos.z, 0, sh ? hipMemoryTypeHost : hipMemoryTypeDevice,
+        sh ? p.srcPtr.ptr : nullptr, sh ? nullptr : p.srcPtr.ptr, nullptr, p.srcPtr.pitch, p.srcPtr.ysize,
+        p.dstPos.x, p.dstPos.y, p.dstPos.z, 0, dh ? hipMemoryTypeHost : hipMemoryTypeDevice,
+        dh ? p.dstPtr.ptr : nullptr, dh ? nullptr : p.dstPtr.ptr, nullptr, p.dstPtr.pitch, p.dstPtr.ysize,
+        p.extent.width, p.extent.height, p.extent.depth
+    };
+    return hipSuccess;
 }
 
 hipError_t hipGraphAddMemcpyNode1D(hipGraphNode_t* node, hipGraph_t graph,

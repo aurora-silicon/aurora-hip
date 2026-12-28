@@ -534,6 +534,14 @@ bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long 
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
+// Add row i to this bias for a stored (i,j) in column-packed storage.
+// The host validates the final offset in 64 bits. Halve the even factor
+// first so an intermediate product cannot overflow a 32-bit shader index.
+__device__ unsigned packed_bias(unsigned n, unsigned upper, unsigned j) {
+    unsigned factor = upper != 0u ? j + 1u : 2u * n - j - 1u;
+    return (j & 1u) == 0u ? (j / 2u) * factor : j * (factor / 2u);
+}
+
 // Each selected matrix element has one writer. Do not mirror the update
 // into the other triangle, which may hold unrelated application data.
 __global__ void ssyr_kernel(unsigned n, unsigned upper, const float* x, unsigned x0, unsigned incx,
@@ -543,9 +551,10 @@ __global__ void ssyr_kernel(unsigned n, unsigned upper, const float* x, unsigned
     if (alpha == 0.0f) return;
     for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
         float factor = alpha * x[x0 + col * incx];
+        unsigned bias = lda == 0u ? packed_bias(n, upper, col) : col * lda;
         for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
             if (upper != 0u ? row <= col : row >= col)
-                a[a0 + row + col * lda] += x[x0 + row * incx] * factor;
+                a[a0 + row + bias] += x[x0 + row * incx] * factor;
         }
     }
 }
@@ -598,7 +607,7 @@ __global__ void sgbmv_kernel(unsigned rows, unsigned inner, unsigned below, unsi
 
 // Reflect the row and column across the diagonal before loading A. The
 // unused triangle may contain arbitrary data, including NaNs.
-__global__ void ssymv_kernel(unsigned n, unsigned upper, unsigned bandwidth,
+__global__ void ssymv_kernel(unsigned n, unsigned upper, unsigned bandwidth, unsigned isPacked,
                              const float* a, unsigned diagonal, unsigned pitch,
                              const float* x, unsigned x0, unsigned incx, float* y, unsigned y0,
                              unsigned incy, float hostAlpha, float hostBeta, const float* alphaPtr,
@@ -615,7 +624,9 @@ __global__ void ssymv_kernel(unsigned n, unsigned upper, unsigned bandwidth,
             unsigned end = limit < n ? limit : n;
             for (unsigned col = first; col < end; ++col) {
                 bool stored = upper != 0u ? row <= col : row >= col;
-                unsigned pos = stored ? row + col * pitch : col + row * pitch;
+                unsigned i = stored ? row : col;
+                unsigned j = stored ? col : row;
+                unsigned pos = i + (isPacked != 0u ? packed_bias(n, upper, j) : j * pitch);
                 sum += a[diagonal + pos] * x[x0 + col * incx];
             }
             value = alpha * sum;
@@ -1229,13 +1240,18 @@ hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* a
 }
 
 namespace {
+uint64_t packed_last(int n) {
+    return uint64_t(n) * (uint64_t(n) + 1) / 2 - 1;
+}
+
 hipblasStatus_t symmetric_update(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
     const float* alpha, const float* x, int incx, const float* y, int incy, float* a, int lda,
-    bool rankTwo) {
+    bool rankTwo, bool packed = false) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || lda < std::max(1, n) || !incx || (rankTwo && !incy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || (!packed && lda < std::max(1, n)) || !incx || (rankTwo && !incy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     if (!alpha) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
@@ -1257,7 +1273,7 @@ hipblasStatus_t symmetric_update(hipblasHandle_t handle, hipblasFillMode_t uplo,
             return scale == 0 ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
         }
     }
-    const auto last = last_element(n, n, lda);
+    const auto last = packed ? packed_last(n) : last_element(n, n, lda);
     if (!view(a, last, va)) return HIPBLAS_STATUS_INVALID_VALUE;
     const int64_t end = va.offset + last;
     auto input_view = [&](const float* data, int inc, View& v) {
@@ -1279,6 +1295,11 @@ hipblasStatus_t symmetric_update(hipblasHandle_t handle, hipblasFillMode_t uplo,
         va.offset, lda, scale, p.base, p.offset, unsigned(device)));
 }
 } // namespace
+
+hipblasStatus_t hipblasSspr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                            const float* alpha, const float* x, int incx, float* a) {
+    return symmetric_update(handle, uplo, n, alpha, x, incx, nullptr, 0, a, 0, false, true);
+}
 
 hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                             const float* alpha, const float* x, int incx, float* a, int lda) {
@@ -1345,11 +1366,11 @@ hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, i
 namespace {
 hipblasStatus_t symmetric_mv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n, int k,
     const float* alpha, const float* a, int lda, const float* x, int incx, const float* beta,
-    float* y, int incy, bool banded) {
+    float* y, int incy, bool banded, bool packed = false) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || k < 0 || !incx || !incy || (banded ? lda <= k : lda < std::max(1, n)))
+    if (n < 0 || k < 0 || !incx || !incy || (!packed && (banded ? lda <= k : lda < std::max(1, n))))
         return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
@@ -1377,7 +1398,7 @@ hipblasStatus_t symmetric_mv(hipblasHandle_t handle, hipblasFillMode_t uplo, int
         product = false;
     }
     if (product) {
-        const auto last = last_element(banded ? k + 1 : n, n, lda);
+        const auto last = packed ? packed_last(n) : last_element(banded ? k + 1 : n, n, lda);
         if (!view(a, last, va) || !vector_view(x, n, incx, vx) ||
             out.overlaps(VectorRange(vx, n, incx)) ||
             (va.base == vy.base && va.offset <= out.last && out.first <= int64_t(va.offset + last)))
@@ -1389,11 +1410,18 @@ hipblasStatus_t symmetric_mv(hipblasHandle_t handle, hipblasFillMode_t uplo, int
     const bool upper = uplo == HIPBLAS_FILL_MODE_UPPER;
     const unsigned diagonal = va.offset + (banded && upper && product ? unsigned(k) : 0u);
     return status(hipLaunchKernelGGL(ssymv_kernel, groups(n, 128), 128, 0, ctx->stream,
-        n, unsigned(upper), banded ? k : n - 1, va.base, diagonal, banded ? lda - 1 : lda, vx.base, vx.offset,
+        n, unsigned(upper), banded ? k : n - 1, unsigned(packed), va.base, diagonal,
+        banded ? lda - 1 : lda, vx.base, vx.offset,
         incx, vy.base, vy.offset, incy, scaleA, scaleY, p.base, p.offset, q.base, q.offset,
         unsigned(device)));
 }
 } // namespace
+
+hipblasStatus_t hipblasSspmv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const float* alpha, const float* a, const float* x,
+                             int incx, const float* beta, float* y, int incy) {
+    return symmetric_mv(handle, uplo, n, 0, alpha, a, 0, x, incx, beta, y, incy, false, true);
+}
 
 hipblasStatus_t hipblasSsbmv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n, int k,
                              const float* alpha, const float* a, int lda, const float* x,

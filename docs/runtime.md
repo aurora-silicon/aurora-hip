@@ -494,6 +494,27 @@ The [volume test](../tests/volume_memory.cpp) checks different plane
 strides, partial planes, nonzero offsets and replay after editing the
 original copy parameters.
 
+### Driver copy descriptors
+
+Use `hip_Memcpy2D` with `hipMemcpyParam2D`, `hipMemcpyParam2DAsync` or
+`hipDrvMemcpy2DUnaligned`. For a volume, pass `HIP_MEMCPY3D` to
+`hipDrvMemcpy3D` or `hipDrvMemcpy3DAsync`. Select `hipMemoryTypeHost`
+and the host field or `hipMemoryTypeDevice` and the device field for
+each endpoint. Array and unified memory tags are unsupported. Both LODs
+must be zero. Use byte offsets for X and a row count for each slice
+height. The height can be zero for a single plane beginning at Z zero.
+The [driver copy test](../tests/driver_volume.cpp) checks padding and
+partial transfers with different source and destination strides.
+
+Use `hipCtxGetCurrent` to obtain the runtime's single primary context for
+`hipDrvGraphAddMemcpyNode` and `hipDrvGraphExecMemcpyNodeSetParams`.
+There is no context switching. Graph copies use the alignment and
+allocation rules below. The [driver graph test](../tests/driver_graph.cpp)
+uses `hipDrvGraphMemcpyNodeSetParams` before instantiation, edits the
+executable and reads back the original region with
+`hipDrvGraphMemcpyNodeGetParams`. The getter reports normalized slice
+heights and represents default device copies with two device pointers.
+
 ## Building a graph explicitly
 
 Start with `hipGraphCreate(&graph, 0)`. Add independent roots with zero

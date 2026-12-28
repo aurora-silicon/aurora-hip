@@ -416,6 +416,72 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trsm(a, v)
 
+    def test_packed_symmetric_graph(self):
+        rng = np.random.default_rng(818)
+        ctx = ar._context()
+        for upper, n in itertools.product((False, True), (1, 137)):
+            with (self.subTest(upper=upper, n=n), ar.Array(n * (n + 1) // 2) as packed,
+                  ar.Array(n) as x, ar.Array(n) as y, ar.Array(n) as out):
+                with (patch.object(ctx, 'spr', wraps=ctx.spr) as rank,
+                      patch.object(ctx, 'spmv', wraps=ctx.spmv) as mv,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.spr(x, packed, upper=upper, alpha=-.5), packed)
+                    self.assertIs(ar.spmv(packed, y, out, upper=upper, alpha=.75, beta=-.25), out)
+                self.addCleanup(graph.close)
+                rank.assert_called_once()
+                mv.assert_called_once()
+                self.assertEqual(rank.call_args.args[6].value, packed.numpy().ctypes.data)
+                self.assertEqual(mv.call_args.args[4].value, packed.numpy().ctypes.data)
+                self.assertEqual(mv.call_args.args[8].value, out.numpy().ctypes.data)
+                # NumPy enumerates triangles by row. Swap the indices to
+                # obtain consecutive BLAS columns in the opposite triangle.
+                cols, rows = np.tril_indices(n) if upper else np.triu_indices(n)
+                seed = rng.normal(scale=.25, size=(n, n))
+                dense = seed + seed.T
+                packed.numpy()[:] = dense[rows, cols]
+                for _ in range(3):
+                    x.numpy()[:] = rng.normal(scale=.25, size=n)
+                    y.numpy()[:] = rng.normal(size=n)
+                    out.numpy()[:] = rng.normal(size=n)
+                    delta = x.numpy().astype(np.float64)
+                    dense -= .5 * np.outer(delta, delta)
+                    expected = .75 * (dense @ y.numpy()) - .25 * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_allclose(packed.numpy(), dense[rows, cols],
+                                               atol=5.e-7, rtol=1.e-6)
+                    np.testing.assert_allclose(out.numpy(), expected, atol=1.e-5, rtol=1.e-5)
+                graph.close()
+                out.numpy().fill(np.nan)
+                ar.spmv(packed, y, out, upper=upper)
+                ar.synchronize()
+                np.testing.assert_allclose(out.numpy(), dense @ y.numpy(), atol=1.e-5, rtol=1.e-5)
+
+    def test_packed_symmetric_invalid(self):
+        with (ar.Array(6) as packed, ar.Array(3) as x, ar.Array(3) as out,
+              ar.Array((2, 3)) as matrix, ar.Array(1) as one, ar.Array(3, np.int32) as integer):
+            for bad in (matrix, one, x):
+                with self.assertRaises(ValueError):
+                    ar.spmv(bad, x, out)
+                with self.assertRaises(ValueError):
+                    ar.spr(x, bad)
+            for args in ((packed, x, x), (packed, x, one), (packed, matrix, out),
+                         (one, one, one)):
+                with self.assertRaises(ValueError):
+                    ar.spmv(*args)
+            with self.assertRaises(ValueError):
+                ar.spr(one, one)
+            with self.assertRaises(TypeError):
+                ar.spr(integer, packed)
+            with self.assertRaises(TypeError):
+                ar.spmv(packed, integer, out)
+            packed.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.spr(x, packed)
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.spmv(packed, x, out)
+
     def test_sbmv_graph(self):
         rng = np.random.default_rng(871)
         ctx = ar._context()

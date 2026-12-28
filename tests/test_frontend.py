@@ -101,7 +101,7 @@ class Frontend(unittest.TestCase):
             }}"""
             host = hipvk.translate(source)
             glsl = compile_shader.call_args.args[0]
-            self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
+            self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 16384u;', glsl)
             self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
             self.assertRegex(host, r'56, true, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
         for declaration in [
@@ -151,6 +151,42 @@ class Frontend(unittest.TestCase):
         self.assertEqual(code.count('v_i++'), 1)
         self.assertIn('uintBitsToFloat(v_f[(v_f[1])])', code)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_shared_signed_atomics(self, compile_shader):
+        source = (Path(__file__).parent / 'shared_signed.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertEqual(code.count('atomicCompSwap(v_raw[i0], expected, desired)'), 2)
+            self.assertEqual(code.count('[hipvk_dynamic_words]'), 1)
+            self.assertIn('uint(min(int(expected), int(limit)))', code)
+            self.assertIn('uint(max(int(expected), int(limit)))', code)
+            for call in ('atomicAdd', 'atomicAnd', 'atomicOr', 'atomicXor',
+                         'atomicExchange', 'atomicCompSwap'):
+                self.assertIn(f'int({call}(v_raw[0], uint(', code)
+            self.assertIn('int(atomicAdd(v_raw[0], 0u - uint(-2147483647 - 1)))', code)
+            self.assertNotIn('v_values[', code)
+        args = hipvk.arguments('int *out')
+        code, info = hipvk.shader(args, """
+            extern __shared__ int first[];
+            extern __shared__ float second[];
+            int i = 0;
+            int j = 1;
+            out[0] = atomicMin(&first[i++], j++);
+            out[1] = atomicCAS(&first[i++], -1, j++);
+        """)
+        self.assertEqual((info.dynamic, info.static_bytes), (True, 0))
+        self.assertEqual(code.count('v_i++'), 2)
+        self.assertEqual(code.count('v_j++'), 2)
+        self.assertNotIn('hipvk_atomicMax', code)
+        plain, _ = hipvk.shader(args, """
+            extern __shared__ int first[];
+            extern __shared__ int second[];
+            out[0] = atomicMin(second, -2);
+        """)
+        self.assertIn('atomicMin(v_first[0], -2)', plain)
+        self.assertNotIn('atomicCompSwap', plain)
+
     def test_shared_alias_errors(self):
         args = hipvk.arguments('unsigned* out, int n')
         declarations = 'extern __shared__ int a[]; extern __shared__ float f[];'
@@ -160,7 +196,8 @@ class Frontend(unittest.TestCase):
             ('out[0] = b[1]; extern __shared__ unsigned b[];', 'before declaration'),
             (declarations + 'a[0] += 2;', 'compound stores'),
             (declarations + '++f[0];', 'compound stores'),
-            (declarations + 'atomicMin(a, 3);', 'unsigned atomic'),
+            (declarations + 'atomicInc(a, 3u);', 'unsigned 32-bit'),
+            (declarations + 'atomicMin(&a[-1], 3);', 'out of bounds'),
             (declarations + 'out[0] = unsigned(a[0][0]);', 'complete indices'),
             (declarations + 'f[-1] = 0.0f;', 'out of bounds'),
         ]:

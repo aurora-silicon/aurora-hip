@@ -71,6 +71,8 @@ to a reversed row using a negative increment. The `cublasSgbmv` call
 uses the packed lower band of a matrix to compute a transposed product.
 The client also checks `cublasSsbmv` with the reflected triangle and
 `cublasStbmv` and `cublasStbsv` with the original lower band.
+The packed symmetric operations `cublasSspmv` and `cublasSspr` read
+and update a single column-packed triangle.
 The [CUDA test](../tests/cuda.cu) creates and selects a private memory
 pool, uses `cudaMallocAsync` and `cudaFreeAsync`, then trims and destroys
 the pool.

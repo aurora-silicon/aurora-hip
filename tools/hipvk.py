@@ -329,6 +329,13 @@ COUNTER_OPS = {
     'atomicInc': 'expected >= limit ? 0u : expected + 1u',
     'atomicDec': '(expected == 0u || expected > limit) ? limit : expected - 1u',
 }
+# On a mixed dynamic array the backing word is unsigned. Compare its
+# signed interpretation, but preserve every bit in the CAS itself.
+SIGNED_EXTREMA = {
+    'atomicMin': 'uint(min(int(expected), int(limit)))',
+    'atomicMax': 'uint(max(int(expected), int(limit)))',
+}
+CAS_UPDATES = {**COUNTER_OPS, **SIGNED_EXTREMA}
 ATOMICS = {
     **{name: 'hipvk_' + name for name in COUNTER_OPS},
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
@@ -768,7 +775,7 @@ def float_atomic_helper(name, offset):
 }}"""
 
 
-def counter_helper(operation, name, target):
+def cas_update_helper(operation, name, target):
     # GLSL atomics need an actual buffer or shared lvalue. A function with
     # an inout parameter would operate on a private copy instead. Pass the
     # indices by value so retries never repeat caller-side effects.
@@ -777,12 +784,12 @@ def counter_helper(operation, name, target):
     if target.offset:
         indices[0] = f'{target.offset} + {indices[0]}'
     address = f'v_{target.shared_name or name}' + ''.join(f'[{index}]' for index in indices)
-    return f"""uint {ATOMICS[operation]}_{name}({parameters}, uint limit) {{
+    return f"""uint hipvk_{operation}_{name}({parameters}, uint limit) {{
     uint observed = 0u;
     uint expected;
     do {{
         expected = observed;
-        uint desired = {COUNTER_OPS[operation]};
+        uint desired = {CAS_UPDATES[operation]};
         observed = atomicCompSwap({address}, expected, desired);
     }} while (observed != expected);
     return expected;
@@ -795,8 +802,6 @@ def atomic_call(body, start, name, storage, helpers, masks):
     if len(args) != arity or not all(args):
         raise ValueError(f'{name} requires {arity} arguments')
     address, target = atomic_address(args[0], storage)
-    if target.encoded_shared and target.shader_type != 'float':
-        raise ValueError(f'{name}: mixed dynamic shared arrays require unsigned atomic targets')
     if name in COUNTER_OPS:
         if target.readonly or target.shader_type != 'uint':
             raise ValueError(f'{name} requires a writable unsigned 32-bit address')
@@ -815,6 +820,19 @@ def atomic_call(body, start, name, storage, helpers, masks):
         return f'hipvk_atomic_add_{target.shared_name or pointer}(uint({index}), float({delta}))', end
     if target.readonly or target.shader_type not in ('int', 'uint'):
         raise ValueError(f'{name} requires a writable 32-bit integer address')
+    if target.encoded_shared:
+        # Signed add/sub and bitwise operations have identical low bits
+        # in unsigned arithmetic. Only extrema require signed comparisons.
+        pointer = address.split('[', 1)[0].strip()
+        index, = checked_indices(address, len(pointer), pointer, target)
+        index = lower_body(index, storage, helpers, masks)
+        values = [f'uint({lower_body(arg, storage, helpers, masks)})' for arg in args[1:]]
+        if name in SIGNED_EXTREMA:
+            return f'int(hipvk_{name}_{pointer}(uint({index}), {values[0]}))', end
+        if name == 'atomicSub':
+            values[0] = '0u - ' + values[0]
+        raw = f'v_{target.shared_name}[{index}]'
+        return f'int({ATOMICS[name]}({raw}, {", ".join(values)}))', end
     args[0] = address
     operands = [lower_body(arg, storage, helpers, masks) for arg in args]
     if name == 'atomicSub':
@@ -1629,7 +1647,10 @@ def shader(args, body, helpers=None):
                      for name in dynamic_names)
         kind = next(iter(kinds)) if len(kinds) == 1 and not atomic else 'uint'
         base = dynamic_names[0]
-        lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;')
+        # glslc bounds-checks literal subscripts against the default before
+        # specialization. Allow up to 64 KiB here. Dispatch always supplies
+        # the actual nonzero word count after checking device limits.
+        lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 16384u;')
         lines.append(f'shared {kind} v_{base}[hipvk_dynamic_words];')
         if atomic:
             lines.append(float_atomic_helper(base, '0u'))
@@ -1639,10 +1660,10 @@ def shader(args, body, helpers=None):
                                     encoded_shared=storage[name].shader_type != kind)
     validate_reference_calls(body, helpers, {})
     main = lower_body(body, storage, helpers)
-    for operation in COUNTER_OPS:
-        pattern = rf'\b{ATOMICS[operation]}_({IDENT})\('
+    for operation in CAS_UPDATES:
+        pattern = rf'\bhipvk_{operation}_({IDENT})\('
         for name in sorted(set(re.findall(pattern, main))):
-            lines.append(counter_helper(operation, name, storage[name]))
+            lines.append(cas_update_helper(operation, name, storage[name]))
     # A half-using helper must not require FP16 on unrelated kernels. Calls
     # always point to earlier definitions, so one reverse pass suffices.
     calls = re.compile(rf'\bhipvk_fn_({IDENT})\s*\(')

@@ -157,6 +157,27 @@ independent FP64 tridiagonal solve, checks the maximum absolute residual
 of the normal equations and verifies that smoothing reduced the root mean
 square error relative to the clean signal.
 
+### Packed symmetric matrices
+
+`ar.spr(x, packed, *, upper=False, alpha=1)` adds `alpha * outer(x, x)` to
+the stored triangle and returns `packed`. Initialize the array before the
+first update. `ar.spmv(packed, x, out, *, upper=False, alpha=1, beta=0)`
+uses symmetry to compute `out = alpha * A @ x + beta * out` and returns
+`out`. All arrays must be one-dimensional FP32. The output of each
+operation must be distinct from its inputs.
+
+For length-`n` vectors, store exactly `n*(n+1)//2` elements in BLAS column
+order. The lower layout concatenates `A[j:, j]` for increasing `j`.
+The upper layout concatenates `A[:j+1, j]`. For example, a 3×3 symmetric
+matrix has lower packing `[a00, a10, a20, a11, a21, a22]` and upper packing
+`[a00, a01, a11, a02, a12, a22]`. Use the same triangle for both operations.
+
+Run `PYTHONPATH=python python3 -B examples/packed_covariance.py` to accumulate
+sample covariance from 96 observations of 65 sensors. Each graph replay adds
+eight centered observations to the same packed matrix and applies it to a
+new direction. NumPy checks every product in FP64, the final packed entries
+against `np.cov`, and the projected variance against the original signals.
+
 ### Symmetric banded matrix-vector products
 
 `ar.sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0)`

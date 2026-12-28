@@ -78,6 +78,23 @@ inline cublasStatus_t triangularVector(cublasHandle_t h, cublasFillMode_t uplo,
 }
 } // namespace aurora::cublas
 
+inline cublasStatus_t cublasSspmv(cublasHandle_t h, cublasFillMode_t uplo, int n,
+                                  const float* alpha, const float* ap, const float* x,
+                                  int incx, const float* beta, float* y, int incy) {
+    if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    auto fill = uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::cublas::status(hipblasSspmv(h, fill, n, alpha, ap, x, incx, beta, y, incy));
+}
+
+inline cublasStatus_t cublasSspr(cublasHandle_t h, cublasFillMode_t uplo, int n,
+                                 const float* alpha, const float* x, int incx, float* ap) {
+    if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    auto fill = uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::cublas::status(hipblasSspr(h, fill, n, alpha, x, incx, ap));
+}
+
 inline cublasStatus_t cublasSsbmv(cublasHandle_t h, cublasFillMode_t uplo, int n, int k,
                                   const float* alpha, const float* a, int lda, const float* x,
                                   int incx, const float* beta, float* y, int incy) {

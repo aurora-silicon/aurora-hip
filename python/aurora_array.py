@@ -111,6 +111,8 @@ class _Context:
         self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
                           _P, _I, _P, _I, _FP, _P, _I)
         self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
+        self.spmv = _bind(blas, 'hipblasSspmv', _P, _I, _I, _FP, _P, _P, _I, _FP, _P, _I)
+        self.spr = _bind(blas, 'hipblasSspr', _P, _I, _I, _FP, _P, _I, _P)
         self.sbmv = _bind(blas, 'hipblasSsbmv', _P, _I, _I, _I, *mv)
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
@@ -438,6 +440,38 @@ def sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0):
     ctx = _context()
     ctx.sbmv(ctx.handle, 121 if upper else 122, n, bandwidth, c.byref(_F(alpha)),
              matrix.ptr, lda, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
+def _packed_order(matrix, vec):
+    n = vec.size
+    if vec.shape != (n,) or matrix.shape != (n * (n + 1) // 2,):
+        raise ValueError('expected a vector of length n and n*(n+1)/2 packed entries')
+    return n
+
+
+def spmv(packed, x, out, *, upper=False, alpha=1, beta=0):
+    """Queue out = alpha * A @ x + beta * out from a column-packed symmetric triangle."""
+    matrix, src, dst = _matvec(packed, x, out)
+    n = _packed_order(matrix, src)
+    if dst.shape != (n,):
+        raise ValueError('expected matching input and output vectors')
+    ctx = _context()
+    ctx.spmv(ctx.handle, 121 if upper else 122, n, c.byref(_F(alpha)), matrix.ptr,
+             src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
+def spr(x, out, *, upper=False, alpha=1):
+    """Add alpha * outer(x, x) to a column-packed symmetric triangle."""
+    src, matrix = map(_storage, (x, out))
+    if src.dtype != np.float32 or matrix.dtype != np.float32:
+        raise TypeError('expected float32 vector and packed output')
+    if src is matrix:
+        raise ValueError('packed output must be distinct from input')
+    n = _packed_order(matrix, src)
+    ctx = _context()
+    ctx.spr(ctx.handle, 121 if upper else 122, n, c.byref(_F(alpha)), src.ptr, 1, matrix.ptr)
     return out
 
 

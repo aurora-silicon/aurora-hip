@@ -240,6 +240,18 @@ inline rocblas_status rocblas_sger(rocblas_handle h, rocblas_int m, rocblas_int 
     return aurora::rocblas::status(
         hipblasSger(aurora::rocblas::native(h), m, n, alpha, x, ix, y, iy, a, lda));
 }
+inline rocblas_status rocblas_sspr(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                   const float* alpha, const float* x, rocblas_int ix, float* a) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper)
+        return rocblas_status_invalid_value;
+    if (n < 0 || !ix)
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::rocblas::status(
+        hipblasSspr(aurora::rocblas::native(h), fill, n, alpha, x, ix, a));
+}
 inline rocblas_status rocblas_ssyr(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
                                    const float* alpha, const float* x, rocblas_int ix, float* a,
                                    rocblas_int lda) {
@@ -293,6 +305,20 @@ inline rocblas_status rocblas_ssbmv(rocblas_handle h, rocblas_fill uplo, rocblas
     auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
     return aurora::rocblas::status(
         hipblasSsbmv(aurora::rocblas::native(h), fill, n, k, alpha, a, lda, x, ix, beta, y, iy));
+}
+inline rocblas_status rocblas_sspmv(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                    const float* alpha, const float* a,
+                                    const float* x, rocblas_int ix, const float* beta,
+                                    float* y, rocblas_int iy) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper)
+        return rocblas_status_invalid_value;
+    if (n < 0 || !ix || !iy)
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::rocblas::status(
+        hipblasSspmv(aurora::rocblas::native(h), fill, n, alpha, a, x, ix, beta, y, iy));
 }
 inline rocblas_status rocblas_ssymv(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
                                     const float* alpha, const float* a, rocblas_int lda,
