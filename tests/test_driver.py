@@ -34,6 +34,20 @@ def check(build_dir, installed):
 
         if 'Aurora HIP' not in run(driver, '--version'):
             raise RuntimeError('unexpected driver version')
+        guarded = ROOT / 'tests/compiler_guard.hip'
+        run(driver, guarded, '-o', 'guard')
+        if 'selected Aurora' not in run(cwd / 'guard'):
+            raise RuntimeError('incorrect compiler guard')
+        run(driver, '--genco', '-', '-o', 'guard.bundle', source=guarded.read_text())
+        if b'\nguarded p ' not in (cwd / 'guard.bundle').read_bytes():
+            raise RuntimeError('stdin lost conditionally compiled device code')
+        macros = run(driver, '-E', '-dM', '-xhip', '-', source='')
+        for name in ('__HIPCC__', '__HIP__', '__HIP_PLATFORM_AURORA__'):
+            if f'#define {name} 1' not in macros:
+                raise RuntimeError(f'missing {name} in preprocessor output')
+        run(driver, '-U__HIPCC__', guarded, '-c', error='expected HIP compiler')
+        run(driver, '-xc++', '-', '-c', '-o', 'plain.o',
+            source='#ifdef __HIPCC__\n#error leaked HIP macro\n#endif\nint value;')
         run(driver, '-o', error='requires a value')
         run(driver, '-x', error='requires a value')
         run(driver, '-x', 'opencl', error='unsupported input language')

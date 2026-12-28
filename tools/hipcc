@@ -54,6 +54,9 @@ LIBRARIES = {
     'hipfft': 'hipfft', 'cufft': 'hipfft', 'rocfft': 'hipfft',
     'hiprtc': 'hip', 'amdhip64': 'hip', 'cudart': 'hip',
 }
+HIP_DEFINES = ('__HIPCC__', '__HIP__', '__HIP_PLATFORM_AURORA__')
+HIP_OPTIONS = ['-D' + name + '=1' for name in HIP_DEFINES]
+HIP_GUARD = re.compile(r'^\s*#\s*(?:if|ifdef|ifndef|elif)\b[^\n]*\b__HIP\w*', re.M)
 NO_LINK = {'-c', '-S', '-E', '-fsyntax-only', '-M', '-MM'}
 
 
@@ -86,11 +89,11 @@ def link_libraries(requested):
     return result + ['-lvulkan']
 
 
-def preprocessor(args, compiler):
+def preprocessor(args, compiler, dependency_flags=()):
     # Options can follow the input filename. Consume values like -o's
     # argument so a filename beginning with -D never selects this mode.
-    enabled = False
-    command = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
+    enabled = bool(dependency_flags)
+    command = ['-std=c++17', '-I', str(PREFIX / 'include')]
     tokens = iter(args)
     for arg in tokens:
         if arg == '--hip-preprocess':
@@ -102,18 +105,32 @@ def preprocessor(args, compiler):
             if arg in ('-D', '-U', '-I', '-isystem', '-iquote', '-idirafter', '-imacros',
                        '-include', '-isysroot', '--sysroot', '-target', '-B'):
                 command.extend([arg, value])
-                enabled |= arg in ('-D', '-U')
+                enabled |= arg in ('-D', '-U', '-include', '-imacros')
         elif arg.startswith(('-D', '-U', '-I', '-isystem', '-iquote', '-std=', '--sysroot=',
                              '--target=', '-stdlib=', '-m', '-O', '-pthread')):
             command.append(arg)
             enabled |= arg.startswith(('-D', '-U'))
-    return command if enabled else None
+    command.extend(dependency_flags)
+
+    def read(path, cuda):
+        stdin = None
+        if not enabled:
+            source = sys.stdin.read() if path == Path('-') else path.read_text()
+            if cuda or not HIP_GUARD.search(source):
+                return source, False
+            if path == Path('-'):
+                stdin = source
+        # Built-in definitions precede explicit user -D and -U options.
+        options = compiler + ([] if cuda else HIP_OPTIONS) + command
+        return preprocess_source(path, cuda, options, stdin), True
+
+    return read
 
 
-def preprocess_source(path, cuda, preprocess):
+def preprocess_source(path, cuda, command, stdin):
     runtime = 'cuda_runtime.h' if cuda else 'hip/hip_runtime.h'
-    proc = subprocess.run(preprocess + ['-E', '-x', 'c++', '-include', runtime, str(path)],
-                          stdout=subprocess.PIPE, text=True)
+    proc = subprocess.run(command + ['-E', '-x', 'c++', '-include', runtime, str(path)],
+                          input=stdin, stdout=subprocess.PIPE, text=True)
     if proc.returncode:
         raise ValueError('preprocessing failed')
     # -P strips the system-header flag, making Clang reject standard
@@ -133,24 +150,24 @@ def preprocess_source(path, cuda, preprocess):
     return re.sub(r'^(# [0-9]+ "(?:[^"\\]|\\.)*")([ 0-9]*)\n', transition, proc.stdout, flags=re.M)
 
 
-def lower(path, directory, cuda, preprocess):
+def lower(path, directory, cuda, read):
     directory.mkdir()
     stem = 'stdin' if path == Path('-') else path.stem
-    target = directory / (stem + ('.ii' if preprocess else '.cpp'))
     try:
-        header = '#include <cuda_runtime.h>\n' if cuda else ''
-        if preprocess:
+        source, expanded = read(path, cuda)
+        target = directory / (stem + ('.ii' if expanded else '.cpp'))
+        if expanded:
             # Preprocess the entire translation unit once. Feeding the result
             # to the compiler as .ii prevents a second expansion of macros.
-            source = preprocess_source(path, cuda, preprocess)
             target.write_text(hipvk.translate(source, allow_host_only=True, preprocessed=True))
-            return [str(target)]
+            return [str(target)], True
         else:
-            source = sys.stdin.read() if path == Path('-') else path.read_text()
+            header = ('#include <cuda_runtime.h>\n' if cuda else
+                      ''.join(f'#define {name} 1\n' for name in HIP_DEFINES))
             target.write_text(header + hipvk.translate(source, allow_host_only=True))
     except (ValueError, OSError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    return ['-iquote', str(path.resolve().parent), str(target)]
+    return ['-iquote', str(path.resolve().parent), str(target)], False
 
 
 def dependency_job(args, temp):
@@ -229,9 +246,7 @@ def command(args, temp, dependency_flags=()):
     # Clang reports them as unused with -Werror on a second pass.
     pp_indices = {len(result) - 2, len(result) - 1}
     translated = 0
-    preprocess = preprocessor([*args, '--hip-preprocess'] if dependency_flags else args, compiler)
-    if dependency_flags:
-        preprocess.extend(dependency_flags)
+    read = preprocessor(args, compiler, dependency_flags)
     # Dependency and preprocessing jobs need original paths and directives.
     # Option values such as "-MT -E" must not select a different phase.
     scan = iter(args)
@@ -305,8 +320,9 @@ def command(args, temp, dependency_flags=()):
                 result.extend(['-x', 'c++', arg])
                 reset_language = True
             elif mode in ('hip', 'cuda'):
-                result.extend(lower(path, temp / str(len(sources)), mode == 'cuda', preprocess))
-                translated += 1
+                lowered, expanded = lower(path, temp / str(len(sources)), mode == 'cuda', read)
+                result.extend(lowered)
+                translated += expanded
             elif mode == 'c++':
                 # Reset after this file so the compiler never parses an
                 # archive or an object from the link step as C++ source.
@@ -318,7 +334,7 @@ def command(args, temp, dependency_flags=()):
         result.extend(['-include', header])
     if not sources:
         raise ValueError('no input files')
-    if preprocess and translated == len(sources):
+    if translated == len(sources):
         result = [arg for i, arg in enumerate(result) if i not in pp_indices]
     if output and any(Path(output).resolve() == source.resolve() for source in sources):
         raise ValueError('output would overwrite an input file')
@@ -326,6 +342,8 @@ def command(args, temp, dependency_flags=()):
         if reset_language:
             result.extend(['-x', 'none'])
         result.extend(link_libraries(requested))
+    if 'hip/hip_runtime.h' in headers:
+        result[len(compiler):len(compiler)] = HIP_OPTIONS
     return result
 
 
@@ -342,11 +360,9 @@ def genco(args):
     if options.source.resolve() == options.output.resolve():
         raise ValueError('output would overwrite an input file')
     compiler = shlex.split(os.environ.get('CXX', 'c++'))
-    preprocess = preprocessor(args, compiler)
-    if preprocess:
-        data = preprocess_source(options.source, options.source.suffix == '.cu', preprocess).encode()
-    else:
-        data = sys.stdin.buffer.read() if options.source == Path('-') else options.source.read_bytes()
+    read = preprocessor(args, compiler)
+    source, _ = read(options.source, options.source.suffix == '.cu')
+    data = source.encode()
     result = subprocess.run([BINDIR / 'hiprtc-compile'], input=data, stdout=subprocess.PIPE)
     if result.returncode:
         return result.returncode

@@ -148,7 +148,16 @@ using a runtime older than their image version.
 
 Pass `--hip-preprocess` to expand the translation unit with the host C++
 preprocessor before kernel translation. The driver also selects this path
-when given `-D` or `-U`. Both joined and separate values work. For example,
+when given `-D`, `-U`, `-include` or `-imacros`, and for HIP sources
+with direct preprocessor tests of `__HIP` macros. Both joined and separate
+macro definitions work.
+
+HIP inputs define `__HIPCC__`, `__HIP__` and `__HIP_PLATFORM_AURORA__`
+as 1. The driver leaves `__HIP_PLATFORM_AMD__` and
+`__HIP_DEVICE_COMPILE__` undefined. A [guarded client](../tests/compiler_guard.hip)
+selects a HIP kernel and identifies its platform on both Aurora and AMD.
+For a condition inside an included file that selects device code, request
+preprocessing explicitly.
 
 ```sh
 tools/hipcc -I kernels -DTILE=64 main.hip -o build/app
@@ -219,7 +228,7 @@ AURORA_HIP_VALIDATE_CLANG=1 tools/portable-suite build-arm build-shared
 ```
 
 [The packer](../tools/portable-suite) reads the executable list generated
-by CMake, builds five CUDA library probes and three RMSNorm variants with
+by CMake, builds a platform guard, five CUDA library probes and three RMSNorm variants with
 `CXX` (default `aarch64-linux-gnu-g++`), and compiles the HIPRTC fixture.
 It requires `spirv-val` and checks every module and the ELF architecture
 of each executable. Use a fresh build or rebuild all targets after source

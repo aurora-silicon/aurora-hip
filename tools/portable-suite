@@ -46,6 +46,7 @@ def pack(build, images, scratch, live_rtc=False):
         subprocess.run([ROOT / 'tools/hipcc', *args, '-L' + str(build), '-o', programs[name]],
                        env=env, input=source, stdout=sys.stderr, check=True)
 
+    probe('test_compiler_guard', ROOT / 'tests/compiler_guard.hip')
     for lib in ('cublas', 'cufft', 'curand', 'cusparse', 'cusolver'):
         probe('test_' + lib, ROOT / 'tests' / (lib + '.cu'), '-l' + lib)
     for width in (32, 128):
