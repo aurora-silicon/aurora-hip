@@ -511,3 +511,39 @@ evaluation loss from 2.364355 to 0.620182, with 81.25% accuracy on the
 synthetic cycle task. Maximum absolute difference from eager CPU PyTorch
 across logits, losses, gradients and parameters was 1.43e-6. The Mac
 runs did not include PyTorch.
+
+## 2026-12-28, training through mapped grouped-query attention
+
+The first single-head decoder at `fc98284` passed 24 checked updates and
+46 mapped tests on M1, M4, M5 Max and M5 Ultra. Each machine agreed
+with FP64 NumPy within 3.99e-7 across the forward result, input gradient,
+all ten parameter gradients and all updated weights.
+
+The [grouped decoder](mapped_attention.md) at `857b6ff` uses four query
+heads and two KV heads with rotary embeddings. M1, M4 and M5 Max passed
+48 mapped tests and the decoder. Training MSE on one synthetic sequence
+went from 0.2258968 to 0.0451080. The largest absolute discrepancy was
+8e-7. Resetting the parameters and queuing 24 updates without a host
+read between replays also passed. The same three devices passed 110
+native programs plus four capability overrides on daily41, Borealis
+`2084903cff9`. The portable bundles contained nine validated shaders.
+The channel gate example matched its CPU reference within 3.13e-7.
+PyTorch ran only on Framework. The Macs used NumPy with the ARM64
+shared libraries for training and verification.
+
+Radeon Vulkan initially showed rotary errors up to 4.79e-4 with angles
+up to 3,000 radians. After the split-turn reduction in `c2b6b50`, a
+separate sweep of 32,768 unit vectors at each of three angle limits
+(π, 3,000 and 262,144 radians) had a maximum component error of 3.71e-7
+and maximum round-trip error of 2.39e-7. The grouped decoder agreed
+with NumPy within 5.39e-7. Independent PyTorch autograd checks covered
+four model shapes, including odd head widths and shared KV gradients.
+
+Framework passed 110 static checks with Clang validation, 162 shared
+checks and the separate native AMD suite of 42 executions and 29 syntax
+checks. That suite includes local constexpr tile dimensions, scalar
+C-style casts and the 3,003-element channel gate, which matched the
+CPU reference within 2.53e-7 on AMD HIP.
+
+M5 Ultra was reserved elsewhere during the grouped decoder checks.
+Its single-head result applies only to the earlier revision.
