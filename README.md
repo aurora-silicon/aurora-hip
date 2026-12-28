@@ -49,13 +49,14 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   runtime compilation. The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
 - [hipBLAS](docs/blas.md) for FP32 vector and matrix operations.
-- [hipFFT](docs/fft.md) for 1D complex power-of-two transforms.
+- [PyTorch bridge](docs/torch.md) for explicit FP32 matrix multiplication and gradients.
+- [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
 
 ## Scope
 
 This is a single-device implementation. It does not yet support general
-C++ device code, dynamic shared memory, vendor assembly, full ROCm
-libraries, Triton or PyTorch integration. Device buffers and shaders are
+C++ device code, vendor assembly, full ROCm
+libraries, Triton or a general PyTorch device backend. Device buffers and shaders are
 trusted inputs. Keep accesses in bounds and verify new workloads against
 an independent reference. The examples test correctness and make no
 throughput claims.

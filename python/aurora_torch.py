@@ -1,0 +1,148 @@
+"""PyTorch CPU tensor bridge for Aurora HIP's Vulkan FP32 matrix product.
+
+The explicit mm and bmm operators leave torch.mm, torch.bmm and the default
+device unchanged. Their inputs and outputs live on the CPU.
+"""
+import ctypes as c
+from contextlib import ExitStack
+from functools import lru_cache
+import os
+from pathlib import Path
+
+import torch
+
+P = c.c_void_p
+I = c.c_int
+F = c.c_float
+S = c.c_size_t
+Stride = c.c_longlong
+
+
+def _bind(lib, name, *types):
+    fn = getattr(lib, name)
+    fn.argtypes = types
+    fn.restype = I
+
+    def checked(*args):
+        status = fn(*args)
+        if status:
+            raise RuntimeError(f"{name} failed with status {status}")
+
+    return checked
+
+
+class _Backend:
+    def __init__(self, directory):
+        self.runtime = c.CDLL(str(directory / 'libaurora_hip.so'))
+        self.blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
+        self.malloc = _bind(self.runtime, 'hipMalloc', c.POINTER(P), S)
+        self.free = _bind(self.runtime, 'hipFree', P)
+        self.copy = _bind(self.runtime, 'hipMemcpy', P, P, S, I)
+        self.create = _bind(self.blas, 'hipblasCreate', c.POINTER(P))
+        self.destroy = _bind(self.blas, 'hipblasDestroy', P)
+        self.gemm = _bind(self.blas, 'hipblasSgemm', P, I, I, I, I, I, c.POINTER(F),
+                          P, I, P, I, c.POINTER(F), P, I)
+        self.batched = _bind(self.blas, 'hipblasSgemmStridedBatched', P, I, I, I, I, I,
+                             c.POINTER(F), P, I, Stride, P, I, Stride, c.POINTER(F),
+                             P, I, Stride, I)
+
+    def multiply(self, a, b):
+        m, k = a.shape[-2:]
+        n = b.shape[-1]
+        output = a.new_empty((*a.shape[:-1], n))
+        if not output.numel() or not k:
+            return output.zero_()
+        with ExitStack() as scope:
+            handle = P()
+            self.create(c.byref(handle))
+            scope.callback(self.destroy, handle)
+
+            def allocate(size):
+                buf = P()
+                self.malloc(c.byref(buf), size)
+                scope.callback(self.free, buf)
+                return buf
+
+            def upload(tensor):
+                # A view expanded along the batch axis can share one GPU
+                # matrix. Other views are packed into consecutive matrices.
+                shared = tensor.ndim == 3 and tensor.stride(0) == 0
+                packed = (tensor[0] if shared else tensor).resolve_neg().contiguous()
+                buf = allocate(packed.nbytes)
+                self.copy(buf, packed.data_ptr(), packed.nbytes, 1)
+                return buf, 0 if shared else packed.shape[-2] * packed.shape[-1]
+
+            x, sx = upload(a)
+            y, sy = upload(b)
+            z = allocate(output.nbytes)
+            # Row-major C = A B is column-major C^T = B^T A^T.
+            if a.ndim == 2:
+                self.gemm(handle, 111, 111, n, m, k, c.byref(F(1)), y, n,
+                          x, k, c.byref(F(0)), z, n)
+            else:
+                self.batched(handle, 111, 111, n, m, k, c.byref(F(1)), y, n, sy,
+                             x, k, sx, c.byref(F(0)), z, n, m * n, a.shape[0])
+            self.copy(output.data_ptr(), z, output.nbytes, 2)
+            return output
+
+
+@lru_cache(maxsize=1)
+def _backend():
+    default = Path(__file__).resolve().parents[1] / 'build-shared'
+    return _Backend(Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve())
+
+
+def _validate(a, b, rank):
+    if a.device.type != 'cpu' or b.device.type != 'cpu':
+        raise ValueError('expected CPU tensors')
+    if a.dtype != torch.float32 or b.dtype != torch.float32:
+        raise TypeError('expected float32 inputs')
+    if a.layout != torch.strided or b.layout != torch.strided:
+        raise ValueError('expected dense tensors')
+    if a.ndim != rank or b.ndim != rank or a.shape[-1] != b.shape[-2]:
+        raise ValueError(f'expected compatible rank-{rank} inputs')
+    if rank == 3 and a.shape[0] != b.shape[0]:
+        raise ValueError('expected equal batch sizes')
+    if any(n > 2**31 - 1 for n in (*a.shape, *b.shape)):
+        raise ValueError('dimension exceeds the BLAS integer range')
+
+
+@torch.library.custom_op('aurora_hip::mm', mutates_args=())
+def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Compute a dense FP32 product on Vulkan and return a CPU tensor."""
+    _validate(a, b, 2)
+    return _backend().multiply(a, b)
+
+
+@mm.register_fake
+def _fake(a, b):
+    _validate(a, b, 2)
+    return a.new_empty((a.shape[0], b.shape[1]))
+
+
+@torch.library.custom_op('aurora_hip::bmm', mutates_args=())
+def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Multiply two equal-size batches of dense FP32 matrices on Vulkan."""
+    _validate(a, b, 3)
+    return _backend().multiply(a, b)
+
+
+@bmm.register_fake
+def _fake_bmm(a, b):
+    _validate(a, b, 3)
+    return a.new_empty((a.shape[0], a.shape[1], b.shape[2]))
+
+
+def _save(ctx, inputs, output):
+    ctx.save_for_backward(*inputs)
+
+
+def _backward(ctx, grad):
+    a, b = ctx.saved_tensors
+    op = mm if a.ndim == 2 else bmm
+    return (op(grad, b.transpose(-2, -1)) if ctx.needs_input_grad[0] else None,
+            op(a.transpose(-2, -1), grad) if ctx.needs_input_grad[1] else None)
+
+
+mm.register_autograd(_backward, setup_context=_save)
+bmm.register_autograd(_backward, setup_context=_save)
