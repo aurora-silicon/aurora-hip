@@ -177,13 +177,33 @@ Aurora image version 2 includes the static byte count and a dynamic
 shared array flag for each function. The loader still reads version 1
 images, which lack this metadata.
 
+## Configured and timed launches
+
+`hipLaunchKernelEx` converts arguments to a translated kernel's declared
+types. `hipLaunchKernelExC` takes an array of argument addresses.
+Both use `hipLaunchConfig_t`. For function handles, `hipDrvLaunchKernelEx`
+accepts `HIP_LAUNCH_CONFIG` and supports the same packed buffers as
+`hipModuleLaunchKernel`. Use grid dimensions in blocks. Ignore entries,
+priority hints, disabled cooperative mode and a 1 × 1 × 1 cluster are
+accepted. Other launch attributes return `hipErrorNotSupported`.
+
+Include `<hip/hip_ext.h>` for `hipExtLaunchKernelGGL` and
+`hipExtModuleLaunchKernel`. The latter takes global sizes in **threads**.
+Each size must divide evenly by its corresponding local size. The runtime
+rejects partial blocks to prevent out-of-range invocations. The GGL and
+`hipExtLaunchKernel` interfaces take grid sizes in blocks. A supplied
+start or stop event records a queue marker immediately before or after
+the dispatch. These event-bearing launches run outside capture. The
+`hipExtAnyOrderLaunch` hint preserves the queue's normal ordering.
+See the [configured launch client](../tests/launch_config.hip).
+
 ## Capturing work for replay
 
 See [the graph test](../tests/graph.hip) for a fill, device copy and
 kernel launch captured on one named stream and replayed on another.
-Begin global capture on one thread. Record only kernel launches, aligned
-asynchronous copies between runtime allocations and aligned asynchronous
-fills. End capture on the same stream and thread. Use
+Begin global capture on one thread. Record kernel launches, aligned
+asynchronous copies between runtime allocations, aligned asynchronous
+fills and external event nodes. End capture on the same stream and thread. Use
 `hipGraphInstantiate` to create a replayable executable. Destroying the
 graph does not invalidate the executable.
 
@@ -191,7 +211,7 @@ Use `hipStreamGetCaptureInfo` to query capture status and the active
 capture ID. After capture, `hipGraphGetNodes`, `hipGraphGetRootNodes`
 and `hipGraphGetEdges` describe the chain in recording order. The node
 queries expose immediate dependencies, dependents and the operation type
-(kernel, copy or fill). Pass null output arrays to size these queries.
+(kernel, copy, fill, external wait or external record). Pass null output arrays to size these queries.
 `hipGraphClone` shares immutable commands and assigns fresh node handles.
 `hipGraphNodeFindInClone` maps nodes from the direct parent.
 
@@ -216,8 +236,16 @@ Keep all captured allocations alive. Before submitting the first command
 the runtime checks every allocation generation, including when an address
 has been reused. Kernel execution errors can still occur after submission.
 
-Only one capture can be active per process. Stream synchronization, event
-recording, pageable copies, replay inside capture and work on a second
+Use `hipEventRecordWithFlags` with `hipEventRecordExternal` or
+`hipStreamWaitEvent` with `hipEventWaitExternal` for markers that run on
+every replay. Explicit graphs use `hipGraphAddEventRecordNode` and
+`hipGraphAddEventWaitNode`. Both support GetEvent and SetEvent, including
+executable-specific replacements. Events must remain live. Replay checks
+all event handles, including nested graphs, before submitting any work.
+See the [producer and consumer test](../tests/graph_events.cpp).
+
+Only one capture can be active per process. Stream synchronization,
+internal event recording or waiting, pageable copies, replay inside capture and work on a second
 stream are unsupported during capture. After invalidation, call
 `hipStreamEndCapture` to clear the state. It returns
 `hipErrorStreamCaptureInvalidated` and no graph.
@@ -287,6 +315,12 @@ Use `hipStreamCreateWithFlags` with `hipStreamNonBlocking` to omit the
 default stream's implicit dependency from that stream's queries and waits.
 Device-wide synchronization still waits for all outstanding commands.
 The queue itself remains ordered and may complete unrelated work.
+
+`hipDeviceGetStreamPriorityRange` reports zero for both endpoints.
+`hipStreamCreateWithPriority` clamps all requested priorities to zero.
+The stream attribute calls support only this priority. Use
+`hipStreamGetDevice`, `hipStreamGetId` and `hipStreamGetPriority` to
+inspect the device ordinal, stream identifier and effective priority.
 
 ## Driver-style memory operations
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <utility>
 
 struct dim3 {
     unsigned x, y, z;
@@ -73,7 +74,9 @@ enum hipGraphNodeType {
     hipGraphNodeTypeMemcpy = 1,
     hipGraphNodeTypeMemset = 2,
     hipGraphNodeTypeGraph = 4,
-    hipGraphNodeTypeEmpty = 5
+    hipGraphNodeTypeEmpty = 5,
+    hipGraphNodeTypeWaitEvent = 6,
+    hipGraphNodeTypeEventRecord = 7
 };
 struct hipKernelNodeParams {
     dim3 blockDim;
@@ -142,6 +145,42 @@ using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
 constexpr unsigned hipStreamDefault = 0, hipStreamNonBlocking = 1;
+constexpr unsigned hipEventRecordDefault = 0, hipEventRecordExternal = 1;
+constexpr unsigned hipEventWaitDefault = 0, hipEventWaitExternal = 1;
+constexpr unsigned hipExtAnyOrderLaunch = 1;
+enum hipLaunchAttributeID {
+    hipLaunchAttributeIgnore = 0,
+    hipLaunchAttributeCooperative = 2,
+    hipLaunchAttributeClusterDimension = 4,
+    hipLaunchAttributePriority = 8
+};
+union hipLaunchAttributeValue {
+    char pad[64];
+    int cooperative, priority;
+    struct { unsigned x, y, z; } clusterDim;
+};
+struct hipLaunchAttribute {
+    hipLaunchAttributeID id;
+    char pad[8 - sizeof(hipLaunchAttributeID)];
+    union { hipLaunchAttributeValue val, value; };
+};
+struct hipLaunchConfig_t {
+    dim3 gridDim, blockDim;
+    size_t dynamicSmemBytes;
+    hipStream_t stream;
+    hipLaunchAttribute* attrs;
+    unsigned numAttrs;
+};
+struct HIP_LAUNCH_CONFIG {
+    unsigned gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ;
+    unsigned sharedMemBytes;
+    hipStream_t hStream;
+    hipLaunchAttribute* attrs;
+    unsigned numAttrs;
+};
+using hipStreamAttrID = hipLaunchAttributeID;
+using hipStreamAttrValue = hipLaunchAttributeValue;
+constexpr auto hipStreamAttributePriority = hipLaunchAttributePriority;
 constexpr unsigned hipMemAttachGlobal = 1;
 enum hipMemoryType {
     hipMemoryTypeUnregistered,
@@ -197,6 +236,12 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
 hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
                            size_t shared = 0, hipStream_t stream = nullptr);
+hipError_t hipLaunchKernelExC(const hipLaunchConfig_t* config, const void* fn, void** args);
+hipError_t hipDrvLaunchKernelEx(const HIP_LAUNCH_CONFIG* config, hipFunction_t fn,
+                                void** args, void** extra);
+hipError_t hipExtLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args, size_t shared,
+                              hipStream_t stream, hipEvent_t start, hipEvent_t stop, int flags);
+
 hipError_t hipGraphExecChildGraphNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
                                                hipGraph_t child);
 hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams* params);
@@ -222,6 +267,16 @@ hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipKernelNodeParams* params);
 hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags);
+hipError_t hipGraphAddEventRecordNode(hipGraphNode_t* out, hipGraph_t graph,
+                                      const hipGraphNode_t* deps, size_t count, hipEvent_t event);
+hipError_t hipGraphEventRecordNodeGetEvent(hipGraphNode_t node, hipEvent_t* event);
+hipError_t hipGraphEventRecordNodeSetEvent(hipGraphNode_t node, hipEvent_t event);
+hipError_t hipGraphExecEventRecordNodeSetEvent(hipGraphExec_t exec, hipGraphNode_t node, hipEvent_t event);
+hipError_t hipGraphAddEventWaitNode(hipGraphNode_t* out, hipGraph_t graph,
+                                      const hipGraphNode_t* deps, size_t count, hipEvent_t event);
+hipError_t hipGraphEventWaitNodeGetEvent(hipGraphNode_t node, hipEvent_t* event);
+hipError_t hipGraphEventWaitNodeSetEvent(hipGraphNode_t node, hipEvent_t event);
+hipError_t hipGraphExecEventWaitNodeSetEvent(hipGraphExec_t exec, hipGraphNode_t node, hipEvent_t event);
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                                 const hipGraphNode_t* deps, size_t count);
 hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
@@ -351,6 +406,16 @@ hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop);
 hipError_t hipEventQuery(hipEvent_t event);
 hipError_t hipEventSynchronize(hipEvent_t event);
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags);
+hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream = nullptr,
+                                    unsigned flags = hipEventRecordDefault);
+hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest);
+hipError_t hipStreamCreateWithPriority(hipStream_t* stream, unsigned flags, int priority);
+hipError_t hipStreamGetPriority(hipStream_t stream, int* priority);
+hipError_t hipStreamGetDevice(hipStream_t stream, hipDevice_t* device);
+hipError_t hipStreamGetId(hipStream_t stream, unsigned long long* id);
+hipError_t hipStreamGetAttribute(hipStream_t stream, hipStreamAttrID attr, hipStreamAttrValue* value);
+hipError_t hipStreamSetAttribute(hipStream_t stream, hipStreamAttrID attr, const hipStreamAttrValue* value);
+hipError_t hipStreamCopyAttributes(hipStream_t dst, hipStream_t src);
 hipError_t hipStreamCreate(hipStream_t* stream);
 hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned flags);
 hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags);
@@ -383,6 +448,17 @@ hipError_t hipHostMalloc(T** ptr, size_t bytes, unsigned flags = hipHostMallocDe
 }
 template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, unsigned flags) {
     return hipHostGetDevicePointer(reinterpret_cast<void**>(device), host, flags);
+}
+
+// Convert arguments to the declared device parameter types before exposing
+// their storage through HIP's untyped launch interface.
+template<class... Formal, class... Actual>
+hipError_t hipLaunchKernelEx(const hipLaunchConfig_t* config,
+        hipError_t (*fn)(dim3, dim3, size_t, hipStream_t, Formal...), Actual&&... values) {
+    return [&](Formal... args) {
+        void* slots[] = {&args...};
+        return hipLaunchKernelExC(config, reinterpret_cast<const void*>(fn), slots);
+    }(std::forward<Actual>(values)...);
 }
 
 namespace aurora {
@@ -423,6 +499,7 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
                   std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
                   bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false,
                   uint32_t subgroupOps = 0, uint32_t minWarpSize = 0,
-                  uint32_t vec2Mask = 0, uint32_t vec4Mask = 0);
+                  uint32_t vec2Mask = 0, uint32_t vec4Mask = 0,
+                  hipEvent_t start = nullptr, hipEvent_t stop = nullptr);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

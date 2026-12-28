@@ -73,6 +73,7 @@ struct Command {
     hipGraphNodeType type;
     std::function<hipError_t(Runtime&)> run;
     std::shared_ptr<const Graph> child;
+    hipEvent_t event{};
     std::shared_ptr<const NodeParams> params;
     // Replacing a node must retire only its own buffer references.
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
@@ -88,6 +89,7 @@ struct Graph {
     std::vector<std::pair<size_t, size_t>> edges;
     std::vector<size_t> roots;
     std::map<uintptr_t, uint64_t> allocations;
+    std::set<hipEvent_t> events;
     void remember(Command& cmd, const Allocation* a) {
         cmd.refs.emplace_back(reinterpret_cast<uintptr_t>(a->data), a->id);
 
@@ -823,13 +825,27 @@ const char* hipKernelNameRefByPtr(const void* address, hipStream_t stream) {
     return hipGetFuncBySymbol(&handle, address) ? nullptr : aurora::symbolName(handle);
 }
 
+static hipError_t recordEvent(Runtime& r, hipStream_t stream, hipEvent_t event) {
+    auto& info = *r.events.at(event);
+    if (info.timed && r.timestampBits) {
+        if (auto rc = aurora::recordTimestamp(r.device, r.queue, r.family, info.timestamp)) return rc;
+        r.mark(stream);
+    }
+    info.marker = r.tail(stream);
+    return hipSuccess;
+}
+
 static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
                           size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
                           uint32_t vec2Mask, uint32_t vec4Mask,
-                          const aurora::KernelRegistration* entry = nullptr) {
+                          const aurora::KernelRegistration* entry = nullptr,
+                          hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
+    if ((start && !r.events.count(start)) || (stop && !r.events.count(stop)))
+        return hipErrorInvalidResourceHandle;
+    if (capture && (start || stop)) return r.invalidate();
     if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
         return hipErrorNotSupported;
     if ((needsHalf || halfMask) && !r.hasHalf)
@@ -909,11 +925,16 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         capture->commands.back().refs = std::move(refs);
         return hipSuccess;
     }
+    if (start) {
+        if (auto rc = aurora::validateDispatch(r.props.limits, grid, block, code, bytes, buffers, scalars))
+            return rc;
+        if (auto rc = recordEvent(r, stream, start)) return rc;
+    }
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
                            bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
-    if (!result)
-        r.mark(stream);
-    return result;
+    if (result) return result;
+    r.mark(stream);
+    return stop ? recordEvent(r, stream, stop) : hipSuccess;
 }
 
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
@@ -921,7 +942,7 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
                           size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
-                          uint32_t vec2Mask, uint32_t vec4Mask) {
+                          uint32_t vec2Mask, uint32_t vec4Mask, hipEvent_t start, hipEvent_t stop) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
@@ -929,14 +950,15 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             return e;
         return launchLocked(r, r.capture.get(), grid, block, shared, stream, code, bytes,
                             pointers, std::move(scalars), staticBytes, dynamic, subviews,
-                            halfMask, needsHalf, subgroupOps, minWarpSize, vec2Mask, vec4Mask);
+                            halfMask, needsHalf, subgroupOps, minWarpSize, vec2Mask, vec4Mask, nullptr, start, stop);
     });
 }
 
 namespace {
 hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid, dim3 block,
                          void** args, size_t shared, hipStream_t stream,
-                         hipFunction_t handle = nullptr, void** extra = nullptr) {
+                         hipFunction_t handle = nullptr, void** extra = nullptr,
+                         hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
     auto& table = registry();
     std::lock_guard guard(table.mutex);
     auto* entry = table.head;
@@ -951,17 +973,17 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     if (auto rc = aurora::decodeArguments(k.layout, args, extra, pointers, scalars)) return rc;
     return launchLocked(r, capture, grid, block, shared, stream, k.code, k.bytes, pointers,
                         std::move(scalars), k.staticBytes, k.dynamic, true, k.halfMask,
-                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, entry);
+                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, entry, start, stop);
 }
 } // namespace
 
 hipError_t aurora::launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
-                                hipStream_t stream, void** args, void** extra) {
+                                hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
     if (!handle) return hipErrorInvalidResourceHandle;
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
-        return launchAddress(r, r.capture.get(), nullptr, grid, block, args, shared, stream, handle, extra);
+        return launchAddress(r, r.capture.get(), nullptr, grid, block, args, shared, stream, handle, extra, start, stop);
     });
 }
 
@@ -987,6 +1009,57 @@ hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** ar
 
 // All streams currently share a single ordered compute queue. A wait may
 // therefore also finish unrelated work submitted from another stream.
+// The single compute queue exposes one priority. HIP clamps requests
+// outside the available range to the nearest supported priority.
+hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) {
+    if (auto rc = hipInit(0)) return rc;
+    if (least) *least = 0;
+    if (greatest) *greatest = 0;
+    return hipSuccess;
+}
+hipError_t hipStreamCreateWithPriority(hipStream_t* stream, unsigned flags, int) {
+    return hipStreamCreateWithFlags(stream, flags);
+}
+hipError_t hipStreamGetDevice(hipStream_t stream, hipDevice_t* device) {
+    if (!device) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        *device = 0;
+        return hipSuccess;
+    });
+}
+hipError_t hipStreamGetPriority(hipStream_t stream, int* priority) {
+    if (!priority) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        *priority = 0;
+        return hipSuccess;
+    });
+}
+hipError_t hipStreamGetId(hipStream_t stream, unsigned long long* id) {
+    if (!id) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        *id = reinterpret_cast<uintptr_t>(stream);
+        return hipSuccess;
+    });
+}
+hipError_t hipStreamGetAttribute(hipStream_t stream, hipStreamAttrID attr, hipStreamAttrValue* value) {
+    if (!value) return record(hipErrorInvalidValue);
+    if (attr != hipStreamAttributePriority) return record(hipErrorNotSupported);
+    return hipStreamGetPriority(stream, &value->priority);
+}
+hipError_t hipStreamSetAttribute(hipStream_t stream, hipStreamAttrID attr, const hipStreamAttrValue* value) {
+    if (!value) return record(hipErrorInvalidValue);
+    if (attr != hipStreamAttributePriority) return record(hipErrorNotSupported);
+    int ignored;
+    return hipStreamGetPriority(stream, &ignored);
+}
+hipError_t hipStreamCopyAttributes(hipStream_t dst, hipStream_t src) {
+    return locked([&](Runtime& r) {
+        return r.valid(src) && r.valid(dst) ? hipSuccess : hipErrorInvalidResourceHandle;
+    });
+}
 hipError_t hipStreamCreate(hipStream_t* stream) {
     return hipStreamCreateWithFlags(stream, hipStreamDefault);
 }
@@ -1261,21 +1334,35 @@ hipError_t hipEventDestroy(hipEvent_t event) {
         return r.events.erase(event) ? hipSuccess : hipErrorInvalidResourceHandle;
     });
 }
-hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
+namespace {
+hipError_t streamEvent(hipStream_t stream, hipEvent_t event, unsigned flags, hipGraphNodeType kind) {
     return locked([&](Runtime& r) {
-        if (r.capture)
-            return r.invalidate();
-        if (!r.valid(stream) || !r.events.count(event))
-            return hipErrorInvalidResourceHandle;
-        if (r.events.at(event)->timed && r.timestampBits) {
-            if (auto e = aurora::recordTimestamp(r.device, r.queue, r.family,
-                                                 r.events.at(event)->timestamp))
-                return e;
-            r.mark(stream);
+        if (flags > 1) return hipErrorInvalidValue;
+        if (!r.valid(stream) || !r.events.count(event)) return hipErrorInvalidResourceHandle;
+        if (r.capture) {
+            if (auto rc = r.checkCapture(stream)) return rc;
+            // Internal event dependencies can span multiple streams and
+            // need a different capture model. Only external nodes replay.
+            if (!flags) return r.invalidate();
+            r.capture->events.insert(event);
+            r.capture->commands.emplace_back(kind, nullptr);
+            r.capture->commands.back().event = event;
+            return hipSuccess;
         }
-        r.events.at(event)->marker = r.tail(stream);
+        if (kind == hipGraphNodeTypeEventRecord) return recordEvent(r, stream, event);
+        // On the single ordered queue all new submissions follow this
+        // marker. Keep it for queries before the stream submits more work.
+        r.depend(stream, r.events.at(event)->marker);
         return hipSuccess;
     });
+}
+} // namespace
+
+hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream, unsigned flags) {
+    return streamEvent(stream, event, flags, hipGraphNodeTypeEventRecord);
+}
+hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
+    return hipEventRecordWithFlags(event, stream, hipEventRecordDefault);
 }
 hipError_t hipEventQuery(hipEvent_t event) {
     return locked([&](Runtime& r) {
@@ -1292,18 +1379,7 @@ hipError_t hipEventSynchronize(hipEvent_t event) {
     });
 }
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags) {
-    return locked([&](Runtime& r) {
-        if (flags)
-            return hipErrorInvalidValue;
-        if (r.capture)
-            return r.invalidate();
-        if (!r.valid(stream) || !r.events.count(event))
-            return hipErrorInvalidResourceHandle;
-        // All later submissions already follow this marker on our one queue.
-        // Retain the dependency for queries even before another submission.
-        r.depend(stream, r.events.at(event)->marker);
-        return hipSuccess;
-    });
+    return streamEvent(stream, event, flags, hipGraphNodeTypeWaitEvent);
 }
 
 hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
@@ -1655,6 +1731,7 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
         if (!count) g.roots.push_back(index);
         for (size_t parent : parents) g.edges.emplace_back(parent, index);
         g.allocations.merge(inputs.allocations);
+        g.events.merge(inputs.events);
         *out = handle;
         return hipSuccess;
     });
@@ -1668,6 +1745,12 @@ hipError_t submitGraph(Runtime& r, hipStream_t stream, const Graph& graph,
         const auto& command = graph.commands[i];
         if (command.child) {
             if (auto rc = submitGraph(r, stream, *command.child, {})) return rc;
+        } else if (command.event) {
+            if (command.type == hipGraphNodeTypeEventRecord) {
+                if (auto rc = recordEvent(r, stream, command.event)) return rc;
+            } else {
+                r.depend(stream, r.events.at(command.event)->marker);
+            }
         } else if (command.run) {
             if (auto rc = command.run(r)) return rc;
             r.mark(stream);
@@ -1726,7 +1809,10 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             auto next = std::make_shared<Graph>(old);
             next->commands[i] = std::move(command);
             next->allocations.clear();
+            next->events.clear();
             for (const auto& cmd : next->commands) {
+                if (cmd.event) next->events.insert(cmd.event);
+                if (cmd.child) next->events.insert(cmd.child->events.begin(), cmd.child->events.end());
                 for (auto [address, id] : cmd.refs) {
                     auto [entry, added] = next->allocations.emplace(address, id);
                     if (!added && entry->second != id) return hipErrorInvalidDevicePointer;
@@ -1740,12 +1826,38 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
     });
 }
 
+auto prepareEvent(hipEvent_t event) {
+    return [event](Runtime& r, Graph& inputs, Command& command) {
+        if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
+        inputs.events.insert(event);
+        command.event = event;
+        return hipSuccess;
+    };
+}
+
+hipError_t readEvent(hipGraphNode_t node, hipGraphNodeType kind, hipEvent_t* out) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        for (const auto& item : r.graphs) {
+            const auto& view = item.second;
+            auto i = view.index(node);
+            if (i == SIZE_MAX) continue;
+            const auto& command = view.data->commands[i];
+            if (command.type != kind) return hipErrorInvalidValue;
+            *out = command.event;
+            return hipSuccess;
+        }
+        return hipErrorInvalidValue;
+    });
+}
+
 auto prepareChild(hipGraph_t child) {
     return [child](Runtime& r, Graph& inputs, Command& command) {
         auto it = r.graphs.find(child);
         if (it == r.graphs.end()) return hipErrorInvalidValue;
         command.child = it->second.data;
         inputs.allocations = command.child->allocations;
+        inputs.events = command.child->events;
         command.refs.assign(inputs.allocations.begin(), inputs.allocations.end());
         return hipSuccess;
     };
@@ -1861,6 +1973,34 @@ hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
 hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
                                         const hipKernelNodeParams* params) {
     return replaceNode(&exec, node, hipGraphNodeTypeKernel, prepareKernel(params));
+}
+
+hipError_t hipGraphAddEventRecordNode(hipGraphNode_t* out, hipGraph_t graph,
+                                      const hipGraphNode_t* deps, size_t count, hipEvent_t event) {
+    return appendNode(out, graph, deps, count, hipGraphNodeTypeEventRecord, prepareEvent(event));
+}
+hipError_t hipGraphEventRecordNodeGetEvent(hipGraphNode_t node, hipEvent_t* event) {
+    return readEvent(node, hipGraphNodeTypeEventRecord, event);
+}
+hipError_t hipGraphEventRecordNodeSetEvent(hipGraphNode_t node, hipEvent_t event) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeEventRecord, prepareEvent(event));
+}
+hipError_t hipGraphExecEventRecordNodeSetEvent(hipGraphExec_t exec, hipGraphNode_t node, hipEvent_t event) {
+    return replaceNode(&exec, node, hipGraphNodeTypeEventRecord, prepareEvent(event));
+}
+
+hipError_t hipGraphAddEventWaitNode(hipGraphNode_t* out, hipGraph_t graph,
+                                      const hipGraphNode_t* deps, size_t count, hipEvent_t event) {
+    return appendNode(out, graph, deps, count, hipGraphNodeTypeWaitEvent, prepareEvent(event));
+}
+hipError_t hipGraphEventWaitNodeGetEvent(hipGraphNode_t node, hipEvent_t* event) {
+    return readEvent(node, hipGraphNodeTypeWaitEvent, event);
+}
+hipError_t hipGraphEventWaitNodeSetEvent(hipGraphNode_t node, hipEvent_t event) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeWaitEvent, prepareEvent(event));
+}
+hipError_t hipGraphExecEventWaitNodeSetEvent(hipGraphExec_t exec, hipGraphNode_t node, hipEvent_t event) {
+    return replaceNode(&exec, node, hipGraphNodeTypeWaitEvent, prepareEvent(event));
 }
 
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
@@ -1993,6 +2133,8 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
         auto it = r.executables.find(exec);
         if (!r.valid(stream) || it == r.executables.end())
             return hipErrorInvalidResourceHandle;
+        for (auto event : it->second.data->events)
+            if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
         // Validate all generations before the first submission. A new mapping
         // at the same address must never receive work from the old graph.
         for (auto [address, id] : it->second.data->allocations) {

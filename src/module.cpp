@@ -2,6 +2,7 @@
 // binaries, they must come from a trusted compiler. Metadata is validated here
 // for format errors, not for arbitrary SPIR-V execution safety.
 #include "handles.hpp"
+#include <hip/hip_ext.h>
 #include "internal.hpp"
 #include <algorithm>
 #include <charconv>
@@ -293,9 +294,10 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
     return hipSuccess;
 }
 
-hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
+static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
-                                 hipStream_t stream, void** args, void** extra) {
+                                 hipStream_t stream, void** args, void** extra,
+                                 hipEvent_t start, hipEvent_t stop) {
     return api([&] {
         if (bool(args) == bool(extra))
             return hipErrorInvalidValue;
@@ -303,7 +305,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
         auto it = functions.find(handle);
         if (it == functions.end()) {
             guard.unlock();
-            return aurora::launchSymbol(handle, {gx, gy, gz}, {bx, by, bz}, shared, stream, args, extra);
+            return aurora::launchSymbol(handle, {gx, gy, gz}, {bx, by, bz}, shared, stream, args, extra, start, stop);
         }
         const auto* fn = it->second;
         if (fn->maxThreads && !aurora::fitsLaunchBounds({bx, by, bz}, fn->maxThreads))
@@ -316,7 +318,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
                               fn->words.size() * sizeof(uint32_t), pointers, std::move(scalars),
                               fn->staticBytes, fn->dynamic, fn->subviews, fn->halfMask,
                               fn->needsHalf, fn->subgroupOps, fn->minWarpSize, fn->vec2Mask,
-                              fn->vec4Mask);
+                              fn->vec4Mask, start, stop);
     });
 }
 
@@ -460,4 +462,72 @@ hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offse
     *offset = parameterOffset(position, layout[index] == 'p');
     if (size) *size = parameterSize(layout[index] == 'p');
     return hipSuccess;
+}
+
+hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned by, unsigned bz, unsigned shared,
+                                 hipStream_t stream, void** args, void** extra) {
+    return moduleLaunch(handle, gx, gy, gz, bx, by, bz, shared, stream, args, extra, nullptr, nullptr);
+}
+
+hipError_t hipExtModuleLaunchKernel(hipFunction_t fn, uint32_t gx, uint32_t gy, uint32_t gz,
+                                     uint32_t bx, uint32_t by, uint32_t bz, size_t shared,
+                                     hipStream_t stream, void** args, void** extra,
+                                     hipEvent_t start, hipEvent_t stop, uint32_t flags) {
+    if (flags & ~hipExtAnyOrderLaunch) return aurora::recordError(hipErrorInvalidValue);
+    if (!bx || !by || !bz || !gx || !gy || !gz || shared > UINT32_MAX)
+        return aurora::recordError(hipErrorInvalidConfiguration);
+    // Global work sizes are threads. Rounding up would run extra threads
+    // in kernels that are allowed to omit a boundary check.
+    if (gx % bx || gy % by || gz % bz) return aurora::recordError(hipErrorNotSupported);
+    return moduleLaunch(fn, gx / bx, gy / by, gz / bz, bx, by, bz, unsigned(shared), stream,
+                        args, extra, start, stop);
+}
+
+hipError_t hipExtLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
+                              size_t shared, hipStream_t stream, hipEvent_t start,
+                              hipEvent_t stop, int flags) {
+    if (flags & ~hipExtAnyOrderLaunch) return aurora::recordError(hipErrorInvalidValue);
+    if (shared > UINT32_MAX) return aurora::recordError(hipErrorInvalidConfiguration);
+    hipFunction_t fn = aurora::libraryFunction(reinterpret_cast<hipKernel_t>(const_cast<void*>(address)));
+    if (!fn) {
+        if (auto rc = hipGetFuncBySymbol(&fn, address)) return rc;
+    }
+    return moduleLaunch(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z, unsigned(shared),
+                        stream, args, nullptr, start, stop);
+}
+
+namespace {
+template<class Config>
+hipError_t validateConfig(const Config* c) {
+    if (!c || (c->numAttrs && !c->attrs)) return hipErrorInvalidValue;
+    for (unsigned i = 0; i < c->numAttrs; ++i) {
+        const auto& attr = c->attrs[i];
+        switch (attr.id) {
+        case hipLaunchAttributeIgnore:
+        case hipLaunchAttributePriority:  // All priorities clamp to the sole Vulkan queue.
+            break;
+        case hipLaunchAttributeCooperative:
+            if (attr.val.cooperative) return hipErrorNotSupported;
+            break;
+        case hipLaunchAttributeClusterDimension:
+            if (attr.val.clusterDim.x != 1 || attr.val.clusterDim.y != 1 || attr.val.clusterDim.z != 1)
+                return hipErrorNotSupported;
+            break;
+        default:
+            return hipErrorNotSupported;
+        }
+    }
+    return hipSuccess;
+}
+} // namespace
+
+hipError_t hipLaunchKernelExC(const hipLaunchConfig_t* c, const void* fn, void** args) {
+    if (auto rc = validateConfig(c)) return aurora::recordError(rc);
+    return hipLaunchKernel(fn, c->gridDim, c->blockDim, args, c->dynamicSmemBytes, c->stream);
+}
+hipError_t hipDrvLaunchKernelEx(const HIP_LAUNCH_CONFIG* c, hipFunction_t fn, void** args, void** extra) {
+    if (auto rc = validateConfig(c)) return aurora::recordError(rc);
+    return hipModuleLaunchKernel(fn, c->gridDimX, c->gridDimY, c->gridDimZ, c->blockDimX,
+                                 c->blockDimY, c->blockDimZ, c->sharedMemBytes, c->hStream, args, extra);
 }

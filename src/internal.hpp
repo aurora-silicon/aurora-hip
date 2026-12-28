@@ -9,7 +9,7 @@ hipError_t recordError(hipError_t error);
 hipError_t decodeArguments(const char* layout, void** args, void** extra,
                            std::vector<const void*>& pointers, std::vector<uint32_t>& scalars);
 hipError_t launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
-                        hipStream_t stream, void** args, void** extra);
+                        hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop);
 hipError_t symbolAttributes(hipFuncAttributes* attr, hipFunction_t handle);
 hipFunction_t libraryFunction(hipKernel_t kernel);
 const char* symbolName(hipFunction_t handle);
