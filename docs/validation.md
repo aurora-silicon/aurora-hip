@@ -696,3 +696,34 @@ root sets over 2,500 edit batches, including 419 cyclic proposals.
 Native AMD HIP passed 34 syntax checks and 62 executions in the suite
 before adding transport, then transport and the revised dependency and
 volume clients separately. No throughput measurements were taken.
+
+### December 28, 2026 – kernel libraries, symbols and symmetric products
+
+At 5b5c8a4, M4 and M5 Max each passed 140 ARM64 programs, four capability
+overrides, live HIPRTC, 67 mapped tests and both decoder examples on Linux
+daily41 with Vulkan Aurora 2084903cff9. Both matched 282 reference tokens
+per precision for FP32 and Q4. Nine shaders from four bundles passed
+Vulkan 1.1 validation. M1 and M5 Ultra were reserved by another campaign.
+
+The kernel library client compiled two kernels, queried parameter offsets,
+packed a launch buffer and used a kernel handle for a second launch. At
+f34c8d1 both Macs and both Framework builds also passed the reload check.
+Old kernel and module handles remained invalid after reloading the same
+image. A captured dispatch still ran after both libraries were unloaded.
+
+At dc7875a the two Macs repeated the 67 mapped tests and decoder examples.
+Each also passed 12 replays of the least-squares graph using SYRK, SYR2K,
+SYMV and GEMV. Maximum absolute error against double-precision residuals
+and centered finite differences was 1.48e-6 on both Macs and Framework.
+
+Native HIP on gfx1151 passed 34 SDK syntax checks and 65 executions.
+The HIPRTC library client passed separately, as did the expanded strided
+SYR2K client. Native rocBLAS returned internal error 6 when recording
+device-mode SYR2K. The AMD test therefore calls device-mode SYR2K directly
+after each host-mode graph replay. Aurora captured both operations.
+
+Framework passed 138 static checks with Clang validation and 195 shared
+checks including the sensitivity example. A separate NumPy comparison
+with seed 20261228 covered 96 random batched SYR2K shapes and 466,087
+output entries, including the untouched triangle. The largest absolute
+error against FP64 was 1.72e-6 or less. These were correctness tests.
