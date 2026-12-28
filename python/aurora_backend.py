@@ -9,6 +9,7 @@ import operator
 import torch
 from torch.nn import functional as F
 
+from aurora_attention import attention, compatible
 from aurora_conv import conv2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
@@ -102,6 +103,17 @@ def _convolution(input, weight, bias, stride, padding, dilation, transposed, out
                                               transposed, output_padding, groups)
 
 
+def _attention(query, key, value, attn_mask=None, dropout_p=0., is_causal=False, *,
+               scale=None, enable_gqa=False):
+    if (attn_mask is None and dropout_p == 0 and not enable_gqa
+            and _eligible(query, key, value) and compatible(query, key, value)
+            and (scale is None or isinstance(scale, (int, float)) and math.isfinite(scale))):
+        factor = query.shape[-1] ** -0.5 if scale is None else float(scale)
+        return attention(query, key, value, is_causal, factor)
+    return F.scaled_dot_product_attention(query, key, value, attn_mask, dropout_p, is_causal,
+                                          scale=scale, enable_gqa=enable_gqa)
+
+
 def _normalize(input, dim, dtype, log):
     if (_eligible(input) and isinstance(dim, int) and input.ndim
             and 0 < input.numel() <= 2**31 - 1 and dtype in (None, torch.float32)):
@@ -141,6 +153,8 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    F.scaled_dot_product_attention: _attention,
+    torch.ops.aten.scaled_dot_product_attention.default: _attention,
     torch.softmax: _softmax, torch.log_softmax: _log_softmax,
     F.softmax: _functional_softmax, F.log_softmax: _functional_log_softmax,
     torch.ops.aten._softmax.default: _aten_softmax,
@@ -156,6 +170,7 @@ _FUNCTIONS = {
 _METHODS = {'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _attention: {'query', 'key', 'value', 'attn_mask', 'dropout_p', 'is_causal', 'scale', 'enable_gqa'},
     _softmax: {'input', 'dim', 'dtype'}, _log_softmax: {'input', 'dim', 'dtype'},
     _functional_softmax: {'input', 'dim', '_stacklevel', 'dtype'},
     _functional_log_softmax: {'input', 'dim', '_stacklevel', 'dtype'},

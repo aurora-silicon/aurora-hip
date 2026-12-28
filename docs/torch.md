@@ -183,3 +183,21 @@ and after the selected axis into batch and spatial dimensions for MIOpen
 channel normalization. The compiler backend also recognizes eligible
 softmax and log-softmax calls. First-order backward uses the saved output
 with MIOpen. Higher derivatives use differentiable PyTorch expressions.
+
+## Scaled dot product attention
+
+The backend lowers `torch.nn.functional.scaled_dot_product_attention`
+for nonempty FP32 CPU tensors with matching leading dimensions. Queries
+and keys share their feature width. Values can have another width. A
+finite scale and upper-left causal masking are supported. Dropout, user
+masks, batch broadcasting, grouped query attention and autocast use the
+original PyTorch operation.
+
+The [implementation](../python/aurora_attention.py) packs strided inputs
+and submits two batched matrix products around an in-place MIOpen
+softmax. The causal path builds a triangular additive bias on the CPU.
+The score matrix takes four bytes per query-key pair per head. It stays
+on the GPU. First-order backward recomputes probabilities, uses MIOpen
+softmax backward and returns gradients for queries, keys and values.
+Higher derivatives use PyTorch expressions. The [test](../tests/test_attention.py)
+counts transfers and library calls as well as checking numerical results.
