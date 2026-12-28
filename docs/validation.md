@@ -1067,3 +1067,43 @@ syntax checks and 100 executions in the native batch. The generic node
 client passed separately. Both final graph clients passed five consecutive
 runs each on AMD. The invalidation and prefix snapshot checks in the
 capture client run only on Aurora.
+
+### December 28, 2026 – embedded graph edits, module enumeration, fences and SPR2
+
+At e22e40a the M4 and M5 Max each passed 178 programs, five capability
+overrides, live HIPRTC and 100 mapped tests on daily41 with Vulkan
+Aurora 2084903cff9. Both matched all 282 decoder tokens in FP32 and
+Q4. M1 and M5 Ultra were reserved. No performance comparisons were made.
+
+The [embedded graph client](../tests/child_view.cpp) alternated old
+and edited executables after destroying the parent. Aurora also tested
+sibling isolation, removal and stale allocation detection. A separate
+Framework test changed a fill 128 levels deep, destroyed the parent,
+verified that all 128 borrowed handles were retired, and replayed 32
+independent snapshots in reverse order.
+
+The [HIPRTC library client](../tests/rtc_library.cpp) enumerated the
+module and launched a function by its returned handle. A binary linked
+to the earlier C++ spelling of `hipCtxGetCurrent` ran unchanged against
+the new shared library with the C entry point. The AMD runtime reported
+`hipErrorNotSupported` for `hipCtxSynchronize`. Only that path used
+`hipDeviceSynchronize` in the driver graph client.
+
+At 5abded5 the [expanded publication test](../tests/fences.hip) passed
+128 launches on each of those Macs and AMD gfx1151. Both HIPRTC shaders
+passed Vulkan 1.1 validation. The frontend test checked the emitted
+memory scopes, acquire-release semantics and absence of a control
+barrier in the standalone fences. System-wide fences remain unsupported.
+
+Both Macs reported lag-one covariance 0.1325 for 49 sensors and 80 pairs,
+matching the printed FP64 reference. A separate Framework sweep with
+seed 67225 covered both triangles through order 2,049. Across 230 graph
+replays and 31,578,420 entries, maximum absolute errors were below
+9.64e-8 for rank-two updates and 8.31e-7 for matrix-vector products.
+
+Framework passed all 175 static and 242 shared tests at 5abded5.
+The native AMD batch passed 34 syntax checks and 104 client executions.
+At 2495d96 the additional [C API test](../tests/test_module_threads.py)
+passed three times. Each run used eight workers for 512 module load,
+enumeration and unload cycles, checking 1,536 distinct handles and one
+primary context.
