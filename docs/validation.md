@@ -250,3 +250,33 @@ static build. The AMD toolchain independently ran nine unmodified
 clients and syntax-checked eight library clients. The M5 Ultra was
 reserved during the expanded hardware run. Its latest complete result
 remains the 49-program suite described above.
+
+## 2026-12-28, native revision 7017b5c and Python at cc3d9a6
+
+The M5 Ultra passed the previous 53-program suite on rerun. The M1, M4,
+M5 Max and M5 Ultra then each passed all 57 ARM64 programs and four
+capability overrides on daily41 and Borealis 2084903cff9. New clients
+exercise packed half pairs, complex matrix products, real 2D transforms
+and a spectral example linking hipFFT with hipBLAS.
+
+The spectral example tests five independent 8 × 16 impulse images and
+a Gram matrix of 11 complex signals. Maximum absolute errors were as
+follows, with analytic phase and time-domain CPU references respectively.
+
+| Implementation | Impulse bins | Gram entries |
+| --- | ---: | ---: |
+| M1 Vulkan | 2.40e-7 | 1.37e-6 |
+| M4, M5 Max and M5 Ultra Vulkan | 3.37e-7 | 1.26e-6 |
+| Radeon 8060S Vulkan | 3.48e-7 | 1.26e-6 |
+| Radeon 8060S native ROCm | 2.40e-7 | 1.26e-6 |
+
+Framework passed 85 shared and 57 static tests including Clang validation
+on the static build. AMD HIP ran 11 clients and syntax-checked nine more.
+With FP16 disabled separately, scalar half and packed half tests skipped
+while complex GEMM, 2D real FFT and the spectral example passed.
+
+The spectral filter trained for 16 SGD steps on Framework. Held-out MSE
+fell from 0.562228 to 0.000406025. Across all compared tensors the
+largest absolute difference from eager CPU PyTorch was 5.96e-7, with 66
+hipFFT calls and 49 batched complex products. This is a synthetic
+correctness check. The Macs ran native clients, without the Python model.
