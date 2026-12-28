@@ -1428,6 +1428,46 @@ class Frontend(unittest.TestCase):
         self.assertEqual(code.count('v_i++'), 1)
         self.assertEqual(code.count('hipvk_atomic_add_raw('), 3)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_shared_tile_atomics(self, compile_shader):
+        source = (Path(__file__).parent / 'shared_tile.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('40, false, true,', host)
+            self.assertIn('shared uint v_tile[2][5];', code)
+            self.assertEqual(code.count('v_r++'), 2)
+            self.assertEqual(code.count('v_c++'), 2)
+            self.assertIn('atomicCompSwap(v_tile[index][i1], expected, desired)', code)
+            self.assertIn('atomicExchange(v_tile[uint(v_r++)][uint(v_c++)]', code)
+            self.assertIn('uintBitsToFloat(v_tile[(v_row)][(v_col)])', code)
+            self.assertIn('v_tile[(v_row)][(v_col)] = floatBitsToUint(', code)
+
+    def test_shared_atomic_nested_indices(self):
+        args = hipvk.arguments('float* out, const unsigned* ids')
+        code, info = hipvk.shader(args, """
+            __shared__ float a[2][3][4];
+            unsigned i = 0u;
+            unsigned j = 0u;
+            unsigned k = 0u;
+            float val = 1.0f;
+            a[0][ids[i++]][0] = 0.0f;
+            out[0] = atomicAdd(&a[ids[j++]][1][k++], val++);
+            out[1] = a[0][1][ids[unsigned(a[1][2][3])]];
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic), (96, False))
+        for name in ('i', 'j', 'k', 'val'):
+            self.assertEqual(code.count(f'v_{name}++'), 1)
+        self.assertIn('atomicCompSwap(v_a[index][i1][i2]', code)
+        self.assertIn('v_a[(0)][(v_ids[hipvk_offset_1 + (v_i++)])][(0)] = floatBitsToUint(', code)
+        self.assertIn('uintBitsToFloat(v_a[(1)][(2)][(3)])', code)
+        code, _ = hipvk.shader(args, """
+            __shared__ float tile[2][4];
+            out[0] = atomicExch(&tile[0][1], -0.0f);
+        """)
+        self.assertNotIn('atomicCompSwap', code)
+        self.assertIn('atomicExchange(v_tile[uint(0)][uint(1)]', code)
+
     def test_float_exchange(self):
         args = hipvk.arguments('float* out, float* state')
         code, _ = hipvk.shader(args, 'unsigned i=0u; out[0] = atomicExch(&state[i++], -0.f);')
@@ -1439,7 +1479,11 @@ class Frontend(unittest.TestCase):
         args = hipvk.arguments('const float* src, float* a')
         for statement in [
             'atomicAdd(src, 1.0f);',
-            '__shared__ float tile[1][2]; atomicAdd(&tile[0][1], 1.0f);',
+            '__shared__ float tile[1][2]; atomicAdd(&tile[0], 1.0f);',
+            '__shared__ float tile[1][2]; atomicExch(&tile[0][2], 1.0f);',
+            '__shared__ float tile[1][2]; atomicAdd(&tile[0][0], 1.0f); tile[0][1]++;',
+            '__shared__ float tile[1][2]; atomicExch(&tile[0][1], 1.0f); tile[0][1] *= 2.f;',
+            '__shared__ float tile[1][2]; atomicAdd(tile, 1.0f);',
             '__shared__ float tile[1]; atomicAdd(&tile[1], 1.0f);',
             'atomicExch(src, 0.0f);',
             'atomicAdd(a, 1.0f); atomicCAS(a, 0.0f, 1.0f);',

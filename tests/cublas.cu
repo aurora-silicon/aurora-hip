@@ -1,4 +1,5 @@
 #include <cublas_v2.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -84,6 +85,19 @@ int main() {
                       2, 1, x, 3, gram, 1) == CUBLAS_STATUS_SUCCESS);
     CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 14 && out[1] == 32);
+
+    // Upper column-packed A = [[1,2],[0,3]]. Verify both directions.
+    CHECK(cublasStpmv(handle, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                      2, x, gram, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 78 && out[1] == 96);
+    CHECK(cublasStpsv(handle, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                      2, x, gram, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    // The packed solve divides by three, which may use a GPU reciprocal.
+    CHECK(std::abs(out[0] - 14) < 2.e-5f && std::abs(out[1] - 32) < 1.e-5f);
+    const float original[] = {14, 32};
+    CHECK(cudaMemcpy(gram, original, sizeof(original), cudaMemcpyHostToDevice) == cudaSuccess);
 
     // Packed [[1,2],[2,3]] times [14,32], then add the outer product.
     CHECK(cublasSspmv(handle, CUBLAS_FILL_MODE_UPPER, 2, &one, x, gram, 1,

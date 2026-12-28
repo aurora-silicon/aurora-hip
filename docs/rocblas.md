@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
+| Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_stpmv`, `rocblas_stpsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -46,6 +46,11 @@ for indexing and capture rules.
 Both support signed nonzero increments and either diagonal mode.
 See the [triangular vector example](blas.md#fp32-triangular-vector-products-and-solves)
 for storage and capture rules.
+
+`rocblas_stpmv` and `rocblas_stpsv` use
+[packed triangular storage](blas.md#packed-triangular-storage).
+Pass the packed pointer followed by the vector pointer and its signed
+increment. Both operations support graph replay and implicit unit diagonals.
 
 `rocblas_stbmv` and `rocblas_stbsv` provide the same operations on
 [triangular band storage](blas.md#triangular-band-storage). Pass the

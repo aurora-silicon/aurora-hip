@@ -25,6 +25,7 @@ enum hipError_t {
     hipErrorInvalidDevice = 101,
     hipErrorOperatingSystem = 304,
     hipErrorInvalidResourceHandle = 400,
+    hipErrorIllegalState = 401,
     hipErrorNotFound = 500,
     hipErrorNotReady = 600,
     hipErrorLaunchFailure = 719,
@@ -179,6 +180,12 @@ enum hipStreamCaptureMode {
     hipStreamCaptureModeThreadLocal,
     hipStreamCaptureModeRelaxed
 };
+enum hipStreamUpdateCaptureDependenciesFlags {
+    hipStreamAddCaptureDependencies = 0, hipStreamSetCaptureDependencies = 1
+};
+struct hipGraphEdgeData {
+    unsigned char from_port, reserved[5], to_port, type;
+};
 enum hipStreamCaptureStatus {
     hipStreamCaptureStatusNone,
     hipStreamCaptureStatusActive,
@@ -213,6 +220,27 @@ enum hipFunction_attribute {
 };
 using hipDeviceptr_t = void*;
 using hipEvent_t = struct ihipEvent_t*;
+struct hipMemcpyNodeParams {
+    int flags, reserved[3];
+    hipMemcpy3DParms copyParams;
+};
+struct hipChildGraphNodeParams { hipGraph_t graph; };
+struct hipEventRecordNodeParams { hipEvent_t event; };
+struct hipEventWaitNodeParams { hipEvent_t event; };
+struct hipGraphNodeParams {
+    hipGraphNodeType type;
+    int reserved0[3];
+    union {
+        long long reserved1[29];
+        hipKernelNodeParams kernel;
+        hipMemcpyNodeParams memcpy;
+        hipMemsetParams memset;
+        hipChildGraphNodeParams graph;
+        hipEventWaitNodeParams eventWait;
+        hipEventRecordNodeParams eventRecord;
+    };
+    long long reserved2;
+};
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 constexpr unsigned hipStreamDefault = 0, hipStreamNonBlocking = 1;
 constexpr unsigned hipEventRecordDefault = 0, hipEventRecordExternal = 1;
@@ -354,6 +382,14 @@ struct hipDeviceProp_t {
 
 extern "C" {
 hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode mode);
+hipError_t hipStreamBeginCaptureToGraph(hipStream_t stream, hipGraph_t graph,
+        const hipGraphNode_t* dependencies, const hipGraphEdgeData* dependencyData,
+        size_t count, hipStreamCaptureMode mode);
+hipError_t hipStreamGetCaptureInfo_v2(hipStream_t stream, hipStreamCaptureStatus* status,
+        unsigned long long* id = nullptr, hipGraph_t* graph = nullptr,
+        const hipGraphNode_t** dependencies = nullptr, size_t* count = nullptr);
+hipError_t hipStreamUpdateCaptureDependencies(hipStream_t stream, hipGraphNode_t* dependencies,
+        size_t count, unsigned flags = hipStreamAddCaptureDependencies);
 hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* graph);
 hipError_t hipStreamGetCaptureInfo(hipStream_t stream, hipStreamCaptureStatus* status,
                                    unsigned long long* id);
@@ -401,6 +437,10 @@ hipError_t hipGraphExecMemcpyNodeSetParams1D(hipGraphExec_t exec, hipGraphNode_t
 hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipKernelNodeParams* params);
+hipError_t hipGraphAddNode(hipGraphNode_t* node, hipGraph_t graph,
+                           const hipGraphNode_t* dependencies, size_t count, hipGraphNodeParams* params);
+hipError_t hipGraphNodeSetParams(hipGraphNode_t node, hipGraphNodeParams* params);
+hipError_t hipGraphExecNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node, hipGraphNodeParams* params);
 hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags);
 hipError_t hipGraphAddEventRecordNode(hipGraphNode_t* out, hipGraph_t graph,
                                       const hipGraphNode_t* deps, size_t count, hipEvent_t event);

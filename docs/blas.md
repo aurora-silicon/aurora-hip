@@ -38,6 +38,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSsyr2k` | Update one triangle of C with two symmetric product terms | Column-major matrices |
 | `hipblasSsyr2kStridedBatched` | One symmetric rank-2k update per batch | Strides count floats |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
+| `hipblasStpmv` | Multiply x by a packed triangular matrix in place | Signed, nonzero |
+| `hipblasStpsv` | Solve a packed triangular system in place | Signed, nonzero |
 | `hipblasStbmv` | Multiply x by a triangular band matrix in place | Signed, nonzero |
 | `hipblasStbsv` | Solve a triangular band system in place | Signed, nonzero |
 | `hipblasStrmv` | Multiply x by a triangular matrix in place | Signed, nonzero |
@@ -527,6 +529,20 @@ Both operations support graph capture and use the current matrix and
 vector contents at each replay. The [triangular vector tests](../tests/triangular_vector.cpp)
 compare products against a dense CPU reference and solve systems with
 known solutions. They include vectors longer than the workgroup width.
+
+### Packed triangular storage
+
+`hipblasStpmv` and `hipblasStpsv` use the same
+[column-packed order](#fp32-packed-symmetric-operations) as symmetric
+products. Entries outside the selected triangle are zero. Reserve
+`n * (n + 1) / 2` elements including every diagonal slot, even for
+`HIPBLAS_DIAG_UNIT`. The kernel skips those slots in unit mode. There
+is no leading dimension. Supply the original triangle for all transpose
+modes, and keep the packed region separate from the vector.
+
+Both routines run in place and support graph replay. The
+[packed triangular tests](../tests/packed_triangular.cpp) check signed
+increments, changed inputs on replay and unit diagonals filled with NaNs.
 
 ### Triangular band storage
 

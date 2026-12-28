@@ -118,6 +118,9 @@ class _Context:
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
         triangular_vector = (_P, _I, _I, _I, _I, _P, _I, _P, _I)
+        triangular_packed = (_P, _I, _I, _I, _I, _P, _P, _I)
+        self.tpmv = _bind(blas, 'hipblasStpmv', *triangular_packed)
+        self.tpsv = _bind(blas, 'hipblasStpsv', *triangular_packed)
         triangular_band = (_P, _I, _I, _I, _I, _I, _P, _I, _P, _I)
         self.tbmv = _bind(blas, 'hipblasStbmv', *triangular_band)
         self.tbsv = _bind(blas, 'hipblasStbsv', *triangular_band)
@@ -531,6 +534,30 @@ def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
     ctx.symm(ctx.handle, side, triangle, n, m, c.byref(_F(alpha)), mat.ptr, mat.shape[0],
              src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
     return out
+
+
+def _triangular_packed(packed, x, upper, transpose, unit, *, solve):
+    matrix, vec = map(_storage, (packed, x))
+    if matrix.dtype != np.float32 or vec.dtype != np.float32:
+        raise TypeError('expected float32 packed triangle and vector')
+    if matrix is vec:
+        raise ValueError('vector must be distinct from packed triangle')
+    n = _packed_order(matrix, vec)
+    ctx = _context()
+    op = ctx.tpsv if solve else ctx.tpmv
+    op(ctx.handle, 121 if upper else 122, 112 if transpose else 111, 132 if unit else 131,
+       n, matrix.ptr, vec.ptr, 1)
+    return x
+
+
+def tpmv(packed, x, *, upper=False, transpose=False, unit=False):
+    """Overwrite x with op(A) @ x for a column-packed triangular matrix."""
+    return _triangular_packed(packed, x, upper, transpose, unit, solve=False)
+
+
+def tpsv(packed, x, *, upper=False, transpose=False, unit=False):
+    """Solve op(A) @ result = x in place for a column-packed triangular matrix."""
+    return _triangular_packed(packed, x, upper, transpose, unit, solve=True)
 
 
 def _triangular_band(bands, x, bandwidth, upper, transpose, unit, *, solve):

@@ -115,6 +115,9 @@ It checks every circular shift against a direct spatial calculation.
   [Driver copies](tests/driver_volume.cpp) transfer pitched regions with
   independent plane strides. [Driver graph nodes](tests/driver_graph.cpp)
   support editing copy regions after instantiation.
+  [Live capture](tests/capture_info.cpp) joins independent branches and
+  extends an existing graph. [Generic nodes](tests/generic_node.hip)
+  use tagged descriptors for graph construction and updates.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
   nested graphs and optional launch parameters.
   [Stream-ordered allocation](tests/async_alloc.hip) shares temporary
@@ -122,6 +125,8 @@ It checks every circular shift against a direct spatial calculation.
   [Custom pools](tests/pools.cpp) provide independent allocation limits
   and lifetime tracking. [Shared FP32 atomics](tests/shared_atomic.hip)
   support block-local accumulation through dynamic aliases.
+  [Shared FP32 tiles](tests/shared_tile.hip) support atomic addition and
+  exchange at multidimensional indices.
   [Signed atomics](tests/shared_signed.hip) share storage with unsigned
   views while preserving signed comparisons and return values.
   The [reduction](tests/reduce.hip) uses static
@@ -149,6 +154,8 @@ It checks every circular shift against a direct spatial calculation.
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
   See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
+  [Packed triangular solves](examples/packed_solve.py) fit six ridge
+  regression targets using one QR factor.
   [Packed covariance](examples/packed_covariance.py) accumulates rank-one
   updates and checks projected variance against a dense FP64 reference.
   [Beam deflection](examples/banded_cholesky.py) solves six moving loads

@@ -329,8 +329,26 @@ queue wait. Shader pipelines can still be compiled at first launch.
 Launch repeats these checks in case a resource was freed after upload.
 
 Use `hipStreamGetCaptureInfo` to query capture status and the active
-capture ID. After capture, `hipGraphGetNodes`, `hipGraphGetRootNodes`
-and `hipGraphGetEdges` describe the chain in recording order. The node
+capture ID. `hipStreamGetCaptureInfo_v2` also exposes the graph under
+construction and the immediate dependencies of the next recorded command.
+Copy the returned node IDs before changing the capture. The runtime owns
+the array. Its graph handle and surviving node IDs stay valid after a
+successful end. Explicit graph additions do not change the stream's
+dependencies by themselves. Use `hipStreamUpdateCaptureDependencies`
+with `hipStreamAddCaptureDependencies` to join another branch or
+`hipStreamSetCaptureDependencies` to replace the entire set. Setting
+the count to zero with the latter starts an independent branch.
+
+Use `hipStreamBeginCaptureToGraph` with an existing graph and its node
+IDs to append to a selected point. Pass null for the edge data. Aurora
+restores the original graph if that capture is invalidated. Destroying
+the active graph or removing its nodes during capture invalidates it.
+Clones and executables created from a prefix retain that snapshot.
+The [live capture test](../tests/capture_info.cpp) joins two memory fills,
+appends a second capture and checks rollback and snapshot isolation.
+
+`hipGraphGetNodes`, `hipGraphGetRootNodes` and `hipGraphGetEdges`
+describe the topology during or after capture. The node
 queries expose immediate dependencies, dependents and the operation type
 (kernel, copy, fill, external wait or external record). Pass null output arrays to size these queries.
 `hipGraphClone` shares immutable commands and assigns fresh node handles.
@@ -516,6 +534,15 @@ executable and reads back the original region with
 heights and represents default device copies with two device pointers.
 
 ## Building a graph explicitly
+
+The [generic node test](../tests/generic_node.hip) builds a fill, kernel
+and copy with `hipGraphAddNode`. Zero-initialize `hipGraphNodeParams`,
+set its type and populate the matching union member. Kernel, memcpy,
+memset, event record, event wait, child graph and empty nodes use the
+same validation as the typed functions. Reserved fields and copy flags
+must be zero. Use `hipGraphNodeSetParams` to change a graph or
+`hipGraphExecNodeSetParams` for one executable. The type must match
+the existing node. Child replacements must preserve topology.
 
 Start with `hipGraphCreate(&graph, 0)`. Add independent roots with zero
 dependencies, then pass an array of existing nodes to each dependent

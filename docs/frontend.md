@@ -452,13 +452,20 @@ and NaN payloads. The [exchange test](../tests/float_exchange.hip)
 checks that all submitted values occur exactly once among the returned
 values and the final stored word.
 
-One-dimensional static and dynamic FP32 shared arrays also support
-`atomicAdd` and `atomicExch`. All dynamic aliases use the same workgroup array, including
-when an unsigned view initializes the bits. Use a block barrier between
-plain accesses and concurrent atomic updates. The [shared atomic test](../tests/shared_atomic.hip)
+Static FP32 shared arrays of any supported rank and one-dimensional
+dynamic arrays also support `atomicAdd` and `atomicExch`. Supply every
+index for a multidimensional element, for example
+`atomicAdd(&tile[row][col], delta)`. Each index is evaluated once,
+including when another thread causes the addition to retry. Use
+ordinary indexed reads and standalone assignments between atomic
+phases, with a block barrier separating the phases. The [tile
+test](../tests/shared_tile.hip) checks contended additions, exchanges
+and ordinary accesses on a padded two-dimensional array.
+
+All dynamic aliases use the same workgroup array, including when an
+unsigned view initializes the bits. The [shared atomic test](../tests/shared_atomic.hip)
 checks the old values returned to 128 contending threads and the totals
-read through a second alias. Multidimensional FP32 atomic targets are
-unsupported.
+read through a second alias.
 
 ## Block-wide votes
 

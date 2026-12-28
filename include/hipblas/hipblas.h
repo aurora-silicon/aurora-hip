@@ -151,6 +151,12 @@ hipblasStatus_t hipblasStrmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
 hipblasStatus_t hipblasStrsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int n,
                              const float* a, int lda, float* x, int incx);
+hipblasStatus_t hipblasStpmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, float* x, int incx);
+hipblasStatus_t hipblasStpsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, float* x, int incx);
 hipblasStatus_t hipblasStbmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int n, int k,
                              const float* a, int lda, float* x, int incx);

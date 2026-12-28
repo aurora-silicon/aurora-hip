@@ -178,6 +178,26 @@ eight centered observations to the same packed matrix and applies it to a
 new direction. NumPy checks every product in FP64, the final packed entries
 against `np.cov`, and the projected variance against the original signals.
 
+### Packed triangular products and solves
+
+`ar.tpmv(packed, x, *, upper=False, transpose=False, unit=False)` replaces
+`x` with `op(A) @ x`. With the same arguments, `ar.tpsv` solves
+`op(A) @ result = x` in place. Both return `x`. Use distinct one-dimensional
+FP32 arrays with `n*(n+1)//2` packed entries for a length-`n` vector.
+
+Use the [packed column order](#packed-symmetric-matrices) above. The opposite
+triangle is zero. Keep the packing and `upper` flag unchanged when applying
+the transpose with `transpose=True`. With `unit=True`, include diagonal
+slots in the packed array but leave their contents unspecified. The operations
+assume ones there. For a non-unit solve supply nonzero diagonal entries.
+
+Run `PYTHONPATH=python python3 -B examples/packed_solve.py` to fit six ridge
+regressions with a shared design matrix. NumPy computes the augmented QR
+factorization and projects the right-hand sides in FP64. Each graph replay
+solves for one coefficient vector with the packed upper factor and multiplies
+it back to check the projected target. A separate FP64 least-squares solve
+checks all coefficients.
+
 ### Symmetric banded matrix-vector products
 
 `ar.sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0)`

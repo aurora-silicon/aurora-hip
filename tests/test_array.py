@@ -176,6 +176,71 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trmm(a, b, out)
 
+    def test_triangular_packed_graph(self):
+        rng = np.random.default_rng(621)
+        ctx = ar._context()
+        for upper, trans, unit in itertools.product((False, True), repeat=3):
+            opts = dict(upper=upper, transpose=trans, unit=unit)
+            n = 137
+            with (self.subTest(**opts), ar.Array(n * (n + 1) // 2) as packed,
+                  ar.Array(n) as x, ar.Array(n) as rhs):
+                with (patch.object(ctx, 'tpmv', wraps=ctx.tpmv) as mv,
+                      patch.object(ctx, 'tpsv', wraps=ctx.tpsv) as sv,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.tpmv(packed, x, **opts), x)
+                    self.assertIs(ar.tpsv(packed, rhs, **opts), rhs)
+                self.addCleanup(graph.close)
+                for fn, vec in ((mv, x), (sv, rhs)):
+                    fn.assert_called_once()
+                    self.assertEqual(fn.call_args.args[5].value, packed.numpy().ctypes.data)
+                    self.assertEqual(fn.call_args.args[6].value, vec.numpy().ctypes.data)
+                cols, rows = np.tril_indices(n) if upper else np.triu_indices(n)
+                for _ in range(2):
+                    raw = rng.integers(-7, 8, (n, n)) / 256.
+                    dense = np.triu(raw) if upper else np.tril(raw)
+                    np.fill_diagonal(dense, 1 if unit else 1.25)
+                    stored = dense[rows, cols]
+                    if unit:
+                        stored[rows == cols] = np.nan
+                    packed.numpy()[:] = stored
+                    op = dense.T if trans else dense
+                    x.numpy()[:] = rng.normal(size=n)
+                    product = op @ x.numpy()
+                    solution = rng.normal(size=n)
+                    rhs.numpy()[:] = op @ solution
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_allclose(x.numpy(), product, atol=4.e-6, rtol=5.e-6)
+                    np.testing.assert_allclose(rhs.numpy(), solution, atol=4.e-6, rtol=5.e-6)
+                    np.testing.assert_array_equal(packed.numpy(), stored)
+                graph.close()
+
+    def test_triangular_packed_singleton(self):
+        with ar.Array(1) as packed, ar.Array(1) as x:
+            packed.numpy()[:] = -2
+            x.numpy()[:] = 5
+            ar.tpmv(packed, x)
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), [-10])
+            ar.tpsv(packed, x)
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), [5])
+
+    def test_triangular_packed_invalid(self):
+        with (ar.Array(6) as packed, ar.Array(3) as x, ar.Array((3, 2)) as matrix,
+              ar.Array((1, 3)) as row, ar.Array(1) as one, ar.Array(3, np.int32) as integer):
+            for fn in (ar.tpmv, ar.tpsv):
+                for args in ((matrix, x), (packed, row), (one, one), (one, x), (packed, one)):
+                    with self.assertRaises(ValueError):
+                        fn(*args)
+                with self.assertRaises(TypeError):
+                    fn(packed, integer)
+            packed.close()
+            for fn in (ar.tpmv, ar.tpsv):
+                with self.assertRaisesRegex(RuntimeError, 'closed'):
+                    fn(packed, x)
+
     def test_triangular_band_graph(self):
         rng = np.random.default_rng(741)
         ctx = ar._context()

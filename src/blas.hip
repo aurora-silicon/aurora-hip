@@ -788,18 +788,22 @@ __global__ void ssyr2k_kernel(unsigned n, unsigned k, unsigned upper,
 // traversal so the broadcast reads an original, still untouched value.
 __global__ void triangular_vector_kernel(unsigned n, const float* a, unsigned a0,
     unsigned ar, unsigned ac, float* x, unsigned x0, unsigned incx,
-    unsigned lower, unsigned unit, unsigned solve, unsigned bandwidth) {
+    unsigned lower, unsigned unit, unsigned solve, unsigned bandwidth,
+    unsigned isPacked, unsigned upper) {
     __shared__ float pivot[1];
     unsigned lane = threadIdx.x;
     for (unsigned step = 0u; step < n; ++step) {
         unsigned j = lower == solve ? step : n - 1u - step;
-        unsigned column = a0 + j * ac;
+        // For packed storage, ar == 0 means the stored column varies
+        // with i after transposition. Otherwise all lanes share column j.
+        unsigned column = a0 + (isPacked != 0u && ac == 0u ? packed_bias(n, upper, j) : j * ac);
+        bool packedTranspose = isPacked != 0u && ar == 0u;
         if (lane == j % blockDim.x) {
             unsigned pos = x0 + j * incx;
             float original = x[pos];
             float value = original;
             if (unit == 0u) {
-                float d = a[column + j * ar];
+                float d = a[column + (packedTranspose ? packed_bias(n, upper, j) : j * ar)];
                 value = solve != 0u ? original / d : original * d;
                 x[pos] = value;
             }
@@ -811,8 +815,10 @@ __global__ void triangular_vector_kernel(unsigned n, const float* a, unsigned a0
         unsigned end = lower != 0u ? (limit < n ? limit : n) : j;
         unsigned begin = (first / blockDim.x) * blockDim.x;
         for (unsigned i = begin + lane; i < end; i += blockDim.x) {
-            if (i >= first)
-                x[x0 + i * incx] += a[column + i * ar] * pivot[0];
+            if (i >= first) {
+                unsigned offset = packedTranspose ? packed_bias(n, upper, i) : i * ar;
+                x[x0 + i * incx] += a[column + offset] * pivot[0];
+            }
         }
         __syncthreads();
     }
@@ -1732,18 +1738,22 @@ hipblasStatus_t hipblasSsyr2kStridedBatched(
 }
 
 namespace {
+enum class TriangleLayout { Dense, Band, Packed };
+
 hipblasStatus_t triangular_vector(hipblasHandle_t handle, hipblasFillMode_t uplo,
     hipblasOperation_t transA, hipblasDiagType_t diag, int n, const float* a, int lda,
-    float* x, int incx, bool solve, bool banded = false, int k = 0) {
+    float* x, int incx, bool solve, TriangleLayout layout = TriangleLayout::Dense, int k = 0) {
+    const bool banded = layout == TriangleLayout::Band;
+    const bool packed = layout == TriangleLayout::Packed;
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(transA) || (uplo != HIPBLAS_FILL_MODE_LOWER && uplo != HIPBLAS_FILL_MODE_UPPER) ||
         (diag != HIPBLAS_DIAG_UNIT && diag != HIPBLAS_DIAG_NON_UNIT))
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || !incx || (banded ? (k < 0 || lda <= k) : lda < std::max(1, n)))
+    if (n < 0 || !incx || (banded ? (k < 0 || lda <= k) : (!packed && lda < std::max(1, n))))
         return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     View va, vx;
-    const auto last = last_element(banded ? k + 1 : n, n, lda);
+    const auto last = packed ? packed_last(n) : last_element(banded ? k + 1 : n, n, lda);
     if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
     VectorRange out(vx, n, incx);
     if (va.base == vx.base && va.offset <= out.last && out.first <= int64_t(va.offset + last))
@@ -1757,7 +1767,8 @@ hipblasStatus_t triangular_vector(hipblasHandle_t handle, hipblasFillMode_t uplo
     auto stream = static_cast<Context*>(handle)->stream;
     return status(hipLaunchKernelGGL(triangular_vector_kernel, 1, 128, 0, stream, n, va.base,
         origin, transpose ? pitch : 1, transpose ? 1 : pitch, vx.base, vx.offset, incx,
-        unsigned(lower), unsigned(diag == HIPBLAS_DIAG_UNIT), unsigned(solve), banded ? k : n - 1));
+        unsigned(lower), unsigned(diag == HIPBLAS_DIAG_UNIT), unsigned(solve), banded ? k : n - 1,
+        unsigned(packed), unsigned(uplo == HIPBLAS_FILL_MODE_UPPER)));
 }
 } // namespace
 
@@ -1776,13 +1787,25 @@ hipblasStatus_t hipblasStrsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
 hipblasStatus_t hipblasStbmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int n, int k,
                              const float* a, int lda, float* x, int incx) {
-    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, false, true, k);
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, false, TriangleLayout::Band, k);
 }
 
 hipblasStatus_t hipblasStbsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int n, int k,
                              const float* a, int lda, float* x, int incx) {
-    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, true, true, k);
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, true, TriangleLayout::Band, k);
+}
+
+hipblasStatus_t hipblasStpmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, 0, x, incx, false, TriangleLayout::Packed);
+}
+
+hipblasStatus_t hipblasStpsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, 0, x, incx, true, TriangleLayout::Packed);
 }
 
 hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

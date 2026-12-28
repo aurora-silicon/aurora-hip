@@ -759,18 +759,22 @@ def ldg_call(body, start, storage, helpers, masks):
     return lower_body(f'{name}[{index}]', storage, helpers, masks), end
 
 
-def float_atomic_helper(name, offset):
+def float_atomic_helper(name, offset, rank=1):
+    # Pass each axis by value so retries do not repeat index side effects.
+    extra = [f'i{axis}' for axis in range(1, rank)]
+    parameters = ''.join(f', uint {axis}' for axis in extra)
+    address = f'v_{name}[index]' + ''.join(f'[{axis}]' for axis in extra)
     # Start by expecting +0, so the common zero-initialized case takes
     # one atomic and no racing plain load. Compare bits, never floats:
     # NaNs must terminate and signed zeros must remain distinguishable.
-    return f"""float hipvk_atomic_add_{name}(uint element, float delta) {{
+    return f"""float hipvk_atomic_add_{name}(uint element{parameters}, float delta) {{
     uint index = {offset} + element;
     uint observed = 0u;
     uint expected;
     do {{
         expected = observed;
         uint desired = floatBitsToUint(uintBitsToFloat(expected) + delta);
-        observed = atomicCompSwap(v_{name}[index], expected, desired);
+        observed = atomicCompSwap({address}, expected, desired);
     }} while (observed != expected);
     return uintBitsToFloat(expected);
 }}"""
@@ -813,16 +817,18 @@ def atomic_call(body, start, name, storage, helpers, masks):
         return f'{ATOMICS[name]}_{pointer}({", ".join(operands)})', end
     if target.shader_type == 'float':
         if name not in ('atomicAdd', 'atomicExch') or not target.float_atomic or target.readonly:
-            raise ValueError(f'{name}: expected atomicAdd or atomicExch on a writable float buffer or 1D shared array')
+            raise ValueError(f'{name}: expected atomicAdd or atomicExch on a writable float buffer or shared array')
         pointer = address.split('[', 1)[0].strip()
-        index, = checked_indices(address, len(pointer), pointer, target)
-        index = lower_body(index, storage, helpers, masks)
+        indices = checked_indices(address, len(pointer), pointer, target)
+        axes = [f'uint({lower_body(index, storage, helpers, masks)})' for index in indices]
         delta = lower_body(args[1], storage, helpers, masks)
+        base = target.shared_name or pointer
         if name == 'atomicExch':
-            offset = f'{target.offset} + ' if target.offset else ''
-            raw = f'v_{target.shared_name or pointer}[{offset}uint({index})]'
+            if target.offset:
+                axes[0] = f'{target.offset} + {axes[0]}'
+            raw = f'v_{base}' + ''.join(f'[{axis}]' for axis in axes)
             return f'uintBitsToFloat(atomicExchange({raw}, floatBitsToUint(float({delta}))))', end
-        return f'hipvk_atomic_add_{target.shared_name or pointer}(uint({index}), float({delta}))', end
+        return f'hipvk_atomic_add_{base}({", ".join(axes)}, float({delta}))', end
     if target.readonly or target.shader_type not in ('int', 'uint'):
         raise ValueError(f'{name} requires a writable 32-bit integer address')
     if target.encoded_shared:
@@ -1377,7 +1383,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             bracket = bracket_after.match(body, match.end())
             if not bracket:
                 raise ValueError(f'kernel pointer {value} requires direct indexing')
-            subscripts.append((len(output), storage[value], pos))
+            subscripts.append((len(output), storage[value], pos, 1))
             output.append(f'v_{value}[{storage[value].offset} + (')
             pos = bracket.end()
             continue
@@ -1386,7 +1392,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             checked_indices(body, match.end(), value, target)
             if target.encoded_shared:
                 bracket = bracket_after.match(body, match.end())
-                subscripts.append((len(output), target, pos))
+                subscripts.append((len(output), target, pos, target.rank))
                 output.append(f'v_{target.shared_name}[(')
                 pos = bracket.end()
                 continue
@@ -1398,7 +1404,14 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                 raise ValueError('unmatched closing subscript')
             pointer = subscripts.pop()
             if pointer:
-                start, buffer, pointer_pos = pointer
+                start, buffer, pointer_pos, remaining = pointer
+                if remaining > 1:
+                    # checked_indices verified that the next axis exists.
+                    # Convert the word only after indexing the full element.
+                    subscripts.append((start, buffer, pointer_pos, remaining - 1))
+                    output.append(')][(')
+                    pos = bracket_after.match(body, match.end()).end()
+                    continue
                 value = ')]'
                 if buffer.shader_type == 'uint16_t' or buffer.float_atomic or buffer.encoded_shared:
                     store = re.compile(r'\s*=(?!=)').match(body, match.end())
@@ -1422,7 +1435,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                     if buffer.encoded_shared:
                         if (body[:pointer_pos].rstrip().endswith(('++', '--')) or
                                 re.match(r'\s*(?:[+*/%&|^-]=|<<=|>>=|\+\+|--)', body[match.end():])):
-                            raise ValueError('compound stores on encoded dynamic shared arrays are unsupported')
+                            raise ValueError('compound stores on encoded shared arrays are unsupported')
                         decode = 'uintBitsToFloat' if buffer.shader_type == 'float' else 'int'
                         output[start] = decode + '(' + output[start]
                         value += ')'
@@ -1634,14 +1647,12 @@ def shader(args, body, helpers=None):
         if static_bytes > 0xffffffff:
             raise ValueError('static shared storage exceeds 32-bit size')
         atomic = shader_type(kind) == 'float' and name in atomic_targets
-        if atomic and len(extents) != 1:
-            raise ValueError('FP32 atomics require a one-dimensional shared array')
         storage[name] = Storage(shader_type(kind), extents=extents, float_atomic=atomic,
                                 shared_name=name, encoded_shared=atomic)
         element = 'uint' if atomic else shader_type(kind)
         lines.append(f'shared {element} v_{name}{dimensions};')
         if atomic and name in add_targets:
-            lines.append(float_atomic_helper(name, '0u'))
+            lines.append(float_atomic_helper(name, '0u', len(extents)))
         return ''
 
     body = SHARED.sub(declare_shared, body)

@@ -154,6 +154,10 @@ inline constexpr auto cudaStreamCaptureStatusNone = hipStreamCaptureStatusNone;
 inline constexpr auto cudaStreamCaptureStatusActive = hipStreamCaptureStatusActive;
 inline constexpr auto cudaStreamCaptureStatusInvalidated = hipStreamCaptureStatusInvalidated;
 #define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamGetCaptureInfo_v2 hipStreamGetCaptureInfo_v2
+#define cudaStreamUpdateCaptureDependencies hipStreamUpdateCaptureDependencies
+inline constexpr auto cudaStreamAddCaptureDependencies = hipStreamAddCaptureDependencies;
+inline constexpr auto cudaStreamSetCaptureDependencies = hipStreamSetCaptureDependencies;
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
 using cudaGraphDebugDotFlags = hipGraphDebugDotFlags;
