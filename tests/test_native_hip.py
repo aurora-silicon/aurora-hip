@@ -74,6 +74,7 @@ def main():
             ('examples/rocfft_volume.cpp', ['-lrocfft']),
             ('examples/rocblas_covariance.cpp', ['-lrocblas']),
             ('examples/spectral.cpp', ['-lhipblas', '-lhipfft']),
+            ('tests/tensor_extrema.cpp', ['-lhipblas', '-lMIOpen']),
             ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
         ]:
             output = Path(directory) / Path(source).stem

@@ -119,6 +119,7 @@ int main() {
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),
             ('examples/diffusion.cpp', ['-lhipsparse']),
+            ('tests/tensor_extrema.cpp', ['-lhipblas', '-lMIOpen']),
             ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
         ]:
             run(driver, ROOT / source, *flags, '-o', 'client')
