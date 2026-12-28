@@ -4,7 +4,9 @@
 #include <new>
 
 struct AuroraFftPlan {
-    unsigned length, count, rows = 1;
+    unsigned length, count;
+    hipfftType type;
+    unsigned rows = 1;
     hipStream_t stream = nullptr;
 };
 
@@ -15,7 +17,7 @@ static_assert(sizeof(hipfftComplex) == 2 * sizeof(float));
 // place, the lower index owns both halves of each swap. Out of place, every
 // lane copies one value to a unique destination.
 __global__ void permute(const float* input, unsigned src, float* output, unsigned dst, unsigned n,
-                        unsigned count, unsigned stride, unsigned inplace) {
+                        unsigned count, unsigned stride, unsigned inplace, unsigned padded) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += blockDim.x * gridDim.x) {
         unsigned k = (i / stride) % n;
@@ -27,8 +29,11 @@ __global__ void permute(const float* input, unsigned src, float* output, unsigne
         }
         j += rev * stride;
         if (inplace == 0u || i < j) {
-            unsigned a = src + 2u * i;
-            unsigned b = dst + 2u * j;
+            // The real transform reserves a trailing complex Nyquist bin
+            // in each output row. Out-of-place real input has no padding.
+            unsigned gap = padded != 0u ? 2u * (i / n) : 0u;
+            unsigned a = src + 2u * i + (inplace != 0u ? gap : 0u);
+            unsigned b = dst + 2u * j + gap;
             if (inplace != 0u) {
                 // Use one read-write binding for the entire swap. A load
                 // through the read-only input can move past the store to a.
@@ -49,13 +54,15 @@ __global__ void permute(const float* input, unsigned src, float* output, unsigne
 // Each lane owns one disjoint radix-2 butterfly. A launch boundary supplies
 // the cross-workgroup dependency before the next stage doubles its span.
 __global__ void butterfly(float* data, unsigned offset, unsigned pairs, unsigned halfSpan,
-                          unsigned stride, float angle) {
+                          unsigned stride, float angle, unsigned paddedLength) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs;
          i += blockDim.x * gridDim.x) {
         // For a column transform adjacent lanes operate on adjacent columns
         // of the same row pair. The stride includes the entire row.
         unsigned j = i % halfSpan;
         unsigned a = offset + 2u * (2u * i - j);
+        if (paddedLength != 0u)
+            a += 2u * ((2u * i) / paddedLength);
         unsigned b = a + 2u * halfSpan;
         float t = angle * float(j / stride);
         float c = cosf(t);
@@ -73,6 +80,60 @@ __global__ void butterfly(float* data, unsigned offset, unsigned pairs, unsigned
     }
 }
 
+// Pair the even and odd real samples into one complex sequence of length
+// m = n / 2. A lane owns both k and m-k so the conversion can run in place.
+// The inverse reconstructs twice the packed complex spectrum, compensating
+// for the shorter unnormalized inverse FFT.
+__global__ void real_pairs(const float* input, unsigned src, float* output, unsigned dst,
+                           unsigned n, unsigned jobs, unsigned srcStep, unsigned dstStep,
+                           unsigned inverse, unsigned inplace) {
+    unsigned m = n / 2u;
+    unsigned perBatch = m / 2u + 1u;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < jobs;
+         i += blockDim.x * gridDim.x) {
+        unsigned batch = i / perBatch;
+        unsigned k = i % perBatch;
+        unsigned a = src + batch * srcStep + 2u * k;
+        unsigned b = src + batch * srcStep + 2u * (m - k);
+        unsigned x = dst + batch * dstStep + 2u * k;
+        unsigned y = dst + batch * dstStep + 2u * (m - k);
+        float ar = inplace != 0u ? output[a] : input[a];
+        if (n == 1u) {
+            output[x] = ar;
+            if (inverse == 0u)
+                output[x + 1u] = 0.0f;
+        } else if (k == 0u) {
+            if (inverse != 0u) {
+                float nyquist = inplace != 0u ? output[b] : input[b];
+                output[x] = ar + nyquist;
+                output[x + 1u] = ar - nyquist;
+            } else {
+                float odd = output[a + 1u];
+                output[x] = ar + odd;
+                output[x + 1u] = 0.0f;
+                output[y] = ar - odd;
+                output[y + 1u] = 0.0f;
+            }
+        } else {
+            float ai = inplace != 0u ? output[a + 1u] : input[a + 1u];
+            float br = inplace != 0u ? output[b] : input[b];
+            float bi = inplace != 0u ? output[b + 1u] : input[b + 1u];
+            float angle = 3.141592653589793f * float(k) / float(m);
+            float c = inverse != 0u ? cosf(angle) : -cosf(angle);
+            float s = -sinf(angle);
+            float dr = s * (ar - br) - c * (ai + bi);
+            float di = s * (ai + bi) + c * (ar - br);
+            float scale = inverse != 0u ? 1.0f : 0.5f;
+            output[x] = (ar + br + dr) * scale;
+            output[x + 1u] = (ai - bi + di) * scale;
+            if (y != x) {
+                output[y] = (ar + br - dr) * scale;
+                output[y + 1u] = (bi - ai + di) * scale;
+            }
+        }
+    }
+}
+
 struct View {
     float* base;
     unsigned offset;
@@ -80,14 +141,14 @@ struct View {
 
 // Bind the allocation base so a complex subview need not satisfy Vulkan's
 // potentially stricter storage-buffer descriptor alignment.
-bool view(hipfftComplex* ptr, unsigned count, View& result) {
+template <class T> bool view(T* ptr, unsigned count, View& result) {
     void* base;
     size_t bytes;
     if (!ptr || hipMemGetAddressRange(&base, &bytes, ptr) != hipSuccess)
         return false;
     const auto delta = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base);
-    const uint64_t end = delta / sizeof(float) + 2ull * count;
-    if (delta % alignof(hipfftComplex) || end > bytes / sizeof(float) || end > UINT32_MAX)
+    const uint64_t end = delta / sizeof(float) + uint64_t(count) * (sizeof(T) / sizeof(float));
+    if (delta % alignof(T) || end > bytes / sizeof(float) || end > UINT32_MAX)
         return false;
     result = {static_cast<float*>(base), static_cast<unsigned>(delta / sizeof(float))};
     return true;
@@ -113,39 +174,80 @@ hipfftResult status(hipError_t error) {
 unsigned groups(unsigned n) { return std::min(65535u, (n + 127u) / 128u); }
 
 hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned length, unsigned stride,
-                       int direction) {
-    const unsigned count = plan->count;
+                       int direction, bool padded = false) {
+    const unsigned count = plan->type == HIPFFT_C2C ? plan->count : plan->count / 2;
     auto err = hipLaunchKernelGGL(permute, groups(count), 128, 0, plan->stream, src.base,
                                   src.offset, dst.base, dst.offset, length, count, stride,
-                                  src.base == dst.base && src.offset == dst.offset);
+                                  src.base == dst.base && src.offset == dst.offset, padded);
     if (err != hipSuccess)
         return status(err);
     for (unsigned half = 1; half < length; half *= 2) {
         const float angle = float(direction) * 3.14159265358979323846f / float(half);
         err = hipLaunchKernelGGL(butterfly, groups(count / 2), 128, 0, plan->stream, dst.base,
-                                 dst.offset, count / 2, half * stride, stride, angle);
+                                 dst.offset, count / 2, half * stride, stride, angle,
+                                 padded ? length : 0);
         if (err != hipSuccess)
             return status(err);
     }
     return HIPFFT_SUCCESS;
 }
 
+hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* spectrum,
+                           bool inverse) {
+    if (!plan || plan->type != (inverse ? HIPFFT_C2R : HIPFFT_R2C))
+        return HIPFFT_INVALID_PLAN;
+    const unsigned n = plan->length;
+    const unsigned batch = plan->count / n;
+    const unsigned bins = n / 2 + 1;
+    const unsigned packed = 2 * bins;
+    const bool inplace = static_cast<void*>(real) == static_cast<void*>(spectrum);
+    const unsigned realStep = inplace ? packed : n;
+    View data, freq;
+    if (!view(real, batch * realStep, data) || !view(spectrum, batch * bins, freq))
+        return HIPFFT_INVALID_VALUE;
+    if (!inplace && data.base == freq.base && data.offset < freq.offset + batch * packed &&
+        freq.offset < data.offset + plan->count)
+        return HIPFFT_INVALID_VALUE;
+
+    if (!inverse && n > 1) {
+        auto result = transform(plan, data, freq, n / 2, 1, HIPFFT_FORWARD, true);
+        if (result != HIPFFT_SUCCESS)
+            return result;
+    }
+    // Forward pairs operate on the freshly transformed spectrum. Length
+    // one has no complex butterfly, so read its real input directly.
+    const bool unitForward = !inverse && n == 1;
+    const View src = unitForward ? data : freq;
+    const View dst = inverse ? data : freq;
+    const unsigned jobs = batch * (n / 4 + 1);
+    auto err =
+        hipLaunchKernelGGL(real_pairs, groups(jobs), 128, 0, plan->stream, src.base, src.offset,
+                           dst.base, dst.offset, n, jobs, unitForward ? realStep : packed,
+                           inverse ? realStep : packed, inverse, inplace || (!inverse && n > 1));
+    if (err != hipSuccess)
+        return status(err);
+    if (inverse && n > 1)
+        return transform(plan, data, data, n / 2, 1, HIPFFT_BACKWARD, inplace);
+    return HIPFFT_SUCCESS;
+}
 } // namespace
 
 hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch) {
     if (!plan)
         return HIPFFT_INVALID_VALUE;
-    if (type != HIPFFT_C2C)
+    if (type != HIPFFT_C2C && type != HIPFFT_R2C && type != HIPFFT_C2R)
         return HIPFFT_INVALID_TYPE;
     if (nx <= 0 || (nx & (nx - 1)) || batch <= 0 || uint64_t(nx) * batch > UINT32_MAX / 2u)
         return HIPFFT_INVALID_SIZE;
-    *plan = new (std::nothrow) AuroraFftPlan{unsigned(nx), unsigned(nx) * unsigned(batch)};
+    *plan = new (std::nothrow) AuroraFftPlan{unsigned(nx), unsigned(nx) * unsigned(batch), type};
     return *plan ? HIPFFT_SUCCESS : HIPFFT_ALLOC_FAILED;
 }
 
 hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type) {
     if (nx <= 0 || (nx & (nx - 1)))
         return HIPFFT_INVALID_SIZE;
+    if (type != HIPFFT_C2C)
+        return HIPFFT_INVALID_TYPE;
     auto result = hipfftPlan1d(plan, ny, type, nx);
     if (result == HIPFFT_SUCCESS)
         (*plan)->rows = unsigned(nx);
@@ -161,7 +263,7 @@ hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream) {
 
 hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComplex* output,
                            int direction) {
-    if (!plan)
+    if (!plan || plan->type != HIPFFT_C2C)
         return HIPFFT_INVALID_PLAN;
     if (direction != HIPFFT_FORWARD && direction != HIPFFT_BACKWARD)
         return HIPFFT_INVALID_VALUE;
@@ -177,6 +279,14 @@ hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComple
     if (result != HIPFFT_SUCCESS || plan->rows == 1)
         return result;
     return transform(plan, dst, dst, plan->rows, plan->length, direction);
+}
+
+hipfftResult hipfftExecR2C(hipfftHandle plan, hipfftReal* input, hipfftComplex* output) {
+    return realTransform(plan, input, output, false);
+}
+
+hipfftResult hipfftExecC2R(hipfftHandle plan, hipfftComplex* input, hipfftReal* output) {
+    return realTransform(plan, output, input, true);
 }
 
 hipfftResult hipfftDestroy(hipfftHandle plan) {

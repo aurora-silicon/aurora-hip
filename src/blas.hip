@@ -66,11 +66,24 @@ bool view(const T* ptr, uint64_t last, BufferView<T>& result) {
     return true;
 }
 
+// Require disjoint output spans. Input batches may overlap, including a
+// stride of zero for a matrix shared by every batch. Bound the stride before
+// multiplying by a 32-bit batch count so the host calculation cannot wrap.
+template<class T>
+bool batch_view(const T* ptr, uint64_t last, int count, long long stride,
+                bool output, BufferView<T>& result) {
+    if (count == 1) return view(ptr, last, result);
+    if (stride < 0 || stride > UINT32_MAX || (output && uint64_t(stride) <= last))
+        return false;
+    return view(ptr, last + uint64_t(stride) * (count - 1), result);
+}
+
 // Negative BLAS increments start at the far end of the vector. The shader
 // uses unsigned arithmetic modulo 2^32 after we check both endpoints here.
-bool vector_view(const float* ptr, int n, int inc, View& result) {
+bool vector_view(const float* ptr, int n, int inc, View& result,
+                 int count = 1, long long stride = 0, bool output = false) {
     uint64_t last = uint64_t(n - 1) * (inc < 0 ? -int64_t(inc) : inc);
-    if (!inc || !view(ptr, last, result)) return false;
+    if (!inc || !batch_view(ptr, last, count, stride, output, result)) return false;
     if (inc < 0) result.offset += static_cast<unsigned>(last);
     return true;
 }
@@ -245,17 +258,10 @@ uint64_t last_element(int rows, int cols, int ld) {
     return uint64_t(cols - 1) * ld + rows - 1;
 }
 
-// Require disjoint output spans. Input batches may overlap, including a
-// stride of zero for a matrix shared by every batch. Bound the stride before
-// multiplying by a 32-bit batch count so the host calculation cannot wrap.
 template<class T>
 bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long stride,
                  bool output, BufferView<T>& result) {
-    uint64_t last = last_element(rows, cols, ld);
-    if (count == 1) return view(ptr, last, result);
-    if (stride < 0 || stride > UINT32_MAX || (output && uint64_t(stride) <= last))
-        return false;
-    return view(ptr, last + uint64_t(stride) * (count - 1), result);
+    return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
 __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
@@ -496,11 +502,19 @@ hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* a
 hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
                              const float* alpha, const float* a, int lda, const float* x,
                              int incx, const float* beta, float* y, int incy) {
+    return hipblasSgemvStridedBatched(handle, trans, m, n, alpha, a, lda, 0,
+                                      x, incx, 0, beta, y, incy, 0, 1);
+}
+
+hipblasStatus_t hipblasSgemvStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t trans, int m, int n, const float* alpha,
+    const float* a, int lda, hipblasStride strideA, const float* x, int incx, hipblasStride strideX,
+    const float* beta, float* y, int incy, hipblasStride strideY, int batchCount) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(trans)) return HIPBLAS_STATUS_INVALID_ENUM;
-    if (m < 0 || n < 0 || lda < std::max(1, m) || !incx || !incy)
+    if (m < 0 || n < 0 || batchCount < 0 || lda < std::max(1, m) || !incx || !incy)
         return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
     float scaleA, scaleY;
     auto err = scalar(handle, alpha, scaleA);
     if (err != HIPBLAS_STATUS_SUCCESS) return err;
@@ -512,16 +526,20 @@ hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
     int rows = ta ? n : m;
     int k = scaleA == 0 ? 0 : (ta ? m : n);
     View vy;
-    if (!vector_view(y, rows, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
-    View va = vy, vx = vy;
-    if (k && (!view(a, last_element(m, n, lda), va) || !vector_view(x, k, incx, vx)))
+    if (!vector_view(y, rows, incy, vy, batchCount, strideY, true))
         return HIPBLAS_STATUS_INVALID_VALUE;
-    // The vector is a single column. Its row stride is the BLAS increment.
+    View va = vy, vx = vy;
+    if (k && (!matrix_view(a, m, n, lda, batchCount, strideA, false, va) ||
+              !vector_view(x, k, incx, vx, batchCount, strideX)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    // Each vector is a single column. The row stride encodes the signed
+    // increment within a vector, independent of the distance between batches.
     auto stream = static_cast<Context*>(handle)->stream;
-    return status(hipLaunchKernelGGL(sgemm_kernel, dim3(groups(rows, 128)), dim3(128), 0, stream,
-                                     rows, 1, k, scaleA, va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
+    dim3 grid(groups(rows, 128), 1, groups(batchCount, 1));
+    return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(128), 0, stream, rows, 1, k, scaleA,
+                                     va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
                                      vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
-                                     1, 0, 0, 0));
+                                     batchCount, strideA, strideX, strideY));
 }
 
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,

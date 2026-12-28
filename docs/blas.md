@@ -15,6 +15,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSnrm2` | Euclidean norm | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
+| `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
 | `hipblasHgemm` | FP16 matrices, FP32 accumulation | Column-major matrices |
@@ -60,6 +61,28 @@ binaries. [The tests](../tests/blas.cpp)
 exercise non-square shapes, transposed storage, offsets, padding, signed
 increments, zero coefficients, a multi-pass GPU reduction and both pointer
 modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.
+
+## FP32 matrix–vector products and rank-one updates
+
+For a column-major M × N matrix with `lda >= max(1, M)`, use
+`hipblasSgemv` with `HIPBLAS_OP_N` to map N inputs to M outputs.
+`HIPBLAS_OP_T` and `HIPBLAS_OP_C` map M inputs to N outputs.
+`hipblasSger` adds the outer product of an M-element vector and an
+N-element vector, scaled by α, to the original matrix.
+
+`hipblasSgemvStridedBatched` adds independent distances between successive
+matrices, input vectors and output vectors. Each distance counts floats.
+For example, a contiguous batch of transposed products with unit vector
+increments uses `strideA = lda * N`, `strideX = M` and `strideY = N`.
+Set either input stride to zero to broadcast that operand. For a negative
+increment, the first logical element is selected separately within each
+vector. Output spans must be disjoint, including gaps between elements.
+
+The three operations use the GPU matrix product kernel. GEMV represents
+each vector as a single column and GER uses a reduction length of one.
+[The tests](../tests/gemv.cpp) compare both HIP and CUDA entry points
+with independent CPU references, including signed increments, padded
+storage, subviews, broadcasts, scalar pointer modes and error cases.
 
 ## Half-precision matrix multiplication
 

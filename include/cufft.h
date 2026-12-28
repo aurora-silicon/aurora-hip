@@ -4,10 +4,13 @@
 #include <hipfft/hipfft.h>
 
 using cufftHandle = hipfftHandle;
+using cufftReal = hipfftReal;
 using cufftComplex = hipfftComplex;
 using cufftResult = hipfftResult;
 using cufftType = hipfftType;
 
+inline constexpr auto CUFFT_R2C = HIPFFT_R2C;
+inline constexpr auto CUFFT_C2R = HIPFFT_C2R;
 inline constexpr auto CUFFT_C2C = HIPFFT_C2C;
 inline constexpr auto CUFFT_FORWARD = HIPFFT_FORWARD;
 inline constexpr auto CUFFT_INVERSE = HIPFFT_BACKWARD;
@@ -26,4 +29,6 @@ inline constexpr auto CUFFT_NOT_SUPPORTED = HIPFFT_NOT_SUPPORTED;
 #define cufftPlan2d hipfftPlan2d
 #define cufftSetStream hipfftSetStream
 #define cufftExecC2C hipfftExecC2C
+#define cufftExecR2C hipfftExecR2C
+#define cufftExecC2R hipfftExecC2R
 #define cufftDestroy hipfftDestroy
