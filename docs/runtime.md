@@ -186,6 +186,15 @@ use `hipGraphAddHostNode` with `hipHostNodeParams` or the `host` member of
 `hipGraphExecHostNodeSetParams`. Each queued launch retains its function
 and user pointer. The [host node test](../tests/host_nodes.hip) checks
 stream ordering, graph updates and 96 alternating host and GPU operations.
+The [threaded C API test](../tests/test_callback_threads.py) checks fills,
+host edits, device copies and completion notifications from eight threads.
+
+The [receiver example](../examples/receiver.hip) captures a reduction of
+4,099 complex samples to 65 peak powers. A host function selects the
+median power in mapped storage and writes a gain for the following kernel.
+Taking the median limits the effect of a few large impulses. The callback
+uses the mapped pointer directly and makes no HIP calls. The inputs change
+on every replay, including a silent frame that requires a finite gain.
 
 ## Runtime compilation
 

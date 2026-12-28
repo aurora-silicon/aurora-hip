@@ -79,6 +79,7 @@ def main():
             ('tests/graph_volume.cpp', []),
             ('tests/graph_nodes.hip', []),
             ('tests/graph_update.hip', []),
+            ('examples/receiver.hip', []),
             ('examples/heat3d.hip', []),
             ('examples/transport.hip', []),
             ('tests/rotation.cpp', ['-lhipblas', '-lrocblas']),

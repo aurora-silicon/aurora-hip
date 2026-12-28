@@ -32,6 +32,7 @@ ctest --test-dir build --output-on-failure
 ./build/poisson
 ./build/diffusion
 ./build/heat3d
+./build/receiver
 ./build/transport
 ./build/spectral
 ./build/register_volume
@@ -106,6 +107,11 @@ dense FP64 storage and verifies every interior cell.
 [Volume registration](examples/register_volume.hip) locates a 3D translation
 using real FFTs, a complex cross-spectrum kernel and complex scaling.
 It checks every circular shift against a direct spatial calculation.
+
+[Receiver gain control](examples/receiver.hip) combines a GPU reduction,
+a CPU median calculation and a GPU gain adjustment in one replayable
+graph. It checks 12 frames against a double-precision reference, including
+silence, burst interference and a partial final block.
 
 ## Supported paths
 
