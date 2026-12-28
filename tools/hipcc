@@ -168,11 +168,13 @@ def lower_clang(path, directory, flags, read, dependencies):
     translator = BINDIR / 'hip_clang_spv.py'
     if not translator.is_file():
         raise ValueError(f'--clang-spv requires {translator}')
+    headers = directory / 'headers'
     status = subprocess.run([sys.executable, '-B', translator, path, target,
+                             '--host-headers', headers,
                              *('--clang-arg=' + flag for flag in flags)])
     if status.returncode:
         raise ValueError(f'{path}: Clang SPIR-V translation failed')
-    return ['-iquote', str(parent), str(target)]
+    return ['-iquote', str(parent), str(target)], headers
 
 
 def lower(path, directory, cuda, read):
@@ -271,7 +273,6 @@ def command(args, temp, dependency_flags=()):
     # Clang reports them as unused with -Werror on a second pass.
     pp_indices = {len(result) - 2, len(result) - 1}
     translated = 0
-    read = preprocessor(args, compiler, dependency_flags)
     # Dependency and preprocessing jobs need original paths and directives.
     # Option values such as "-MT -E" must not select a different phase.
     scan = iter(args)
@@ -282,13 +283,33 @@ def command(args, temp, dependency_flags=()):
         if option == '--clang-spv':
             clang_spv = True
         elif option in ('-I', '-D', '-U', '-isystem', '-include', '-iquote'):
-            clang_flags.extend([option, next(scan)])
+            value = next(scan, None)
+            if value is None:
+                raise ValueError(f'{option} requires a value')
+            clang_flags.extend([option, value])
         elif option in WITH_VALUE or option == '-x':
             next(scan, None)
         elif option.startswith(('-I', '-D', '-U', '-isystem', '-include', '-iquote', '-O')):
             clang_flags.append(option)
         elif option in ('-E', '-M', '-MM'):
             preprocess_only = True
+    if clang_spv:
+        # Strip ROCm code generation options before both the host compiler
+        # and dependency pass. Preserve e.g. -MT --offload-arch=... verbatim.
+        filtered = []
+        scan = iter(args)
+        for option in scan:
+            if (option in ('-fgpu-rdc', '-fno-gpu-rdc') or
+                    option.startswith(('--offload-arch=', '--amdgpu-target=', '-mprintf-kind='))):
+                continue
+            filtered.append(option)
+            if option in WITH_VALUE or option == '-x':
+                value = next(scan, None)
+                if value is None:
+                    raise ValueError(f'{option} requires a value')
+                filtered.append(value)
+        args = filtered
+    read = preprocessor(args, compiler, dependency_flags)
     headers = []
     clang_host = False
     reset_language = False
@@ -354,8 +375,23 @@ def command(args, temp, dependency_flags=()):
                 result.extend(['-x', 'c++', arg])
                 reset_language = True
             elif mode == 'hip' and clang_spv:
-                result.extend(lower_clang(path, temp / str(len(sources)), clang_flags,
-                                          read, dependency_flags))
+                lowered, headers_dir = lower_clang(path, temp / str(len(sources)), clang_flags,
+                                                   read, dependency_flags)
+                if headers_dir.exists():
+                    # Mirror the input's include search order ahead of the
+                    # original directories, even when -I precedes the input.
+                    mirrors = []
+                    search = iter(['-iquote', str(path.resolve().parent), *clang_flags])
+                    for flag in search:
+                        for option in ('-I', '-iquote', '-isystem'):
+                            if flag.startswith(option):
+                                root = Path(flag[len(option):] or next(search)).resolve()
+                                mirror = headers_dir / root.relative_to('/')
+                                if mirror.is_dir():
+                                    mirrors.extend([option, str(mirror)])
+                                break
+                    result[len(compiler):len(compiler)] = mirrors
+                result.extend(lowered)
                 clang_host = True
             elif mode in ('hip', 'cuda'):
                 lowered, expanded = lower(path, temp / str(len(sources)), mode == 'cuda', read)

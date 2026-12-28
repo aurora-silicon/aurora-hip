@@ -13,6 +13,7 @@ import argparse
 import math
 import ctypes as ct
 import os
+import re
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -48,7 +49,7 @@ bind(P, [P, S], 'GetNamedFunction')
 bind(P, [P, U, S, U], 'GetStringAttributeAtIndex')
 bind(P, [P, ct.POINTER(U)], 'GetStringAttributeValue')
 bind(P, [P, ct.POINTER(ct.c_size_t)], 'GetRawDataValues')
-bind(P, [P], 'GetInitializer IsAConstantDataSequential IsAConstantAggregateZero')
+bind(P, [P], 'GetInitializer IsAConstantDataSequential IsAConstantAggregateZero GetFirstUse')
 bind(U, [P], 'IsGlobalConstant')
 bind(P, [P], '''GetModuleDataLayout TypeOf GetElementType GetGEPSourceElementType GetAllocatedType
     GlobalGetValueType GetFirstBasicBlock GetNextBasicBlock GetBasicBlockTerminator
@@ -136,7 +137,13 @@ EXT_INST = {
     'llvm.umax.i32': 'UMax', 'llvm.rint.f32': 'RoundEven',
     '__ocml_native_sin_f32': 'Sin', '__ocml_native_cos_f32': 'Cos',
     'llvm.amdgcn.exp2.f32': 'Exp2', 'llvm.amdgcn.log.f32': 'Log2',
-    '__ocml_pow_f32': 'Pow', 'llvm.pow.f32': 'Pow',
+    'llvm.pow.f32': 'Pow',
+    '__ocml_sqrt_f32': 'Sqrt', '__ocml_native_sqrt_f32': 'Sqrt',
+    '__ocml_sqrt_rte_f32': 'Sqrt', '__ocml_fma_rte_f32': 'Fma',
+    'llvm.amdgcn.rsq.f32': 'InverseSqrt',
+    'llvm.ldexp.f32.i32': 'Ldexp',
+    **{f'__ocml_{op.lower()}_f32': op for op in
+       ('Sinh', 'Cosh', 'Tanh', 'Asinh', 'Acosh', 'Atanh', 'Atan', 'Atan2', 'Tan')},
 }
 
 
@@ -242,6 +249,7 @@ class ControlFlow:
 class Parameter(hipvk.Argument):
     packed_size: int = 0
     half_buffer: bool = False
+    unused_object: bool = False
 
     @property
     def words(self):
@@ -490,7 +498,8 @@ class Shader:
                 data = self.constant_bytes(llvm.GetInitializer(v))
                 self.values[v] = self.allocation('Private', (len(data) + 3) // 4, data)
             else:
-                raise ValueError('unsupported global ' + describe(v))
+                raise ValueError('unsupported mutable or external device global ' +
+                                 llvm.GetValueName(v).decode() + '. Pass a kernel buffer instead')
             return self.values[v]
         if kind(v) == 'packed' and (llvm.IsAConstantDataSequential(v)
                                     or llvm.IsAConstantAggregateZero(v)):
@@ -818,10 +827,28 @@ class Shader:
                          self.op('ConvertUToF', unit, ty='%f'), ty='%f')
         return self.op('Select', negative, self.op('FNegate', result, ty='%f'), result, ty='%f')
 
+    def fpclass(self, x, mask):
+        # LLVM orders negative classes from infinity to zero and positive
+        # classes in reverse order. Use the raw bits to retain signed zeros,
+        # subnormals and the distinction between quiet and signaling NaNs.
+        bits = self.op('Bitcast', x)
+        sign = self.op('SLessThan', bits, self.const(0), ty='%bool')
+        mag = self.op('BitwiseAnd', bits, self.const(0x7fffffff))
+        result = self.const(2)
+        for limit, negative, positive in ((0x7fc00000, 1, 1), (0x7f800001, 4, 512),
+                                          (0x7f800000, 8, 256), (0x800000, 16, 128),
+                                          (1, 32, 64)):
+            category = self.op('Select', sign, self.const(negative), self.const(positive))
+            below = self.op('ULessThan', mag, self.const(limit), ty='%bool')
+            result = self.op('Select', below, category, result)
+        return self.op('INotEqual', self.op('BitwiseAnd', result, mask), self.const(0), ty='%bool')
+
     def call(self, v):
         name = llvm.GetValueName(llvm.GetCalledValue(v)).decode()
         if name in ('llvm.lifetime.start.p5', 'llvm.lifetime.end.p5', 'llvm.assume'):
             return
+        if name == 'printf':
+            return self.const(0)
         if name == 'llvm.amdgcn.implicitarg.ptr':
             return 'implicit'
         if name == 'llvm.amdgcn.s.barrier':
@@ -879,6 +906,10 @@ class Shader:
             lo = self.op('ShiftRightLogical', b, n if right else rev)
             zero = self.op('IEqual', n, self.const(0), ty='%bool')
             return self.op('Select', zero, b if right else a, self.op('BitwiseOr', hi, lo))
+        if name in ('llvm.umax.i64', 'llvm.umin.i64', 'llvm.smax.i64', 'llvm.smin.i64'):
+            a, b = map(self.value, args)
+            pred = name[5].upper() + ('GreaterThan' if 'max' in name else 'LessThan')
+            return self.wide_select(self.wide_compare(pred, a, b), a, b)
         if name == 'llvm.usub.sat.i32':
             a, b = map(self.value, args)
             return self.op('ISub', self.op('ExtInst', '%glsl', 'UMax', a, b), b)
@@ -899,6 +930,28 @@ class Shader:
         if name == 'llvm.amdgcn.rcp.f32':
             one = self.op('Bitcast', self.const(0x3f800000), ty='%f')
             return self.op('FDiv', one, self.value(args[0]), ty='%f')
+        if name in ('__ocml_add_rte_f32', '__ocml_sub_rte_f32', '__ocml_mul_rte_f32',
+                    '__ocml_div_rte_f32'):
+            op = 'F' + name.split('_')[3].capitalize()
+            value = self.op(op, *map(self.value, args), ty='%f')
+            self.decorations.append(f'OpDecorate {value} NoContraction')
+            return value
+        if name == 'llvm.is.fpclass.f32':
+            return self.fpclass(*map(self.value, args))
+        if name == 'llvm.frexp.f32.i32':
+            pair = self.op('ExtInst', '%glsl', 'FrexpStruct', self.value(args[0]), ty='%frexp')
+            return self.op('CompositeExtract', pair, '0', ty='%f'), self.extract(pair, 1)
+        if name == 'llvm.copysign.f32':
+            x, y = (self.op('Bitcast', self.value(a)) for a in args)
+            mag = self.op('BitwiseAnd', x, self.const(0x7fffffff))
+            sign = self.op('BitwiseAnd', y, self.const(0x80000000))
+            return self.op('Bitcast', self.op('BitwiseOr', mag, sign), ty='%f')
+        if name == '__ocml_fmod_f32':
+            return self.op('FRem', *map(self.value, args), ty='%f')
+        if name == 'llvm.exp10.f32':
+            log2_10 = self.op('Bitcast', self.const(0x40549a78), ty='%f')
+            power = self.op('FMul', self.value(args[0]), log2_10, ty='%f')
+            return self.op('ExtInst', '%glsl', 'Exp2', power, ty='%f')
         if name == 'llvm.log10.f32':
             log2 = self.op('ExtInst', '%glsl', 'Log2', self.value(args[0]), ty='%f')
             return self.op('FMul', log2, self.op('Bitcast', self.const(0x3e9a209b), ty='%f'), ty='%f')
@@ -983,7 +1036,7 @@ class Shader:
             return Address(a.space, a.base, self.op('Select', cond, a.offset, b.offset))
         if opcode in (56, 57):
             return self.atomic(v, opcode, args)
-        if opcode == 53:  # extractvalue from cmpxchg
+        if opcode == 53:  # extractvalue from cmpxchg or frexp
             result = self.value(args[0])
             if isinstance(result, tuple) and result[0] != 'local_size':
                 return result[llvm.GetIndices(v)[0]]
@@ -1066,7 +1119,7 @@ class Shader:
             return self.narrow_half(values[0])
         if opcode == 38 and ty == 'float' and kind(args[0]) == 'half':
             return self.op('FConvert', values[0], ty='%f')
-        if opcode in (35, 36) and kind(args[0]) in ('i8', 'i16') and ty in ('float', 'half'):
+        if opcode in (35, 36) and kind(args[0]) in ('i1', 'i8', 'i16') and ty in ('float', 'half'):
             a = self.cast_int(32 if opcode == 36 else 31, kind(args[0]), 'i32', values[0])
             return self.op('ConvertSToF' if opcode == 36 else 'ConvertUToF', a, ty=TYPES[ty])
         if opcode in (33, 34) and ty in ('i8', 'i16') and kind(args[0]) in ('float', 'half'):
@@ -1083,11 +1136,13 @@ class Shader:
         return self.op('Load', ptr)
 
     def arguments(self, fn, args):
-        if not args or llvm.CountParams(fn) != len(args):
+        if llvm.CountParams(fn) != len(args):
             raise ValueError('expected one LLVM argument per kernel parameter')
         # The launch ABI packs scalar words first, then one subview offset
         # per binding. An array permits indexed loads from byref records.
-        count = sum(arg.words for arg in args)
+        count = sum(arg.words for arg in args if not arg.unused_object)
+        if not count:
+            return
         self.declarations.extend([
             f'%pcArray = OpTypeArray %u {self.const(count)}',
             '%params = OpTypeStruct %pcArray',
@@ -1100,6 +1155,8 @@ class Shader:
         scalar = binding = 0
         nscalar = sum(arg.words for arg in args if not arg.pointer)
         for i, arg in enumerate(args):
+            if arg.unused_object:
+                continue
             param = llvm.GetParam(fn, i)
             slot = nscalar + binding if arg.pointer else scalar
             if not arg.pointer:
@@ -1366,6 +1423,7 @@ OpDecorate %block Block
 %undef_bool = OpUndef %bool
 %undef_wide = OpUndef %wide
 %result = OpTypeStruct %u %u
+%frexp = OpTypeStruct %f %u
 %xyz = OpTypeVector %u 3
 %input = OpTypePointer Input %xyz
 %localId = OpVariable %input Input
@@ -1404,6 +1462,9 @@ def packed_wrapper(name, args, words, info):
     # An address-based launch cannot describe a record as a single scalar.
     flat, setup, values = [], [], []
     for i, arg in enumerate(args):
+        if arg.unused_object:
+            setup.append(f'    (void){arg.name};')
+            continue
         if not arg.packed_size:
             flat.append(arg)
             values.append(arg.name)
@@ -1423,7 +1484,7 @@ def packed_wrapper(name, args, words, info):
 inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
     size_t hipvk_shared, hipStream_t hipvk_stream, {', '.join(a.declaration for a in args)}) {{
 {chr(10).join(setup)}
-    return {impl}(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream, {', '.join(values)});
+    return {impl}(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream{''.join(', ' + v for v in values)});
 }}"""
 
 
@@ -1432,7 +1493,7 @@ def wrapper(module, cursor, name):
     if not fn or not llvm.GetFirstBasicBlock(fn):
         raise ValueError(f'missing device function {cursor.spelling}')
     args = []
-    for param in cursor.get_arguments():
+    for index, param in enumerate(cursor.get_arguments()):
         ty = param.type.get_canonical()
         pointer = ty.kind in (ci.TypeKind.POINTER, ci.TypeKind.INCOMPLETEARRAY,
                               ci.TypeKind.CONSTANTARRAY)
@@ -1445,8 +1506,8 @@ def wrapper(module, cursor, name):
             packed_size = ty.get_size()
             if not ty.is_pod() or packed_size <= 0:
                 raise ValueError(f'expected a complete POD record for {param.spelling}')
-        if not param.spelling or not (pointer or packed_size or ty.get_size() == 4):
-            raise ValueError('expected named pointers, POD structs or supported scalar types')
+        if not (pointer or packed_size or ty.get_size() == 4):
+            raise ValueError('expected pointers, POD structs or supported scalar types')
         spelling = param.type.spelling
         element = ty.get_pointee()
         if ty.kind in (ci.TypeKind.INCOMPLETEARRAY, ci.TypeKind.CONSTANTARRAY):
@@ -1454,9 +1515,15 @@ def wrapper(module, cursor, name):
             spelling = element.spelling + '*'
         half = pointer and (element.kind == ci.TypeKind.FLOAT16 or
                             element.get_declaration().spelling in ('__half', '__hip_bfloat16'))
-        decl = f'{spelling} {param.spelling}'
-        args.append(Parameter(decl, param.spelling, '', pointer, False,
-                              packed_size=packed_size, half_buffer=half))
+        arg_name = param.spelling or f'__hip_spv_arg_{index}'
+        decl = f'{spelling} {arg_name}'
+        # A stateless functor can be called through a host pointer. Only
+        # omit its binding when Clang eliminated every use of the object.
+        unused = (pointer and element.kind == ci.TypeKind.RECORD and element.get_size() == 1
+                  and not list(element.get_fields()) and index < llvm.CountParams(fn)
+                  and not llvm.GetFirstUse(llvm.GetParam(fn, index)))
+        args.append(Parameter(decl, arg_name, '', pointer, False, packed_size=packed_size,
+                              half_buffer=half, unused_object=unused))
     shader = Shader(module)
     shader.function(fn, args)
     # LLVM may scalarize a partially used array into a single word. Keep
@@ -1475,72 +1542,153 @@ def wrapper(module, cursor, name):
     info = hipvk.KernelInfo(static_bytes, shader.dynamic,
                             shader.half_mask, shader.needs_half,
                             shader.subgroup_ops, shader.min_warp, 0, 0, max_threads)
-    emit = packed_wrapper if any(arg.packed_size for arg in args) else hipvk.wrapper
-    return emit(name, args, shader.compile(), info)
+    packed = any(arg.packed_size or arg.unused_object for arg in args)
+    emit = packed_wrapper if packed else hipvk.wrapper
+    host = emit(name, args, shader.compile(), info)
+    if all(arg.unused_object for arg in args):
+        # hipvk assumes a nonempty argument list after the launch config.
+        host = host.replace('hipStream_t, )', 'hipStream_t)').replace('hipvk_stream, )', 'hipvk_stream)')
+    if cursor.kind == ci.CursorKind.CXX_METHOD:
+        # Member definitions and registration tables live inside the class.
+        host = re.sub(r'^auto .*?;\n', '', host, flags=re.M)
+        host = host.replace('inline hipError_t ', 'static inline hipError_t ')
+        host = re.sub(r'static aurora::KernelRegistration (\w+)\((.*?)\);',
+                      r'inline static aurora::KernelRegistration \1{\2};', host, flags=re.S)
+    return host
 
 
-def host_code(tu, path, module):
+def template_instances(tu, templates):
+    # walk_preorder omits implicit instantiations, e.g. two concrete launches
+    # at the same source location in a Catch2 TEMPLATE_TEST_CASE. Ask Clang's
+    # indexer for the referenced specializations, preserving overload identity.
+    instances = {t.get_usr(): {} for t in templates}
+    names = {t.spelling for t in templates}
+    if not templates:
+        return instances
+
+    class Reference(ct.Structure):
+        # Prefix of CXIdxEntityRefInfo in clang-c/Index.h.
+        _fields_ = [('kind', U), ('cursor', ci.Cursor)]
+
+    @ct.CFUNCTYPE(None, P, ct.POINTER(Reference))
+    def visit(_, info):
+        cursor = info.contents.cursor
+        cursor._tu = tu
+        if (cursor.is_null() or cursor.kind != ci.CursorKind.DECL_REF_EXPR or
+                cursor.spelling not in names):
+            return
+        fn = cursor.referenced
+        if fn and fn.kind == ci.CursorKind.FUNCTION_DECL:
+            template = fn.specialized_template
+            if template and template.get_usr() in instances:
+                instances[template.get_usr()][fn.mangled_name] = fn
+
+    lib = ci.conf.lib
+    lib.clang_IndexAction_create.restype = P
+    action = P(lib.clang_IndexAction_create(tu.index))
+    # Only indexEntityReference (the last IndexerCallbacks field) is needed.
+    callbacks = (P * 8)(*[None] * 7, ct.cast(visit, P))
+    try:
+        if lib.clang_indexTranslationUnit(action, None, callbacks, ct.sizeof(callbacks),
+                                          4, tu):  # CXIndexOpt_IndexImplicitTemplateInstantiations
+            raise ValueError('cannot index kernel template instantiations')
+    finally:
+        lib.clang_IndexAction_dispose(action)
+    return instances
+
+
+LAUNCH_TYPES = ['dim3', 'dim3', 'size_t', 'hipStream_t']
+
+
+def forward_launch(fn, name, symbol):
+    params = LAUNCH_TYPES + [a.type.spelling for a in fn.get_arguments()]
+    values = [f'arg{i}' for i in range(len(params))]
+    signature = ', '.join(f'{t} {v}' for t, v in zip(params, values))
+    return (f'inline hipError_t {name}({signature}) {{\n'
+            f"    return {symbol}({', '.join(values)});\n}}")
+
+
+def template_wrappers(module, template, instances):
+    # Keep the original name for deduction and explicit template arguments.
+    # Each specialization forwards to its own uniquely registered shader.
+    name = template.spelling
+    params, args = [], LAUNCH_TYPES.copy()
+    for c in template.get_children():
+        if c.kind in (ci.CursorKind.TEMPLATE_TYPE_PARAMETER, ci.CursorKind.TEMPLATE_NON_TYPE_PARAMETER):
+            params.append(' '.join(t.spelling for t in c.get_tokens()))
+        elif c.kind == ci.CursorKind.PARM_DECL:
+            args.append(c.type.spelling)
+    yield f"template<{', '.join(params)}> hipError_t {name}({', '.join(args)});"
+    for fn in instances:
+        symbol = 'hip_spv_' + fn.mangled_name
+        yield wrapper(module, fn, symbol)
+        types = []
+        for j in range(fn.get_num_template_arguments()):
+            kind = fn.get_template_argument_kind(j)
+            if kind == ci.TemplateArgumentKind.TYPE:
+                types.append(fn.get_template_argument_type(j).spelling)
+            elif kind == ci.TemplateArgumentKind.INTEGRAL:
+                types.append(str(fn.get_template_argument_value(j)))
+            else:
+                raise ValueError(f'unsupported template argument for {name}')
+        specialization = f"{name}<{', '.join(types)}>"
+        yield 'template<> ' + forward_launch(fn, specialization, symbol)
+
+
+def host_file(tu, path, module):
     source = path.read_bytes()
 
     def top_level(cursor):
         for c in cursor.get_children():
-            if c.location.file and Path(c.location.file.name) == path:
-                if c.kind == ci.CursorKind.LINKAGE_SPEC:
+            if c.location.file and c.location.file.name == str(path):
+                if c.kind in (ci.CursorKind.LINKAGE_SPEC, ci.CursorKind.NAMESPACE):
                     yield from top_level(c)
+                elif c.kind in (ci.CursorKind.STRUCT_DECL, ci.CursorKind.CLASS_DECL):
+                    for method in c.get_children():
+                        if (method.kind == ci.CursorKind.CXX_METHOD and method.is_static_method()
+                                and any(a.kind == ci.CursorKind.CUDAGLOBAL_ATTR
+                                        for a in method.get_children())):
+                            yield method
                 else:
                     yield c
 
     declarations = list(top_level(tu.cursor))
     edits = []
     kernels = set()
-    templates = {}
+    templates = []
     for c in declarations:
         attrs = {child.kind for child in c.get_children()}
         if ci.CursorKind.CUDAGLOBAL_ATTR in attrs:
-            if c.spelling in kernels:
-                raise ValueError('overloads and redeclarations are unsupported')
-            kernels.add(c.spelling)
+            key = (c.semantic_parent.get_usr(), c.spelling)
             if c.kind == ci.CursorKind.FUNCTION_TEMPLATE:
-                templates[c.spelling] = c
+                templates.append(c)
                 continue
-            replacement = wrapper(module, c, c.spelling)
+            if key in kernels:
+                # Give overloaded shaders distinct registration symbols.
+                symbol = 'hip_spv_overload_' + c.mangled_name
+                replacement = wrapper(module, c, symbol)
+                replacement += '\n' + forward_launch(c, c.spelling, symbol)
+            else:
+                replacement = wrapper(module, c, c.spelling)
+            kernels.add(key)
         elif (ci.CursorKind.CUDACONSTANT_ATTR in attrs or
               (ci.CursorKind.CUDADEVICE_ATTR in attrs and ci.CursorKind.CUDAHOST_ATTR not in attrs)):
+            # An initialized __constant__ symbol is marked constant in LLVM
+            # even when hipMemcpyToSymbol could update it between launches.
+            if c.kind == ci.CursorKind.VAR_DECL and not c.type.get_canonical().is_const_qualified():
+                raise ValueError(f'unsupported mutable or external device global {c.spelling}. '
+                                 'Pass a kernel buffer instead')
             replacement = ''
         else:
             continue
         edits.append((c.extent.start.offset, c.extent.end.offset, replacement))
 
-    # Clang supplies the concrete function, including deduced types and
-    # non-type template arguments. Rewrite only the reference at each launch.
-    for name, template in templates.items():
-        instances = {}
-        wrappers = []
-        for decl in declarations:
-            for ref in decl.walk_preorder():
-                if ref.kind != ci.CursorKind.DECL_REF_EXPR or ref.spelling != name:
-                    continue
-                fn = ref.referenced
-                if not fn or fn.specialized_template != template:
-                    continue
-                if fn.mangled_name not in instances:
-                    symbol = f'hip_spv_{name}_{len(instances)}'
-                    instances[fn.mangled_name] = symbol
-                    wrappers.append(wrapper(module, fn, symbol))
-                # A macro expansion can have a zero-length cursor extent.
-                # Its spelled argument tokens still locate the specialization.
-                tokens = list(ref.get_tokens())
-                if (not tokens or tokens[0].spelling != name or not tokens[0].location.file
-                        or Path(tokens[0].location.file.name) != path):
-                    raise ValueError('cannot locate template launch ' + name)
-                edits.append((tokens[0].extent.start.offset, tokens[-1].extent.end.offset,
-                              instances[fn.mangled_name]))
+    instances = template_instances(tu, templates)
+    for template in templates:
+        wrappers = template_wrappers(module, template, instances[template.get_usr()].values())
         edits.append((template.extent.start.offset, template.extent.end.offset,
                       '\n'.join(wrappers)))
-    if not kernels:
-        raise ValueError('no top-level HIP kernels found')
-    parts = ['#include <hip/hip_runtime.h>\n#define __device__\n#define __host__\n'
-             '#ifndef HIP_KERNEL_NAME\n#define HIP_KERNEL_NAME(...) __VA_ARGS__\n#endif\n']
+    parts = []
     start = 0
     for begin, end, replacement in sorted(edits):
         if begin < start or end <= begin:
@@ -1549,7 +1697,15 @@ def host_code(tu, path, module):
         start = end
     parts.append(source[start:].decode())
     host = ''.join(parts)
-    return hipvk.host_launches(host, hipvk.mask_source(host))
+    # Let the launch scanner recognize the end of a template-id as an
+    # identifier, without changing the original host expression.
+    masked = re.sub(r'\w*>(?=\s*<<<)', lambda m: '_' * len(m[0]), hipvk.mask_source(host))
+    # A zero-argument direct launch needs no comma after the stream.
+    empty = [m.end() for m in re.finditer(r'>>>\s*\(\s*(?=\))', masked)]
+    for pos in reversed(empty):
+        host = host[:pos] + '/*hip_spv_empty*/' + host[pos:]
+        masked = masked[:pos] + ' ' * len('/*hip_spv_empty*/') + masked[pos:]
+    return re.sub(r',\s*/\*hip_spv_empty\*/', '', hipvk.host_launches(host, masked))
 
 
 # Keep HIP's host source intact. Preserve shuffle widths for runtime feature
@@ -1561,6 +1717,142 @@ extern "C" __attribute__((device, const)) unsigned aurora_wave_size();
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #undef __builtin_amdgcn_wavefrontsize
+// Inline compound operations in Clang so LLVM handles the ordinary FP32
+// arithmetic, private output pointers and branches before SPIR-V emission.
+extern "C" {
+__device__ __forceinline__ float __ocml_expm1_f32(float x) {
+    if (fabsf(x) < 0x1p-25f) return x;
+    if (fabsf(x) > 0.5f) return expf(x) - 1.0f;
+    // Taylor through x^9 on [-1/2, 1/2] avoids cancellation at zero.
+    float p = 1.f / 362880;
+    p = fmaf(p, x, 1.f / 40320);
+    p = fmaf(p, x, 1.f / 5040);
+    p = fmaf(p, x, 1.f / 720);
+    p = fmaf(p, x, 1.f / 120);
+    p = fmaf(p, x, 1.f / 24);
+    p = fmaf(p, x, 1.f / 6);
+    return fmaf(x * x, fmaf(p, x, 0.5f), x);
+}
+__device__ __forceinline__ float __ocml_log1p_f32(float x) {
+    if (fabsf(x) < 0x1p-25f) return x;
+    if (x < -1) return __builtin_nanf("");
+    if (x == -1) return -__builtin_inff();
+    if (fabsf(x) > 0.5f) return logf(1 + x);
+    // log(1+x) = 2 atanh(x/(2+x)), with |z| <= 1/3.
+    float z = x / (2 + x), u = z * z;
+    float p = 1.f / 15;
+    p = fmaf(p, u, 1.f / 13);
+    p = fmaf(p, u, 1.f / 11);
+    p = fmaf(p, u, 1.f / 9);
+    p = fmaf(p, u, 1.f / 7);
+    p = fmaf(p, u, 1.f / 5);
+    p = fmaf(p, u, 1.f / 3);
+    return (2 * z) * fmaf(u, p, 1.f);
+}
+__device__ __forceinline__ float __ocml_hypot_f32(float x, float y) {
+    float hi = fmaxf(fabsf(x), fabsf(y)), lo = fminf(fabsf(x), fabsf(y));
+    if (isinf(hi)) return hi;
+    if (isnan(x) || isnan(y)) return x + y;
+    if (hi == 0) return hi;
+    float r = lo / hi;
+    return hi * sqrtf(fmaf(r, r, 1.f));
+}
+__device__ __forceinline__ float __ocml_rhypot_f32(float x, float y) {
+    return 1.f / __ocml_hypot_f32(x, y);
+}
+// RADV's GLSL Asin and Acos lose about 6e-5 near 0.5. Atan2 with
+// a factored radicand also avoids cancellation near the endpoints.
+__device__ __forceinline__ float __ocml_asin_f32(float x) {
+    return atan2f(x, sqrtf((1 - x) * (1 + x)));
+}
+__device__ __forceinline__ float __ocml_acos_f32(float x) {
+    return atan2f(sqrtf((1 - x) * (1 + x)), x);
+}
+__device__ __forceinline__ float __ocml_pow_f32(float x, float y) {
+    if (x == 1 || y == 0 || (x == -1 && isinf(y))) return 1;
+    if (isnan(x) || isnan(y)) return x + y;
+    bool integer = truncf(y) == y;
+    if (x < 0 && isfinite(x) && !integer) return __builtin_nanf("");
+    float p = __builtin_powf(fabsf(x), y);
+    bool odd = integer && isfinite(y) && y != 2 * truncf(0.5f * y);
+    return odd ? copysignf(p, x) : p;
+}
+__device__ __forceinline__ float __ocml_cbrt_f32(float x) {
+    return copysignf(exp2f(log2f(fabsf(x)) / 3.f), x);
+}
+__device__ __forceinline__ float __ocml_rcbrt_f32(float x) {
+    return 1.f / __ocml_cbrt_f32(x);
+}
+__device__ __forceinline__ float __ocml_sinpi_f32(float x) {
+    // Reduce before multiplying by pi, including exact integer zeros.
+    float r = x - 2 * rintf(x * 0.5f);
+    float a = fabsf(r);
+    return copysignf(sinf(0x1.921fb6p1f * fminf(a, 1 - a)), r);
+}
+__device__ __forceinline__ float __ocml_cospi_f32(float x) {
+    float r = fabsf(x - 2 * rintf(x * 0.5f));
+    return sinf(0x1.921fb6p1f * (0.5f - r));
+}
+// Abramowitz and Stegun 7.1.26 approximates the positive erfc tail
+// directly. Computing 1-erf(x) instead would lose that tail for large x.
+__device__ __forceinline__ float aurora_erfc_tail(float a) {
+    float t = 1.f / (1.f + 0.3275911f * a);
+    float p = fmaf(1.061405429f, t, -1.453152027f);
+    p = fmaf(p, t, 1.421413741f);
+    p = fmaf(p, t, -0.284496736f);
+    p = fmaf(p, t, 0.254829592f);
+    return t * p * expf(-a * a);
+}
+__device__ __forceinline__ float __ocml_erf_f32(float x) {
+    if (fabsf(x) < 0.03125f)
+        return 1.128379167f * x * (1.f - x * x / 3.f);
+    return copysignf(1.f - aurora_erfc_tail(fabsf(x)), x);
+}
+__device__ __forceinline__ float __ocml_erfc_f32(float x) {
+    float tail = aurora_erfc_tail(fabsf(x));
+    return x < 0 ? 2.f - tail : tail;
+}
+__device__ __forceinline__ float __ocml_remainder_f32(float x, float y) {
+    if (isinf(y) && isfinite(x)) return x;
+    if (y == 0 || isinf(x)) return __builtin_nanf("");
+    // Reduction modulo 2|y| keeps the quotient parity for exact ties.
+    float d = fabsf(y);
+    float r = d > 0x1.fffffep126f ? fabsf(x) : fmodf(fabsf(x), 2 * d);
+    if (r > d * 0.5f) {
+        r -= d;
+        if (r >= d * 0.5f) r -= d;
+    }
+    return signbit(x) ? -r : r;
+}
+__device__ __forceinline__ float __ocml_modf_f32(float x, __attribute__((address_space(5))) float* i) {
+    *i = truncf(x);
+    return copysignf(isinf(x) ? 0.f : x - *i, x);
+}
+__device__ __forceinline__ int __ocml_ilogb_f32(float x) {
+    if (x == 0 || isnan(x)) return -2147483647 - 1;
+    if (isinf(x)) return 2147483647;
+    int e;
+    frexpf(x, &e);
+    return e - 1;
+}
+__device__ __forceinline__ float __ocml_nextafter_f32(float x, float y) {
+    if (isnan(x) || isnan(y)) return x + y;
+    if (x == y) return y;
+    if (x == 0) return copysignf(0x1p-149f, y);
+    unsigned bits = __builtin_bit_cast(unsigned, x);
+    bits += ((x < y) == (x > 0)) ? 1u : -1u;
+    return __builtin_bit_cast(float, bits);
+}
+__device__ __forceinline__ float __ocml_fdim_f32(float x, float y) {
+    return x <= y ? 0.f : x - y;
+}
+}
+
+// Keep argument evaluation but discard device diagnostics. The variadic
+// fallback (a format string alone) is handled as an ordinary call below.
+template<class... Args>
+__device__ __forceinline__ int printf(const char*, Args...) { return 0; }
+__host__ inline bool operator==(__half x, int y) { return float(x) == y; }
 #undef hipLaunchKernelGGL
 const hipError_t& hip_spv_launch_status();
 // Aurora also provides a typed host overload for mapped allocations.
@@ -1597,14 +1889,50 @@ extern "C" __device__ __attribute__((convergent)) unsigned long long aurora_ball
 """
 
 
-def translate(path, clang_args=()):
+def host_code(tu, path, module, header_dir):
+    if header_dir is not None:
+        # Keep pragma-once identity and quoted sibling includes intact. Mirror
+        # user headers containing HIP syntax and their including directories
+        # only for this compilation. Never rewrite ROCm or system headers.
+        files = {}
+        for inc in tu.get_includes():
+            header = Path(inc.include.name)
+            if (not inc.source or header.is_relative_to('/usr') or
+                    header.is_relative_to('/opt/rocm') or not header.is_file()):
+                continue
+            if header not in files:
+                files[header] = bool(re.search(rb'__global__|__device__|<<<', header.read_bytes()))
+        if any(files.values()):
+            header_dir.mkdir()
+            for header, translate_header in files.items():
+                dest = header_dir / Path(os.path.abspath(header)).relative_to('/')
+                if dest.exists():
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if translate_header:
+                    dest.write_text(host_file(tu, header, module))
+                else:
+                    dest.symlink_to(header.resolve())
+    return ('#define __device__\n#define __host__\n#include <hip/hip_runtime.h>\n'
+            '#ifndef HIP_KERNEL_NAME\n#define HIP_KERNEL_NAME(...) __VA_ARGS__\n#endif\n'
+            + host_file(tu, path, module))
+
+
+def translate(path, clang_args=(), header_dir=None):
     flags = ['-x', 'hip', '-std=c++17', '--cuda-device-only', '--offload-arch=gfx1151',
-             '--rocm-path=/opt/rocm', '-nogpulib', '-O2']
+             '--rocm-path=/opt/rocm', '-nogpulib', '-fno-builtin-printf', '-O2']
     with tempfile.TemporaryDirectory() as tmp:
         shim = Path(tmp) / 'device.h'
         header = DEVICE_HEADER
         # Clang also type-checks the host half against ROCm's headers.
         source = path.read_bytes()
+        if b'.hasHalf' in source:
+            header += ('struct aurora_props : hipDeviceProp_t { int hasHalf; };\n'
+                       '#define hipDeviceProp_t aurora_props\n')
+        if re.search(rb'\bvolatile\s+(?:__)?half\b', source):
+            # Match Aurora's scalar aliases when the host reads volatile
+            # half values. ROCm's conversion operator drops volatile.
+            header += '#define half _Float16\n#define __half _Float16\n'
         for feature in ('Shuffle', 'Vote', 'Ballot'):
             if f'.has{feature}'.encode() in source:
                 header += f'#define has{feature} arch.hasWarp{feature}\n'
@@ -1638,7 +1966,7 @@ def translate(path, clang_args=()):
     try:
         if llvm.ParseBitcodeInContext2(context, buf, ct.byref(module)):
             raise ValueError('LLVM could not read device bitcode')
-        return host_code(tu, path, module)
+        return host_code(tu, path, module, header_dir)
     finally:
         if module:
             llvm.DisposeModule(module)
@@ -1670,12 +1998,13 @@ def main():
                                      epilog='Accepts -I, -D, -U, -isystem, -include and -O levels.')
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--host-headers', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--clang-arg', action='append', default=[], help='one Clang argument (repeatable)')
     options = parser.parse_intermixed_args(list(device_options(sys.argv[1:], parser)))
     try:
         if options.input.resolve() == options.output.resolve():
             raise ValueError('input and output must be different files')
-        options.output.write_text(translate(options.input.resolve(), options.clang_arg))
+        options.output.write_text(translate(options.input.resolve(), options.clang_arg, options.host_headers))
     except (ValueError, OSError, subprocess.CalledProcessError, ci.TranslationUnitLoadError) as exc:
         parser.exit(1, f'hip_clang_spv: {options.input}: {exc}\n')
 

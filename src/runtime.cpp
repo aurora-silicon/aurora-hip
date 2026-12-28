@@ -63,6 +63,7 @@ struct Allocation {
     VkBuffer buffer{};
     VkDeviceMemory memory{};
     void* data{};
+    void* staging{};
     size_t size{};
     uint32_t heap{};
     VkDeviceSize reserved{};
@@ -167,7 +168,18 @@ struct KernelParams {
     }
 };
 using NodeParams = std::variant<KernelParams, hipMemcpy3DParms, hipMemsetParams, hipHostNodeParams>;
+struct GraphAllocation {
+    hipMemAllocNodeParams params{};
+    hipMemAccessDesc access{};
+};
+struct KernelAttributes {
+    hipAccessPolicyWindow window{};
+    int cooperative{}, priority{};
+};
 struct Command {
+    std::shared_ptr<const GraphAllocation> allocation;
+    void* freeAddress{};
+    std::shared_ptr<const KernelAttributes> attributes;
     hipGraphNodeType type;
     std::function<hipError_t(Runtime&)> run;
     std::shared_ptr<const Graph> child;
@@ -244,6 +256,45 @@ struct Runtime {
     VkPhysicalDevice physical{};
     hipUUID uuid{};
     uint32_t coherentHeaps{};
+    std::atomic<bool> primaryActive{};
+    unsigned flags{}, primaryRefs{};
+    std::map<hipCtx_t, unsigned> contextFlags;
+    // Vulkan manages the underlying storage. Retain HIP limit hints for queries.
+    struct Limits {
+        size_t stack = 1024, heap = 8 << 20, fifo = 1 << 20, scratch = 0;
+    } limits;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceShaderCoreProperties2AMD cores{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD};
+    unsigned gfx{}, coreMHz{}, memoryMHz{}, busWidth{};
+    // On AMD Linux, KFD publishes the ISA version and memory clock outside
+    // Vulkan. Match by PCI address, never by the order of the two enumerations.
+    void readTopology() {
+        if (props.vendorID != 0x1002) return;
+        for (unsigned i = 0; ; ++i) {
+            auto node = "/sys/class/kfd/kfd/topology/nodes/" + std::to_string(i);
+            std::ifstream input(node + "/properties");
+            if (!input) break;
+            unsigned domain = UINT32_MAX, location = UINT32_MAX, target = 0, mhz = 0;
+            std::string key;
+            uint64_t value;
+            while (input >> key >> value) {
+                if (key == "domain") domain = value;
+                if (key == "location_id") location = value;
+                if (key == "gfx_target_version") target = value;
+                if (key == "max_engine_clk_fcompute") mhz = value;
+            }
+            if (!target || domain != pci.pciDomain ||
+                location != ((pci.pciBus << 8) | (pci.pciDevice << 3) | pci.pciFunction)) continue;
+            gfx = target;
+            coreMHz = mhz;
+            std::ifstream bank(node + "/mem_banks/0/properties");
+            while (bank >> key >> value) {
+                if (key == "width") busWidth = value;
+                if (key == "mem_clk_max") memoryMHz = value;
+            }
+            break;
+        }
+    }
     bool hasBudget{};
     bool hasHalf{};
     VkPhysicalDeviceProperties props{};
@@ -267,6 +318,43 @@ struct Runtime {
     std::map<hipUserObject_t, UserEntry> users;
     std::map<hipGraph_t, GraphView> graphs;
     std::map<hipGraphExec_t, Executable> executables;
+    struct GraphBlock {
+        std::weak_ptr<const GraphAllocation> owner;
+        bool live;
+    };
+    std::map<uintptr_t, GraphBlock> graphMemory;
+    uint64_t graphStats[4]{};
+
+    hipError_t graphLifetime(void* address, bool allocate, bool autoFree = false) {
+        auto key = reinterpret_cast<uintptr_t>(address);
+        auto it = graphMemory.find(key);
+        if (it == graphMemory.end()) return hipErrorInvalidValue;
+        if (it->second.live == allocate)
+            return allocate && autoFree ? hipSuccess : hipErrorInvalidValue;
+        it->second.live = allocate;
+        const auto bytes = allocations.at(key)->size;
+        for (auto index : {hipGraphMemAttrUsedMemCurrent, hipGraphMemAttrReservedMemCurrent}) {
+            if (allocate) graphStats[index] += bytes;
+            else graphStats[index] -= bytes;
+            graphStats[index + 1] = std::max(graphStats[index], graphStats[index + 1]);
+        }
+        return hipSuccess;
+    }
+
+    // Move the backing storage to the normal fence retirement queue only
+    // after the last graph snapshot and the last live allocation are gone.
+    void retireGraphMemory() {
+        for (auto it = graphMemory.begin(); it != graphMemory.end();) {
+            if (it->second.live || !it->second.owner.expired()) {
+                ++it;
+                continue;
+            }
+            auto node = allocations.extract(it->first);
+            node.key() = aurora::submitted();
+            pending.insert(std::move(node));
+            it = graphMemory.erase(it);
+        }
+    }
     void retireGraph(hipGraph_t graph) {
         auto it = graphs.find(graph);
         for (auto [node, child] : it->second.embedded) retireGraph(child);
@@ -322,20 +410,28 @@ struct Runtime {
         return hipSuccess;
     }
     uint64_t defaultTail{}, blockingTail{};
+    static bool legacy(hipStream_t stream) { return !stream || stream == hipStreamLegacy; }
+    ihipStream_t& streamInfo(hipStream_t stream) const {
+        if (stream == hipStreamPerThread) {
+            static thread_local ihipStream_t perThread;
+            return perThread;
+        }
+        return *streams.at(stream);
+    }
     uint64_t tail(hipStream_t stream) const {
-        if (!stream)
+        if (legacy(stream))
             return blockingTail;
-        auto& info = *streams.at(stream);
+        auto& info = streamInfo(stream);
         return info.flags & hipStreamNonBlocking ? info.tail : std::max(info.tail, defaultTail);
     }
     void depend(hipStream_t stream, uint64_t serial) {
-        auto& current = stream ? streams.at(stream)->tail : defaultTail;
+        auto& current = legacy(stream) ? defaultTail : streamInfo(stream).tail;
         current = std::max(current, serial);
-        if (!stream || !(streams.at(stream)->flags & hipStreamNonBlocking))
+        if (legacy(stream) || !(streamInfo(stream).flags & hipStreamNonBlocking))
             blockingTail = std::max(blockingTail, serial);
     }
     void mark(hipStream_t stream) { depend(stream, aurora::submitted()); }
-    bool valid(hipStream_t stream) const { return !stream || streams.count(stream); }
+    bool valid(hipStream_t stream) const { return legacy(stream) || stream == hipStreamPerThread || streams.count(stream); }
     hipError_t status;
 
     Runtime() {
@@ -409,7 +505,7 @@ struct Runtime {
                 constexpr const char* extension = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
                 const bool core =
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
-                bool advertised = core;
+                bool advertised = core, hasPci = false, hasCores = false;
                 bool hasCoopExt = false;
                 bool hasCoop2Ext = false;
                 bool hasBfloatExt = false;
@@ -420,6 +516,8 @@ struct Runtime {
                     if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions,
                                                               list.data()))
                         for (const auto& ext : list) {
+                            hasPci |= std::strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
+                            hasCores |= std::strcmp(ext.extensionName, VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0;
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
@@ -595,9 +693,15 @@ struct Runtime {
                 VkPhysicalDeviceProperties2 properties{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
                 VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                if (hasPci) ids.pNext = &pci;
+                if (hasCores) {
+                    cores.pNext = ids.pNext;
+                    ids.pNext = &cores;
+                }
                 subgroups.pNext = &ids;
                 properties.pNext = &subgroups;
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
+                if (hasPci) readTopology();
                 static_assert(sizeof(uuid.bytes) == VK_UUID_SIZE);
                 std::memcpy(uuid.bytes, ids.deviceUUID, VK_UUID_SIZE);
                 subgroupSize = subgroups.subgroupSize;
@@ -830,6 +934,7 @@ template <class F> hipError_t locked(F fn) {
     } catch (const std::bad_alloc&) {
         if (r.capture)
             r.invalidated = true;
+        r.retireGraphMemory();
         return record(hipErrorOutOfMemory);
     }
 }
@@ -845,11 +950,200 @@ hipError_t hipGetDeviceCount(int* count) {
     *count = runtime().status == hipSuccess;
     return hipInit(0);
 }
+namespace {
+bool validFlags(unsigned flags) {
+    unsigned schedule = flags & hipDeviceScheduleMask;
+    return !(flags & ~(hipDeviceScheduleMask | hipDeviceMapHost | hipDeviceLmemResizeToMax)) &&
+           !(schedule & (schedule - 1));
+}
+
+// A destroyed handle can still appear on another thread's context stack.
+// Discard stale entries lazily without ever dereferencing those handles.
+thread_local std::vector<hipCtx_t> contexts;
+hipCtx_t currentContext(Runtime& r) {
+    while (!contexts.empty() && contexts.back() && contexts.back() != &primaryContext &&
+           !r.contextFlags.count(contexts.back()))
+        contexts.pop_back();
+    return contexts.empty() ? &primaryContext : contexts.back();
+}
+bool validContext(Runtime& r, hipCtx_t ctx) {
+    return ctx == &primaryContext || r.contextFlags.count(ctx);
+}
+}
+
+hipError_t hipCtxCreate(hipCtx_t* ctx, unsigned flags, hipDevice_t device) {
+    if (!ctx || !validFlags(flags)) return record(hipErrorInvalidValue);
+    if (device) return record(hipErrorInvalidDevice);
+    return locked([&](Runtime& r) {
+        auto h = aurora::newHandle<hipCtx_t>();
+        contexts.reserve(contexts.size() + 1);
+        r.contextFlags.emplace(h, flags);
+        contexts.push_back(h);
+        *ctx = h;
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxDestroy(hipCtx_t ctx) {
+    return locked([&](Runtime& r) {
+        if (!r.contextFlags.erase(ctx)) return hipErrorInvalidContext;
+        currentContext(r);
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxPushCurrent(hipCtx_t ctx) {
+    return locked([&](Runtime& r) {
+        if (!validContext(r, ctx)) return hipErrorInvalidContext;
+        contexts.push_back(ctx);
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxPopCurrent(hipCtx_t* ctx) {
+    if (!ctx) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto current = currentContext(r);
+        if (!current) return hipErrorInvalidContext;
+        if (contexts.empty()) contexts.push_back(nullptr);
+        else contexts.pop_back();
+        *ctx = current;
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxSetCurrent(hipCtx_t ctx) {
+    return locked([&](Runtime& r) {
+        if (ctx && !validContext(r, ctx)) return hipErrorInvalidContext;
+        currentContext(r);
+        if (contexts.empty()) contexts.push_back(ctx);
+        else if (ctx) contexts.back() = ctx;
+        else contexts.pop_back();
+        return hipSuccess;
+    });
+}
 hipError_t hipCtxGetCurrent(hipCtx_t* ctx) {
     if (!ctx) return record(hipErrorInvalidValue);
-    if (auto rc = hipInit(0)) return rc;
-    *ctx = &primaryContext;
-    return hipSuccess;
+    return locked([&](Runtime& r) {
+        *ctx = currentContext(r);
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxGetApiVersion(hipCtx_t ctx, unsigned* version) {
+    if (!version) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!validContext(r, ctx)) return hipErrorInvalidContext;
+        *version = HIP_VERSION;
+        return hipSuccess;
+    });
+}
+hipError_t hipCtxGetFlags(unsigned* flags) {
+    if (!flags) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto ctx = currentContext(r);
+        if (!ctx) return hipErrorInvalidContext;
+        *flags = ctx == &primaryContext ? r.flags : r.contextFlags.at(ctx);
+        return hipSuccess;
+    });
+}
+hipError_t hipGetDeviceFlags(unsigned* flags) { return hipCtxGetFlags(flags); }
+hipError_t hipSetDeviceFlags(unsigned flags) {
+    if (!validFlags(flags)) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto ctx = currentContext(r);
+        if (!ctx || ctx == &primaryContext) r.flags = flags & hipDeviceScheduleMask;
+        else r.contextFlags.at(ctx) = flags;
+        return hipSuccess;
+    });
+}
+hipError_t hipDevicePrimaryCtxRetain(hipCtx_t* out, hipDevice_t device) {
+    if (!out) return record(hipErrorInvalidValue);
+    if (device) return record(hipErrorInvalidDevice);
+    return locked([&](Runtime& r) {
+        ++r.primaryRefs;
+        *out = &primaryContext;
+        return hipSuccess;
+    });
+}
+hipError_t hipDevicePrimaryCtxRelease(hipDevice_t device) {
+    if (device) return record(hipErrorInvalidDevice);
+    return locked([](Runtime& r) {
+        if (!r.primaryRefs) return hipErrorInvalidContext;
+        --r.primaryRefs;
+        return hipSuccess;
+    });
+}
+hipError_t hipDevicePrimaryCtxGetState(hipDevice_t device, unsigned* flags, int* active) {
+    if (!flags || !active) return record(hipErrorInvalidValue);
+    if (device) return record(hipErrorInvalidDevice);
+    return locked([&](Runtime& r) {
+        *flags = r.flags;
+        *active = r.primaryRefs || r.primaryActive;
+        return hipSuccess;
+    });
+}
+hipError_t hipDevicePrimaryCtxSetFlags(hipDevice_t device, unsigned flags) {
+    if (device) return record(hipErrorInvalidDevice);
+    if (!validFlags(flags)) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (r.primaryRefs || r.primaryActive) return hipErrorContextAlreadyInUse;
+        r.flags = flags;
+        return hipSuccess;
+    });
+}
+hipError_t hipDeviceReset() {
+    return locked([](Runtime& r) {
+        if (r.capture) return r.invalidate();
+        if (auto rc = aurora::synchronize(r.device)) return rc;
+        r.graphs.clear();
+        r.executables.clear();
+        r.events.clear();
+        r.streams.clear();
+        r.graphMemory.clear();
+        std::fill_n(r.graphStats, 4, 0);
+        r.allocations.clear();
+        r.pending.clear();
+        r.pools.clear();
+        r.pools.try_emplace(r.defaultPool);
+        r.currentPool = r.defaultPool;
+        r.defaultTail = r.blockingTail = 0;
+        r.primaryActive = false;
+        r.flags = r.primaryRefs = 0;
+        r.limits = {};
+        r.contextFlags.clear();
+        contexts.clear();
+        return hipSuccess;
+    });
+}
+hipError_t hipDevicePrimaryCtxReset(hipDevice_t device) {
+    return device ? record(hipErrorInvalidDevice) : hipDeviceReset();
+}
+
+hipError_t hipDeviceGetLimit(size_t* value, hipLimit_t limit) {
+    if (!value) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        switch (limit) {
+        case hipLimitStackSize: *value = r.limits.stack; break;
+        case hipLimitMallocHeapSize: *value = r.limits.heap; break;
+        case hipLimitPrintfFifoSize: *value = r.limits.fifo; break;
+        case hipExtLimitScratchMin: *value = 0; break;
+        case hipExtLimitScratchMax: *value = r.totalGlobalMem; break;
+        case hipExtLimitScratchCurrent: *value = r.limits.scratch; break;
+        default: return hipErrorInvalidValue;
+        }
+        return hipSuccess;
+    });
+}
+hipError_t hipDeviceSetLimit(hipLimit_t limit, size_t value) {
+    return locked([&](Runtime& r) {
+        if (value > r.totalGlobalMem) return hipErrorInvalidValue;
+        switch (limit) {
+        case hipLimitStackSize: r.limits.stack = value; break;
+        case hipLimitMallocHeapSize: r.limits.heap = value; break;
+        case hipLimitPrintfFifoSize: r.limits.fifo = value; break;
+        case hipExtLimitScratchMin:
+        case hipExtLimitScratchMax: return hipErrorUnsupportedLimit;
+        case hipExtLimitScratchCurrent: r.limits.scratch = value; break;
+        default: return hipErrorInvalidValue;
+        }
+        return hipSuccess;
+    });
 }
 // Early local clients linked the C++ spelling before the context getter
 // joined the rest of the public driver API in the C linkage block.
@@ -864,12 +1158,18 @@ hipError_t hipGetDevice(int* device) {
     *device = 0;
     return hipInit(0);
 }
-hipError_t hipSetDevice(int device) { return device ? record(hipErrorInvalidDevice) : hipInit(0); }
+hipError_t hipSetDevice(int device) {
+    if (device) return record(hipErrorInvalidDevice);
+    if (auto rc = hipInit(0)) return rc;
+    runtime().primaryActive = true;
+    if (!contexts.empty()) contexts.back() = &primaryContext;
+    return hipSuccess;
+}
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     if (!p)
         return record(hipErrorInvalidValue);
-    if (auto err = hipSetDevice(device))
-        return err;
+    if (device) return record(hipErrorInvalidDevice);
+    if (auto err = hipInit(0)) return err;
     const auto& props = runtime().props;
     *p = {};
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
@@ -885,7 +1185,60 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
     p->sharedMemPerBlock = props.limits.maxComputeSharedMemorySize;
+    p->sharedMemPerBlockOptin = p->sharedMemPerMultiprocessor =
+        p->maxSharedMemoryPerMultiProcessor = p->sharedMemPerBlock;
+    p->coopMatMask = runtime().coopMatrixMask;
+    p->arch.hasWarpShuffle = p->hasShuffle;
+    p->arch.hasWarpVote = p->hasVote;
+    p->arch.hasWarpBallot = p->hasBallot;
+    p->arch.hasGlobalInt32Atomics = p->arch.hasSharedInt32Atomics = p->arch.has3dGrid = 1;
+    p->pciDomainID = runtime().pci.pciDomain;
+    p->pciBusID = runtime().pci.pciBus;
+    p->pciDeviceID = runtime().pci.pciDevice;
+    p->pciFunction = runtime().pci.pciFunction;
+    // Vulkan has no portable compute-unit count, residency or clock query.
+    // Report one workgroup per known unit and leave unknown rates at zero.
+    p->multiProcessorCount = std::max(1u, runtime().cores.activeComputeUnitCount);
+    p->maxThreadsPerMultiProcessor = p->maxThreadsPerBlock;
+    p->maxBlocksPerMultiProcessor = 1;
+    p->totalConstMem = props.limits.maxUniformBufferRange;
+    p->memPitch = std::min<uint32_t>(INT32_MAX, props.limits.maxStorageBufferRange);
+    p->textureAlignment = props.limits.minTexelBufferOffsetAlignment;
+    p->texturePitchAlignment = props.limits.optimalBufferCopyRowPitchAlignment;
+    p->hostRegisterSupported = p->canUseHostPointerForRegisteredMem = 1;
+    p->directManagedMemAccessFromHost = 1;
+    const auto& l = props.limits;
+    p->maxTexture1D = p->maxSurface1D = p->maxTexture1DMipmap = l.maxImageDimension1D;
+    p->maxTexture1DLinear = std::min<uint32_t>(INT32_MAX, l.maxTexelBufferElements);
+    p->maxTextureCubemap = p->maxSurfaceCubemap = l.maxImageDimensionCube;
+    for (int i = 0; i < 2; ++i) {
+        p->maxTexture2D[i] = p->maxSurface2D[i] = p->maxTexture2DGather[i] =
+            p->maxTexture2DMipmap[i] = p->maxTexture2DLinear[i] = l.maxImageDimension2D;
+        p->maxTexture1DLayered[i] = p->maxSurface1DLayered[i] =
+            i ? l.maxImageArrayLayers : l.maxImageDimension1D;
+        p->maxTextureCubemapLayered[i] = p->maxSurfaceCubemapLayered[i] =
+            i ? l.maxImageArrayLayers : l.maxImageDimensionCube;
+    }
+    p->maxTexture2DLinear[2] = p->memPitch;
+    p->surfaceAlignment = l.minStorageBufferOffsetAlignment;
+    p->major = VK_API_VERSION_MAJOR(props.apiVersion);
+    p->minor = VK_API_VERSION_MINOR(props.apiVersion);
+    std::snprintf(p->gcnArchName, sizeof(p->gcnArchName), "vulkan-%04x:%04x",
+                  props.vendorID, props.deviceID);
+    if (auto gfx = runtime().gfx) {
+        p->major = gfx / 10000;
+        p->minor = (gfx / 100) % 100;
+        p->asicRevision = gfx % 100;
+        std::snprintf(p->gcnArchName, sizeof(p->gcnArchName), "gfx%d%d%x",
+                      p->major, p->minor, p->asicRevision);
+        p->clockRate = runtime().coreMHz * 1000;
+        p->memoryClockRate = runtime().memoryMHz * 1000;
+        p->memoryBusWidth = runtime().busWidth;
+    }
     for (int i = 0; i < 3; ++i) {
+        p->maxTexture3D[i] = p->maxSurface3D[i] = p->maxTexture3DAlt[i] = l.maxImageDimension3D;
+        p->maxTexture2DLayered[i] = p->maxSurface2DLayered[i] =
+            i == 2 ? l.maxImageArrayLayers : l.maxImageDimension2D;
         p->maxThreadsDim[i] = props.limits.maxComputeWorkGroupSize[i];
         p->maxGridSize[i] = std::min(props.limits.maxComputeWorkGroupCount[i], uint32_t(INT32_MAX));
     }
@@ -904,12 +1257,17 @@ hipError_t release(void* ptr, bool host) {
         return hipSuccess;
     return locked([&](Runtime& r) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
-        if (it == r.allocations.end() || (it->second->type == hipMemoryTypeHost) != host)
+        if (it == r.allocations.end() || it->second->staging || (it->second->type == hipMemoryTypeHost) != host)
             return hipErrorInvalidDevicePointer;
         if (r.capture && !inUserDestructor)
             return r.invalidate();
         if (auto e = aurora::synchronize(r.device))
             return e;
+        if (r.graphMemory.count(it->first)) {
+            auto rc = r.graphLifetime(ptr, false);
+            r.retireGraphMemory();
+            return rc;
+        }
         if (auto* pool = r.lookupPool(it->second->owner)) {
             pool->reserved -= it->second->reserved;
             pool->used -= it->second->size;
@@ -924,20 +1282,23 @@ hipError_t hipMalloc(void** ptr, size_t bytes) {
 }
 hipError_t hipDeviceGetDefaultMemPool(hipMemPool_t* pool, int device) {
     if (!pool) return record(hipErrorInvalidValue);
-    if (auto rc = hipSetDevice(device)) return rc;
+    if (device) return record(hipErrorInvalidDevice);
+    if (auto rc = hipInit(0)) return rc;
     *pool = runtime().defaultPool;
     return hipSuccess;
 }
 hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device) {
     if (!pool) return record(hipErrorInvalidValue);
-    if (auto rc = hipSetDevice(device)) return rc;
+    if (device) return record(hipErrorInvalidDevice);
+    if (auto rc = hipInit(0)) return rc;
     return locked([&](Runtime& r) {
         *pool = r.currentPool;
         return hipSuccess;
     });
 }
 hipError_t hipDeviceSetMemPool(int device, hipMemPool_t pool) {
-    if (auto rc = hipSetDevice(device)) return rc;
+    if (device) return record(hipErrorInvalidDevice);
+    if (auto rc = hipInit(0)) return rc;
     return locked([&](Runtime& r) {
         if (!r.lookupPool(pool)) return hipErrorInvalidValue;
         r.currentPool = pool;
@@ -1046,6 +1407,11 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
         if (it == r.allocations.end() || it->second->type != hipMemoryTypeDevice)
             return hipErrorInvalidValue;
+        if (r.graphMemory.count(it->first)) {
+            auto rc = r.graphLifetime(ptr, false);
+            r.retireGraphMemory();
+            return rc;
+        }
         auto node = r.allocations.extract(it);
         const auto serial = r.tail(stream);
         r.depend(stream, serial);
@@ -1055,9 +1421,50 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
     });
 }
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags) {
-    if (flags & ~hipHostMallocMapped)
-        return record(hipErrorNotSupported);
+    constexpr auto allowed = hipHostMallocMapped | hipHostMallocPortable | hipHostMallocWriteCombined |
+        hipHostMallocNumaUser | hipHostMallocCoherent | hipHostMallocNonCoherent | hipHostMallocUncached;
+    if ((flags & ~allowed) || ((flags & hipHostMallocCoherent) && (flags & hipHostMallocNonCoherent)))
+        return record(hipErrorInvalidValue);
     return allocate(ptr, bytes, hipMemoryTypeHost, flags);
+}
+hipError_t hipMallocHost(void** ptr, size_t bytes) { return hipHostMalloc(ptr, bytes); }
+hipError_t hipHostAlloc(void** ptr, size_t bytes, unsigned flags) { return hipHostMalloc(ptr, bytes, flags); }
+hipError_t hipFreeHost(void* ptr) { return hipHostFree(ptr); }
+
+// An arbitrary caller-owned byte range cannot be bound directly to a Vulkan
+// storage buffer. Keep the original address as the HIP pointer and stage only
+// kernel arguments that actually reference a registration. CPU copies use
+// the original address, including for interior pointers.
+hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned flags) {
+    constexpr auto allowed = hipHostRegisterPortable | hipHostRegisterMapped | hipHostRegisterIoMemory |
+                             hipHostRegisterReadOnly | hipExtHostRegisterUncached;
+    auto base = reinterpret_cast<uintptr_t>(ptr);
+    if (!ptr || !bytes || bytes > UINTPTR_MAX - base || (flags & ~allowed))
+        return record(hipErrorInvalidValue);
+    if (flags & hipHostRegisterIoMemory) return record(hipErrorNotSupported);
+    return locked([&](Runtime& r) {
+        auto next = r.allocations.lower_bound(base);
+        if ((next != r.allocations.end() && next->first < base + bytes) || r.find(ptr).alloc)
+            return hipErrorHostMemoryAlreadyRegistered;
+        void* mapped{};
+        if (auto rc = r.allocate(&mapped, bytes, hipMemoryTypeHost, flags)) return rc;
+        auto node = r.allocations.extract(reinterpret_cast<uintptr_t>(mapped));
+        node.key() = base;
+        node.mapped()->staging = mapped;
+        node.mapped()->data = ptr;
+        r.allocations.insert(std::move(node));
+        return hipSuccess;
+    });
+}
+hipError_t hipHostUnregister(void* ptr) {
+    if (!ptr) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
+        if (it == r.allocations.end() || !it->second->staging) return hipErrorHostMemoryNotRegistered;
+        if (r.capture) return r.invalidate();
+        r.allocations.erase(it);
+        return hipSuccess;
+    });
 }
 hipError_t hipFree(void* ptr) { return release(ptr, false); }
 hipError_t hipHostFree(void* ptr) { return release(ptr, true); }
@@ -1400,6 +1807,7 @@ hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
     case hipMemcpyDeviceToHost:
         valid = host(d) && s.alloc;
         break;
+    case hipMemcpyDeviceToDeviceNoCU:
     case hipMemcpyDeviceToDevice:
         valid = d.alloc && s.alloc;
         break;
@@ -1448,17 +1856,19 @@ struct Volume {
         return true;
     }
     bool aligned(hipExtent e) const {
-        return !(span.offset % 4 || (e.height > 1 && pitch % 4) || (e.depth > 1 && slice % 4));
+        return !(span.alloc && span.alloc->staging) && !(span.offset % 4 || (e.height > 1 && pitch % 4) || (e.depth > 1 && slice % 4));
     }
 };
 
 hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, hipStream_t stream) {
+    if (p.srcArray || p.dstArray) {
+        if (auto rc = aurora::resolveArrayCopy(p)) return record(rc);
+    }
     return locked([&](Runtime& r) {
         if (async) {
             if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
             if (auto rc = r.checkCapture(stream)) return rc;
         }
-        if (p.srcArray || p.dstArray) return hipErrorNotSupported;
         auto e = p.extent;
         if (!e.width || !e.height || !e.depth) return hipSuccess;
         Volume d, s;
@@ -1594,6 +2004,10 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
     if (!dst || !src)
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
+        if (auto rc = aurora::resolveVmmRows(dst, dpitch, width, height, true))
+            return rc;
+        if (auto rc = aurora::resolveVmmRows(src, spitch, width, height, false))
+            return rc;
         auto d = r.find(dst), s = r.find(src);
         if (!fitsRows(dpitch, width, height, d) || !fitsRows(spitch, width, height, s))
             return hipErrorInvalidValue;
@@ -1621,38 +2035,122 @@ hipError_t hipDeviceSynchronize() {
 }
 hipError_t hipPeekAtLastError() { return last; }
 hipError_t hipGetLastError() { return std::exchange(last, hipSuccess); }
-const char* hipGetErrorName(hipError_t e) {
-#define CASE(name)                                                                                 \
-    case name:                                                                                     \
-        return #name
-    switch (e) {
-        CASE(hipSuccess);
-        CASE(hipErrorInvalidValue);
-        CASE(hipErrorOutOfMemory);
-        CASE(hipErrorInitializationError);
-        CASE(hipErrorInvalidConfiguration);
-        CASE(hipErrorInvalidDeviceFunction);
-        CASE(hipErrorInvalidDevicePointer);
-        CASE(hipErrorInvalidMemcpyDirection);
-        CASE(hipErrorNoDevice);
-        CASE(hipErrorInvalidDevice);
-        CASE(hipErrorLaunchFailure);
-        CASE(hipErrorIllegalState);
-        CASE(hipErrorNotFound);
-        CASE(hipErrorNotReady);
-        CASE(hipErrorOperatingSystem);
-        CASE(hipErrorInvalidResourceHandle);
-        CASE(hipErrorNotPermitted);
-        CASE(hipErrorNotSupported);
-        CASE(hipErrorStreamCaptureInvalidated);
-        CASE(hipErrorGraphExecUpdateFailure);
-        CASE(hipErrorStreamCaptureUnsupported);
-    default:
-        return "hipErrorUnknown";
+hipError_t hipExtGetLastError() { return hipGetLastError(); }
+
+namespace {
+// ROCm aliases several error numbers. Use the canonical spelling for both
+// the driver and runtime interfaces, including for unknown numeric codes.
+struct ErrorInfo { const char* name; const char* description; };
+ErrorInfo errorInfo(hipError_t error) {
+#define HIP_ERROR(code, text) case code: return {#code, text}
+    switch (error) {
+    HIP_ERROR(hipSuccess, "no error");
+    HIP_ERROR(hipErrorInvalidValue, "invalid argument");
+    HIP_ERROR(hipErrorOutOfMemory, "out of memory");
+    HIP_ERROR(hipErrorNotInitialized, "initialization error");
+    HIP_ERROR(hipErrorDeinitialized, "driver shutting down");
+    HIP_ERROR(hipErrorProfilerDisabled, "profiler disabled while using external profiling tool");
+    HIP_ERROR(hipErrorProfilerNotInitialized, "profiler is not initialized");
+    HIP_ERROR(hipErrorProfilerAlreadyStarted, "profiler already started");
+    HIP_ERROR(hipErrorProfilerAlreadyStopped, "profiler already stopped");
+    HIP_ERROR(hipErrorInvalidConfiguration, "invalid configuration argument");
+    HIP_ERROR(hipErrorInvalidPitchValue, "invalid pitch argument");
+    HIP_ERROR(hipErrorInvalidSymbol, "invalid device symbol");
+    HIP_ERROR(hipErrorInvalidDevicePointer, "invalid device pointer");
+    HIP_ERROR(hipErrorInvalidMemcpyDirection, "invalid copy direction for memcpy");
+    HIP_ERROR(hipErrorInsufficientDriver, "driver version is insufficient for runtime version");
+    HIP_ERROR(hipErrorMissingConfiguration, "__global__ function call is not configured");
+    HIP_ERROR(hipErrorPriorLaunchFailure, "unspecified launch failure in prior launch");
+    HIP_ERROR(hipErrorInvalidDeviceFunction, "invalid device function");
+    HIP_ERROR(hipErrorNoDevice, "no ROCm-capable device is detected");
+    HIP_ERROR(hipErrorInvalidDevice, "invalid device ordinal");
+    HIP_ERROR(hipErrorInvalidImage, "device kernel image is invalid");
+    HIP_ERROR(hipErrorInvalidContext, "invalid device context");
+    HIP_ERROR(hipErrorContextAlreadyCurrent, "context is already current context");
+    HIP_ERROR(hipErrorMapFailed, "mapping of buffer object failed");
+    HIP_ERROR(hipErrorUnmapFailed, "unmapping of buffer object failed");
+    HIP_ERROR(hipErrorArrayIsMapped, "array is mapped");
+    HIP_ERROR(hipErrorAlreadyMapped, "resource already mapped");
+    HIP_ERROR(hipErrorNoBinaryForGpu, "no kernel image is available for execution on the device");
+    HIP_ERROR(hipErrorAlreadyAcquired, "resource already acquired");
+    HIP_ERROR(hipErrorNotMapped, "resource not mapped");
+    HIP_ERROR(hipErrorNotMappedAsArray, "resource not mapped as array");
+    HIP_ERROR(hipErrorNotMappedAsPointer, "resource not mapped as pointer");
+    HIP_ERROR(hipErrorECCNotCorrectable, "uncorrectable ECC error encountered");
+    HIP_ERROR(hipErrorUnsupportedLimit, "limit is not supported on this architecture");
+    HIP_ERROR(hipErrorContextAlreadyInUse, "exclusive-thread device already in use by a different thread");
+    HIP_ERROR(hipErrorPeerAccessUnsupported, "peer access is not supported between these two devices");
+    HIP_ERROR(hipErrorInvalidKernelFile, "invalid kernel file");
+    HIP_ERROR(hipErrorInvalidGraphicsContext, "invalid OpenGL or DirectX context");
+    HIP_ERROR(hipErrorInvalidSource, "device kernel image is invalid");
+    HIP_ERROR(hipErrorFileNotFound, "file not found");
+    HIP_ERROR(hipErrorSharedObjectSymbolNotFound, "shared object symbol not found");
+    HIP_ERROR(hipErrorSharedObjectInitFailed, "shared object initialization failed");
+    HIP_ERROR(hipErrorOperatingSystem, "OS call failed or operation not supported on this OS");
+    HIP_ERROR(hipErrorInvalidHandle, "invalid resource handle");
+    HIP_ERROR(hipErrorIllegalState, "the operation cannot be performed in the present state");
+    HIP_ERROR(hipErrorNotFound, "named symbol not found");
+    HIP_ERROR(hipErrorNotReady, "device not ready");
+    HIP_ERROR(hipErrorIllegalAddress, "an illegal memory access was encountered");
+    HIP_ERROR(hipErrorLaunchOutOfResources, "too many resources requested for launch");
+    HIP_ERROR(hipErrorLaunchTimeOut, "the launch timed out and was terminated");
+    HIP_ERROR(hipErrorPeerAccessAlreadyEnabled, "peer access is already enabled");
+    HIP_ERROR(hipErrorPeerAccessNotEnabled, "peer access has not been enabled");
+    HIP_ERROR(hipErrorSetOnActiveProcess, "cannot set while device is active in this process");
+    HIP_ERROR(hipErrorContextIsDestroyed, "context is destroyed");
+    HIP_ERROR(hipErrorAssert, "device-side assert triggered");
+    HIP_ERROR(hipErrorHostMemoryAlreadyRegistered, "part or all of the requested memory range is already mapped");
+    HIP_ERROR(hipErrorHostMemoryNotRegistered, "pointer does not correspond to a registered memory region");
+    HIP_ERROR(hipErrorLaunchFailure, "unspecified launch failure");
+    HIP_ERROR(hipErrorCooperativeLaunchTooLarge, "too many blocks in cooperative launch");
+    HIP_ERROR(hipErrorNotPermitted, "operation not permitted");
+    HIP_ERROR(hipErrorNotSupported, "operation not supported");
+    HIP_ERROR(hipErrorStreamCaptureUnsupported, "operation not permitted when stream is capturing");
+    HIP_ERROR(hipErrorStreamCaptureInvalidated, "operation failed due to a previous error during capture");
+    HIP_ERROR(hipErrorStreamCaptureMerge, "operation would result in a merge of separate capture sequences");
+    HIP_ERROR(hipErrorStreamCaptureUnmatched, "capture was not ended in the same stream as it began");
+    HIP_ERROR(hipErrorStreamCaptureUnjoined, "capturing stream has unjoined work");
+    HIP_ERROR(hipErrorStreamCaptureIsolation, "dependency created on uncaptured work in another stream");
+    HIP_ERROR(hipErrorStreamCaptureImplicit, "operation would make the legacy stream depend on a capturing blocking stream");
+    HIP_ERROR(hipErrorCapturedEvent, "operation not permitted on an event last recorded in a capturing stream");
+    HIP_ERROR(hipErrorStreamCaptureWrongThread, "attempt to terminate a thread-local capture sequence from another thread");
+    HIP_ERROR(hipErrorGraphExecUpdateFailure, "the graph update was not performed because it included changes which violated constraints specific to instantiated graph update");
+    HIP_ERROR(hipErrorInvalidChannelDescriptor, "invalid channel descriptor");
+    HIP_ERROR(hipErrorInvalidTexture, "invalid texture");
+    HIP_ERROR(hipErrorInvalidResourceType, "invalid resource type");
+    HIP_ERROR(hipErrorInvalidResourceConfiguration, "invalid resource configuration");
+    HIP_ERROR(hipErrorStreamDetached, "stream detached");
+    HIP_ERROR(hipErrorUnknown, "unknown error");
+    HIP_ERROR(hipErrorRuntimeMemory, "runtime memory call returned error");
+    HIP_ERROR(hipErrorRuntimeOther, "runtime call other than memory returned error");
+    HIP_ERROR(hipErrorInvalidClusterSize, "invalid cluster size");
+    HIP_ERROR(hipErrorTbd, "unspecified HIP error");
+    default: return {nullptr, nullptr};
     }
-#undef CASE
+#undef HIP_ERROR
 }
-const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
+} // namespace
+
+const char* hipGetErrorName(hipError_t error) {
+    auto name = errorInfo(error).name;
+    return name ? name : "hipErrorUnknown";
+}
+const char* hipGetErrorString(hipError_t error) {
+    auto text = errorInfo(error).description;
+    return text ? text : "unknown error";
+}
+hipError_t hipDrvGetErrorName(hipError_t error, const char** out) {
+    auto name = errorInfo(error).name;
+    if (!out || !name) return record(hipErrorInvalidValue);
+    *out = name;
+    return hipSuccess;
+}
+hipError_t hipDrvGetErrorString(hipError_t error, const char** out) {
+    auto text = errorInfo(error).description;
+    if (!out || !text) return record(hipErrorInvalidValue);
+    *out = text;
+    return hipSuccess;
+}
 
 namespace {
 // Registration and lookup are independent of device initialization. The
@@ -1733,6 +2231,112 @@ hipError_t hipGetFuncBySymbol(hipFunction_t* out, const void* address) {
     return record(hipErrorInvalidDeviceFunction);
 }
 
+namespace {
+struct LaunchDimensions { dim3 grid, block; size_t shared; hipStream_t stream; };
+thread_local std::vector<LaunchDimensions> launchStack;
+hipError_t occupancyHandle(const void* address, hipFunction_t& handle) {
+    if (!address) return record(hipErrorInvalidDeviceFunction);
+    return hipGetFuncBySymbol(&handle, address);
+}
+}
+
+hipError_t __hipPushCallConfiguration(dim3 grid, dim3 block, size_t shared, hipStream_t stream) {
+    try {
+        launchStack.push_back({grid, block, shared, stream});
+        return hipSuccess;
+    } catch (const std::bad_alloc&) {
+        return record(hipErrorOutOfMemory);
+    }
+}
+hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, hipStream_t* stream) {
+    if (!grid || !block || !shared || !stream) return record(hipErrorInvalidValue);
+    if (launchStack.empty()) return record(hipErrorMissingConfiguration);
+    auto config = launchStack.back();
+    launchStack.pop_back();
+    *grid = config.grid;
+    *block = config.block;
+    *shared = config.shared;
+    *stream = config.stream;
+    return hipSuccess;
+}
+
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        int* blocks, const void* address, int threads, size_t shared, unsigned flags) {
+    hipFunction_t fn;
+    if (auto rc = occupancyHandle(address, fn)) return rc;
+    if (auto rc = hipInit(0)) return rc;
+    if (!blocks || threads <= 0 || (flags & ~hipOccupancyDisableCachingOverride))
+        return record(hipErrorInvalidValue);
+    // An otherwise valid runtime query can describe a kernel that cannot
+    // reside even once. Report zero without setting a sticky launch error.
+    if (shared > runtime().props.limits.maxComputeSharedMemorySize) {
+        *blocks = 0;
+        return hipSuccess;
+    }
+    return hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(blocks, fn, threads, shared, flags);
+}
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        int* blocks, const void* address, int threads, size_t shared) {
+    return hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(blocks, address, threads, shared, 0);
+}
+hipError_t hipOccupancyMaxPotentialBlockSizeWithFlags(int* grid, int* block, const void* address,
+                                                       size_t shared, int limit, unsigned flags) {
+    hipFunction_t fn;
+    if (auto rc = occupancyHandle(address, fn)) return rc;
+    return hipModuleOccupancyMaxPotentialBlockSizeWithFlags(grid, block, fn, shared, limit, flags);
+}
+hipError_t hipOccupancyMaxPotentialBlockSize(int* grid, int* block, const void* address,
+                                             size_t shared, int limit) {
+    return hipOccupancyMaxPotentialBlockSizeWithFlags(grid, block, address, shared, limit, 0);
+}
+hipError_t hipOccupancyAvailableDynamicSMemPerBlock(size_t* bytes, const void* address,
+                                                    int blocks, int threads) {
+    if (!bytes || blocks <= 0 || threads <= 0) return record(hipErrorInvalidValue);
+    int active;
+    if (auto rc = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, address, threads, 0)) return rc;
+    if (blocks > active) return record(hipErrorInvalidValue);
+    hipFuncAttributes fn{};
+    if (auto rc = hipFuncGetAttributes(&fn, address)) return rc;
+    hipDeviceProp_t p;
+    if (auto rc = hipGetDeviceProperties(&p, 0)) return rc;
+    *bytes = std::min(p.sharedMemPerBlock, p.sharedMemPerMultiprocessor / blocks) - fn.sharedSizeBytes;
+    return hipSuccess;
+}
+hipError_t hipLaunchCooperativeKernel(const void* address, dim3 grid, dim3 block, void** args,
+                                      unsigned shared, hipStream_t stream) {
+    hipFunction_t fn;
+    if (auto rc = occupancyHandle(address, fn)) return rc;
+    return hipModuleLaunchCooperativeKernel(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z,
+                                             shared, stream, args);
+}
+
+hipError_t hipFuncSetAttribute(const void* address, hipFuncAttribute attr, int value) {
+    hipFuncAttributes fn;
+    if (auto rc = hipFuncGetAttributes(&fn, address)) return rc;
+    // Vulkan allocates shared memory per pipeline. These HIP hints cannot
+    // increase a shader's declared dynamic range or repartition its cache.
+    switch (attr) {
+    case hipFuncAttributeMaxDynamicSharedMemorySize:
+        if (value < 0 || value > fn.maxDynamicSharedSizeBytes) return record(hipErrorInvalidValue);
+        break;
+    case hipFuncAttributePreferredSharedMemoryCarveout:
+        if (value < -1 || value > 100) return record(hipErrorInvalidValue);
+        break;
+    default: return record(hipErrorInvalidValue);
+    }
+    return hipSuccess;
+}
+hipError_t hipFuncSetCacheConfig(const void* address, hipFuncCache_t config) {
+    hipFuncAttributes fn;
+    if (auto rc = hipFuncGetAttributes(&fn, address)) return rc;
+    return hipDeviceSetCacheConfig(config);
+}
+hipError_t hipFuncSetSharedMemConfig(const void* address, hipSharedMemConfig config) {
+    hipFuncAttributes fn;
+    if (auto rc = hipFuncGetAttributes(&fn, address)) return rc;
+    return hipDeviceSetSharedMemConfig(config);
+}
+
 const char* aurora::symbolName(hipFunction_t handle) {
     auto& table = registry();
     std::lock_guard guard(table.mutex);
@@ -1782,15 +2386,22 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         return hipErrorInvalidConfiguration;
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
     if (capture) refs.reserve(pointers.size());
+    std::vector<Allocation*> staged;
     const size_t scalarCount = scalars.size();
     std::vector<VkDescriptorBufferInfo> buffers;
     buffers.reserve(pointers.size());
     if (subviews)
         scalars.reserve(scalars.size() + pointers.size());
     for (auto ptr : pointers) {
+        if (auto rc = aurora::resolveVmm(ptr, 1, false))
+            return rc;
         auto s = r.find(ptr);
         if (!s.alloc)
             return hipErrorInvalidDevicePointer;
+        if (s.alloc->staging) {
+            if (capture) return hipErrorNotSupported;
+            staged.push_back(s.alloc);
+        }
         // Descriptor alignment can exceed the element size. Bind the
         // closest aligned prefix and let the shader skip that prefix.
         const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
@@ -1854,10 +2465,17 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
             return rc;
         if (auto rc = recordEvent(r, stream, start)) return rc;
     }
+    for (auto a : staged) std::memcpy(a->staging, a->data, a->size);
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
                            bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
     if (result) return result;
     r.mark(stream);
+    if (!staged.empty()) {
+        if (auto rc = aurora::synchronize(r.device)) return rc;
+        for (auto a : staged)
+            if (!(a->allocationFlags & hipHostRegisterReadOnly))
+                std::memcpy(a->data, a->staging, a->size);
+    }
     return stop ? recordEvent(r, stream, stop) : hipSuccess;
 }
 
@@ -1944,6 +2562,15 @@ hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) {
 hipError_t hipStreamCreateWithPriority(hipStream_t* stream, unsigned flags, int) {
     return hipStreamCreateWithFlags(stream, flags);
 }
+int hipGetStreamDeviceId(hipStream_t stream) {
+    int device;
+    return hipStreamGetDevice(stream, &device) ? hipInvalidDeviceId : device;
+}
+hipError_t hipMemcpyWithStream(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
+                               hipStream_t stream) {
+    if (auto rc = hipMemcpyAsync(dst, src, bytes, kind, stream)) return rc;
+    return hipStreamSynchronize(stream);
+}
 hipError_t hipStreamGetDevice(hipStream_t stream, hipDevice_t* device) {
     if (!device) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
@@ -1964,7 +2591,10 @@ hipError_t hipStreamGetId(hipStream_t stream, unsigned long long* id) {
     if (!id) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
-        *id = reinterpret_cast<uintptr_t>(stream);
+        if (stream == hipStreamPerThread) {
+            static thread_local auto key = aurora::newHandle<hipStream_t>();
+            *id = reinterpret_cast<uintptr_t>(key);
+        } else *id = r.legacy(stream) ? 0 : reinterpret_cast<uintptr_t>(stream);
         return hipSuccess;
     });
 }
@@ -1993,7 +2623,7 @@ hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
-        *flags = stream ? r.streams.at(stream)->flags : hipStreamDefault;
+        *flags = r.legacy(stream) ? hipStreamDefault : r.streamInfo(stream).flags;
         return hipSuccess;
     });
 }
@@ -2052,13 +2682,17 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
             return hipSuccess;
         if (!dst || !src)
             return hipErrorInvalidValue;
+        if (auto rc = aurora::resolveVmmRows(dst, dpitch, width, height, true))
+            return rc;
+        if (auto rc = aurora::resolveVmmRows(src, spitch, width, height, false))
+            return rc;
         auto d = r.find(dst), s = r.find(src);
         if (!fitsRows(dpitch, width, height, d) || !fitsRows(spitch, width, height, s))
             return hipErrorInvalidValue;
         if (auto e = validateCopy(d, s, kind))
             return e;
         const size_t pitches = height > 1 ? dpitch | spitch : 0;
-        if (d.alloc && s.alloc && !((d.offset | s.offset | width | pitches) & 3) &&
+        if (d.alloc && s.alloc && !d.alloc->staging && !s.alloc->staging && !((d.offset | s.offset | width | pitches) & 3) &&
             (d.alloc != s.alloc || d.offset + (height - 1) * dpitch + width <= s.offset ||
              s.offset + (height - 1) * spitch + width <= d.offset)) {
             auto submit = [=](Runtime& ctx) {
@@ -2146,11 +2780,13 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
         if (!count || !height) return hipSuccess;
         if (count > SIZE_MAX / sizeof(T)) return hipErrorInvalidValue;
         size_t width = count * sizeof(T);
+        if (auto rc = aurora::resolveVmmRows(dst, pitch, width, height, true))
+            return rc;
         auto d = r.find(dst);
         if (!d.alloc || d.offset % sizeof(T) || (height > 1 && pitch % sizeof(T)) ||
             !fitsRows(pitch, width, height, d))
             return hipErrorInvalidValue;
-        if (async && !((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
+        if (async && !d.alloc->staging && !((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
             uint32_t word = uint32_t(value);
             if constexpr (sizeof(T) == 1) word *= 0x01010101u;
             if constexpr (sizeof(T) == 2) word *= 0x00010001u;
@@ -2242,7 +2878,9 @@ hipError_t hipEventCreate(hipEvent_t* event) {
     return hipEventCreateWithFlags(event, hipEventDefault);
 }
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags) {
-    if (!event || (flags & ~(hipEventBlockingSync | hipEventDisableTiming)))
+    if (!event || (flags & ~(hipEventBlockingSync | hipEventDisableTiming | hipEventDisableSystemFence |
+                            hipEventReleaseToDevice | hipEventReleaseToSystem)) ||
+        ((flags & hipEventReleaseToDevice) && (flags & hipEventReleaseToSystem)))
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto item = std::make_unique<ihipEvent_t>();
@@ -2347,8 +2985,8 @@ static hipError_t mergeDependencies(const GraphView& view, std::vector<hipGraphN
 static hipError_t beginCapture(hipStream_t stream, hipStreamCaptureMode mode,
                                hipGraph_t graph, const hipGraphNode_t* deps, size_t count) {
     return locked([&](Runtime& r) {
-        if (!stream || !r.valid(stream)) return hipErrorInvalidResourceHandle;
-        if (mode != hipStreamCaptureModeGlobal) return hipErrorNotSupported;
+        if (r.legacy(stream) || !r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (unsigned(mode) > hipStreamCaptureModeRelaxed) return hipErrorInvalidValue;
         if (r.capture) return r.invalidate();
         std::vector<hipGraphNode_t> parents;
         if (graph) {
@@ -2408,8 +3046,10 @@ hipError_t hipStreamGetCaptureInfo_v2(hipStream_t stream, hipStreamCaptureStatus
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
-        if (id && r.capture && r.capturing == stream) *id = r.captureId;
-        *status = (!r.capture || r.capturing != stream) ? hipStreamCaptureStatusNone
+        bool active = r.capture && r.capturing == stream &&
+            (stream != hipStreamPerThread || r.captureOwner == std::this_thread::get_id());
+        if (id && active) *id = r.captureId;
+        *status = !active ? hipStreamCaptureStatusNone
                   : r.invalidated                       ? hipStreamCaptureStatusInvalidated
                                                         : hipStreamCaptureStatusActive;
         if (*status == hipStreamCaptureStatusActive) {
@@ -2511,11 +3151,16 @@ hipError_t hipGraphInstantiateWithParams(hipGraphExec_t* exec, hipGraph_t graph,
     params->errNode_out = nullptr;
     params->result_out = hipGraphInstantiateError;
     if (!exec) return record(hipErrorInvalidValue);
-    if (params->flags & ~static_cast<unsigned long long>(hipGraphInstantiateFlagUpload))
+    if (params->flags & ~static_cast<unsigned long long>(hipGraphInstantiateFlagUpload | hipGraphInstantiateFlagAutoFreeOnLaunch))
         return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
         auto it = r.graphs.find(graph);
         if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
+        if (!r.graphMemory.empty() && std::any_of(it->second.data->commands.begin(),
+                it->second.data->commands.end(), [](const auto& c) { return c.allocation || c.freeAddress; })) {
+            for (const auto& e : r.executables)
+                if (e.second.source == graph) return hipErrorNotSupported;
+        }
         if (params->flags & hipGraphInstantiateFlagUpload) {
             if (r.capture) return r.invalidate();
             if (!r.valid(params->uploadStream)) return hipErrorInvalidResourceHandle;
@@ -2711,6 +3356,7 @@ hipError_t hipGraphDestroyNode(hipGraphNode_t node) {
             if (auto rc = publishEdit(r, view, std::move(next))) return rc;
             r.retireChild(view, node);
             view.nodes.erase(view.nodes.begin() + i);
+            r.retireGraphMemory();
             if (i < view.inherited.size()) view.inherited.erase(view.inherited.begin() + i);
             return hipSuccess;
         }
@@ -2759,6 +3405,10 @@ hipError_t hipGraphDebugDotPrint(hipGraph_t graph, const char* path, unsigned fl
                 const auto& c = data.commands[i];
                 out << "    n" << g << '_' << i << " [label=\"";
                 switch (c.type) {
+                case hipGraphNodeTypeMemAlloc: out << "MemAlloc"; break;
+                case hipGraphNodeTypeMemFree: out << "MemFree"; break;
+                case hipGraphNodeTypeMemcpyFromSymbol: out << "MemcpyFromSymbol"; break;
+                case hipGraphNodeTypeMemcpyToSymbol: out << "MemcpyToSymbol"; break;
                 case hipGraphNodeTypeHost: out << "Host"; break;
                 case hipGraphNodeTypeEmpty: out << "Empty"; break;
                 case hipGraphNodeTypeKernel: out << "Kernel"; break;
@@ -2945,13 +3595,17 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
 }
 
 hipError_t submitGraph(Runtime& r, hipStream_t stream, const Graph& graph,
-                       const std::vector<unsigned char>& disabled) {
+                       const std::vector<unsigned char>& disabled, bool autoFree = false) {
     for (size_t step = 0; step < graph.commands.size(); ++step) {
         size_t i = step < graph.order.size() ? graph.order[step] : step;
         if (!disabled.empty() && disabled[i]) continue;
         const auto& command = graph.commands[i];
-        if (command.child) {
-            if (auto rc = submitGraph(r, stream, *command.child, {})) return rc;
+        if (command.allocation) {
+            if (auto rc = r.graphLifetime(command.allocation->params.dptr, true, autoFree)) return rc;
+        } else if (command.freeAddress) {
+            if (auto rc = r.graphLifetime(command.freeAddress, false)) return rc;
+        } else if (command.child) {
+            if (auto rc = submitGraph(r, stream, *command.child, {}, autoFree)) return rc;
         } else if (command.event) {
             if (command.type == hipGraphNodeTypeEventRecord) {
                 if (auto rc = recordEvent(r, stream, command.event)) return rc;
@@ -3103,6 +3757,7 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             if (command.child && !sameStructure(*old.commands[i].child, *command.child))
                 return hipErrorInvalidValue;
             auto next = std::make_shared<Graph>(old);
+            command.attributes = old.commands[i].attributes;
             next->commands[i] = std::move(command);
             if (auto rc = rebuildInputs(*next)) return rc;
             if (target) target->data = std::move(next);
@@ -3197,7 +3852,7 @@ static auto prepareMemset(const hipMemsetParams* params) {
         size_t pitch = p.height == 1 ? bytes : p.pitch;
         auto d = r.find(p.dst);
         if (!d.alloc || !fitsRows(pitch, bytes, p.height, d)) return hipErrorInvalidValue;
-        if ((bytes | pitch | d.offset) & 3) return hipErrorNotSupported;
+        if (d.alloc->staging || ((bytes | pitch | d.offset) & 3)) return hipErrorNotSupported;
         unsigned word = p.value;
         if (p.elementSize == 1) word = (word & 255u) * 0x01010101u;
         if (p.elementSize == 2) word = (word & 65535u) * 0x00010001u;
@@ -3221,8 +3876,20 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params) {
         if (!e.width || !e.height || !e.depth || !d.bind(r, p.dstPtr, p.dstPos, e) ||
             !s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
         if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
-        if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4)
-            return hipErrorNotSupported;
+        if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4) {
+            // Pageable graph operands stay caller-owned through launch. Wait
+            // for prior device writes before touching their mapped peers.
+            if (e.height != 1 || e.depth != 1) return hipErrorNotSupported;
+            if (d.span.alloc) inputs.remember(command, d.span.alloc);
+            if (s.span.alloc) inputs.remember(command, s.span.alloc);
+            command.params = std::make_shared<NodeParams>(p);
+            command.run = [dst = d.data, src = s.data, bytes = e.width](Runtime& ctx) {
+                if (auto rc = aurora::synchronize(ctx.device)) return rc;
+                std::memmove(dst, src, bytes);
+                return hipSuccess;
+            };
+            return hipSuccess;
+        }
         if (d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
             return hipErrorInvalidValue;
         command.params = std::make_shared<NodeParams>(p);
@@ -3472,6 +4139,10 @@ hipError_t hipGraphAddNode(hipGraphNode_t* node, hipGraph_t graph,
                            const hipGraphNode_t* deps, size_t count, hipGraphNodeParams* p) {
     if (!p || (p->type == hipGraphNodeTypeGraph && p->graph.graph == graph))
         return record(hipErrorInvalidValue);
+    if (p->type == hipGraphNodeTypeMemAlloc)
+        return hipGraphAddMemAllocNode(node, graph, deps, count, &p->alloc);
+    if (p->type == hipGraphNodeTypeMemFree)
+        return hipGraphAddMemFreeNode(node, graph, deps, count, p->free.dptr);
     return appendNode(node, graph, deps, count, p->type, prepareGeneric(p));
 }
 
@@ -3622,7 +4293,10 @@ hipError_t hipGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t n
 hipError_t hipDrvGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count,
                                      const HIP_MEMCPY3D* params, hipCtx_t ctx) {
-    if (ctx != &primaryContext) return record(hipErrorInvalidValue);
+    if (ctx != &primaryContext) {
+        unsigned version;
+        if (hipCtxGetApiVersion(ctx, &version)) return record(hipErrorInvalidValue);
+    }
     hipMemcpy3DParms p{};
     if (auto rc = driverParams(params, p)) return rc;
     return hipGraphAddMemcpyNode(node, graph, deps, count, &p);
@@ -3636,7 +4310,10 @@ hipError_t hipDrvGraphMemcpyNodeSetParams(hipGraphNode_t node, const HIP_MEMCPY3
 
 hipError_t hipDrvGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
                                               const HIP_MEMCPY3D* params, hipCtx_t ctx) {
-    if (ctx != &primaryContext) return record(hipErrorInvalidValue);
+    if (ctx != &primaryContext) {
+        unsigned version;
+        if (hipCtxGetApiVersion(ctx, &version)) return record(hipErrorInvalidValue);
+    }
     hipMemcpy3DParms p{};
     if (auto rc = driverParams(params, p)) return rc;
     return hipGraphExecMemcpyNodeSetParams(exec, node, &p);
@@ -3657,6 +4334,203 @@ hipError_t hipDrvGraphMemcpyNodeGetParams(hipGraphNode_t node, HIP_MEMCPY3D* par
         p.extent.width, p.extent.height, p.extent.depth
     };
     return hipSuccess;
+}
+
+// Vulkan descriptors reference a concrete buffer, so the address is reserved
+// at node creation. The alloc and free commands control its logical lifetime.
+// An executable can replay the same address after the graph has been destroyed.
+hipError_t hipGraphAddMemAllocNode(hipGraphNode_t* node, hipGraph_t graph,
+                                   const hipGraphNode_t* deps, size_t count, hipMemAllocNodeParams* p) {
+    if (!p || !p->bytesize || p->poolProps.allocType != hipMemAllocationTypePinned ||
+        p->poolProps.location.type != hipMemLocationTypeDevice || p->poolProps.location.id ||
+        p->poolProps.handleTypes != hipMemHandleTypeNone || p->accessDescCount > 1)
+        return record(hipErrorInvalidValue);
+    if (p->accessDescCount && (!p->accessDescs ||
+        p->accessDescs->location.type != hipMemLocationTypeDevice || p->accessDescs->location.id ||
+        p->accessDescs->flags != hipMemAccessFlagsProtReadWrite)) return record(hipErrorInvalidValue);
+    void* address{};
+    auto result = appendNode(node, graph, deps, count, hipGraphNodeTypeMemAlloc,
+        [&](Runtime& r, Graph& inputs, Command& cmd) {
+            if (p->bytesize > r.totalGlobalMem) return hipErrorOutOfMemory;
+            auto state = std::make_shared<GraphAllocation>();
+            state->params = *p;
+            if (p->accessDescCount) state->access = *p->accessDescs;
+            state->params.accessDescs = p->accessDescCount ? &state->access : nullptr;
+            if (auto rc = r.allocate(&address, p->bytesize, hipMemoryTypeDevice, 0)) return rc;
+            auto key = reinterpret_cast<uintptr_t>(address);
+            // Keep ownership local until all fallible bookkeeping is complete.
+            auto reservation = r.allocations.extract(key);
+            inputs.remember(cmd, reservation.mapped().get());
+            state->params.dptr = address;
+            cmd.allocation = state;
+            r.graphMemory.emplace(key, Runtime::GraphBlock{state, false});
+            r.allocations.insert(std::move(reservation));
+            return hipSuccess;
+        });
+    if (!result) p->dptr = address;
+    return result;
+}
+
+hipError_t hipGraphAddMemFreeNode(hipGraphNode_t* node, hipGraph_t graph,
+                                  const hipGraphNode_t* deps, size_t count, void* address) {
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeMemFree,
+        [&](Runtime& r, Graph& inputs, Command& cmd) {
+            auto key = reinterpret_cast<uintptr_t>(address);
+            if (!r.graphMemory.count(key)) return hipErrorInvalidValue;
+            for (auto& other : r.graphs.at(graph).data->commands)
+                if (other.freeAddress == address) return hipErrorInvalidValue;
+            inputs.remember(cmd, r.allocations.at(key).get());
+            cmd.freeAddress = address;
+            return hipSuccess;
+        });
+}
+
+namespace {
+const Command* lookupCommand(Runtime& r, hipGraphNode_t node, hipGraphNodeType type) {
+    for (auto& entry : r.graphs) {
+        auto& view = entry.second;
+        auto index = view.index(node);
+        if (index == SIZE_MAX) continue;
+        auto& command = view.data->commands[index];
+        return command.type == type ? &command : nullptr;
+    }
+    return nullptr;
+}
+}
+hipError_t hipGraphMemAllocNodeGetParams(hipGraphNode_t node, hipMemAllocNodeParams* out) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto cmd = lookupCommand(r, node, hipGraphNodeTypeMemAlloc);
+        if (!cmd) return hipErrorInvalidValue;
+        *out = cmd->allocation->params;
+        return hipSuccess;
+    });
+}
+hipError_t hipGraphMemFreeNodeGetParams(hipGraphNode_t node, void* out) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto cmd = lookupCommand(r, node, hipGraphNodeTypeMemFree);
+        if (!cmd) return hipErrorInvalidValue;
+        std::memcpy(out, &cmd->freeAddress, sizeof(void*));
+        return hipSuccess;
+    });
+}
+
+hipError_t hipDeviceGetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* out) {
+    if (device) return record(hipErrorInvalidDevice);
+    if (!out || unsigned(attr) > hipGraphMemAttrReservedMemHigh) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        std::memcpy(out, &r.graphStats[attr], sizeof(uint64_t));
+        return hipSuccess;
+    });
+}
+hipError_t hipDeviceSetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* value) {
+    if (device) return record(hipErrorInvalidDevice);
+    if (!value || (attr != hipGraphMemAttrUsedMemHigh && attr != hipGraphMemAttrReservedMemHigh))
+        return record(hipErrorInvalidValue);
+    uint64_t input;
+    std::memcpy(&input, value, sizeof(input));
+    if (input) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        r.graphStats[attr] = r.graphStats[attr - 1];
+        return hipSuccess;
+    });
+}
+hipError_t hipDeviceGraphMemTrim(int device) {
+    if (device) return record(hipErrorInvalidDevice);
+    return locked([](Runtime& r) {
+        r.retireGraphMemory();
+        return hipSuccess;
+    });
+}
+
+namespace {
+hipError_t setKernelAttributes(Runtime& r, hipGraphNode_t node, const KernelAttributes& attrs) {
+    for (auto& entry : r.graphs) {
+        auto& view = entry.second;
+        auto i = view.index(node);
+        if (i == SIZE_MAX) continue;
+        if (view.data->commands[i].type != hipGraphNodeTypeKernel) return hipErrorInvalidValue;
+        auto next = std::make_shared<Graph>(*view.data);
+        next->commands[i].attributes = std::make_shared<KernelAttributes>(attrs);
+        return publishEdit(r, view, std::move(next));
+    }
+    return hipErrorInvalidValue;
+}
+}
+hipError_t hipGraphKernelNodeSetAttribute(hipGraphNode_t node, hipKernelNodeAttrID attr,
+                                          const hipKernelNodeAttrValue* value) {
+    if (!value) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto cmd = lookupCommand(r, node, hipGraphNodeTypeKernel);
+        if (!cmd) return hipErrorInvalidValue;
+        auto attrs = cmd->attributes ? *cmd->attributes : KernelAttributes{};
+        switch (attr) {
+        case hipKernelNodeAttributePriority: attrs.priority = value->priority; break;
+        case hipKernelNodeAttributeCooperative: attrs.cooperative = value->cooperative; break;
+        case hipKernelNodeAttributeAccessPolicyWindow: {
+            const auto& w = value->accessPolicyWindow;
+            hipDeviceProp_t props;
+            if (auto rc = hipGetDeviceProperties(&props, 0)) return rc;
+            if (w.num_bytes > size_t(props.accessPolicyMaxWindowSize) ||
+                !(w.hitRatio >= 0 && w.hitRatio <= 1) || unsigned(w.hitProp) > hipAccessPropertyPersisting ||
+                unsigned(w.missProp) > hipAccessPropertyStreaming) return hipErrorInvalidValue;
+            attrs.window = w;
+            break;
+        }
+        default: return hipErrorInvalidValue;
+        }
+        return setKernelAttributes(r, node, attrs);
+    });
+}
+hipError_t hipGraphKernelNodeGetAttribute(hipGraphNode_t node, hipKernelNodeAttrID attr,
+                                          hipKernelNodeAttrValue* value) {
+    if (!value) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto cmd = lookupCommand(r, node, hipGraphNodeTypeKernel);
+        if (!cmd) return hipErrorInvalidValue;
+        auto attrs = cmd->attributes ? *cmd->attributes : KernelAttributes{};
+        switch (attr) {
+        case hipKernelNodeAttributePriority: value->priority = attrs.priority; break;
+        case hipKernelNodeAttributeCooperative: value->cooperative = attrs.cooperative; break;
+        case hipKernelNodeAttributeAccessPolicyWindow: value->accessPolicyWindow = attrs.window; break;
+        default: return hipErrorInvalidValue;
+        }
+        return hipSuccess;
+    });
+}
+hipError_t hipGraphKernelNodeCopyAttributes(hipGraphNode_t src, hipGraphNode_t dst) {
+    return locked([&](Runtime& r) {
+        auto cmd = lookupCommand(r, src, hipGraphNodeTypeKernel);
+        if (!cmd) return hipErrorInvalidValue;
+        return setKernelAttributes(r, dst, cmd->attributes ? *cmd->attributes : KernelAttributes{});
+    });
+}
+
+// A symbol exposed by a module must resolve to an existing device allocation.
+// Bounds are relative to the symbol, including when it denotes a subview.
+static hipError_t graphSymbolCopy(hipGraphNode_t* node, hipGraph_t graph, const hipGraphNode_t* deps,
+        size_t count, void* dst, const void* src, size_t bytes, size_t offset, hipMemcpyKind kind, bool to) {
+    auto type = to ? hipGraphNodeTypeMemcpyToSymbol : hipGraphNodeTypeMemcpyFromSymbol;
+    return appendNode(node, graph, deps, count, type, [&](Runtime& r, Graph& inputs, Command& cmd) {
+        auto symbol = r.find(to ? dst : src);
+        if (!symbol.alloc || symbol.alloc->type == hipMemoryTypeHost) return hipErrorInvalidSymbol;
+        if (offset > symbol.remaining || bytes > symbol.remaining - offset) return hipErrorInvalidValue;
+        if (to) dst = static_cast<char*>(dst) + offset;
+        else src = static_cast<const char*>(src) + offset;
+        auto p = linearCopy(dst, src, bytes, kind);
+        return prepareMemcpy(&p)(r, inputs, cmd);
+    });
+}
+hipError_t hipGraphAddMemcpyNodeToSymbol(hipGraphNode_t* node, hipGraph_t graph,
+        const hipGraphNode_t* deps, size_t count, const void* symbol, const void* src,
+        size_t bytes, size_t offset, hipMemcpyKind kind) {
+    return graphSymbolCopy(node, graph, deps, count, const_cast<void*>(symbol), src, bytes, offset, kind, true);
+}
+hipError_t hipGraphAddMemcpyNodeFromSymbol(hipGraphNode_t* node, hipGraph_t graph,
+        const hipGraphNode_t* deps, size_t count, void* dst, const void* symbol,
+        size_t bytes, size_t offset, hipMemcpyKind kind) {
+    return graphSymbolCopy(node, graph, deps, count, dst, symbol, bytes, offset, kind, false);
 }
 
 hipError_t hipGraphAddMemcpyNode1D(hipGraphNode_t* node, hipGraph_t graph,
@@ -3711,6 +4585,7 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNod
         // Swap the immutable sequence only after checking the entire chain.
         // Existing node controls still refer to the instantiating graph.
         current->second.data = next->second.data;
+        r.retireGraphMemory();
         *result = hipGraphExecUpdateSuccess;
         return hipSuccess;
     });
@@ -3722,12 +4597,15 @@ hipError_t hipGraphDestroy(hipGraph_t graph) {
         if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
         if (it->second.owner) return hipErrorInvalidValue;
         r.retireGraph(graph);
+        r.retireGraphMemory();
         return hipSuccess;
     });
 }
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec) {
     return locked([&](Runtime& r) {
-        return r.executables.erase(exec) ? hipSuccess : hipErrorInvalidResourceHandle;
+        if (!r.executables.erase(exec)) return hipErrorInvalidResourceHandle;
+        r.retireGraphMemory();
+        return hipSuccess;
     });
 }
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
@@ -3748,7 +4626,10 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
                 for (auto* payload : graph.childUsers) payload->through = aurora::submitted();
             }
         } lastUse{*instance.data};
-        return submitGraph(r, stream, *instance.data, instance.disabled);
+        auto rc = submitGraph(r, stream, *instance.data, instance.disabled,
+                              instance.flags & hipGraphInstantiateFlagAutoFreeOnLaunch);
+        if (!r.graphMemory.empty()) r.retireGraphMemory();
+        return rc;
     });
 }
 
@@ -3757,7 +4638,7 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
 static hipError_t legacyProperties(void* out, int device, size_t bytes) {
     if (!out) return record(hipErrorInvalidValue);
     hipDeviceProp_t current{};
-    if (auto rc = auroraHipGetDevicePropertiesV3(&current, device)) return rc;
+    if (auto rc = auroraHipGetDevicePropertiesV4(&current, device)) return rc;
     std::memcpy(out, &current, bytes);
     return hipSuccess;
 }
@@ -3766,4 +4647,7 @@ extern "C" hipError_t hipGetDeviceProperties(void* out, int device) {
 }
 extern "C" hipError_t auroraHipGetDevicePropertiesV2(void* out, int device) {
     return legacyProperties(out, device, offsetof(hipDeviceProp_t, memoryPoolsSupported));
+}
+extern "C" hipError_t auroraHipGetDevicePropertiesV3(void* out, int device) {
+    return legacyProperties(out, device, offsetof(hipDeviceProp_t, coopMatMask));
 }

@@ -27,15 +27,24 @@ def check(build, validator):
         fp16 = CASES / 'clang_spv_fp16_structs.hip'
         cpp17 = CASES / 'clang_spv_cpp17_vote.hip'
         vote = ROOT / 'tests/vote.hip'
+        special = CASES / 'clang_spv_special_math.hip'
+        host = CASES / 'clang_spv_host.cc'
+        launches = CASES / 'clang_spv_launches.cpp'
         sources = [CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
-                   CASES / 'clang_spv_math.hip', fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
+                   CASES / 'clang_spv_math.hip', special, host, launches,
+                   ROOT / 'tests/half.hip', ROOT / 'tests/special_math.hip',
+                   fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
         sources.extend(ROOT / 'examples' / name for name in
                        ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
                         'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))
 
         def build_case(source):
-            run(DRIVER, '--clang-spv', '-O3', source, '-o', work / source.stem)
+            flags = []
+            if source in (host, launches):
+                flags = ['-x', 'hip', '--offload-arch=gfx1151', '--amdgpu-target=gfx1151',
+                         '-fgpu-rdc', '-fno-gpu-rdc', '-mprintf-kind=buffered', '-MMD']
+            run(DRIVER, '--clang-spv', '-O3', *flags, source, '-o', work / source.stem)
 
         # Overlap independent compiler invocations. Keep GPU runs serial.
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -49,10 +58,10 @@ def check(build, validator):
                 run(exe, AURORA_HIP_DISABLE_BALLOT='1')
             if source == fp16:
                 run(exe, AURORA_HIP_DISABLE_FP16='1')
-            if source in (fp16, cpp17):
+            if source in (fp16, cpp17, special, host):
                 native = Path('/opt/rocm/bin/hipcc')
                 if native.is_file():
-                    run(native, '-std=c++17', '-O2', '--offload-arch=gfx1151', source,
+                    run(native, '-std=c++17', '-O2', '--offload-arch=gfx1151', '-x', 'hip', source,
                         '-o', work / 'native')
                     run(work / 'native')
                 else:
@@ -87,6 +96,13 @@ int main() {
         run(work / 'flags')
         run(ROOT / 'tools/hip_clang_spv.py', *flags,
             '--clang-arg', '-Werror', source, work / 'flags.cpp')
+
+        for qualifier in ('__device__', '__constant__'):
+            source.write_text(qualifier + ' int total; __global__ void read_total(int* x) { *x = total; }')
+            result = subprocess.run([DRIVER, '--clang-spv', source, '-c', '-o', work / 'bad.o'],
+                                    env=env, text=True, capture_output=True)
+            if not result.returncode or 'mutable or external device global total' not in result.stderr:
+                raise AssertionError(f'expected mutable global diagnostic\n{result.stderr}')
 
         for operation in ('atomicAdd(p, 1ull)', 'atomicCAS(p, 0ull, 1ull)'):
             source.write_text('__global__ void test(unsigned long long* p) { ' + operation + '; }\n')

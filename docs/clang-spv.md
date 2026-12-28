@@ -25,9 +25,31 @@ needs `hip_clang_spv.py` alongside `hipcc`. It forwards `-I`, `-D`, `-U`,
 The device pass uses ROCm's HIP headers and defaults to `-O2`. At `-O0`
 LLVM still inlines helpers and promotes stack variables before translation.
 
-To inspect the generated C++, invoke the translator directly. It accepts
-the same device options and a repeatable `--clang-arg=-flag` for additional
-Clang arguments. Supply matching preprocessing flags when building the host.
+For CMake projects compiling HIP as C++, use `-x hip` before `.cc` or
+`.cpp` inputs. Reset the language with `-x none` before passing objects
+or archives. Translation units without kernels still compile and link.
+In Clang mode the driver accepts and discards `--offload-arch=...`,
+`--amdgpu-target=...`, `-fgpu-rdc`, `-fno-gpu-rdc` and `-mprintf-kind=...`.
+These options do not enable relocatable device code, select a Vulkan
+adapter or change device printing.
+
+For example, run the optional Catch2 cases with a local Catch2 v3 prefix
+in `$catch2` and the Aurora runtime in `build/`.
+
+```sh
+tools/hipcc --clang-spv -x hip -DUSE_CATCH2 -I"$catch2/include" \
+    tests/clang_spv/clang_spv_launches.cpp -x none \
+    "$catch2/lib/libCatch2Main.a" "$catch2/lib/libCatch2.a" -o build/launches
+build/launches
+```
+
+For sources with kernels or launches in project headers, use the driver.
+It translates those headers into a private include tree for the host pass.
+Dependency generation still uses the original headers.
+
+To inspect the generated C++ for a single file, invoke the translator
+directly. It accepts the same device options and a repeatable
+`--clang-arg=-flag` for additional Clang arguments. Supply matching preprocessing flags when building the host.
 
 ```sh
 tools/hip_clang_spv.py examples/flash_attn2.hip build/flash.cpp
@@ -41,36 +63,43 @@ Run the compiler suite on a Radeon 8060S with FP16 support using
 python3 -B tests/test_clang_spv.py build "$(command -v spirv-val)"
 ```
 
-The suite builds the five programs in `tests/clang_spv/`, the vote,
-block vote, BF16 and packed-half tests, and seven examples. It also checks
-flag forwarding, unsupported atomics and the FP16, vote and ballot launch
-guards. When `/opt/rocm/bin/hipcc` is present, the FP16/struct and C++17/vote
-fixtures run again under native ROCm for gfx1151. The suite compiles up
-to three programs concurrently and runs them serially.
+The suite builds the programs in `tests/clang_spv/`, selected top-level
+tests and seven examples. It checks flag forwarding, mutable global and
+64-bit atomic diagnostics and the FP16, vote and ballot launch guards.
+When `/opt/rocm/bin/hipcc` is present, it repeats the FP16/struct,
+C++17/vote, special math and host-only cases on native ROCm for gfx1151.
+It compiles up to three programs concurrently and runs them serially.
 
 ## Compatibility sweep
 
-On 2026-12-28, on a Radeon 8060S with RADV, `tools/hipcc --clang-spv -O3`
-compiled 63 of the 65 top-level `tests/*.hip` programs. **62 of 65 passed**
-their runtime checks. All four additional examples passed, for **66 of 69**
-overall. Each generated shader was validated for Vulkan 1.1 and 1.2.
-The examples checked 7,315 cells over 24 heat diffusion steps, 73 transport
-graph updates, 56,705 exact INT4 scores and 37,145 exact INT8 outputs.
-The separate `clang_spv` CTest passed in 19.83 seconds, including both
-native comparisons. The C++17 fixture exercises all four integer division
-and remainder operations, all shift counts from 0 through 63, and masks
-on a 32-thread workgroup.
+On 2026-12-28, `tools/hipcc --clang-spv -O3` on a Radeon 8060S with RADV
+compiled all 65 top-level `tests/*.hip` programs. **64 of 65 passed** their
+runtime checks, including `half.hip` and `special_math.hip`. All seven
+examples passed. Every emitted shader passed validation for Vulkan 1.1
+and 1.2.
 
-### Remaining gaps
+`frontend_extended.hip` passed the numerical checks, then expected
+`hipErrorInvalidValue` for a `size_t` value of 2³². The default backend
+checks the range before narrowing to one word. Clang passes both words
+of 64-bit scalars and accepts that launch. The sweep counts this as
+a failed test.
 
-- `half.hip` failed during ROCm header type checking of the host code.
-  It uses Aurora's `hasHalf` field, comparisons between half and integer
-  values and a conversion from volatile half.
-- `special_math.hip` stopped at `__ocml_expm1_f32`. The kernel also needs
-  `log1pf` and `copysignf` lowering.
-- `frontend_extended.hip` compiled and passed its numerical checks. It
-  expects the default backend's rejection of an out-of-32-bit-range
-  scalar. The Clang wrapper passes both words of the 64-bit argument.
+On ROCm/hip-tests revision `7ec62e8`, the unmodified Catch2 sources
+`catch/unit/kernel/hipAutoThreadIdx.cc` and `hipLaunchBoundsBasic.cc`
+passed 32,768 and 1,024 assertions respectively. `hipPrintfKernel.cc`
+was compile-tested only. Its captured-output check requires working
+device printing. The compiler diagnosed the mutable symbol in
+`hipTestConstant.cc`.
+
+With `-include hip/hip_vmm_arrays.h` added to the **host** compiler
+command for the upstream array declarations, `hipEmptyKernel.cc` and
+`hipLaunchParmFunctor.cc` also passed. The latter checked 8,192 results
+for class and struct functors. `hipDynamicShared2.cc` compiled but its
+`hipFuncGetAttributes` lookup failed because the registered implementation
+takes the two words of a `size_t` separately from the typed wrapper.
+`math/single_precision_intrinsics.cc` still requires a host
+`hip/hip_cooperative_groups.h`. The local FP32 comparisons do not establish
+the upstream suite's ULP bounds.
 
 To repeat the sweep from the repository root with libraries in `build/`,
 run the following in Bash.
@@ -78,7 +107,7 @@ run the following in Bash.
 ```sh
 export AURORA_HIP_BUILD_DIR="$PWD/build"
 export AURORA_HIP_SPIRV_VAL="$(command -v spirv-val)"
-for input in tests/*.hip examples/{heat3d,transport,int4_search,int8_conv}.hip; do
+for input in tests/*.hip examples/{heat3d,transport,int4_search,int8_conv,babelstream,flash_attn2,flash_attn2_fp16}.hip; do
     exe="build/$(basename "$input" .hip)"
     if tools/hipcc --clang-spv -O3 "$input" -o "$exe" && "$exe"; then
         echo "PASS $input"
@@ -96,8 +125,11 @@ and shuffle arguments before ROCm can fold them into AMD-specific operations.
 LLVM scalarizes vectors and simplifies loops. The translator walks bitcode
 with the LLVM C API and uses its data layout for field offsets
 and pointer arithmetic. Libclang identifies kernel declarations and template
-specializations. The existing Aurora host wrapper generator handles launch
-syntax, registration and buffer subviews.
+specializations. Clang's indexer also visits implicit instantiations
+inside templated host functions, including Catch2 `TEMPLATE_TEST_CASE`.
+Each concrete specialization forwards to a separately registered shader.
+The existing Aurora host wrapper generator handles launch syntax,
+registration and buffer subviews.
 
 Dominators identify natural loops. Each loop becomes a structured loop with
 a dedicated continue block and merge. Within a region the compiler schedules
@@ -113,11 +145,17 @@ before writing the host file.
 
 ## Device support
 
-- Top-level kernels, direct and macro launches, explicit or deduced template
+- Free functions in global or namespace scope, static kernels defined in a
+  class or struct, direct and macro launches, explicit or deduced template
   specializations, `extern "C"` kernels, launch bounds, inlined helpers,
-  lambdas, functors, struct methods and fixed private arrays. Read-only
-  globals with constant initializers in LLVM address spaces 1 and 4,
-  including `constexpr` lookup tables, become initialized private arrays.
+  lambdas, functors, struct methods and fixed private arrays. Parameters
+  may be unnamed. A `void*` buffer can be cast to a typed device pointer.
+  Device `printf` evaluates its arguments, discards output and returns zero.
+  Host printing is unchanged.
+- Read-only globals with constant initializers in LLVM address spaces 1
+  and 4, including `constexpr` lookup tables, become initialized private
+  arrays. A pointer to an empty functor needs no device binding when
+  Clang eliminates all uses of the object.
 - All three axes of `threadIdx`, `blockIdx`, `blockDim` and `gridDim` use
   Vulkan invocation IDs, workgroup IDs, workgroup size and workgroup count.
 - Small POD structs passed by value. The host copies the object representation
@@ -154,10 +192,22 @@ before writing the host file.
 - Relaxed global and shared 32-bit integer add, subtract, min, max, bitwise
   operations, exchange, CAS and wrapping increment/decrement. FP32 exchange
   preserves bits. FP32 add retries integer CAS, including for NaN inputs.
-- FP32 FMA, exp, log, square root, inverse square root, sine, cosine, min,
-  max, absolute value and rounding. Transcendental accuracy depends on the
-  Vulkan implementation. Integer operations include leading-zero count,
-  population count, bit reversal and packed dot products.
+- FP32 arithmetic, FMA, rounding, min/max, absolute value, sign copy,
+  classification, positive difference and nextafter. Exponentials and
+  logarithms include bases 2 and 10, `expm1f` and `log1pf`. Also supported
+  are power, square and cube roots and their reciprocals, hypot and its
+  reciprocal, trigonometric and hyperbolic functions and their inverses,
+  `sincosf`, `sinpif`, `cospif`, `erff`, `erfcf`, `fmodf`, `remainderf`,
+  `ldexpf`, `scalbnf`, `frexpf`, `modff`, `ilogbf` and `logbf`. HIP fast
+  math, saturation and round-to-nearest FP32 intrinsics use shader FP32
+  operations. The device shim uses short series near zero for `expm1f`
+  and `log1pf` and a polynomial approximation for the error functions.
+  Accuracy depends on the Vulkan implementation. The special math fixture
+  checks 63 outputs per input against a host reference plus infinity and
+  NaN classification. It uses exact checks for the selected decomposition,
+  remainder and classification inputs.
+- Integer operations include leading-zero count, population count, bit
+  reversal and packed dot products.
 - Paired 32-bit words implement 64-bit integer loads, stores, add, subtract,
   multiply, shifts, comparisons, bitwise operations and signed and unsigned
   division and remainder. Division uses a 64-step restoring loop. These
@@ -165,8 +215,8 @@ before writing the host file.
 
 ## Limits
 
-Name all parameters. Pointers, integer scalars through 64 bits, FP32,
-half values and POD structs must fit the device's push constant budget,
+Pointers, integer scalars through 64 bits, FP32, half values and POD
+structs must fit the device's push constant budget,
 counting one subview word per pointer. 64-bit integers take two words.
 Structs require matching host and device layouts and cannot contain
 device pointers. Use direct launches or `hipLaunchKernelGGL` for packed
@@ -176,7 +226,8 @@ two-byte-aligned subviews. Other subviews need word alignment and a full
 word for byte and halfword loads and stores. Pointer merges must stay within
 one allocation. Unsupported cases include irreducible control flow,
 non-inlined device functions, arbitrary vector operations, volatile memory,
-mutable device globals and FP64. The runtime does not enable Vulkan 64-bit
+mutable module-scope `__device__` or `__constant__` symbols and FP64.
+Pass mutable state in a kernel buffer. The runtime does not enable Vulkan 64-bit
 atomics, so the compiler diagnoses 64-bit `atomicAdd` and `atomicCAS` at
 translation time. Host code must parse with ROCm headers and compile with
 Aurora headers. Unsupported LLVM instructions produce a translation diagnostic.

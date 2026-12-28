@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,7 +42,7 @@ std::map<hipFunction_t, const ihipFunction_t*> functions;
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
     constexpr std::string_view prefix = "AURORA_HIP_";
-    if (!std::getline(in, line) || line.size() != prefix.size() + 1 ||
+    if (!std::getline(in, line) || in.eof() || line.size() != prefix.size() + 1 ||
         line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '7')
         return false;
     const unsigned version = line.back() - '0';
@@ -66,8 +67,12 @@ bool parse(std::istream& in, ihipModule_t& module) {
             (version >= 5 && !(fields >> subgroupOps >> minWarpSize)) ||
             (version >= 6 && !(fields >> vec2Mask >> vec4Mask)) ||
             (version >= 7 && (!(fields >> maxThreads) || maxThreads < 0)) || !(fields >> hex) ||
-            fields >> extra || layout.find_first_not_of("ps") != std::string::npos ||
-            layout.find('p') == std::string::npos || hex.size() % 8 || hex.size() < 40)
+            fields >> extra || hex.size() % 8 || hex.size() < 40)
+            return false;
+        if (layout == "-")
+            layout.clear();
+        else if (layout.find_first_not_of("ps") != std::string::npos ||
+                 layout.find('p') == std::string::npos)
             return false;
         auto [it, inserted] = module.functions.try_emplace(name);
         if (!inserted)
@@ -99,12 +104,12 @@ bool parse(std::istream& in, ihipModule_t& module) {
         if (fn.words[0] != 0x07230203)
             return false;
     }
-    return in.eof() && !module.functions.empty();
+    return in.eof() && !in.bad();
 }
 hipError_t load(hipModule_t* module, std::istream& input, hipLibrary_t* library = nullptr) {
     auto image = std::make_unique<ihipModule_t>();
     if (!parse(input, *image))
-        return hipErrorInvalidValue;
+        return library ? hipErrorInvalidValue : hipErrorInvalidImage;
     const auto handle = aurora::newHandle<hipModule_t>();
     // Allocate the index before publication. Merging prepared map nodes
     // cannot leave partially registered functions on allocation failure.
@@ -147,6 +152,39 @@ template <class F> hipError_t api(F fn) {
 }
 } // namespace
 
+namespace aurora {
+// Parse into a common symbol table so duplicate kernels and malformed images
+// fail exactly as they would during load. Preserve single objects byte-for-byte.
+bool linkBundles(const std::vector<std::string>& inputs, std::string& output) {
+    if (inputs.empty()) return false;
+    ihipModule_t module;
+    for (const auto& input : inputs) {
+        std::istringstream stream(input);
+        auto before = module.functions.size();
+        if (!parse(stream, module) || module.functions.size() == before) return false;
+    }
+    if (inputs.size() == 1) {
+        output = inputs.front();
+        return true;
+    }
+    // Version 7 adds the launch bound. Older unbounded kernels carry zero.
+    std::ostringstream result;
+    result << "AURORA_HIP_7\n" << std::setfill('0');
+    for (const auto& [name, fn] : module.functions) {
+        if (!fn.subviews) return false; // Pre-v3 pointer ABI cannot be upgraded.
+        result << std::dec << name << ' ' << (fn.layout.empty() ? "-" : fn.layout) << ' '
+               << fn.staticBytes << ' ' << fn.dynamic << ' ' << fn.halfMask << ' '
+               << fn.needsHalf << ' ' << fn.subgroupOps << ' ' << fn.minWarpSize << ' '
+               << fn.vec2Mask << ' ' << fn.vec4Mask << ' ' << fn.maxThreads << ' ' << std::hex;
+        for (auto word : fn.words) result << std::setw(8) << word;
+        result << '\n';
+    }
+    if (!result) return false;
+    output = result.str();
+    return true;
+}
+} // namespace aurora
+
 hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
     return api([&] {
         if (!module || !image)
@@ -157,19 +195,20 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
 }
 hipError_t hipModuleLoad(hipModule_t* module, const char* path) {
     return api([&] {
-        if (!module || !path)
+        if (!module || !path || !*path)
             return hipErrorInvalidValue;
         std::ifstream input(path);
         if (!input)
-            return hipErrorNotFound;
+            return hipErrorFileNotFound;
         return load(module, input);
     });
 }
 hipError_t hipModuleUnload(hipModule_t module) {
+    if (!module) return aurora::recordError(hipErrorInvalidResourceHandle);
     std::lock_guard guard(mutex);
     auto it = modules.find(module);
     if (it == modules.end())
-        return aurora::recordError(hipErrorInvalidResourceHandle);
+        return aurora::recordError(hipErrorNotFound);
     if (it->second->owner) return aurora::recordError(hipErrorNotPermitted);
     for (const auto& item : it->second->functions)
         functions.erase(item.second.handle);
@@ -207,20 +246,102 @@ hipError_t hipModuleEnumerateFunctions(hipFunction_t* out, unsigned count, hipMo
     return hipSuccess;
 }
 
+namespace {
+hipError_t attributes(hipFunction_t function, hipFuncAttributes& info) {
+    if (!function) return hipErrorInvalidResourceHandle;
+    std::lock_guard guard(mutex);
+    auto it = functions.find(function);
+    if (it == functions.end()) return aurora::symbolAttributes(&info, function);
+    const auto& fn = *it->second;
+    return aurora::fillAttributes(&info, fn.maxThreads, fn.staticBytes, fn.dynamic);
+}
+
+// Vulkan exposes workgroup limits, not register allocation per kernel.
+// Estimate residency from the published thread, block and shared-memory
+// budgets and charge a full subgroup for a partially occupied final wave.
+struct Occupancy {
+    hipDeviceProp_t device{};
+    hipFuncAttributes fn{};
+    size_t shared{};
+
+    hipError_t query(hipFunction_t function, size_t dynamic) {
+        if (auto rc = attributes(function, fn)) return rc;
+        if (auto rc = hipGetDeviceProperties(&device, 0)) return rc;
+        if (dynamic > device.sharedMemPerBlock ||
+            fn.sharedSizeBytes > device.sharedMemPerBlock - dynamic)
+            return hipErrorInvalidValue;
+        shared = fn.sharedSizeBytes + dynamic;
+        return hipSuccess;
+    }
+
+    int active(int threads) const {
+        if (threads > fn.maxThreadsPerBlock) return 0;
+        int warp = std::max(1, device.warpSize);
+        int rounded = ((threads + warp - 1) / warp) * warp;
+        int blocks = device.maxThreadsPerMultiProcessor / rounded;
+        if (device.maxBlocksPerMultiProcessor > 0)
+            blocks = std::min(blocks, device.maxBlocksPerMultiProcessor);
+        if (shared) blocks = std::min<size_t>(blocks, device.sharedMemPerMultiprocessor / shared);
+        return blocks;
+    }
+};
+} // namespace
+
+hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int* blocks, hipFunction_t function, int threads, size_t dynamic, unsigned flags) {
+    return api([&] {
+        if (!blocks || threads <= 0 || (flags & ~hipOccupancyDisableCachingOverride))
+            return hipErrorInvalidValue;
+        Occupancy occ;
+        if (auto rc = occ.query(function, dynamic)) return rc;
+        *blocks = occ.active(threads);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+    int* blocks, hipFunction_t function, int threads, size_t dynamic) {
+    return hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        blocks, function, threads, dynamic, hipOccupancyDefault);
+}
+
+hipError_t hipModuleOccupancyMaxPotentialBlockSizeWithFlags(
+    int* grid, int* block, hipFunction_t function, size_t dynamic, int limit, unsigned flags) {
+    return api([&] {
+        if (!grid || !block || limit < 0 || (flags & ~hipOccupancyDisableCachingOverride))
+            return hipErrorInvalidValue;
+        Occupancy occ;
+        if (auto rc = occ.query(function, dynamic)) return rc;
+        int maximum = occ.fn.maxThreadsPerBlock;
+        if (limit) maximum = std::min(limit, maximum);
+        int best = 0, threads = 0, resident = 0;
+        int warp = std::max(1, occ.device.warpSize);
+        for (int n = maximum; n > 0; n = ((n - 1) / warp) * warp) {
+            int blocks = occ.active(n);
+            if (blocks * n > best) {
+                best = blocks * n;
+                threads = n;
+                resident = blocks;
+            }
+        }
+        if (!best) return hipErrorInvalidConfiguration;
+        *grid = resident * occ.device.multiProcessorCount;
+        *block = threads;
+        return hipSuccess;
+    });
+}
+
+hipError_t hipModuleOccupancyMaxPotentialBlockSize(
+    int* grid, int* block, hipFunction_t function, size_t dynamic, int limit) {
+    return hipModuleOccupancyMaxPotentialBlockSizeWithFlags(
+        grid, block, function, dynamic, limit, hipOccupancyDefault);
+}
+
 hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFunction_t function) {
     return api([&] {
-        if (!value)
-            return hipErrorInvalidValue;
-        std::lock_guard guard(mutex);
-        auto it = functions.find(function);
+        if (!value) return hipErrorInvalidValue;
         hipFuncAttributes info{};
-        if (it == functions.end()) {
-            if (auto rc = aurora::symbolAttributes(&info, function)) return rc;
-        } else {
-            const auto& fn = *it->second;
-            if (auto rc = aurora::fillAttributes(&info, fn.maxThreads, fn.staticBytes, fn.dynamic))
-                return rc;
-        }
+        if (auto rc = attributes(function, info)) return rc;
         switch (attr) {
         case HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
             *value = info.maxThreadsPerBlock;
@@ -243,7 +364,7 @@ hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFuncti
 
 hipError_t hipModuleGetFunction(hipFunction_t* fn, hipModule_t module, const char* name) {
     return api([&] {
-        if (!fn || !name)
+        if (!fn || !name || !*name)
             return hipErrorInvalidValue;
         std::lock_guard guard(mutex);
         auto owner = modules.find(module);
@@ -257,6 +378,16 @@ hipError_t hipModuleGetFunction(hipFunction_t* fn, hipModule_t module, const cha
         return hipSuccess;
     });
 }
+hipError_t hipModuleGetGlobal(hipDeviceptr_t* address, size_t* bytes, hipModule_t module,
+                              const char* name) {
+    if ((!address && !bytes) || !name || !*name) return aurora::recordError(hipErrorInvalidValue);
+    std::lock_guard guard(mutex);
+    if (!modules.count(module)) return aurora::recordError(hipErrorInvalidResourceHandle);
+    // Current bundles describe kernels only. Host registrations and kernel
+    // handles are not device storage and must never escape as device pointers.
+    return aurora::recordError(hipErrorNotFound);
+}
+
 namespace {
 size_t parameterOffset(size_t offset, bool pointer) {
     const size_t alignment = pointer ? alignof(void*) : alignof(uint32_t);
@@ -267,7 +398,7 @@ size_t parameterSize(bool pointer) { return pointer ? sizeof(void*) : sizeof(uin
 
 hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra,
                                    std::vector<const void*>& pointers, std::vector<uint32_t>& scalars) {
-    if (bool(args) == bool(extra)) return hipErrorInvalidValue;
+    if ((args && extra) || (!args && !extra && *layout)) return hipErrorInvalidValue;
     const unsigned char* buffer = nullptr;
     size_t size = 0, offset = 0;
     if (extra) {
@@ -319,7 +450,8 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
                                  hipStream_t stream, void** args, void** extra,
                                  hipEvent_t start, hipEvent_t stop) {
     return api([&] {
-        if (bool(args) == bool(extra))
+        if (!handle) return hipErrorInvalidResourceHandle;
+        if (!gx || !gy || !gz || !bx || !by || !bz || (args && extra))
             return hipErrorInvalidValue;
         std::unique_lock guard(mutex);
         auto it = functions.find(handle);
@@ -348,9 +480,33 @@ const char* hipKernelNameRef(hipFunction_t handle) {
     return it != functions.end() ? it->second->name : aurora::symbolName(handle);
 }
 
+namespace aurora {
+// Both loaders consume already compiled kernels. Tuning hints are harmless,
+// but a relocation would require device-global metadata absent from the image.
+hipError_t validateJitOptions(unsigned count, hipJitOption* options, void** values) {
+    if (count && (!options || !values)) return hipErrorInvalidValue;
+    for (unsigned i = 0; i < count; ++i) {
+        auto opt = options[i];
+        if (opt >= hipJitOptionNumOptions && opt != hipJitOptionIRtoISAOptExt &&
+            opt != hipJitOptionIRtoISAOptCountExt)
+            return hipErrorInvalidValue;
+        if (opt == hipJitOptionOptimizationLevel && reinterpret_cast<uintptr_t>(values[i]) > 4)
+            return hipErrorInvalidValue;
+        if ((opt == hipJitOptionInfoLogBuffer || opt == hipJitOptionErrorLogBuffer ||
+             opt == hipJitOptionWallTime || opt == hipJitOptionIRtoISAOptExt) && !values[i])
+            return hipErrorInvalidValue;
+        if (opt == hipJitOptionGlobalSymbolNames || opt == hipJitOptionGlobalSymbolAddresses ||
+            opt == hipJitOptionGlobalSymbolCount)
+            return hipErrorNotSupported;
+    }
+    return hipSuccess;
+}
+} // namespace aurora
+
 hipError_t hipModuleLoadDataEx(hipModule_t* module, const void* image, unsigned count,
-                               hipJitOption*, void**) {
-    if (count) return aurora::recordError(hipErrorNotSupported);
+                               hipJitOption* options, void** values) {
+    if (!module || !image) return aurora::recordError(hipErrorInvalidValue);
+    if (auto rc = aurora::validateJitOptions(count, options, values)) return aurora::recordError(rc);
     return hipModuleLoadData(module, image);
 }
 
@@ -486,16 +642,48 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
     return moduleLaunch(handle, gx, gy, gz, bx, by, bz, shared, stream, args, extra, nullptr, nullptr);
 }
 
+hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t fn, unsigned gx, unsigned gy,
+                                            unsigned gz, unsigned bx, unsigned by, unsigned bz,
+                                            unsigned shared, hipStream_t stream, void** args) {
+    return api([&] {
+        Occupancy occ;
+        if (auto rc = occ.query(fn, shared)) return rc;
+        const auto& p = occ.device;
+        if (!gx || !gy || !gz || gx > unsigned(p.maxGridSize[0]) ||
+            gy > unsigned(p.maxGridSize[1]) || gz > unsigned(p.maxGridSize[2]) ||
+            bx > unsigned(p.maxThreadsDim[0]) || by > unsigned(p.maxThreadsDim[1]) ||
+            bz > unsigned(p.maxThreadsDim[2]) ||
+            !aurora::fitsLaunchBounds({bx, by, bz}, occ.fn.maxThreadsPerBlock))
+            return hipErrorInvalidValue;
+        auto capacity = uint64_t(occ.active(bx * by * bz)) * p.multiProcessorCount;
+        if (gx > capacity / gy / gz) return hipErrorCooperativeLaunchTooLarge;
+        // Aurora shaders support workgroup barriers only. For those kernels
+        // a cooperative launch uses the same dispatch and argument ABI.
+        return hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz, shared, stream, args, nullptr);
+    });
+}
+
 hipError_t hipExtModuleLaunchKernel(hipFunction_t fn, uint32_t gx, uint32_t gy, uint32_t gz,
                                      uint32_t bx, uint32_t by, uint32_t bz, size_t shared,
                                      hipStream_t stream, void** args, void** extra,
                                      hipEvent_t start, hipEvent_t stop, uint32_t flags) {
     if (flags & ~hipExtAnyOrderLaunch) return aurora::recordError(hipErrorInvalidValue);
-    if (!bx || !by || !bz || !gx || !gy || !gz || shared > UINT32_MAX)
+    if (!fn) return aurora::recordError(hipErrorInvalidResourceHandle);
+    if (!gx || !gy || !gz || shared > UINT32_MAX) return aurora::recordError(hipErrorInvalidValue);
+    if (!bx || !by || !bz)
         return aurora::recordError(hipErrorInvalidConfiguration);
     // Global work sizes are threads. Rounding up would run extra threads
-    // in kernels that are allowed to omit a boundary check.
-    if (gx % bx || gy % by || gz % bz) return aurora::recordError(hipErrorNotSupported);
+    // in kernels that are allowed to omit a boundary check. Distinguish
+    // unsupported partial groups from invalid local dimensions.
+    if (gx % bx || gy % by || gz % bz) {
+        hipDeviceProp_t p{};
+        if (auto rc = hipGetDeviceProperties(&p, 0)) return rc;
+        if (bx > unsigned(p.maxThreadsDim[0]) || by > unsigned(p.maxThreadsDim[1]) ||
+            bz > unsigned(p.maxThreadsDim[2]) ||
+            !aurora::fitsLaunchBounds({bx, by, bz}, p.maxThreadsPerBlock))
+            return aurora::recordError(hipErrorInvalidConfiguration);
+        return aurora::recordError(hipErrorNotSupported);
+    }
     return moduleLaunch(fn, gx / bx, gy / by, gz / bz, bx, by, bz, unsigned(shared), stream,
                         args, extra, start, stop);
 }

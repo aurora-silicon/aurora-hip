@@ -1,12 +1,33 @@
 #pragma once
 
+#ifndef HIP_VERSION
+#define HIP_VERSION_MAJOR 7
+#define HIP_VERSION_MINOR 17
+#define HIP_VERSION_PATCH 0
+#define HIP_VERSION (HIP_VERSION_MAJOR * 10000000 + HIP_VERSION_MINOR * 100000 + HIP_VERSION_PATCH)
+#endif
+#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__) && !defined(__host__)
+#define __host__ __attribute__((host))
+#define __device__ __attribute__((device))
+#define __global__ __attribute__((global))
+#define __shared__ __attribute__((shared))
+#define __constant__ __attribute__((constant))
+#endif
 #include <hip/hip_vector_types.h>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <utility>
+#include <type_traits>
 
+#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__) && !defined(__HIP_DEVICE_COMPILE__)
+// Clang parses device bodies in a host-only pass, even for unused templates.
+extern __device__ const uint3 threadIdx, blockIdx, blockDim, gridDim;
+__device__ unsigned long long wall_clock64();
+__device__ unsigned long long clock64();
+#endif
 struct dim3 {
     unsigned x, y, z;
     constexpr dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
@@ -16,32 +37,96 @@ enum hipError_t {
     hipSuccess = 0,
     hipErrorInvalidValue = 1,
     hipErrorOutOfMemory = 2,
+    hipErrorMemoryAllocation = 2,
+    hipErrorNotInitialized = 3,
     hipErrorInitializationError = 3,
+    hipErrorDeinitialized = 4,
+    hipErrorProfilerDisabled = 5,
+    hipErrorProfilerNotInitialized = 6,
+    hipErrorProfilerAlreadyStarted = 7,
+    hipErrorProfilerAlreadyStopped = 8,
     hipErrorInvalidConfiguration = 9,
+    hipErrorInvalidPitchValue = 12,
+    hipErrorInvalidSymbol = 13,
     hipErrorInvalidDevicePointer = 17,
-    hipErrorInvalidDeviceFunction = 98,
     hipErrorInvalidMemcpyDirection = 21,
+    hipErrorInsufficientDriver = 35,
+    hipErrorMissingConfiguration = 52,
+    hipErrorPriorLaunchFailure = 53,
+    hipErrorInvalidDeviceFunction = 98,
     hipErrorNoDevice = 100,
     hipErrorInvalidDevice = 101,
+    hipErrorInvalidImage = 200,
+    hipErrorInvalidContext = 201,
+    hipErrorContextAlreadyCurrent = 202,
+    hipErrorMapFailed = 205,
+    hipErrorMapBufferObjectFailed = 205,
+    hipErrorUnmapFailed = 206,
+    hipErrorArrayIsMapped = 207,
+    hipErrorAlreadyMapped = 208,
+    hipErrorNoBinaryForGpu = 209,
+    hipErrorAlreadyAcquired = 210,
+    hipErrorNotMapped = 211,
+    hipErrorNotMappedAsArray = 212,
+    hipErrorNotMappedAsPointer = 213,
+    hipErrorECCNotCorrectable = 214,
+    hipErrorUnsupportedLimit = 215,
+    hipErrorContextAlreadyInUse = 216,
+    hipErrorPeerAccessUnsupported = 217,
+    hipErrorInvalidKernelFile = 218,
+    hipErrorInvalidGraphicsContext = 219,
+    hipErrorInvalidSource = 300,
+    hipErrorFileNotFound = 301,
+    hipErrorSharedObjectSymbolNotFound = 302,
+    hipErrorSharedObjectInitFailed = 303,
     hipErrorOperatingSystem = 304,
+    hipErrorInvalidHandle = 400,
     hipErrorInvalidResourceHandle = 400,
     hipErrorIllegalState = 401,
     hipErrorNotFound = 500,
     hipErrorNotReady = 600,
+    hipErrorIllegalAddress = 700,
+    hipErrorLaunchOutOfResources = 701,
+    hipErrorLaunchTimeOut = 702,
+    hipErrorPeerAccessAlreadyEnabled = 704,
+    hipErrorPeerAccessNotEnabled = 705,
+    hipErrorSetOnActiveProcess = 708,
+    hipErrorContextIsDestroyed = 709,
+    hipErrorAssert = 710,
+    hipErrorHostMemoryAlreadyRegistered = 712,
+    hipErrorHostMemoryNotRegistered = 713,
     hipErrorLaunchFailure = 719,
+    hipErrorCooperativeLaunchTooLarge = 720,
     hipErrorNotPermitted = 800,
     hipErrorNotSupported = 801,
     hipErrorStreamCaptureUnsupported = 900,
     hipErrorStreamCaptureInvalidated = 901,
+    hipErrorStreamCaptureMerge = 902,
+    hipErrorStreamCaptureUnmatched = 903,
+    hipErrorStreamCaptureUnjoined = 904,
+    hipErrorStreamCaptureIsolation = 905,
+    hipErrorStreamCaptureImplicit = 906,
+    hipErrorCapturedEvent = 907,
+    hipErrorStreamCaptureWrongThread = 908,
     hipErrorGraphExecUpdateFailure = 910,
-    hipErrorUnknown = 999
+    hipErrorInvalidChannelDescriptor = 911,
+    hipErrorInvalidTexture = 912,
+    hipErrorInvalidResourceType = 914,
+    hipErrorInvalidResourceConfiguration = 915,
+    hipErrorStreamDetached = 916,
+    hipErrorUnknown = 999,
+    hipErrorRuntimeMemory = 1052,
+    hipErrorRuntimeOther = 1053,
+    hipErrorInvalidClusterSize = 1054,
+    hipErrorTbd
 };
 enum hipMemcpyKind {
     hipMemcpyHostToHost,
     hipMemcpyHostToDevice,
     hipMemcpyDeviceToHost,
     hipMemcpyDeviceToDevice,
-    hipMemcpyDefault
+    hipMemcpyDefault,
+    hipMemcpyDeviceToDeviceNoCU = 1024
 };
 using hipArray_t = struct hipArray*;
 struct hipPitchedPtr {
@@ -139,6 +224,8 @@ enum hipMemPoolAttr {
     hipMemPoolAttrUsedMemHigh = 8
 };
 using hipStream_t = struct ihipStream_t*;
+#define hipStreamLegacy ((hipStream_t)1)
+#define hipStreamPerThread ((hipStream_t)2)
 using hipGraph_t = struct ihipGraph_t*;
 using hipUserObject_t = struct hipUserObject*;
 using hipHostFn_t = void (*)(void*);
@@ -167,7 +254,11 @@ enum hipGraphNodeType {
     hipGraphNodeTypeGraph = 4,
     hipGraphNodeTypeEmpty = 5,
     hipGraphNodeTypeWaitEvent = 6,
-    hipGraphNodeTypeEventRecord = 7
+    hipGraphNodeTypeEventRecord = 7,
+    hipGraphNodeTypeMemAlloc = 10,
+    hipGraphNodeTypeMemFree = 11,
+    hipGraphNodeTypeMemcpyFromSymbol = 12,
+    hipGraphNodeTypeMemcpyToSymbol = 13
 };
 struct hipKernelNodeParams {
     dim3 blockDim;
@@ -237,7 +328,54 @@ struct hipFuncAttributes {
 };
 using hipLibrary_t = struct ihipLibrary_t*;
 using hipKernel_t = struct ihipKernel_t*;
-enum hipJitOption { hipJitOptionMaxRegisters = 0, hipJitOptionOptimizationLevel = 7 };
+enum hipJitOption {
+    hipJitOptionMaxRegisters = 0,
+    hipJitOptionThreadsPerBlock,
+    hipJitOptionWallTime,
+    hipJitOptionInfoLogBuffer,
+    hipJitOptionInfoLogBufferSizeBytes,
+    hipJitOptionErrorLogBuffer,
+    hipJitOptionErrorLogBufferSizeBytes,
+    hipJitOptionOptimizationLevel,
+    hipJitOptionTargetFromContext,
+    hipJitOptionTarget,
+    hipJitOptionFallbackStrategy,
+    hipJitOptionGenerateDebugInfo,
+    hipJitOptionLogVerbose,
+    hipJitOptionGenerateLineInfo,
+    hipJitOptionCacheMode,
+    hipJitOptionSm3xOpt,
+    hipJitOptionFastCompile,
+    hipJitOptionGlobalSymbolNames,
+    hipJitOptionGlobalSymbolAddresses,
+    hipJitOptionGlobalSymbolCount,
+    hipJitOptionLto,
+    hipJitOptionFtz,
+    hipJitOptionPrecDiv,
+    hipJitOptionPrecSqrt,
+    hipJitOptionFma,
+    hipJitOptionPositionIndependentCode,
+    hipJitOptionMinCTAPerSM,
+    hipJitOptionMaxThreadsPerBlock,
+    hipJitOptionOverrideDirectiveValues,
+    hipJitOptionNumOptions,
+    hipJitOptionIRtoISAOptExt = 10000,
+    hipJitOptionIRtoISAOptCountExt
+};
+enum hipJitInputType {
+    hipJitInputCubin = 0,
+    hipJitInputPtx,
+    hipJitInputFatBinary,
+    hipJitInputObject,
+    hipJitInputLibrary,
+    hipJitInputNvvm,
+    hipJitNumLegacyInputTypes,
+    hipJitInputLLVMBitcode = 100,
+    hipJitInputLLVMBundledBitcode = 101,
+    hipJitInputLLVMArchivesOfBundledBitcode = 102,
+    hipJitInputSpirv = 103,
+    hipJitNumInputTypes = 10
+};
 enum hipLibraryOption { hipLibraryHostUniversalFunctionAndDataTable = 0, hipLibraryBinaryIsPreserved = 1 };
 using hipModule_t = struct ihipModule_t*;
 using hipFunction_t = struct ihipFunction_t*;
@@ -266,6 +404,13 @@ struct hipChildGraphNodeParams { hipGraph_t graph; };
 struct hipEventRecordNodeParams { hipEvent_t event; };
 struct hipEventWaitNodeParams { hipEvent_t event; };
 struct hipHostNodeParams { hipHostFn_t fn; void* userData; };
+struct hipMemAllocNodeParams {
+    hipMemPoolProps poolProps;
+    const hipMemAccessDesc* accessDescs;
+    size_t accessDescCount, bytesize;
+    void* dptr;
+};
+struct hipMemFreeNodeParams { void* dptr; };
 struct hipGraphNodeParams {
     hipGraphNodeType type;
     int reserved0[3];
@@ -275,6 +420,8 @@ struct hipGraphNodeParams {
         hipMemcpyNodeParams memcpy;
         hipMemsetParams memset;
         hipHostNodeParams host;
+        hipMemAllocNodeParams alloc;
+        hipMemFreeNodeParams free;
         hipChildGraphNodeParams graph;
         hipEventWaitNodeParams eventWait;
         hipEventRecordNodeParams eventRecord;
@@ -286,7 +433,16 @@ constexpr unsigned hipStreamDefault = 0, hipStreamNonBlocking = 1;
 constexpr unsigned hipEventRecordDefault = 0, hipEventRecordExternal = 1;
 constexpr unsigned hipEventWaitDefault = 0, hipEventWaitExternal = 1;
 constexpr unsigned hipExtAnyOrderLaunch = 1;
+enum hipAccessProperty { hipAccessPropertyNormal, hipAccessPropertyStreaming, hipAccessPropertyPersisting };
+struct hipAccessPolicyWindow {
+    void* base_ptr;
+    hipAccessProperty hitProp;
+    float hitRatio;
+    hipAccessProperty missProp;
+    size_t num_bytes;
+};
 enum hipLaunchAttributeID {
+    hipLaunchAttributeAccessPolicyWindow = 1,
     hipLaunchAttributeIgnore = 0,
     hipLaunchAttributeCooperative = 2,
     hipLaunchAttributeClusterDimension = 4,
@@ -294,6 +450,7 @@ enum hipLaunchAttributeID {
 };
 union hipLaunchAttributeValue {
     char pad[64];
+    hipAccessPolicyWindow accessPolicyWindow;
     int cooperative, priority;
     struct { unsigned x, y, z; } clusterDim;
 };
@@ -316,6 +473,11 @@ struct HIP_LAUNCH_CONFIG {
     hipLaunchAttribute* attrs;
     unsigned numAttrs;
 };
+using hipKernelNodeAttrID = hipLaunchAttributeID;
+using hipKernelNodeAttrValue = hipLaunchAttributeValue;
+constexpr auto hipKernelNodeAttributeCooperative = hipLaunchAttributeCooperative;
+constexpr auto hipKernelNodeAttributePriority = hipLaunchAttributePriority;
+constexpr auto hipKernelNodeAttributeAccessPolicyWindow = hipLaunchAttributeAccessPolicyWindow;
 using hipStreamAttrID = hipLaunchAttributeID;
 using hipStreamAttrValue = hipLaunchAttributeValue;
 constexpr auto hipStreamAttributePriority = hipLaunchAttributePriority;
@@ -374,7 +536,70 @@ struct HIP_MEMCPY3D {
     size_t dstPitch, dstHeight;
     size_t WidthInBytes, Height, Depth;
 };
-constexpr unsigned hipHostMallocDefault = 0, hipHostMallocMapped = 2;
+constexpr unsigned hipHostMallocDefault = 0, hipHostMallocPortable = 1, hipHostMallocMapped = 2,
+    hipHostMallocWriteCombined = 4, hipHostMallocUncached = 0x10000000, hipHostMallocNumaUser = 0x20000000,
+    hipHostMallocCoherent = 0x40000000, hipHostMallocNonCoherent = 0x80000000;
+constexpr unsigned hipHostAllocDefault = 0, hipHostAllocPortable = 1, hipHostAllocMapped = 2,
+    hipHostAllocWriteCombined = 4, hipHostAllocUncached = hipHostMallocUncached;
+constexpr unsigned hipExtHostRegisterUncached = 0x80000000;
+constexpr unsigned hipHostRegisterDefault = 0, hipHostRegisterPortable = 1, hipHostRegisterMapped = 2,
+    hipHostRegisterIoMemory = 4, hipHostRegisterReadOnly = 8;
+constexpr unsigned hipEventInterprocess = 4, hipEventDisableSystemFence = 0x20000000,
+    hipEventReleaseToDevice = 0x40000000, hipEventReleaseToSystem = 0x80000000;
+constexpr unsigned hipDeviceScheduleAuto = 0, hipDeviceScheduleSpin = 1, hipDeviceScheduleYield = 2,
+    hipDeviceScheduleBlockingSync = 4, hipDeviceScheduleMask = 7, hipDeviceMapHost = 8,
+    hipDeviceLmemResizeToMax = 16;
+constexpr unsigned hipOccupancyDefault = 0, hipOccupancyDisableCachingOverride = 1;
+constexpr unsigned HIP_GET_PROC_ADDRESS_DEFAULT = 0, HIP_GET_PROC_ADDRESS_LEGACY_STREAM = 1,
+    HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM = 2;
+enum hipLimit_t {
+    hipLimitStackSize = 0x0,
+    hipLimitPrintfFifoSize = 0x01,
+    hipLimitMallocHeapSize = 0x02,
+    hipExtLimitScratchMin = 0x1000,
+    hipExtLimitScratchMax = 0x1001,
+    hipExtLimitScratchCurrent = 0x1002,
+    hipLimitRange
+};
+enum hipFuncCache_t {
+    hipFuncCachePreferNone,
+    hipFuncCachePreferShared,
+    hipFuncCachePreferL1,
+    hipFuncCachePreferEqual
+};
+enum hipSharedMemConfig {
+    hipSharedMemBankSizeDefault,
+    hipSharedMemBankSizeFourByte,
+    hipSharedMemBankSizeEightByte
+};
+enum hipFuncAttribute {
+    hipFuncAttributeMaxDynamicSharedMemorySize = 8,
+    hipFuncAttributePreferredSharedMemoryCarveout = 9,
+    hipFuncAttributeClusterDimMustBeSet = 10,
+    hipFuncAttributeRequiredClusterWidth = 11,
+    hipFuncAttributeRequiredClusterHeight = 12,
+    hipFuncAttributeRequiredClusterDepth = 13,
+    hipFuncAttributeNonPortableClusterSizeAllowed = 14,
+    hipFuncAttributeClusterSchedulingPolicyPreference = 15,
+    hipFuncAttributeMax
+};
+enum hipGraphMemAttributeType {
+    hipGraphMemAttrUsedMemCurrent = 0,
+    hipGraphMemAttrUsedMemHigh,
+    hipGraphMemAttrReservedMemCurrent,
+    hipGraphMemAttrReservedMemHigh
+};
+enum hipDriverProcAddressQueryResult {
+    HIP_GET_PROC_ADDRESS_SUCCESS = 0,
+    HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND = 1,
+    HIP_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT = 2
+};
+enum hipComputeMode {
+    hipComputeModeDefault = 0,
+    hipComputeModeExclusive = 1,
+    hipComputeModeProhibited = 2,
+    hipComputeModeExclusiveProcess = 3
+};
 enum hipPointer_attribute {
     HIP_POINTER_ATTRIBUTE_CONTEXT = 1,
     HIP_POINTER_ATTRIBUTE_MEMORY_TYPE,
@@ -405,23 +630,157 @@ struct hipPointerAttribute_t {
 using hipDevice_t = int;
 using hipCtx_t = struct ihipCtx_t*;
 enum hipDeviceAttribute_t {
-    hipDeviceAttributeCanMapHostMemory = 3,
-    hipDeviceAttributeIntegrated = 16,
-    hipDeviceAttributeManagedMemory = 24,
-    hipDeviceAttributeMaxBlockDimX = 26,
+    hipDeviceAttributeCudaCompatibleBegin = 0,
+    hipDeviceAttributeEccEnabled = hipDeviceAttributeCudaCompatibleBegin,
+    hipDeviceAttributeAccessPolicyMaxWindowSize,
+    hipDeviceAttributeAsyncEngineCount,
+    hipDeviceAttributeCanMapHostMemory,
+    hipDeviceAttributeCanUseHostPointerForRegisteredMem,
+    hipDeviceAttributeClockRate,
+    hipDeviceAttributeComputeMode,
+    hipDeviceAttributeComputePreemptionSupported,
+    hipDeviceAttributeConcurrentKernels,
+    hipDeviceAttributeConcurrentManagedAccess,
+    hipDeviceAttributeCooperativeLaunch,
+    hipDeviceAttributeCooperativeMultiDeviceLaunch,
+    hipDeviceAttributeDeviceOverlap,
+    hipDeviceAttributeDirectManagedMemAccessFromHost,
+    hipDeviceAttributeGlobalL1CacheSupported,
+    hipDeviceAttributeHostNativeAtomicSupported,
+    hipDeviceAttributeIntegrated,
+    hipDeviceAttributeIsMultiGpuBoard,
+    hipDeviceAttributeKernelExecTimeout,
+    hipDeviceAttributeL2CacheSize,
+    hipDeviceAttributeLocalL1CacheSupported,
+    hipDeviceAttributeLuid,
+    hipDeviceAttributeLuidDeviceNodeMask,
+    hipDeviceAttributeComputeCapabilityMajor,
+    hipDeviceAttributeManagedMemory,
+    hipDeviceAttributeMaxBlocksPerMultiProcessor,
+    hipDeviceAttributeMaxBlockDimX,
     hipDeviceAttributeMaxBlockDimY,
     hipDeviceAttributeMaxBlockDimZ,
     hipDeviceAttributeMaxGridDimX,
     hipDeviceAttributeMaxGridDimY,
     hipDeviceAttributeMaxGridDimZ,
-    hipDeviceAttributeMaxThreadsPerBlock = 56,
-    hipDeviceAttributeMaxSharedMemoryPerBlock = 74,
-    hipDeviceAttributeUnifiedAddressing = 85,
-    hipDeviceAttributeWarpSize = 87,
-    hipDeviceAttributeMemoryPoolsSupported = 88
+    hipDeviceAttributeMaxSurface1D,
+    hipDeviceAttributeMaxSurface1DLayered,
+    hipDeviceAttributeMaxSurface2D,
+    hipDeviceAttributeMaxSurface2DLayered,
+    hipDeviceAttributeMaxSurface3D,
+    hipDeviceAttributeMaxSurfaceCubemap,
+    hipDeviceAttributeMaxSurfaceCubemapLayered,
+    hipDeviceAttributeMaxTexture1DWidth,
+    hipDeviceAttributeMaxTexture1DLayered,
+    hipDeviceAttributeMaxTexture1DLinear,
+    hipDeviceAttributeMaxTexture1DMipmap,
+    hipDeviceAttributeMaxTexture2DWidth,
+    hipDeviceAttributeMaxTexture2DHeight,
+    hipDeviceAttributeMaxTexture2DGather,
+    hipDeviceAttributeMaxTexture2DLayered,
+    hipDeviceAttributeMaxTexture2DLinear,
+    hipDeviceAttributeMaxTexture2DMipmap,
+    hipDeviceAttributeMaxTexture3DWidth,
+    hipDeviceAttributeMaxTexture3DHeight,
+    hipDeviceAttributeMaxTexture3DDepth,
+    hipDeviceAttributeMaxTexture3DAlt,
+    hipDeviceAttributeMaxTextureCubemap,
+    hipDeviceAttributeMaxTextureCubemapLayered,
+    hipDeviceAttributeMaxThreadsDim,
+    hipDeviceAttributeMaxThreadsPerBlock,
+    hipDeviceAttributeMaxThreadsPerMultiProcessor,
+    hipDeviceAttributeMaxPitch,
+    hipDeviceAttributeMemoryBusWidth,
+    hipDeviceAttributeMemoryClockRate,
+    hipDeviceAttributeComputeCapabilityMinor,
+    hipDeviceAttributeMultiGpuBoardGroupID,
+    hipDeviceAttributeMultiprocessorCount,
+    hipDeviceAttributeUnused1,
+    hipDeviceAttributePageableMemoryAccess,
+    hipDeviceAttributePageableMemoryAccessUsesHostPageTables,
+    hipDeviceAttributePciBusId,
+    hipDeviceAttributePciDeviceId,
+    hipDeviceAttributePciDomainId,
+    hipDeviceAttributePciDomainID = hipDeviceAttributePciDomainId,
+    hipDeviceAttributePersistingL2CacheMaxSize,
+    hipDeviceAttributeMaxRegistersPerBlock,
+    hipDeviceAttributeMaxRegistersPerMultiprocessor,
+    hipDeviceAttributeReservedSharedMemPerBlock,
+    hipDeviceAttributeMaxSharedMemoryPerBlock,
+    hipDeviceAttributeSharedMemPerBlockOptin,
+    hipDeviceAttributeSharedMemPerMultiprocessor,
+    hipDeviceAttributeSingleToDoublePrecisionPerfRatio,
+    hipDeviceAttributeStreamPrioritiesSupported,
+    hipDeviceAttributeSurfaceAlignment,
+    hipDeviceAttributeTccDriver,
+    hipDeviceAttributeTextureAlignment,
+    hipDeviceAttributeTexturePitchAlignment,
+    hipDeviceAttributeTotalConstantMemory,
+    hipDeviceAttributeTotalGlobalMem,
+    hipDeviceAttributeUnifiedAddressing,
+    hipDeviceAttributeUnused2,
+    hipDeviceAttributeWarpSize,
+    hipDeviceAttributeMemoryPoolsSupported,
+    hipDeviceAttributeVirtualMemoryManagementSupported,
+    hipDeviceAttributeHostRegisterSupported,
+    hipDeviceAttributeMemoryPoolSupportedHandleTypes,
+    hipDeviceAttributeHostNumaId,
+    hipDeviceAttributeDmaBufSupported,
+    hipDeviceAttributeGPUDirectRDMAWithHipVMMSupported,
+    hipDeviceAttributeHandleTypeFabricSupported,
+    hipDeviceAttributeHostAllocDmaBufSupported,
+    hipDeviceAttributeGPUDirectRDMASupported,
+    hipDeviceAttributeGPUDirectRDMAFlushWritesOptions,
+    hipDeviceAttributeGPUDirectRDMAWritesOrdering,
+    hipDeviceAttributeCudaCompatibleEnd = 9999,
+    hipDeviceAttributeAmdSpecificBegin = 10000,
+    hipDeviceAttributeClockInstructionRate = hipDeviceAttributeAmdSpecificBegin,
+    hipDeviceAttributeUnused3,
+    hipDeviceAttributeMaxSharedMemoryPerMultiprocessor,
+    hipDeviceAttributeUnused4,
+    hipDeviceAttributeUnused5,
+    hipDeviceAttributeHdpMemFlushCntl,
+    hipDeviceAttributeHdpRegFlushCntl,
+    hipDeviceAttributeCooperativeMultiDeviceUnmatchedFunc,
+    hipDeviceAttributeCooperativeMultiDeviceUnmatchedGridDim,
+    hipDeviceAttributeCooperativeMultiDeviceUnmatchedBlockDim,
+    hipDeviceAttributeCooperativeMultiDeviceUnmatchedSharedMem,
+    hipDeviceAttributeIsLargeBar,
+    hipDeviceAttributeAsicRevision,
+    hipDeviceAttributeCanUseStreamWaitValue,
+    hipDeviceAttributeImageSupport,
+    hipDeviceAttributePhysicalMultiProcessorCount,
+    hipDeviceAttributeFineGrainSupport,
+    hipDeviceAttributeWallClockRate,
+    hipDeviceAttributeNumberOfXccs,
+    hipDeviceAttributeMaxAvailableVgprsPerThread,
+    hipDeviceAttributePciChipId,
+    hipDeviceAttributeExpertSchedMode,
+    hipDeviceAttributeMaxDynDataPrefetchRegions,
+    hipDeviceAttributeAmdSpecificEnd = 19999,
+    hipDeviceAttributeVendorSpecificBegin = 20000
 };
 struct hipUUID_t { char bytes[16]; };
 using hipUUID = hipUUID_t;
+struct hipDeviceArch_t {
+    unsigned hasGlobalInt32Atomics : 1;
+    unsigned hasGlobalFloatAtomicExch : 1;
+    unsigned hasSharedInt32Atomics : 1;
+    unsigned hasSharedFloatAtomicExch : 1;
+    unsigned hasFloatAtomicAdd : 1;
+    unsigned hasGlobalInt64Atomics : 1;
+    unsigned hasSharedInt64Atomics : 1;
+    unsigned hasDoubles : 1;
+    unsigned hasWarpVote : 1;
+    unsigned hasWarpBallot : 1;
+    unsigned hasWarpShuffle : 1;
+    unsigned hasFunnelShift : 1;
+    unsigned hasThreadFenceSystem : 1;
+    unsigned hasSyncThreadsExt : 1;
+    unsigned hasSurfaceFuncs : 1;
+    unsigned has3dGrid : 1;
+    unsigned hasDynamicParallelism : 1;
+};
 struct hipDeviceProp_t {
     int integrated, warpSize;
     size_t totalGlobalMem;
@@ -433,9 +792,223 @@ struct hipDeviceProp_t {
     size_t sharedMemPerBlock;
     hipUUID uuid;
     int memoryPoolsSupported;
+    // Append new fields after the historical Aurora ABI prefix.
+    uint32_t coopMatMask;
+    char luid[8];
+    unsigned int luidDeviceNodeMask;
+    int regsPerBlock;
+    size_t memPitch;
+    int clockRate;
+    size_t totalConstMem;
+    int major;
+    int minor;
+    size_t textureAlignment;
+    size_t texturePitchAlignment;
+    int deviceOverlap;
+    int multiProcessorCount;
+    int kernelExecTimeoutEnabled;
+    int computeMode;
+    int maxTexture1D;
+    int maxTexture1DMipmap;
+    int maxTexture1DLinear;
+    int maxTexture2D[2];
+    int maxTexture2DMipmap[2];
+    int maxTexture2DLinear[3];
+    int maxTexture2DGather[2];
+    int maxTexture3D[3];
+    int maxTexture3DAlt[3];
+    int maxTextureCubemap;
+    int maxTexture1DLayered[2];
+    int maxTexture2DLayered[3];
+    int maxTextureCubemapLayered[2];
+    int maxSurface1D;
+    int maxSurface2D[2];
+    int maxSurface3D[3];
+    int maxSurface1DLayered[2];
+    int maxSurface2DLayered[3];
+    int maxSurfaceCubemap;
+    int maxSurfaceCubemapLayered[2];
+    size_t surfaceAlignment;
+    int concurrentKernels;
+    int ECCEnabled;
+    int pciBusID;
+    int pciDeviceID;
+    int pciDomainID;
+    int tccDriver;
+    int asyncEngineCount;
+    int memoryClockRate;
+    int memoryBusWidth;
+    int l2CacheSize;
+    int persistingL2CacheMaxSize;
+    int maxThreadsPerMultiProcessor;
+    int streamPrioritiesSupported;
+    int globalL1CacheSupported;
+    int localL1CacheSupported;
+    size_t sharedMemPerMultiprocessor;
+    int regsPerMultiprocessor;
+    int isMultiGpuBoard;
+    int multiGpuBoardGroupID;
+    int hostNativeAtomicSupported;
+    int singleToDoublePrecisionPerfRatio;
+    int pageableMemoryAccess;
+    int concurrentManagedAccess;
+    int computePreemptionSupported;
+    int canUseHostPointerForRegisteredMem;
+    int cooperativeLaunch;
+    int cooperativeMultiDeviceLaunch;
+    size_t sharedMemPerBlockOptin;
+    int pageableMemoryAccessUsesHostPageTables;
+    int directManagedMemAccessFromHost;
+    int maxBlocksPerMultiProcessor;
+    int accessPolicyMaxWindowSize;
+    size_t reservedSharedMemPerBlock;
+    int hostRegisterSupported;
+    int sparseHipArraySupported;
+    int hostRegisterReadOnlySupported;
+    int timelineSemaphoreInteropSupported;
+    int gpuDirectRDMASupported;
+    unsigned int gpuDirectRDMAFlushWritesOptions;
+    int gpuDirectRDMAWritesOrdering;
+    unsigned int memoryPoolSupportedHandleTypes;
+    int deferredMappingHipArraySupported;
+    int ipcEventSupported;
+    int clusterLaunch;
+    int unifiedFunctionPointers;
+    int reserved[63];
+    int hipReserved[32];
+    char gcnArchName[256];
+    size_t maxSharedMemoryPerMultiProcessor;
+    int clockInstructionRate;
+    hipDeviceArch_t arch;
+    unsigned int* hdpMemFlushCntl;
+    unsigned int* hdpRegFlushCntl;
+    int cooperativeMultiDeviceUnmatchedFunc;
+    int cooperativeMultiDeviceUnmatchedGridDim;
+    int cooperativeMultiDeviceUnmatchedBlockDim;
+    int cooperativeMultiDeviceUnmatchedSharedMem;
+    int isLargeBar;
+    int asicRevision;
+    unsigned pciFunction;
 };
 
 extern "C" {
+hipError_t __hipPushCallConfiguration(dim3 grid, dim3 block, size_t shared = 0, hipStream_t stream = nullptr);
+hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, hipStream_t* stream);
+hipError_t hipChooseDevice(int* device, const hipDeviceProp_t* props);
+hipError_t hipExtGetLastError(void);
+hipError_t hipDrvGetErrorName(hipError_t hipError, const char** errorString);
+hipError_t hipDrvGetErrorString(hipError_t hipError, const char** errorString);
+hipError_t hipDriverGetVersion(int* driverVersion);
+hipError_t hipRuntimeGetVersion(int* runtimeVersion);
+hipError_t hipGetProcAddress(const char* symbol, void** pfn, int hipVersion, uint64_t flags,
+                             hipDriverProcAddressQueryResult* symbolStatus);
+hipError_t hipDeviceReset(void);
+hipError_t hipGetDeviceFlags(unsigned* flags);
+hipError_t hipSetDeviceFlags(unsigned flags);
+hipError_t hipDeviceGetLimit(size_t* pValue, enum hipLimit_t limit);
+hipError_t hipDeviceSetLimit(enum hipLimit_t limit, size_t value);
+hipError_t hipDeviceGetCacheConfig(hipFuncCache_t* cacheConfig);
+hipError_t hipDeviceSetCacheConfig(hipFuncCache_t cacheConfig);
+hipError_t hipDeviceGetSharedMemConfig(hipSharedMemConfig* pConfig);
+hipError_t hipDeviceSetSharedMemConfig(hipSharedMemConfig config);
+hipError_t hipDeviceGetPCIBusId(char* pciBusId, int len, int device);
+hipError_t hipDeviceGetByPCIBusId(int* device, const char* pciBusId);
+hipError_t hipDeviceComputeCapability(int* major, int* minor, hipDevice_t device);
+int hipGetStreamDeviceId(hipStream_t stream);
+hipError_t hipMemcpyWithStream(void* dst, const void* src, size_t sizeBytes, hipMemcpyKind kind,
+                               hipStream_t stream);
+hipError_t hipHostRegister(void* hostPtr, size_t sizeBytes, unsigned flags);
+hipError_t hipHostUnregister(void* hostPtr);
+hipError_t hipMallocHost(void** ptr, size_t size);
+hipError_t hipFreeHost(void* ptr);
+hipError_t hipHostAlloc(void** ptr, size_t size, unsigned flags);
+hipError_t hipDeviceCanAccessPeer(int* canAccessPeer, int deviceId, int peerDeviceId);
+hipError_t hipDeviceEnablePeerAccess(int peerDeviceId, unsigned flags);
+hipError_t hipDeviceDisablePeerAccess(int peerDeviceId);
+hipError_t hipMemcpyPeer(void* dst, int dstDeviceId, const void* src, int srcDeviceId,
+                         size_t sizeBytes);
+hipError_t hipMemcpyPeerAsync(void* dst, int dstDeviceId, const void* src, int srcDevice,
+                              size_t sizeBytes, hipStream_t stream = 0);
+hipError_t hipCtxCreate(hipCtx_t* ctx, unsigned flags, hipDevice_t device);
+hipError_t hipCtxDestroy(hipCtx_t ctx);
+hipError_t hipCtxPushCurrent(hipCtx_t ctx);
+hipError_t hipCtxPopCurrent(hipCtx_t* ctx);
+hipError_t hipCtxSetCurrent(hipCtx_t ctx);
+hipError_t hipCtxGetApiVersion(hipCtx_t ctx, unsigned* apiVersion);
+hipError_t hipCtxGetFlags(unsigned* flags);
+hipError_t hipCtxGetCacheConfig(hipFuncCache_t* cacheConfig);
+hipError_t hipCtxSetCacheConfig(hipFuncCache_t cacheConfig);
+hipError_t hipCtxGetSharedMemConfig(hipSharedMemConfig* pConfig);
+hipError_t hipCtxSetSharedMemConfig(hipSharedMemConfig config);
+hipError_t hipDevicePrimaryCtxRetain(hipCtx_t* pctx, hipDevice_t dev);
+hipError_t hipDevicePrimaryCtxRelease(hipDevice_t dev);
+hipError_t hipDevicePrimaryCtxGetState(hipDevice_t dev, unsigned* flags, int* active);
+hipError_t hipDevicePrimaryCtxReset(hipDevice_t dev);
+hipError_t hipDevicePrimaryCtxSetFlags(hipDevice_t dev, unsigned flags);
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, const void* f,
+                                                        int blockSize, size_t dynSharedMemPerBlk);
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int* numBlocks, const void* f, int blockSize, size_t dynSharedMemPerBlk,
+    unsigned flags = hipOccupancyDefault);
+hipError_t hipOccupancyMaxPotentialBlockSize(int* gridSize, int* blockSize, const void* f,
+                                             size_t dynSharedMemPerBlk = 0, int blockSizeLimit = 0);
+hipError_t hipOccupancyAvailableDynamicSMemPerBlock(size_t* dynamicSmemSize, const void* f,
+                                                    int numBlocks, int blockSize);
+hipError_t hipFuncSetAttribute(const void* func, hipFuncAttribute attr, int value);
+hipError_t hipFuncSetCacheConfig(const void* func, hipFuncCache_t config);
+hipError_t hipFuncSetSharedMemConfig(const void* func, hipSharedMemConfig config);
+hipError_t hipLaunchCooperativeKernel(const void* f, dim3 gridDim, dim3 blockDimX,
+                                      void** kernelParams, unsigned sharedMemBytes,
+                                      hipStream_t stream);
+hipError_t hipGraphAddMemAllocNode(hipGraphNode_t* pGraphNode, hipGraph_t graph,
+                                   const hipGraphNode_t* pDependencies, size_t numDependencies,
+                                   hipMemAllocNodeParams* pNodeParams);
+hipError_t hipGraphAddMemFreeNode(hipGraphNode_t* pGraphNode, hipGraph_t graph,
+                                  const hipGraphNode_t* pDependencies, size_t numDependencies,
+                                  void* dev_ptr);
+hipError_t hipGraphMemAllocNodeGetParams(hipGraphNode_t node, hipMemAllocNodeParams* pNodeParams);
+hipError_t hipGraphMemFreeNodeGetParams(hipGraphNode_t node, void* dev_ptr);
+hipError_t hipDeviceGetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* value);
+hipError_t hipDeviceSetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* value);
+hipError_t hipDeviceGraphMemTrim(int device);
+hipError_t hipGraphAddMemcpyNodeToSymbol(hipGraphNode_t* pGraphNode, hipGraph_t graph,
+                                         const hipGraphNode_t* pDependencies,
+                                         size_t numDependencies, const void* symbol,
+                                         const void* src, size_t count, size_t offset,
+                                         hipMemcpyKind kind);
+hipError_t hipGraphAddMemcpyNodeFromSymbol(hipGraphNode_t* pGraphNode, hipGraph_t graph,
+                                           const hipGraphNode_t* pDependencies,
+                                           size_t numDependencies, void* dst, const void* symbol,
+                                           size_t count, size_t offset, hipMemcpyKind kind);
+hipError_t hipGraphKernelNodeSetAttribute(hipGraphNode_t hNode, hipKernelNodeAttrID attr,
+                                          const hipKernelNodeAttrValue* value);
+hipError_t hipGraphKernelNodeGetAttribute(hipGraphNode_t hNode, hipKernelNodeAttrID attr,
+                                          hipKernelNodeAttrValue* value);
+hipError_t hipGraphKernelNodeCopyAttributes(hipGraphNode_t hSrc, hipGraphNode_t hDst);
+hipError_t hipModuleGetGlobal(hipDeviceptr_t* dptr, size_t* bytes, hipModule_t hmod,
+                              const char* name);
+hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned gridDimX,
+                                            unsigned gridDimY, unsigned gridDimZ,
+                                            unsigned blockDimX, unsigned blockDimY,
+                                            unsigned blockDimZ, unsigned sharedMemBytes,
+                                            hipStream_t stream, void** kernelParams);
+hipError_t hipModuleOccupancyMaxPotentialBlockSize(int* gridSize, int* blockSize, hipFunction_t f,
+                                                   size_t dynSharedMemPerBlk, int blockSizeLimit);
+hipError_t hipModuleOccupancyMaxPotentialBlockSizeWithFlags(int* gridSize, int* blockSize,
+                                                            hipFunction_t f,
+                                                            size_t dynSharedMemPerBlk,
+                                                            int blockSizeLimit, unsigned flags);
+hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, hipFunction_t f,
+                                                              int blockSize,
+                                                              size_t dynSharedMemPerBlk);
+hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int* numBlocks, hipFunction_t f, int blockSize, size_t dynSharedMemPerBlk, unsigned flags);
+hipError_t hipOccupancyMaxPotentialBlockSizeWithFlags(int* grid, int* block, const void* func,
+                                                       size_t shared, int limit, unsigned flags);
+hipError_t hipExtModuleLaunchKernel(hipFunction_t, uint32_t, uint32_t, uint32_t,
+                                    uint32_t, uint32_t, uint32_t, size_t, hipStream_t, void**,
+                                    void**, hipEvent_t, hipEvent_t, uint32_t);
+
 hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode mode);
 hipError_t hipStreamBeginCaptureToGraph(hipStream_t stream, hipGraph_t graph,
         const hipGraphNode_t* dependencies, const hipGraphEdgeData* dependencyData,
@@ -611,7 +1184,7 @@ hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int devi
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
 // Older exported entry points write only their original property prefix.
-#define hipGetDeviceProperties auroraHipGetDevicePropertiesV3
+#define hipGetDeviceProperties auroraHipGetDevicePropertiesV4
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
 hipError_t hipMalloc(void** ptr, size_t bytes);
 hipError_t hipMallocAsync(void** ptr, size_t bytes, hipStream_t stream);
@@ -762,6 +1335,53 @@ template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, un
     return hipHostGetDevicePointer(reinterpret_cast<void**>(device), host, flags);
 }
 
+template <class T> hipError_t hipMallocHost(T** ptr, size_t bytes) {
+    return hipMallocHost(reinterpret_cast<void**>(ptr), bytes);
+}
+template <class T> hipError_t hipHostAlloc(T** ptr, size_t bytes, unsigned flags = 0) {
+    return hipHostAlloc(reinterpret_cast<void**>(ptr), bytes, flags);
+}
+
+// Resolve overloaded and templated device functions before converting them
+// to the untyped ABI. Keep nullptr calls on the C entry points.
+template<class F, std::enable_if_t<std::is_function_v<std::remove_pointer_t<F>>, int> = 0>
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(int* blocks, F f, int threads, size_t bytes) {
+    return hipOccupancyMaxActiveBlocksPerMultiprocessor(blocks, reinterpret_cast<const void*>(f), threads, bytes);
+}
+template<class F, std::enable_if_t<std::is_function_v<std::remove_pointer_t<F>>, int> = 0>
+hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* blocks, F f, int threads,
+                                                                  size_t bytes, unsigned flags = 0) {
+    return hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        blocks, reinterpret_cast<const void*>(f), threads, bytes, flags);
+}
+template<class F, std::enable_if_t<std::is_function_v<std::remove_pointer_t<F>>, int> = 0>
+hipError_t hipOccupancyMaxPotentialBlockSize(int* grid, int* block, F f, size_t bytes = 0, int limit = 0) {
+    return hipOccupancyMaxPotentialBlockSize(grid, block, reinterpret_cast<const void*>(f), bytes, limit);
+}
+template<class F, std::enable_if_t<std::is_function_v<std::remove_pointer_t<F>>, int> = 0>
+hipError_t hipOccupancyMaxPotentialBlockSizeWithFlags(int* grid, int* block, F f, size_t bytes,
+                                                      int limit, unsigned flags) {
+    return hipOccupancyMaxPotentialBlockSizeWithFlags(
+        grid, block, reinterpret_cast<const void*>(f), bytes, limit, flags);
+}
+template<class R, class... Args>
+hipError_t hipFuncGetAttributes(hipFuncAttributes* attrs, R (*fn)(Args...)) {
+    return hipFuncGetAttributes(attrs, reinterpret_cast<const void*>(fn));
+}
+template<class R, class... Args>
+hipError_t hipFuncSetAttribute(R (*fn)(Args...), hipFuncAttribute attr, int value) {
+    return hipFuncSetAttribute(reinterpret_cast<const void*>(fn), attr, value);
+}
+template<class R, class... Args>
+hipError_t hipFuncSetCacheConfig(R (*fn)(Args...), hipFuncCache_t config) {
+    return hipFuncSetCacheConfig(reinterpret_cast<const void*>(fn), config);
+}
+template<class R, class... Args>
+hipError_t hipLaunchCooperativeKernel(R (*fn)(Args...), dim3 grid, dim3 block, void** args,
+                                      unsigned shared = 0, hipStream_t stream = nullptr) {
+    return hipLaunchCooperativeKernel(reinterpret_cast<const void*>(fn), grid, block, args, shared, stream);
+}
+
 // Convert arguments to the declared device parameter types before exposing
 // their storage through HIP's untyped launch interface.
 template<class... Formal, class... Actual>
@@ -828,4 +1448,17 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
                   uint32_t vec2Mask = 0, uint32_t vec4Mask = 0,
                   hipEvent_t start = nullptr, hipEvent_t stop = nullptr);
 } // namespace aurora
+#ifndef HIP_SYMBOL
+#define HIP_SYMBOL(X) X
+#endif
+#ifndef HIP_KERNEL_NAME
+#define HIP_KERNEL_NAME(...) __VA_ARGS__
+#endif
+#if defined(__HIP__) && defined(__clang__) && !defined(__HIP_PLATFORM_AURORA__)
+#define hipLaunchKernelGGL(kernel, grid, block, shared, stream, ...) \
+    kernel<<<grid, block, shared, stream>>>(__VA_ARGS__)
+#else
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)
+#endif
+
+#include <hip/hip_vmm_arrays.h>

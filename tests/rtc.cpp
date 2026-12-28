@@ -16,17 +16,54 @@ int main(int argc, char** argv) {
     hipModule_t module;
     std::vector<char> code;
     std::string bucketName;
-    CHECK(hipModuleLoadData(&module, "bad image") == hipErrorInvalidValue);
-    CHECK(hipModuleLoadData(&module, "AURORA_HIP_1\ninvalid p deadbeef\n") == hipErrorInvalidValue);
+    static_assert(HIPRTC_ERROR_BUILTIN_OPERATION_FAILURE == 7 && HIPRTC_ERROR_LINKING == 100);
+    int major{}, minor{};
+    CHECK(!hiprtcVersion(&major, &minor) && major == 9 && minor == 0);
+    CHECK(hiprtcVersion(nullptr, &minor) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcVersion(&major, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(!std::strcmp(hiprtcGetErrorString(HIPRTC_ERROR_BUILTIN_OPERATION_FAILURE),
+                       "HIPRTC_ERROR_BUILTIN_OPERATION_FAILURE"));
+    CHECK(!std::strcmp(hiprtcGetErrorString(HIPRTC_ERROR_LINKING), "HIPRTC_ERROR_LINKING"));
+    CHECK(!hiprtcGetErrorString(static_cast<hiprtcResult>(99)));
+    CHECK(hipModuleLoad(&module, "") == hipErrorInvalidValue);
+    CHECK(hipModuleLoad(&module, "/dev/null/missing") == hipErrorFileNotFound);
+    CHECK(hipModuleLoad(&module, "/dev/null") == hipErrorInvalidImage);
+    CHECK(hipModuleLoadData(&module, nullptr) == hipErrorInvalidValue);
+    CHECK(hipModuleUnload(nullptr) == hipErrorInvalidResourceHandle);
+    CHECK(hipModuleLoadData(&module, "bad image") == hipErrorInvalidImage);
+    CHECK(hipModuleLoadData(&module, "AURORA_HIP_1\ninvalid p deadbeef\n") == hipErrorInvalidImage);
     // Reject overlapping width masks and bits beyond the final pointer.
     CHECK(hipModuleLoadData(
               &module,
               "AURORA_HIP_6\nk p 0 0 0 0 0 0 1 1 0723020300000000000000000000000000000000\n") ==
-          hipErrorInvalidValue);
+          hipErrorInvalidImage);
     CHECK(hipModuleLoadData(
               &module,
               "AURORA_HIP_6\nk p 0 0 0 0 0 0 0 2 0723020300000000000000000000000000000000\n") ==
-          hipErrorInvalidValue);
+          hipErrorInvalidImage);
+    // A bundle can have no entry points, or a kernel with no parameters.
+    // glslc -O -fshader-stage=compute on "#version 450" and "void main() {}"
+    // with layout(local_size_x_id=0,local_size_y_id=1,local_size_z_id=2) in.
+    CHECK(!hipModuleLoadData(&module, "AURORA_HIP_7\n"));
+    unsigned emptyCount = 1;
+    CHECK(!hipModuleGetFunctionCount(&emptyCount, module) && !emptyCount);
+    CHECK(!hipModuleUnload(module));
+    const char* nop = "AURORA_HIP_7\nnop - 0 0 0 0 0 0 0 0 0 "
+        "0723020300010000000d000b0000000c0000000000020011000000010006000b000000014c534c47"
+        "6474732e3035342e000000000003000e00000000000000010005000f00000005000000046e69616d"
+        "00000000000600100000000400000011000000010000000100000001000400470000000700000001"
+        "00000000000400470000000800000001000000010004004700000009000000010000000200040047"
+        "0000000b0000000b0000001900020013000000020003002100000003000000020004001500000006"
+        "00000020000000000004003200000006000000070000000100040032000000060000000800000001"
+        "00040032000000060000000900000001000400170000000a0000000600000003000600330000000a"
+        "0000000b0000000700000008000000090005003600000002000000040000000000000003000200f8"
+        "00000005000100fd00010038\n";
+    CHECK(!hipModuleLoadData(&module, nop));
+    hipFunction_t noop{};
+    CHECK(!hipModuleGetFunction(&noop, module, "nop"));
+    CHECK(!hipModuleLaunchCooperativeKernel(noop, 1,1,1, 1,1,1, 0, nullptr, nullptr));
+    CHECK(!hipDeviceSynchronize());
+    CHECK(!hipModuleUnload(module));
     if (argc == 3) {
         bucketName = argv[2];
         CHECK(hipModuleLoad(&module, argv[1]) == hipSuccess);
@@ -35,6 +72,15 @@ int main(int argc, char** argv) {
         size_t size;
         CHECK(!hiprtcCreateProgram(&prog, "__global__ void bad(double* x) {}", "bad.hip", 0,
                                    nullptr, nullptr));
+        char byte{};
+        CHECK(hiprtcGetCodeSize(prog, &size) == HIPRTC_ERROR_INVALID_PROGRAM);
+        CHECK(hiprtcGetCode(prog, &byte) == HIPRTC_ERROR_INVALID_PROGRAM);
+        CHECK(hiprtcGetBitcodeSize(prog, &size) == HIPRTC_ERROR_INVALID_PROGRAM);
+        CHECK(hiprtcGetBitcode(prog, &byte) == HIPRTC_ERROR_INVALID_PROGRAM);
+        CHECK(hiprtcGetCodeSize(prog, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+        CHECK(hiprtcGetCode(prog, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+        CHECK(hiprtcGetBitcodeSize(prog, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+        CHECK(hiprtcGetBitcode(prog, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
         CHECK(hiprtcCompileProgram(prog, 0, nullptr) == HIPRTC_ERROR_COMPILATION);
         CHECK(!hiprtcGetProgramLogSize(prog, &size));
         std::vector<char> log(size);
@@ -55,6 +101,19 @@ int main(int argc, char** argv) {
         int maximum;
         CHECK(!hipFuncGetAttribute(&maximum, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, bound));
         CHECK(maximum == 32);
+        int grid{}, block{}, active{};
+        CHECK(!hipModuleOccupancyMaxPotentialBlockSize(&grid, &block, bound, 0, 0));
+        CHECK(grid > 0 && block == maximum);
+        CHECK(!hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&active, bound, 33, 0));
+        CHECK(!active);
+        CHECK(hipModuleOccupancyMaxPotentialBlockSize(nullptr, &block, bound, 0, 0) ==
+              hipErrorInvalidValue);
+        CHECK(hipModuleOccupancyMaxPotentialBlockSizeWithFlags(&grid, &block, bound, 0, 0, 2) ==
+              hipErrorInvalidValue);
+        CHECK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&active, bound, 0, 0) ==
+              hipErrorInvalidValue);
+        CHECK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(&active, bound, 1, 0, 2)
+              == hipErrorInvalidValue);
         unsigned* output;
         CHECK(!hipMallocManaged(&output, 32 * sizeof(unsigned)));
         void* params[] = {&output};
@@ -99,15 +158,29 @@ int main(int argc, char** argv) {
         CHECK(!hipLibraryUnload(library));
         hipModule_t bad;
         CHECK(std::fputc('x', file) != EOF && !std::fflush(file));
-        CHECK(hipModuleLoad(&bad, path.c_str()) == hipErrorInvalidValue);
+        CHECK(hipModuleLoad(&bad, path.c_str()) == hipErrorInvalidImage);
         CHECK(hipLibraryLoadFromFile(&library, path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0)
               == hipErrorInvalidValue);
-        CHECK(hipModuleLoadDataEx(&bad, code.data(), 1, nullptr, nullptr) == hipErrorNotSupported);
+        hipJitOption jit = hipJitOptionOptimizationLevel;
+        void* level = reinterpret_cast<void*>(3);
+        CHECK(hipModuleLoadDataEx(&bad, code.data(), 1, nullptr, &level) == hipErrorInvalidValue);
+        CHECK(hipModuleLoadDataEx(&bad, code.data(), 1, &jit, nullptr) == hipErrorInvalidValue);
+        CHECK(!hipModuleLoadDataEx(&bad, code.data(), 1, &jit, &level));
+        CHECK(!hipModuleUnload(bad));
+        jit = hipJitOptionNumOptions;
+        CHECK(hipModuleLoadDataEx(&bad, code.data(), 1, &jit, &level) == hipErrorInvalidValue);
         CHECK(!hipModuleLoadDataEx(&bad, code.data(), 0, nullptr, nullptr));
         CHECK(!hipModuleUnload(bad));
         CHECK(!std::fclose(file));
     }
     hipFunction_t fn;
+    CHECK(hipModuleGetFunction(&fn, module, "") == hipErrorInvalidValue);
+    CHECK(hipModuleGetFunction(&fn, nullptr, "affine") == hipErrorInvalidResourceHandle);
+    hipDeviceptr_t global{};
+    CHECK(hipModuleGetGlobal(&global, nullptr, nullptr, "x") == hipErrorInvalidResourceHandle);
+    CHECK(hipModuleGetGlobal(nullptr, nullptr, module, "x") == hipErrorInvalidValue);
+    CHECK(hipModuleGetGlobal(&global, nullptr, module, "") == hipErrorInvalidValue);
+    CHECK(hipModuleGetGlobal(&global, nullptr, module, "affine") == hipErrorNotFound && !global);
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
     unsigned count = 0;
@@ -300,7 +373,7 @@ int main(int argc, char** argv) {
     CHECK(hipModuleGetFunction(&current, module, "twice") == hipErrorInvalidResourceHandle);
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 256, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);
-    CHECK(hipModuleUnload(module) == hipErrorInvalidResourceHandle);
+    CHECK(hipModuleUnload(module) == hipErrorNotFound);
     CHECK(!hipModuleUnload(fresh));
     CHECK(!hipDeviceSynchronize());
     for (int i = 0; i < 64; ++i)

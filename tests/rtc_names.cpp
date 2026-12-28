@@ -31,6 +31,9 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     const char* symbol = nullptr;
     for (auto name : names) CHECK(!hiprtcAddNameExpression(p, name));
 #ifndef __HIP_PLATFORM_AMD__
+    CHECK(hiprtcAddNameExpression(p, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcAddNameExpression(p, "  \t") == HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID);
+    CHECK(hiprtcGetLoweredName(p, names[0], nullptr) == HIPRTC_ERROR_INVALID_INPUT);
     const char* fixed = "convert<float, 3, std::int32_t>";
     CHECK(!hiprtcAddNameExpression(p, fixed));
     CHECK(!hiprtcAddNameExpression(p, names[0]));
@@ -82,6 +85,12 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     CHECK(!hiprtcGetLoweredName(p, names[0], &symbol));
     CHECK(!hiprtcGetLoweredName(p, "&::plus_n<float,7>", &alias));
     CHECK(!std::strcmp(symbol, alias));
+    CHECK(!hiprtcGetLoweredName(p, "  & ::plus_n  < float , (int) 7 > \n", &alias));
+    CHECK(!std::strcmp(symbol, alias));
+    CHECK(!hiprtcGetLoweredName(p, " :: negate ", &alias));
+    CHECK(!std::strcmp(alias, "negate"));
+    CHECK(hiprtcGetLoweredName(p, "plus_n<float, 42>", &alias) ==
+          HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID);
     CHECK(hiprtcGetLoweredName(p, "unknown", &symbol) == HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID);
     CHECK(hiprtcAddNameExpression(p, "unknown") == HIPRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION);
     CHECK(!hiprtcDestroyProgram(&p));

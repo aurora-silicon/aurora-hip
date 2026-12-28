@@ -5,10 +5,122 @@
 #include <hip/hiprtc.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d failed %s\n", __LINE__, #x); return 1; } } while (false)
 #define OK(x) CHECK((x) == hipSuccess)
+
+#ifndef __HIP_PLATFORM_AMD__
+static int linkTest(std::vector<char>& image) {
+    static_assert(HIPRTC_JIT_INPUT_LLVM_BITCODE == 100 && HIPRTC_JIT_IR_TO_ISA_OPT_EXT == 10000);
+    constexpr auto bitcode = HIPRTC_JIT_INPUT_LLVM_BITCODE;
+    hiprtcLinkState link{};
+    hiprtcJIT_option hints[] = {HIPRTC_JIT_IR_TO_ISA_OPT_EXT, HIPRTC_JIT_IR_TO_ISA_OPT_COUNT_EXT};
+    const char* flags[] = {"-mllvm", "-inline-threshold=1"};
+    void* values[] = {flags, reinterpret_cast<void*>(2)};
+    CHECK(hiprtcLinkCreate(0, nullptr, nullptr, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcLinkCreate(2, hints, nullptr, &link) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(!hiprtcLinkCreate(2, hints, values, &link));
+    void* result{};
+    size_t bytes{};
+    CHECK(hiprtcLinkComplete(link, nullptr, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcLinkComplete(link, &result, &bytes) == HIPRTC_ERROR_LINKING);
+    CHECK(hiprtcLinkAddData(link, bitcode, nullptr, 0, nullptr, 0, nullptr, nullptr) ==
+          HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcLinkAddData(link, HIPRTC_JIT_INPUT_CUBIN, image.data(), image.size(), nullptr,
+                            0, nullptr, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcLinkAddFile(link, bitcode, "/dev/null/missing", 0, nullptr, nullptr) ==
+          HIPRTC_ERROR_PROGRAM_CREATION_FAILURE);
+    CHECK(!hiprtcLinkAddData(link, bitcode, image.data(), image.size(), nullptr, 0, nullptr, nullptr));
+    CHECK(!hiprtcLinkComplete(link, &result, &bytes));
+    CHECK(bytes == image.size() && !std::memcmp(result, image.data(), bytes));
+    CHECK(!hiprtcLinkDestroy(link));
+    CHECK(hiprtcLinkDestroy(link) == HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(hiprtcLinkComplete(link, &result, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
+
+    // Merge an unbounded v6 object and a v7 object with launch bounds. Both
+    // inputs can go away before completion, and the link before execution.
+    const char* source = R"(
+extern "C" __global__ void __launch_bounds__(32) increment(float* y) {
+    y[threadIdx.x] += 1.f;
+}
+)";
+    hiprtcProgram program{};
+    const char* rdc = "-fgpu-rdc";
+    CHECK(!hiprtcCreateProgram(&program, source, nullptr, 0, nullptr, nullptr));
+    CHECK(!hiprtcCompileProgram(program, 1, &rdc));
+    CHECK(!hiprtcGetBitcodeSize(program, &bytes));
+    std::vector<char> object(bytes);
+    CHECK(!hiprtcGetBitcode(program, object.data()));
+    CHECK(!hiprtcDestroyProgram(&program));
+    auto* file = std::tmpfile();
+    CHECK(file && std::fwrite(image.data(), 1, image.size(), file) == image.size());
+    CHECK(!std::fflush(file));
+    auto path = "/proc/self/fd/" + std::to_string(fileno(file));
+    CHECK(!hiprtcLinkCreate(0, nullptr, nullptr, &link));
+    CHECK(!hiprtcLinkAddFile(link, bitcode, path.c_str(), 0, nullptr, nullptr));
+    CHECK(!std::fclose(file));
+    CHECK(!hiprtcLinkAddData(link, bitcode, object.data(), bytes - 1, "increment", 0, nullptr, nullptr));
+    object[0] = 'X';
+    CHECK(!hiprtcLinkComplete(link, &result, &bytes));
+    CHECK(bytes > image.size() && !static_cast<char*>(result)[bytes - 1]);
+    hipModule_t module{};
+    OK(hipModuleLoadDataEx(&module, result, 0, nullptr, nullptr));
+    CHECK(!hiprtcLinkDestroy(link));
+    unsigned count{};
+    OK(hipModuleGetFunctionCount(&count, module));
+    CHECK(count == 3);
+    hipFunction_t reset{}, increment{};
+    OK(hipModuleGetFunction(&reset, module, "reset"));
+    OK(hipModuleGetFunction(&increment, module, "increment"));
+    int grid{}, block{}, active{};
+    OK(hipModuleOccupancyMaxPotentialBlockSizeWithFlags(&grid, &block, increment, 0, 16,
+                                                        hipOccupancyDefault));
+    CHECK(grid > 0 && block == 16);
+    OK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+        &active, increment, 32, 0, hipOccupancyDisableCachingOverride));
+    CHECK(active > 0);
+    int bound{};
+    OK(hipFuncGetAttribute(&bound, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, increment));
+    CHECK(bound == 32);
+    float* y;
+    OK(hipMallocManaged(&y, 32 * sizeof(float)));
+    for (int i = 0; i < 32; ++i) y[i] = -1.f;
+    void* args[] = {&y};
+    CHECK(hipExtModuleLaunchKernel(nullptr, 1,1,1, 1,1,1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidResourceHandle);
+    CHECK(hipExtModuleLaunchKernel(reset, 0,1,1, 1,1,1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidValue);
+    CHECK(hipExtModuleLaunchKernel(reset, 1,1,1, 0,1,1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidConfiguration);
+    CHECK(hipExtModuleLaunchKernel(reset, 1,1,1, UINT32_MAX,1,1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidConfiguration);
+    OK(hipModuleLaunchKernel(reset, 1,1,1, 32,1,1, 0, nullptr, args, nullptr));
+    CHECK(hipModuleLaunchCooperativeKernel(nullptr, 1,1,1, 32,1,1, 0, nullptr, args) ==
+          hipErrorInvalidResourceHandle);
+    CHECK(hipModuleLaunchCooperativeKernel(increment, 0,1,1, 32,1,1, 0, nullptr, args) ==
+          hipErrorInvalidValue);
+    CHECK(hipModuleLaunchCooperativeKernel(increment, 1,1,1, 33,1,1, 0, nullptr, args) ==
+          hipErrorInvalidValue);
+    CHECK(hipModuleLaunchCooperativeKernel(increment, 65535,65535,1, 32,1,1, 0, nullptr, args) ==
+          hipErrorCooperativeLaunchTooLarge);
+    OK(hipModuleLaunchCooperativeKernel(increment, 1,1,1, 32,1,1, 0, nullptr, args));
+    OK(hipDeviceSynchronize());
+    for (int i = 0; i < 32; ++i) CHECK(y[i] == 1.f);
+    OK(hipFree(y));
+    OK(hipModuleUnload(module));
+    CHECK(hipModuleOccupancyMaxPotentialBlockSize(&grid, &block, increment, 0, 0) ==
+          hipErrorInvalidResourceHandle);
+
+    CHECK(!hiprtcLinkCreate(0, nullptr, nullptr, &link));
+    for (int i = 0; i < 2; ++i)
+        CHECK(!hiprtcLinkAddData(link, bitcode, image.data(), image.size(), nullptr, 0, nullptr, nullptr));
+    CHECK(hiprtcLinkComplete(link, &result, &bytes) == HIPRTC_ERROR_LINKING);
+    CHECK(!hiprtcLinkDestroy(link));
+    return 0;
+}
+#endif
 
 int main() {
     const char* source = R"(
@@ -26,6 +138,9 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     std::vector<char> image(bytes);
     CHECK(!hiprtcGetCode(program, image.data()));
     CHECK(!hiprtcDestroyProgram(&program));
+#ifndef __HIP_PLATFORM_AMD__
+    CHECK(!linkTest(image));
+#endif
     hipLibrary_t library{};
     OK(hipLibraryLoadData(&library, image.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));
     unsigned count{};

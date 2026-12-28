@@ -3,6 +3,7 @@
 #include <hip/hiprtc.h>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -75,6 +76,27 @@ __global__ void specialized(int* out) { out[0] = CONST_VALUE; }
     CHECK(!hiprtcCreateProgram(&program, standalone, nullptr, 0, nullptr, nullptr));
     CHECK(!hiprtcCompileProgram(program, 0, nullptr));
     CHECK(!hiprtcGetCodeSize(program, &size));
+    CHECK(!hiprtcDestroyProgram(&program));
+    // Name an anonymous header via procfs so concurrent runs cannot collide.
+    auto* file = std::tmpfile();
+    CHECK(file && std::fputs("#define EXTERNAL 19\n", file) >= 0 && !std::fflush(file));
+    auto include = "-I   /proc/" + std::to_string(getpid()) + "/fd";
+    auto text = "#include <" + std::to_string(fileno(file)) + ">\n" + R"(
+#if __cplusplus < 202002L || !defined(__OPTIMIZE__) || defined(BAD) || FACTOR != 9 || EXTERNAL != 19
+#error missing compiler options
+#endif
+__global__ void options(int* out) { out[0] = EXTERNAL + FACTOR; }
+)";
+    CHECK(!hiprtcCreateProgram(&program, text.c_str(), nullptr, 0, nullptr, nullptr));
+    const char* const options[] = {
+        include.c_str(), "--std=c++20", "-O2", "-D", "FACTOR=9", "-DBAD", "-U", "BAD",
+        "--offload-arch=gfx1151", "--gpu-architecture=compute_80", "-fgpu-rdc", "-ffast-math",
+        "-w", "-Wall", "-Werror", "-fPIC", "-mcumode", "-mwavefrontsize64",
+        "--hip-device-lib-path=/nonexistent"};
+    CHECK(!hiprtcCompileProgram(program, int(std::size(options)), options));
+    CHECK(!std::fclose(file));
+    for (const char* badOption : {"-I", "-D", "-U", "-Owrong", "--gpu-architecture="})
+        CHECK(hiprtcCompileProgram(program, 1, &badOption) == HIPRTC_ERROR_INVALID_OPTION);
     CHECK(!hiprtcDestroyProgram(&program));
     std::puts("HIPRTC nested headers, macro specialization and diagnostics passed");
 }

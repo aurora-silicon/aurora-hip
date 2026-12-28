@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Compile and run standalone AMD hip-tests translation units against Aurora HIP."""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+HIPCC = Path(__file__).resolve().with_name("hipcc")
+DEFAULT_SUITES = (
+    "errorHandling,stream,event,device,context,synchronization,callback,memory,"
+    "graph,kernel,atomics,syncthreads,threadfence,warp,math,rtc,module,occupancy,"
+    "executionControl,launchBounds,complex,vector_types,channelDescriptor,virtualMemoryManagement"
+)
+COMMON_IMPL = ("error_handling_common", "hip_module_common", "execution_control_common")
+ARCH = "gfx1151"  # Match hip_clang_spv's front end for upstream feature selection.
+
+# Evaluate platform branches, lists and helper membership with CMake itself.
+# Only record source sets. No ROCm installation or upstream build is needed.
+DISCOVERY = r"""
+cmake_minimum_required(VERSION 3.20)
+set(HIP_PLATFORM amd)
+set(BUILD_SHARED_LIBS ON)
+set(OFFLOAD_ARCH_STR "--offload-arch=${arch}")
+foreach(cmd IN ITEMS add_custom_command add_custom_target add_dependencies add_library
+    add_test add_compile_definitions catch_discover_tests find_package find_library
+    find_path set_property set_source_files_properties set_target_properties
+    target_compile_definitions target_compile_options target_include_directories
+    target_link_libraries target_link_options)
+  cmake_language(EVAL CODE "function(${cmd})\nendfunction()")
+endforeach()
+function(hip_add_exe_to_target)
+  cmake_parse_arguments(t "" "NAME;TEST_TARGET_NAME;PLATFORM;COMPILE_OPTIONS"
+    "TEST_SRC;LINKER_LIBS;COMMON_SHARED_SRC;PROPERTY" ${ARGN})
+  file(APPEND manifest "${suite}|${t_TEST_SRC}|${t_COMMON_SHARED_SRC}\n")
+endfunction()
+function(add_executable name)
+  set(src ${ARGN})
+  list(FILTER src INCLUDE REGEX "^[^/]+[.]cc$")
+  if("$<TARGET_OBJECTS:Main_Object>" IN_LIST ARGN OR "../../hipTestMain/main.cc" IN_LIST ARGN)
+    file(APPEND manifest "${suite}|${src}|\n")
+  elseif(src)
+    file(APPEND companions "${suite}|${name}|${src}\n")
+  endif()
+endfunction()
+function(scan suite)
+  set(CMAKE_CURRENT_SOURCE_DIR "${unit}/${suite}")
+  set(CMAKE_CURRENT_BINARY_DIR "${CMAKE_BINARY_DIR}/${suite}")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" code)
+  # 7ec62e8 overwrites GraphsTest2's list while defining the prefetch variant.
+  if(suite STREQUAL "graph" AND code MATCHES "TEST_KERNEL_ARG_PREFETCH_SRC")
+    string(REPLACE "set(TEST_SRC hipSimpleGraphWithKernel.cc)"
+      "set(TEST_KERNEL_ARG_PREFETCH_SRC hipSimpleGraphWithKernel.cc)" code "${code}")
+  endif()
+  cmake_language(EVAL CODE "${code}")
+endfunction()
+file(WRITE manifest "")
+file(WRITE companions "")
+foreach(s IN LISTS suites)
+  scan("${s}")
+endforeach()
+"""
+
+
+@dataclass(frozen=True)
+class Test:
+    source: Path
+    helpers: tuple[Path, ...]
+    companions: tuple[tuple[str, Path], ...]
+
+
+def discover(unit, suites, limit, work):
+    for suite in suites:
+        if not re.fullmatch(r"[\w+]+", suite) or not (unit / suite / "CMakeLists.txt").is_file():
+            raise ValueError(f"unknown unit suite: {suite!r}")
+    script = work / "discover.cmake"
+    script.write_text(DISCOVERY)
+    checked(["cmake", f"-Dunit={unit}", f"-Darch={ARCH}", "-Dsuites=" + ";".join(suites),
+             "-P", script], work)
+    companions = {suite: {} for suite in suites}
+    for line in (work / "companions").read_text().splitlines():
+        suite, name, source = line.split("|")
+        companions[suite][name] = unit / suite / source
+    groups = {suite: {} for suite in suites}
+    for line in (work / "manifest").read_text().splitlines():
+        suite, sources, common = line.split("|")
+        base = unit / suite
+        for name in sources.split(";"):
+            # Some target lists also contain implementations without Catch cases.
+            if not name.endswith(".cc") or Path(name).stem in COMMON_IMPL:
+                continue
+            source = base / name
+            helpers = [base / h for h in common.split(";") if h]
+            code = source.read_text()
+            for stem in COMMON_IMPL:
+                if f"{stem}.hh" in code:
+                    helpers.append(base / f"{stem}.cc")
+            if name == "hiprtcComplrOptnTesting.cc":
+                helpers.extend([base / "RtcFunctions.cpp", base / "RtcUtility.cpp"])
+            if re.search(r"launchKernel\s*\(\s*Set\s*,", code):
+                helpers.append(unit.parent / "kernels/Set.cpp")
+            children = tuple((target, src) for target, src in companions[suite].items()
+                             if f'"{target}"' in code)
+            groups[suite][name] = Test(source, tuple(dict.fromkeys(helpers)), children)
+    tests = []
+    for suite, group in groups.items():
+        if not group:
+            print(f"{suite}: no AMD Linux .cc test targets", file=sys.stderr)
+        tests.extend(group[key] for key in sorted(group)[:limit])
+    if not tests:
+        raise ValueError("no standalone tests selected")
+    return tests
+
+
+def run(command, cwd, timeout=None, env=None):
+    # A test can fork subprocesses. Kill the whole group on timeout, and bound
+    # diagnostic memory even for a verbose failure in a generated Catch macro.
+    with tempfile.TemporaryFile(dir=cwd) as log:
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True) as child:
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                return None, f"timeout after {timeout:g}s"
+        log.seek(0)
+        return code, log.read(2**20).decode(errors="replace")
+
+
+def checked(command, work):
+    code, log = run(command, work)
+    if code:
+        raise RuntimeError(f"{command[0]} failed ({code})\n{log}")
+
+
+def messages(log, code, runtime=False):
+    lines = [line.strip() for line in log.splitlines() if line.strip()]
+    if runtime:
+        # Catch's compact reporter prints a complete assertion on a single line.
+        errors = [re.sub(r"^.*?:\d+(?::\d+)?: ", "", line) for line in lines
+                  if re.search(r"failed:|fatal error|exception|assertion .*failed", line, re.I)]
+    else:
+        errors = re.findall(r"^(?:.*?: )?(?:fatal )?error: (.+)$", log, re.M)
+        undefined = re.findall(r"^.*?(undefined reference to .+)$", log, re.M)
+        if undefined:
+            errors = undefined
+        if not errors:
+            errors = re.findall(r"^(?:hipcc|hip_clang_spv): (?:/.*?\.(?:cc|cpp): )?(.+)$", log, re.M)
+    return list(dict.fromkeys(errors or lines[-1:] or [f"exit {code}"]))
+
+
+class Runner:
+    def __init__(self, args, work):
+        self.args = args
+        self.work = work
+        self.catch = args.hip_tests / "catch"
+        self.lib = args.catch2 / "lib/libCatch2.a"
+        self.archive = work / "libhipTestMain.a"
+        includes = [work, args.catch2 / "include", work / "include",
+                    self.catch / "kernels", self.catch / "external/picojson"]
+        self.flags = ["-std=c++17", "-pthread", "-D__HIP_PLATFORM_AMD__=1",
+                      f'-DKERNELS_PATH="{self.catch}/kernels/"', f'-DHIP_HIPCC_EXECUTABLE="{HIPCC}"',
+                      *[f"-I{path}" for path in includes]]
+        if "clang" in os.environ["CXX"]:
+            self.flags += ["-ferror-limit=0", "-fno-caret-diagnostics"]
+        self.support = {}
+
+    def compile(self, source, obj, host=False):
+        backend = ["--clang-spv"] if self.args.backend == "clang-spv" and not host else []
+        mode = "c++" if host else "hip"
+        cmd = [HIPCC, *backend, "-x", mode, *self.flags, "-c", source, "-o", obj]
+        code, log = run(cmd, self.work)
+        if code and backend and "no top-level HIP kernels found" in log:
+            return self.compile(source, obj, host=True)
+        return messages(log, code) if code else []
+
+    def prepare(self, tests, pool):
+        # hipvk cannot see the dependent launch in this shared template and
+        # clang-spv passes included headers directly to the host compiler.
+        # Keep the original assertions and argument validation in both modes.
+        headers = shutil.copytree(self.catch / "include", self.work / "include",
+                                  copy_function=shutil.copyfile)
+        common = headers / "hip_test_common.hh"
+        code = common.read_text()
+        launch = "kernel<<<numBlocks, numThreads, memPerBlock, stream>>>("
+        if launch in code and not self.args.raw_headers:
+            print("Using hipLaunchKernelGGL for HipTest::launchKernel", file=sys.stderr)
+            common.write_text(code.replace(launch, "hipLaunchKernelGGL(kernel, numBlocks, "
+                                           "numThreads, memPerBlock, stream, "))
+        config = self.catch / "config"
+        checked([sys.executable, "-B", config / "parse_config.py", config / "configs",
+                 "amd", "linux", ARCH, "hip_test_config.hh", "hip_test_parameters.hh"], self.work)
+        if self.args.probe_only:
+            return
+        if not self.lib.is_file():
+            raise ValueError(f"missing {self.lib}")
+        if not any((self.args.build_dir / f"libaurora_hip.{ext}").is_file() for ext in ("so", "a")):
+            raise ValueError(f"missing Aurora HIP runtime in {self.args.build_dir}")
+        main = [self.catch / "hipTestMain" / f"{name}.cc" for name in
+                ("hip_test_context", "hip_test_features", "hip_test_listener", "hip_test_params", "main")]
+        objects = [self.work / src.with_suffix(".o").name for src in main]
+        results = pool.map(lambda src, obj: self.compile(src, obj, host=True), main, objects)
+        failures = [f"{src.name}: " + "\n  ".join(errors[:12])
+                    for src, errors in zip(main, results) if errors]
+        if failures:
+            raise RuntimeError("hipTestMain failed to compile. Try --probe-only.\n" + "\n".join(failures))
+        checked(["ar", "rcs", self.archive, *objects], self.work)
+        helpers = sorted({h for test in tests for h in test.helpers} |
+                         {h for test in tests for _, h in test.companions})
+        objects = [self.work / f"helper-{i}.o" for i in range(len(helpers))]
+        for src, obj, errors in zip(helpers, objects, pool.map(self.compile, helpers, objects)):
+            self.support[src] = (obj, errors)
+
+    def test(self, test):
+        source = test.source
+        result = {"suite": source.parent.name, "source": source.name}
+        with tempfile.TemporaryDirectory(dir=self.work) as directory:
+            cwd = Path(directory)
+            obj = cwd / "test.o"
+            errors = self.compile(source, obj)
+            if errors:
+                return dict(result, status="CompileFail", messages=errors)
+            if self.args.probe_only:
+                return dict(result, status="Compiled")
+            helpers = []
+            for src in test.helpers:
+                helper, errors = self.support[src]
+                if errors:
+                    return dict(result, status="CompileFail", helper=src.name, messages=errors)
+                helpers.append(helper)
+            for name, src in test.companions:
+                child, errors = self.support[src]
+                if not errors:
+                    code, log = run([HIPCC, child, "-pthread", "-o", cwd / name], cwd)
+                    if code:
+                        errors = messages(log, code)
+                if errors:
+                    return dict(result, status="CompileFail", helper=src.name, messages=errors)
+            exe = cwd / source.stem
+            # Keep the static registration in hip_test_listener.cc alive.
+            link = [HIPCC, obj, *helpers, self.work / "hip_test_listener.o", self.archive,
+                    self.lib, "-pthread", "-ldl", "-lrt", "-o", exe]
+            if result["suite"] == "memory":
+                link.append("-lnuma")
+            code, log = run(link, cwd)
+            if code:
+                return dict(result, status="CompileFail", messages=messages(log, code))
+            if result["suite"] == "rtc":
+                for name in ("saxpy.h", "headers", "RtcConfig.json"):
+                    (cwd / name).symlink_to(source.parent / name)
+            code, log = self.execute(exe, cwd)
+            status = {0: "PASS", 4: "SKIP"}.get(code, "FAIL")
+            result.update(status=status, exit_code=code)
+            if status == "FAIL":
+                result["messages"] = messages(log, code, runtime=True)
+            return result
+
+    def execute(self, exe, cwd):
+        command = [exe, "--reporter", "compact", "--colour-mode", "none"]
+        if exe.name != "hipGraphCollapseSmallKernels":
+            return run(command, cwd, self.args.timeout)
+        # Upstream's two CTest entries must set different flags before HIP init.
+        skipped = True
+        for mode, case in (("0", "SingleStream"), ("2", "MultiStream_Mode2")):
+            env = dict(os.environ, DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=mode,
+                       DEBUG_HIP_GRAPH_MIN_OVERLAP="2", DEBUG_HIP_GRAPH_DOT_PRINT="2")
+            code, log = run([*command, "Unit_hipGraph_CollapseSmallKernels_" + case],
+                            cwd, self.args.timeout, env)
+            if code not in (0, 4):
+                return code, log
+            skipped &= code == 4
+        return (4 if skipped else 0), ""
+
+
+def report(args, suites, results):
+    columns = ["Suite", "Total", "Compiled", "Passed", "Skipped", "RuntimeFail", "CompileFail"]
+    rows = []
+    summary = {}
+    for suite in [*suites, "TOTAL"]:
+        counts = Counter(r["status"] for r in results if suite == "TOTAL" or r["suite"] == suite)
+        total = sum(counts.values())
+        row = [suite, total, total - counts["CompileFail"], counts["PASS"], counts["SKIP"],
+               counts["FAIL"], counts["CompileFail"]]
+        summary[suite] = dict(zip(columns[1:], row[1:]))
+        rows.append(list(map(str, row)))
+    widths = [max(map(len, col)) for col in zip(columns, *rows)]
+    for row in [columns, *rows]:
+        print(" | ".join(v.ljust(w) if i == 0 else v.rjust(w)
+                         for i, (v, w) in enumerate(zip(row, widths))))
+    histograms = {}
+    for status, title in (("CompileFail", "Compiler/linker"), ("FAIL", "Runtime")):
+        counts = Counter(m for r in results if r["status"] == status for m in r["messages"])
+        histograms[status] = dict(counts.most_common())
+        if counts:
+            print(f"\n{title} diagnostics (files affected, top 25)")
+            for message, count in counts.most_common(25):
+                print(f"{count:5}  {message}")
+    if args.json:
+        output = dict(backend=args.backend, probe_only=args.probe_only, raw_headers=args.raw_headers,
+                      jobs=args.jobs, timeout=args.timeout, max_per_suite=args.max_per_suite,
+                      summary=summary, diagnostics=histograms, results=results)
+        args.json.write_text(json.dumps(output, indent=2) + "\n")
+    return int(any(histograms.values()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("--hip-tests", "--catch2", "--build-dir"):
+        parser.add_argument(option, required=True, type=lambda s: Path(s).resolve())
+    parser.add_argument("--suites", default=DEFAULT_SUITES, help="comma-separated suite names or all")
+    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--timeout", type=int, default=25, help="seconds per test executable")
+    parser.add_argument("--backend", choices=("clang-spv", "hipvk"), default="hipvk")
+    parser.add_argument("--max-per-suite", type=int)
+    parser.add_argument("--json", type=Path)
+    parser.add_argument("--raw-headers", action="store_true",
+                        help="leave the upstream dependent triple-chevron launch unchanged")
+    parser.add_argument("--probe-only", action="store_true",
+                        help="compile each test to an object without hipTestMain, helpers or execution")
+    args = parser.parse_args()
+    if args.jobs <= 0 or args.timeout <= 0 or (args.max_per_suite is not None and args.max_per_suite <= 0):
+        parser.error("jobs, timeout and max-per-suite must be positive")
+    unit = args.hip_tests / "catch/unit"
+    suites = (sorted(p.parent.name for p in unit.glob("*/CMakeLists.txt")) if args.suites == "all"
+              else list(dict.fromkeys(s.strip() for s in args.suites.split(","))))
+    if not (args.catch2 / "include/catch2/catch_all.hpp").is_file():
+        parser.error("--catch2 must point to the Catch2 installation prefix")
+    os.environ.setdefault("CXX", "clang++")
+    os.environ.update(AURORA_HIP_BUILD_DIR=str(args.build_dir), AURORA_HIP_CLANG_SPV="0",
+                      PYTHONDONTWRITEBYTECODE="1", LC_ALL="C")
+    with tempfile.TemporaryDirectory(prefix="aurora-hip-tests-") as directory:
+        work = Path(directory)
+        os.environ["TMPDIR"] = directory
+        tests = discover(unit, suites, args.max_per_suite, work)
+        mode = "compile probe" if args.probe_only else "compile and run"
+        print(f"{mode} ({args.backend}), files={len(tests)}, jobs={args.jobs}", file=sys.stderr)
+        runner = Runner(args, work)
+        with ThreadPoolExecutor(args.jobs) as pool:
+            runner.prepare(tests, pool)
+            results = list(pool.map(runner.test, tests))
+    return report(args, suites, results)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as exc:
+        sys.exit(f"hip-tests: {exc}")
