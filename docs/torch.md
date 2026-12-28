@@ -14,6 +14,8 @@ products use the same bridge. The bridge needs PyTorch with
   batched SGEMM, CGEMM or HGEMM in a single dispatch. Batch sizes must match. Use an
   expanded view to reuse one matrix across batches. The bridge uploads
   a zero-stride batch only once.
+  PyTorch can materialize a lazy conjugate before dispatch, which may
+  remove the zero stride. Resolved expanded inputs retain the shared batch.
 
 ```sh
 cmake -S . -B build-shared -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release

@@ -82,6 +82,33 @@ class Spectral(unittest.TestCase):
         self.check(model(x, w), compiled(x, w), (x, w))
         self.assertEqual(self.fft.call_count, 4)
 
+    def test_second_derivative(self):
+        def model(x):
+            return torch.fft.rfft2(x, norm='ortho').abs().square().sum()
+        def second(y):
+            dx, = torch.autograd.grad(y, x, create_graph=True)
+            return torch.autograd.grad(dx.square().sum(), x)
+        x = torch.randn(3, 8, 16, requires_grad=True)
+        compiled = torch.compile(model, backend=backend, fullgraph=True)
+        torch.testing.assert_close(second(compiled(x)), second(model(x)), atol=3.e-5, rtol=3.e-5)
+        self.assertGreaterEqual(self.fft.call_count, 3)
+
+    def test_broadcast_conjugate(self):
+        def model(a, b):
+            return torch.bmm(a, b.conj().expand(5, -1, -1))
+        a = torch.randn(5, 3, 7, dtype=torch.complex64, requires_grad=True)
+        b = torch.randn(1, 7, 4, dtype=torch.complex64, requires_grad=True)
+        compiled = torch.compile(model, backend=backend, fullgraph=True)
+        rt = _backend()
+        with patch.object(rt, 'cbatched', wraps=rt.cbatched) as calls:
+            self.check(model(a, b), compiled(a, b), (a, b))
+            self.assertEqual(calls.call_count, 3)
+            # PyTorch may materialize a lazy conjugate before custom-op
+            # dispatch. Check broadcast storage with resolved input too.
+            calls.reset_mock()
+            self.check(model(a, b.conj()), compiled(a, b.conj()), (a, b))
+            self.assertEqual(calls.call_args_list[0].args[9], 0)
+
     def test_native_fallback(self):
         def model(x):
             return (torch.fft.fft(x), torch.fft.rfft(x, n=16), torch.fft.rfft(x, dim=0),
