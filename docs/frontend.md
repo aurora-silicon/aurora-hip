@@ -492,7 +492,8 @@ out[base + lane] = stage[base + peer];
 
 The [fence test](../tests/fences.hip) also uses an atomic counter to
 identify the last publishing block. Only that block reads the completed
-entries. No block spins while waiting for unscheduled work.
+entries. The test changes the data across 128 launches with grids of
+1 to 4,736 blocks. No block spins while waiting for unscheduled work.
 
 These kernel-only intrinsics provide Vulkan acquire-release memory
 barriers for the indicated storage classes. The backend does not
