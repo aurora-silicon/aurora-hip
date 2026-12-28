@@ -11,6 +11,33 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_syrk(self):
+        rng = np.random.default_rng(352)
+        for batch, upper, trans in itertools.product(((), (3,)), (True, False), (True, False)):
+            n, k = 13, 7
+            shape = batch + ((k, n) if trans else (n, k))
+            mask = np.tri(n, dtype=bool)
+            with ar.Array(shape) as a, ar.Array(batch + (n, n)) as out:
+                with ar.capture() as graph:
+                    ar.syrk(a, out, transpose=trans, upper=upper, alpha=.5, beta=-2)
+                out.numpy()[:] = rng.integers(-4, 4, out.shape)
+                for _ in range(2):
+                    x = a.numpy()
+                    x[:] = rng.integers(-4, 4, shape)
+                    y = x.swapaxes(-1, -2) if trans else x
+                    old = out.numpy().copy()
+                    update = .5 * (y @ y.swapaxes(-1, -2)) - 2 * old
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), np.where(mask.T if upper else mask,
+                                                                        update, old))
+                graph.close()
+        with ar.Array((4, 4)) as a, ar.Array((4, 5)) as b:
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                ar.syrk(a, a)
+            with self.assertRaisesRegex(ValueError, 'incompatible'):
+                ar.syrk(a, b)
+
     def test_view_lifetime(self):
         # NumPy's base chain must own the actual allocation, including when
         # the wrapper is deleted without an explicit close.

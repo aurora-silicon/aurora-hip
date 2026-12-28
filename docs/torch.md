@@ -370,3 +370,22 @@ through the saved permutation. Float vectors containing NaNs use PyTorch
 to preserve its NaN placement. Unsupported shapes and unstable sorts
 also use PyTorch. The [quantile example](../examples/train_quantiles.py)
 fits an affine transform by sorting two unpaired collections of samples.
+
+## Orthogonal bases
+
+The compiler offloads `torch.linalg.qr` for nonempty, dense CPU FP32
+matrices up to 256 × 256. Other shapes and dtypes use PyTorch. GEQRF
+computes packed Householder reflectors on Vulkan. The bridge copies the
+packed matrix to the host to extract R before ORGQR overwrites it.
+Mode `r` skips ORGQR. Reduced and complete modes return column-major
+Q and R, including the extra rows of zeros in a tall complete R.
+
+For derivatives, the first min(m, n) columns must be independent.
+The adjoint uses GPU matrix products and a triangular solve, with a
+separate trailing block for wide matrices. Mode `r` and complete mode
+on tall inputs reject backward. [Gradient tests](../tests/test_qr.py)
+compare first and second derivatives with eager PyTorch.
+
+[Subspace fitting](../examples/train_qr.py) learns a four-dimensional
+subspace of a 19-dimensional vector space. It compares the projection,
+weights, losses and gradients over 16 steps against eager execution.

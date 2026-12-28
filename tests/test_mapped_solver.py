@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 import aurora_array as ar
-from aurora_solver import cholesky, cholesky_solve, triangular, lu_factor, lu_solve
+from aurora_solver import cholesky, cholesky_solve, triangular, lu_factor, lu_solve, lstsq
 
 
 class Solver(unittest.TestCase):
@@ -39,6 +39,32 @@ class Solver(unittest.TestCase):
             cholesky(a, info)
             ar.synchronize()
             self.assertEqual(status[0], 7)
+
+    def test_lstsq(self):
+        rng = np.random.default_rng(376)
+        for m, n, p in ((69, 13, 4), (7, 7, 1), (31, 1, 2)):
+            at, qt = self.array((n, m)), self.array((n, m))
+            tau, info = self.array(n), self.array(2, np.int32)
+            b, x = self.array((m, p)), self.array((n, p))
+            with ar.capture() as graph:
+                lstsq(at, b, x, qt, tau, info)
+            self.addCleanup(graph.close)
+            for _ in range(3):
+                a = rng.normal(size=(m, n)) + 5 * np.eye(m, n)
+                at.numpy()[:] = a.T
+                b.numpy()[:] = rng.normal(size=(m, p))
+                info.numpy().fill(-1)
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_array_equal(info.numpy(), [0, 0])
+                np.testing.assert_allclose(qt.numpy() @ qt.numpy().T, np.eye(n), atol=2e-6)
+                np.testing.assert_allclose(qt.numpy().T @ np.triu(at.numpy().T[:n]), a, atol=5e-6)
+                expected = np.linalg.lstsq(a, b.numpy(), rcond=None)[0]
+                np.testing.assert_allclose(x.numpy(), expected, atol=2e-6, rtol=2e-5)
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                lstsq(at, b, x, at, tau, info)
+            with self.assertRaisesRegex(ValueError, 'status'):
+                lstsq(at, b, x, qt, tau, self.array(1, np.int32))
 
     def test_lu(self):
         n = 31

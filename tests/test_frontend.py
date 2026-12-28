@@ -723,10 +723,20 @@ class Frontend(unittest.TestCase):
         """)
         self.assertIn('hipError_t k', host)
 
+    def test_inferred_extent(self):
+        code, _ = hipvk.shader(hipvk.arguments('float* out'), '''
+            const float terms[] = {fmaxf(out[1], out[2]), 1.0f,};
+            int indices[]{0, 1, 0};
+            out[0] = terms[indices[2]];
+        ''')
+        self.assertIn('float v_terms[2];', code)
+        self.assertIn('int v_indices[3];', code)
+        self.assertNotIn('hipvk_fill', code)
+
     def test_local_array_limits(self):
         args = hipvk.arguments('int* out, int n')
         for body in [
-            'int a[0];', 'int a[] = {1};', 'float a[n];', 'int a[2][2];',
+            'int a[0];', 'int a[];', 'int a[] = {};', 'int a[]{,};', 'float a[n];', 'int a[2][2];',
             'int a[2] = {{1}, {2}};', 'int a[1] = {1, 2};', 'int a[3] = {1,,2};',
             'float a[2], b[2];', 'const int a[2];', 'half a[2];', 'uint4 a[4];',
             'int a[2] = n;', 'int a[2147483648];',

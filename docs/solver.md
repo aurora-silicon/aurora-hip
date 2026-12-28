@@ -201,6 +201,7 @@ operations and status codes to the corresponding hipSOLVER calls.
 | --- | --- |
 | Handle and stream | `cusolverDnCreate`, `cusolverDnDestroy`, `cusolverDnSetStream`, `cusolverDnGetStream` |
 | Cholesky | `cusolverDnSpotrf_bufferSize`, `cusolverDnSpotrf`, `cusolverDnSpotrs` |
+| Householder QR | `cusolverDnSgeqrf`, `cusolverDnSorgqr` and both `_bufferSize` queries |
 | Pivoted LU | `cusolverDnSgetrf_bufferSize`, `cusolverDnSgetrf`, `cusolverDnSgetrs` |
 
 The same FP32, dimension, workspace and device status conventions apply.

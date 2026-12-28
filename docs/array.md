@@ -240,3 +240,40 @@ The thread context retains reusable scratch for ordinary calls. Captured
 calls allocate separate workspace retained by the graph. Synchronize
 before inspecting outputs. The [mapped tests](../tests/test_mapped_sort.py)
 check permutations and replay with changing keys.
+
+## Symmetric products and least squares
+
+`ar.syrk(a, out, upper=False, transpose=False, alpha=1, beta=0)` updates
+the selected triangle of a mapped FP32 matrix. The update is
+α A Aᵀ + β C, or α Aᵀ A + β C with `transpose=True`. The opposite triangle
+retains its previous contents. Rank-three arrays use one strided batch
+call with matching batch dimensions.
+
+`aurora_solver.lstsq(at, b, out, qt, tau, info)` solves a full column rank
+least-squares problem using QR. For A of shape (m, n), use n ≤ m ≤ 256.
+The transposed layout lets hipSOLVER work on mapped storage directly.
+Allocate separate FP32 buffers for Aᵀ, B, X, Qᵀ and the n reflector
+coefficients. Supply two int32 status entries for factorization and Q
+generation. Neither status tests numerical rank.
+
+```python
+from aurora_solver import lstsq
+
+m, n = design.shape
+p = targets.shape[1]
+with ar.Array((n, m)) as at, ar.Array((m, p)) as b, ar.Array((n, p)) as x, \
+     ar.Array((n, m)) as qt, ar.Array(n) as tau, ar.Array(2, np.int32) as info:
+    with ar.capture() as graph:
+        lstsq(at, b, x, qt, tau, info)
+    at.numpy()[:] = design.T
+    b.numpy()[:] = targets
+    graph.replay()
+    ar.synchronize()
+    graph.close()
+    assert not info.numpy().any()
+    coefficients = x.numpy().copy()
+```
+
+Reload Aᵀ before every replay. After execution, the upper triangle of
+`at.numpy().T[:n]` holds R. The solve reads that triangle with the original
+leading dimension, so no separate packed copy of R is needed.

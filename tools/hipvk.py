@@ -604,26 +604,25 @@ def local_array(body, declaration, storage, helpers, masks):
     if prefix and prefix[-1] not in ';{}':
         raise ValueError(f'{name}: local arrays require a standalone declaration in a block')
     suffix = re.compile(
-        r'\s*([1-9][0-9]{0,9})[uU]?\s*\]\s*(?:(?:=\s*)?\{([^{};]*)\}\s*)?;'
+        r'\s*(?:([1-9][0-9]{0,9})[uU]?)?\s*\]\s*(?:(?:=\s*)?\{([^{};]*)\}\s*)?;'
     ).match(body, declaration.end())
-    if not suffix or int(suffix[1]) > 0x7fffffff:
+    if not suffix or (suffix[1] and int(suffix[1]) > 0x7fffffff):
         raise ValueError(f'{name}: expected a one-dimensional local array with a positive '
                          'decimal length and optional brace initializer')
-    size, elements = int(suffix[1]), suffix[2]
+    elements = suffix[2]
+    items = []
+    if elements is not None and elements.strip():
+        # Split before inferring the extent so nested calls count once.
+        items, _ = call_arguments('(' + elements.strip().removesuffix(',') + ')', 0, name)
+    size = int(suffix[1]) if suffix[1] else len(items)
+    if not size or not all(items) or len(items) > size:
+        raise ValueError(f'{name}: invalid or excess local array initializers')
     target = shader_type(kind)
     lines = [f'{target} v_{name}[{size}];']
     if elements is None:
         if const:
             raise ValueError(f'{name}: const local array requires an initializer')
         return lines[0], suffix.end()
-    items = []
-    elements = elements.strip()
-    if elements:
-        # Reuse the nested call/subscript parser. A single trailing comma
-        # is legal, but holes between elements are not.
-        items, _ = call_arguments('(' + elements.removesuffix(',') + ')', 0, name)
-        if not all(items) or len(items) > size:
-            raise ValueError(f'{name}: invalid or excess local array initializers')
     # Separate assignments impose C++ left-to-right evaluation even if two
     # initializers update the same variable. The loop keeps source size
     # proportional to the number of explicit elements, not the array bound.

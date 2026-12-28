@@ -44,6 +44,8 @@ The [attention example](docs/attention.md) checks tiled online softmax
 with and without causal masking.
 The [ridge regression example](examples/ridge.cpp) fits three targets with
 one Cholesky factorization and checks the gradient in double precision.
+The [least-squares example](examples/least_squares.cpp) fits three signals
+using QR and checks the orthogonality of the resulting basis.
 The [BF16 projection](examples/bf_projection.hip) multiplies token embeddings
 by a synthetic weight matrix, then runs a HIP bias and ReLU kernel.
 
@@ -75,10 +77,10 @@ normalization and inference with a double-precision CPU calculation.
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
-- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
+- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV, symmetric rank-k updates
   and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
-- [hipSOLVER](docs/solver.md) for FP32 Cholesky and pivoted LU factorizations and solves
-  with multiple right-hand sides up to matrix order 256.
+- [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
+  with dimensions up to 256.
 - [MIOpen](docs/miopen.md) for FP32 grouped convolutions, batch normalization, pooling, activations, softmax and their gradients.
 - [rocPRIM](docs/scan.md) for stable radix sorts, scans, reductions, selection,
   consecutive duplicate removal and run-length encoding.
@@ -109,6 +111,7 @@ compare a [convolution classifier](examples/train_conv.py),
 [Gaussian process](examples/train_gp.py),
 [PageRank parameter fit](examples/train_pagerank.py),
 [quantile fit](examples/train_quantiles.py),
+[orthogonal subspace fit](examples/train_qr.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)

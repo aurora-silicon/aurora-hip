@@ -88,6 +88,8 @@ class _Context:
             matrix = (_P, _I, c.c_longlong)
             return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, *matrix, *matrix, ref, *matrix, _I)
 
+        self.syrk = _bind(blas, 'hipblasSsyrkStridedBatched', _P, _I, _I, _I, _I,
+                          _FP, _P, _I, c.c_longlong, _FP, _P, _I, c.c_longlong, _I)
         self.sbatch = batched('hipblasSgemmStridedBatched', _F)
         self.cbatch = batched('hipblasCgemmStridedBatched', _Complex)
         self.hbatch = batched('hipblasHgemmStridedBatched', _H)
@@ -303,6 +305,26 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False,
     product(ctx.handle, op_b, op_a,
             n, m, k, c.byref(scalar(alpha)), *matrix(y), *matrix(x),
             c.byref(scalar(beta)), *matrix(z), *batch)
+    return out
+
+
+def syrk(a, out, *, upper=False, transpose=False, alpha=1, beta=0):
+    """Update one triangle of out with alpha * op(a) @ op(a).T + beta * out."""
+    x, z = map(_storage, (a, out))
+    if x.dtype != np.float32 or z.dtype != np.float32:
+        raise TypeError('syrk requires float32 matrices')
+    if x is z:
+        raise ValueError('syrk output must be distinct from input')
+    if len(x.shape) not in (2, 3):
+        raise ValueError('expected a matrix or a batch of matrices')
+    n, k = x.shape[-2:][::-1] if transpose else x.shape[-2:]
+    if z.shape != x.shape[:-2] + (n, n):
+        raise ValueError('incompatible syrk output shape')
+    # Column-major BLAS sees A.T and writes the opposite triangle of C.T.
+    ctx = _context()
+    ctx.syrk(ctx.handle, 122 if upper else 121, 111 if transpose else 112,
+             n, k, c.byref(_F(alpha)), x.ptr, x.shape[-1], n * k,
+             c.byref(_F(beta)), z.ptr, n, n * n, x.shape[0] if len(x.shape) == 3 else 1)
     return out
 
 

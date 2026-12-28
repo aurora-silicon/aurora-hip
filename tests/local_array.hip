@@ -12,7 +12,7 @@ __global__ void local_tiles(const float* input, float* output, unsigned n) {
     float scratch[Width];
     int bias[Width]{1, -2};
     unsigned next = 0u;
-    unsigned order[Width] = {
+    unsigned order[] = {
         next++,
         next++,
         next++,

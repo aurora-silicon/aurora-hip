@@ -89,8 +89,9 @@ declaration executes.
 
 Use a separate declaration for each array in a braced block. The length
 must be a positive decimal literal or an integer template parameter that
-specializes to one. Dynamic indices are allowed. Keep them in bounds.
-Nested lists, multidimensional local arrays, inferred lengths, variable
+specializes to one. You can omit it with a nonempty initializer such as
+`int order[] = {2, 0, 1};`. Dynamic indices are allowed. Keep them in bounds.
+Nested lists, multidimensional local arrays, variable
 lengths and atomic operations on private storage are unsupported. See
 [the local array test](../tests/local_array.hip) for an example with
 loop indexing and ordered side effects.

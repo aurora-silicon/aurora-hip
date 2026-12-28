@@ -4,7 +4,7 @@ import weakref
 
 import numpy as np
 
-from aurora_array import _bind, _context, _storage, _P, _F, _I
+from aurora_array import _bind, _context, _storage, _P, _F, _I, copy, gemm
 
 
 class _Solver:
@@ -13,6 +13,8 @@ class _Solver:
         blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
         self.trsm = _bind(blas, 'hipblasStrsm', _P, _I, _I, _I, _I, _I, _I,
                           c.POINTER(_F), _P, _I, _P, _I)
+        self.geqrf = _bind(solver, "hipsolverDnSgeqrf", _P, _I, _I, _P, _I, _P, _P, _I, _P)
+        self.orgqr = _bind(solver, "hipsolverDnSorgqr", _P, _I, _I, _I, _P, _I, _P, _P, _I, _P)
         self.getrf = _bind(solver, 'hipsolverDnSgetrf', _P, _I, _I, _P, _I, _P, _P, _P)
         self.getrs = _bind(solver, 'hipsolverDnSgetrs', _P, _I, _I, _I, _P, _I, _P, _P, _I, _P)
         self.factor = _bind(solver, 'hipsolverSpotrf', _P, _I, _I, _P, _I, _P, _I, _P)
@@ -24,12 +26,12 @@ class _Solver:
         weakref.finalize(self, destroy, self.handle)
 
 
-def _matrix(a):
+def _matrix(a, *, square=True):
     buf = _storage(a)
     if buf.dtype != np.float32:
         raise TypeError('expected float32 matrix')
-    if len(buf.shape) != 2 or buf.shape[0] != buf.shape[1]:
-        raise ValueError('expected square matrix')
+    if len(buf.shape) != 2 or (square and buf.shape[0] != buf.shape[1]):
+        raise ValueError('expected square matrix' if square else 'expected matrix')
     ctx = _context()
     if not hasattr(ctx, 'solver'):
         ctx.solver = _Solver(ctx.directory)
@@ -108,3 +110,33 @@ def lu_solve(factor, pivots, b, info, *, transpose=False):
     api.getrs(api.handle, 111 if transpose else 112, n, rhs.size // n, mat.ptr, n,
               ipiv.ptr, rhs.ptr, n, status.ptr)
     return b
+
+
+def lstsq(at, b, out, qt, tau, info):
+    """Solve min ||A X - B|| for full column rank A. Overwrites at with packed QR."""
+    ctx, packed = _matrix(at, square=False)
+    n, m = packed.shape
+    rhs, x, basis, factors, status = map(_storage, (b, out, qt, tau, info))
+    if len({packed, rhs, x, basis, factors, status}) != 6:
+        raise ValueError('least squares requires distinct buffers')
+    if any(t.dtype != np.float32 for t in (rhs, x, basis, factors)):
+        raise TypeError('expected float32 matrices and tau')
+    if not n <= m <= 256 or len(rhs.shape) != 2 or rhs.shape[0] != m:
+        raise ValueError('expected A.T of shape (n, m) and B of shape (m, p), n <= m <= 256')
+    p = rhs.shape[1]
+    if x.shape != (n, p) or basis.shape != (n, m) or factors.shape != (n,):
+        raise ValueError('expected X, Q.T and tau of shapes (n, p), (n, m) and (n,)')
+    if status.shape != (2,) or status.dtype != np.int32:
+        raise ValueError('expected two int32 status elements')
+    api = ctx.solver
+    api.stream(api.handle, ctx.capture._stream if ctx.capture else None)
+    api.geqrf(api.handle, m, n, packed.ptr, m, factors.ptr, None, 0, status.ptr)
+    copy(at, qt)
+    api.orgqr(api.handle, m, n, n, basis.ptr, m, factors.ptr, None, 0,
+              status.ptr.value + c.sizeof(_I))
+    gemm(qt, b, out)
+    # The physical layout is column-major X.T. Solve X.T R.T = B.T Q
+    # using the upper triangle of the original packed matrix with lda=m.
+    api.trsm(ctx.handle, 142, 121, 112, 131, p, n, c.byref(_F(1)),
+             packed.ptr, m, x.ptr, p)
+    return out
