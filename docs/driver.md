@@ -151,8 +151,14 @@ cmake -S . -B build -DAURORA_ROCM_HIPCC=/opt/rocm/bin/hipcc
 ctest --test-dir build -R '^native_hip$' --output-on-failure
 ```
 
-This test compiles and runs the vector addition, attention and vector
-component and kernel template clients without any Aurora headers or libraries. It also
-syntax-checks the rocPRIM, MIOpen and captured attention clients against the SDK. Their
-negative tests concern Aurora's own argument checking and are excluded
-from native execution. The Apple GPU runtime has no ROCm SDK dependency.
+This test compiles and runs the vector addition, attention, vector
+component and kernel template clients without any Aurora headers or
+libraries. Six rocPRIM and MIOpen clients receive SDK syntax checks only
+because their negative cases exercise Aurora-specific argument checks.
+The Apple GPU runtime has no ROCm SDK dependency.
+
+The native test also links the classifier against AMD hipBLAS and the
+captured attention graph against AMD hipBLAS and MIOpen. Both clients
+check results against double-precision CPU calculations. Their native
+execution requires those libraries and a GPU supported by the installed
+ROCm stack. The test directs runtime caches to a temporary directory.

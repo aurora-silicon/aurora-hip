@@ -75,11 +75,6 @@ int main() {
     CHECK(hipStreamEndCapture(stream, &graph));
     CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     CHECK(hipGraphDestroy(graph));
-    CHECK(miopenDestroyTensorDescriptor(desc));
-    CHECK(miopenDestroy(nn));
-    CHECK(hipblasDestroy(blas));
-    CHECK(hipStreamDestroy(stream));
-
     std::vector<double> logits(keys);
     double worst = 0, worst_grad = 0;
     for (int pass = 0; pass < 3; ++pass) {
@@ -159,6 +154,13 @@ int main() {
             return 1;
     }
     CHECK(hipGraphExecDestroy(exec));
+    // Other HIP libraries may retain handle-owned workspace in graph
+    // nodes. Keep all resources alive through the final replay.
+    CHECK(miopenDestroyTensorDescriptor(desc));
+    CHECK(miopenDestroy(nn));
+    CHECK(hipblasDestroy(blas));
+    CHECK(hipStreamDestroy(stream));
+
     for (auto p : {q, k, v, scores, out, dq, dk, dv, dy, ds})
         CHECK(hipFree(p));
     std::printf("Attention graph 3 replays, 6 heads, max absolute error %.3g, gradients %.3g\n",

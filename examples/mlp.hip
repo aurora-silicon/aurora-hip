@@ -1,6 +1,7 @@
 // Train a two-layer XOR classifier with full-batch gradient descent. Each
 // sample occupies a column. The last feature in each layer is a constant 1
 // so its weights serve as trainable biases.
+#include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
 #include <algorithm>

@@ -1,4 +1,5 @@
 """Check selected unmodified clients with an independent AMD HIP toolchain."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,14 +16,20 @@ def main():
     # cover Aurora-specific invalid arguments that must not be executed on
     # other implementations, so only compile-check their SDK signatures.
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
-                   'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
-                   'examples/attention_graph.cpp'):
+                   'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
-        for source in ('examples/vector_add.hip', 'examples/attention.hip', 'tests/vectors.hip', 'tests/templates.hip'):
+        # Keep native runtime caches and artifacts private to this run.
+        env = dict(os.environ, HOME=directory, XDG_CACHE_HOME=str(Path(directory) / 'cache'))
+        for source, libs in [
+            ('examples/vector_add.hip', []), ('examples/attention.hip', []),
+            ('tests/vectors.hip', []), ('tests/templates.hip', []),
+            ('examples/mlp.hip', ['-lhipblas']),
+            ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
+        ]:
             output = Path(directory) / Path(source).stem
-            subprocess.run([*flags, root / source, '-o', output], check=True)
-            subprocess.run([output], check=True, timeout=30)
+            subprocess.run([*flags, root / source, *libs, '-o', output], check=True)
+            subprocess.run([output], cwd=directory, env=env, check=True, timeout=60)
 
 
 if __name__ == '__main__':
