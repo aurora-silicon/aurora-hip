@@ -260,6 +260,29 @@ tools/hipcc examples/diffusion.cpp -lhipsparse -o build/ring
 tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
 ```
 
+## CMake objects with transitive headers
+
+Use `aurora_hip_object` from the AuroraHIP package for a device source
+that includes kernels or depends on macro options. It invokes the driver
+with the configured C++ compiler and records included headers using
+CMake's `DEPFILE` support. Pass compilation options after the input file.
+Resolve user include directories explicitly because the command runs in
+the build directory. Options on a consuming target only apply to that
+target's own sources.
+
+```cmake
+find_package(AuroraHIP CONFIG REQUIRED)
+aurora_hip_object(generated/tile.o tile.hip -DLANES=32 -I "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_executable(tile generated/tile.o)
+set_target_properties(tile PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(tile PRIVATE AuroraHIP::runtime)
+```
+
+Choose a different object path per configuration when compile options
+differ. For a standalone source without preprocessing, the existing
+`aurora_hip_source(add.cpp add.hip)` generates C++ for the consuming
+target to compile.
+
 ## ROCm library clients
 
 The driver maps `-lrocblas`, `-lrocfft`, `-lrocsparse`, `-lrocrand` and `-lrocsolver` to Aurora’s library
