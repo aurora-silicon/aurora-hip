@@ -1,4 +1,5 @@
 """Check graph replay, triangle selection and mapped row-major solves."""
+from itertools import product
 import unittest
 
 import numpy as np
@@ -38,6 +39,26 @@ class Solver(unittest.TestCase):
             cholesky(a, info)
             ar.synchronize()
             self.assertEqual(status[0], 7)
+
+    def test_modes(self):
+        rng = np.random.default_rng(329)
+        a = self.array((17, 17))
+        for upper, left, transpose, unit in product((False, True), repeat=4):
+            raw = rng.normal(scale=.08, size=a.shape).astype(np.float32)
+            raw[np.diag_indices(17)] = np.nan if unit else 1.25
+            a.numpy()[:] = raw
+            t = np.triu(raw) if upper else np.tril(raw)
+            if unit:
+                np.fill_diagonal(t, 1)
+            op = t.T if transpose else t
+            b = self.array((17, 6) if left else (6, 17))
+            rhs = rng.normal(size=b.shape).astype(np.float32)
+            b.numpy()[:] = rhs
+            triangular(a, b, left=left, upper=upper, transpose=transpose,
+                       unit=unit, alpha=-.75)
+            ar.synchronize()
+            result = op @ b.numpy() if left else b.numpy() @ op
+            np.testing.assert_allclose(result, -.75 * rhs, atol=1.e-6)
 
     def test_right(self):
         a = self.array((5, 5))

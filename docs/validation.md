@@ -280,3 +280,32 @@ fell from 0.562228 to 0.000406025. Across all compared tensors the
 largest absolute difference from eager CPU PyTorch was 5.96e-7, with 66
 hipFFT calls and 49 batched complex products. This is a synthetic
 correctness check. The Macs ran native clients, without the Python model.
+
+## 2026-12-28, dense solvers and BF16
+
+At native revision `ffbf555`, M1, M4, M5 Max and M5 Ultra each passed
+62 ARM64 programs and four capability overrides on daily41 with Borealis
+2084903cff9. The offline module check validated eight Vulkan 1.1 shaders
+in four images. The new programs covered BF16 conversion, projection,
+triangular solves, Cholesky and ridge regression. Device checks included
+graph replay with changed inputs, pivot failure, padded buffers and
+order 256. The projection matched all 1,073 reference activations exactly
+on each Mac and on the Radeon 8060S through both Vulkan and AMD HIP.
+
+The three-target ridge fit checked the largest absolute component of
+the regularized normal-equation residual divided by 257 samples. It
+measured 1.59e-7 on each Mac, 2.74e-7 on Radeon Vulkan and 2.18e-7 on
+native AMD HIP. AMD's compiler and libraries ran 14 unmodified clients
+and syntax-checked 11 more. The Clang-validated static suite passed 62
+tests. With 16-bit support disabled, the two BF16 programs skipped,
+the FP32 GemmEx and solver cases passed and the PyTorch backend kept
+BF16 multiplication in eager PyTorch.
+
+The shared build at `9a13f59` passed 93 tests on Framework. The Python
+checks used Radeon Vulkan, including BF16 gradient products, first and
+second derivatives of dense solves and mapped NumPy graph replay.
+After 16 updates the Gaussian process objective per sample went from
+−0.454323 to −1.043604, with prediction RMSE 0.013965. The compiled run
+matched eager training and issued 17 factorizations, 64 triangular solves
+and one Cholesky solve. Additional mapped checks passed all 16 combinations
+of triangle, side, transpose and diagonal. Python was not run on the Macs.
