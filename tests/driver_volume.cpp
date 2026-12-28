@@ -1,9 +1,60 @@
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d failed %s\n", __LINE__, #x); return 1; } } while (false)
 #define OK(x) CHECK((x) == hipSuccess)
+
+// Alternate arbitrarily pitched byte regions and word-aligned regions that
+// can be submitted as Vulkan copies. Check all padding after each transfer.
+static int regions(hipStream_t stream) {
+    std::mt19937 rnd(32412);
+    constexpr size_t capacity = 32768;
+    std::vector<unsigned char> input(capacity), actual(capacity), expected(capacity);
+    for (auto& value : input) value = rnd();
+    hipDeviceptr_t src{}, dst{};
+    OK(hipMalloc(&src, capacity));
+    OK(hipMalloc(&dst, capacity));
+    OK(hipMemcpyHtoD(src, input.data(), capacity));
+    for (int i = 0; i < 1000; ++i) {
+        HIP_MEMCPY3D p{};
+        p.srcDevice = src;
+        p.dstDevice = dst;
+        p.srcMemoryType = p.dstMemoryType = hipMemoryTypeDevice;
+        size_t align = i % 2 ? 4 : 1;
+        p.srcPitch = 128 + align * (rnd() % 13);
+        p.dstPitch = 128 + align * (rnd() % 17);
+        p.srcHeight = 12 + rnd() % 5;
+        p.dstHeight = 12 + rnd() % 5;
+        p.srcXInBytes = align * (rnd() % 8);
+        p.dstXInBytes = align * (rnd() % 8);
+        p.srcY = rnd() % 5;
+        p.dstY = rnd() % 5;
+        p.srcZ = rnd() % 4;
+        p.dstZ = rnd() % 4;
+        p.WidthInBytes = align * (1 + rnd() % 24);
+        p.Height = 1 + rnd() % 8;
+        p.Depth = 1 + rnd() % 6;
+        std::fill(expected.begin(), expected.end(), 201);
+        for (size_t z = 0; z < p.Depth; ++z) {
+            for (size_t y = 0; y < p.Height; ++y) {
+                auto from = ((z + p.srcZ) * p.srcHeight + y + p.srcY) * p.srcPitch + p.srcXInBytes;
+                auto to = ((z + p.dstZ) * p.dstHeight + y + p.dstY) * p.dstPitch + p.dstXInBytes;
+                std::copy_n(input.data() + from, p.WidthInBytes, expected.data() + to);
+            }
+        }
+        OK(hipMemset(dst, 201, capacity));
+        OK(hipDrvMemcpy3DAsync(&p, stream));
+        OK(hipStreamSynchronize(stream));
+        OK(hipMemcpyDtoH(actual.data(), dst, capacity));
+        CHECK(actual == expected);
+    }
+    OK(hipFree(src));
+    OK(hipFree(dst));
+    return 0;
+}
 
 int main() {
     constexpr size_t bytes = 4096;
@@ -103,8 +154,9 @@ int main() {
     OK(hipMemcpyDtoH(result.data(), b, bytes));
     CHECK(result == ref);
 #endif
+    CHECK(regions(stream) == 0);
     OK(hipStreamDestroy(stream));
     OK(hipFree(b));
     OK(hipFree(a));
-    std::puts("Driver pitched copies preserved byte offsets, borders and plane padding");
+    std::puts("Driver pitched copies across 1000 regions preserved byte offsets, borders and plane padding");
 }
