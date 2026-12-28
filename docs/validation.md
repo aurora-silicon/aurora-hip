@@ -54,3 +54,25 @@ The shared Release build on Framework passed 33 CTest entries including
 the Python integrations, compiler-image handling with FP16 disabled,
 and independent SPIR-V validation. This was a correctness run. No
 throughput or device-to-device performance comparison was made.
+
+## 2026-12-28, local revision b40549b
+
+The M1, M4, M5 Max and M5 Ultra each passed the same 31 ARM64 programs
+on daily41 and Borealis 2084903cff9. These included the previous 26,
+plus attention, test_shuffle, test_vote, test_sparse and test_cusparse.
+Each reported 32-lane subgroups, vote and ballot support, and native FP16.
+CSR matrix–vector multiplication covered both indexing conventions,
+empty rows, descriptor rebinding and graph replay. The CUDA-source client
+queued a kernel before its sparse multiply on the same stream.
+
+Across five attention shapes, the largest absolute difference from the
+double-precision CPU reference was 1.33 × 10⁻⁶ on M1 and 1.40 × 10⁻⁶
+on each other device. The [example](attention.md) includes cached-prefix
+causal masking and an unmasked case spanning three key tiles.
+
+The host ran 42 shared Release tests on Framework with the Radeon 8060S,
+including NumPy, PyTorch, Triton, independent vote and ballot disabling,
+and HIPRTC compilation from virtual headers. A separate static Clang
+build passed 35 tests with Clang kernel validation enabled. Only the
+compiled programs and module images ran on the Macs. These checks did
+not exercise Python or runtime source compilation there.
