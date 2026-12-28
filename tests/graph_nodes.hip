@@ -47,6 +47,12 @@ int main() {
     auto kernel = byType[hipGraphNodeTypeKernel];
     auto fill = byType[hipGraphNodeTypeMemset];
     auto copy = byType[hipGraphNodeTypeMemcpy];
+    hipMemsetParams m{};
+    hipMemcpy3DParms c{};
+    OK(hipGraphMemsetNodeGetParams(fill, &m));
+    OK(hipGraphMemcpyNodeGetParams(copy, &c));
+    CHECK(m.dst == x && m.width * m.elementSize == bytes && m.value == 0);
+    CHECK(c.srcPtr.ptr == x && c.dstPtr.ptr == y && c.extent.width == bytes);
     hipGraphNode_t root{};
     count = 1;
     OK(hipGraphGetRootNodes(g, &root, &count));

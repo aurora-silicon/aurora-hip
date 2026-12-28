@@ -7,7 +7,9 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 struct ihipStream_t {
     unsigned flags{};
@@ -46,10 +48,30 @@ struct Allocation {
 
 struct Runtime;
 struct Graph;
+// A node query exposes graph-owned argument slots. Keep their addresses
+// stable across graph clones and edits to unrelated nodes. Dispatch has
+// its own packed values and never dereferences these host-facing slots.
+struct KernelParams {
+    hipKernelNodeParams params{};
+    std::vector<const void*> pointers;
+    std::vector<uint32_t> scalars;
+    std::vector<void*> args;
+    KernelParams(const aurora::KernelRegistration& entry, dim3 grid, dim3 block, size_t shared,
+                 const std::vector<const void*>& ptrs, const std::vector<uint32_t>& words)
+        : pointers(ptrs), scalars(words) {
+        size_t p = 0, s = 0;
+        for (auto c = entry.info.layout; *c; ++c)
+            args.push_back(*c == 'p' ? static_cast<void*>(&pointers[p++])
+                                     : static_cast<void*>(&scalars[s++]));
+        params = {block, nullptr, const_cast<void*>(entry.address), grid, args.data(), unsigned(shared)};
+    }
+};
+using NodeParams = std::variant<KernelParams, hipMemcpy3DParms, hipMemsetParams>;
 struct Command {
     hipGraphNodeType type;
     std::function<hipError_t(Runtime&)> run;
     std::shared_ptr<const Graph> child;
+    std::shared_ptr<const NodeParams> params;
     // Replacing a node must retire only its own buffer references.
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
     Command(hipGraphNodeType type, std::function<hipError_t(Runtime&)> fn)
@@ -64,9 +86,7 @@ struct Graph {
     std::map<uintptr_t, uint64_t> allocations;
     void remember(Command& cmd, const Allocation* a) {
         cmd.refs.emplace_back(reinterpret_cast<uintptr_t>(a->data), a->id);
-        use(a);
-    }
-    void use(const Allocation* a) {
+
         allocations.emplace(reinterpret_cast<uintptr_t>(a->data), a->id);
     }
 };
@@ -594,7 +614,12 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
             };
             if (r.capture) {
                 r.capture->commands.emplace_back(fill ? hipGraphNodeTypeMemset : hipGraphNodeTypeMemcpy, submit);
-                r.capture->remember(r.capture->commands.back(), d.span.alloc);
+                auto& cmd = r.capture->commands.back();
+                if (!fill) cmd.params = std::make_shared<NodeParams>(p);
+                else if (e.depth == 1 || e.height == p.dstPtr.ysize)
+                    cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
+                        d.data, 1, e.height * e.depth, d.pitch, unsigned(value) & 255u, e.width});
+                r.capture->remember(cmd, d.span.alloc);
                 if (!fill) r.capture->remember(r.capture->commands.back(), s.span.alloc);
                 return hipSuccess;
             }
@@ -731,7 +756,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
                           size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
-                          uint32_t vec2Mask, uint32_t vec4Mask) {
+                          uint32_t vec2Mask, uint32_t vec4Mask,
+                          const aurora::KernelRegistration* entry = nullptr) {
     if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
         return hipErrorNotSupported;
     if ((needsHalf || halfMask) && !r.hasHalf)
@@ -742,6 +768,9 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
     if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
         shared > limit - staticBytes)
         return hipErrorInvalidConfiguration;
+    std::vector<std::pair<uintptr_t, uint64_t>> refs;
+    if (capture) refs.reserve(pointers.size());
+    const size_t scalarCount = scalars.size();
     std::vector<VkDescriptorBufferInfo> buffers;
     buffers.reserve(pointers.size());
     if (subviews)
@@ -766,12 +795,34 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         }
         if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
             return hipErrorNotSupported;
+        if (capture) refs.emplace_back(reinterpret_cast<uintptr_t>(s.alloc->data), s.alloc->id);
         buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
     }
     if (capture) {
         if (auto e =
                 aurora::validateDispatch(r.props.limits, grid, block, code, bytes, buffers, scalars))
             return e;
+        // Address launches already hold the registry lock. For generated
+        // wrappers the code array identifies the corresponding host symbol.
+        std::shared_ptr<const NodeParams> params;
+        {
+            auto& table = registry();
+            std::unique_lock lock(table.mutex, std::defer_lock);
+            if (!entry) {
+                lock.lock();
+                entry = table.head;
+                while (entry && entry->info.code != code) entry = entry->next;
+            }
+            if (entry) {
+                const char* layout = entry->info.layout;
+                const size_t length = std::strlen(layout);
+                if (length != pointers.size() + scalarCount ||
+                    size_t(std::count(layout, layout + length, 'p')) != pointers.size())
+                    return hipErrorInvalidValue;
+                params = std::make_shared<NodeParams>(std::in_place_type<KernelParams>,
+                                                       *entry, grid, block, shared, pointers, scalars);
+            }
+        }
         // Module handles and wrapper arguments need not survive capture.
         std::vector<uint32_t> words(code, code + bytes / 4);
         capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared, words = std::move(words),
@@ -781,8 +832,9 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                             words.data(), words.size() * 4, buffers, scalars,
                             static_cast<uint32_t>(shared / 4));
         });
-        for (auto ptr : pointers)
-            capture->remember(capture->commands.back(), r.find(ptr).alloc);
+        capture->commands.back().params = std::move(params);
+        capture->allocations.insert(refs.begin(), refs.end());
+        capture->commands.back().refs = std::move(refs);
         return hipSuccess;
     }
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
@@ -836,7 +888,7 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     }
     return launchLocked(r, capture, grid, block, shared, stream, k.code, k.bytes, pointers,
                         std::move(scalars), k.staticBytes, k.dynamic, true, k.halfMask,
-                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask);
+                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, entry);
 }
 } // namespace
 
@@ -935,8 +987,15 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
             };
             if (r.capture) {
                 r.capture->commands.emplace_back(hipGraphNodeTypeMemcpy, submit);
-                r.capture->remember(r.capture->commands.back(), d.alloc);
-                r.capture->remember(r.capture->commands.back(), s.alloc);
+                auto& cmd = r.capture->commands.back();
+                hipMemcpy3DParms p{};
+                p.srcPtr = make_hipPitchedPtr(const_cast<void*>(src), spitch, width, height);
+                p.dstPtr = make_hipPitchedPtr(dst, dpitch, width, height);
+                p.extent = make_hipExtent(width, height, 1);
+                p.kind = kind;
+                cmd.params = std::make_shared<NodeParams>(p);
+                r.capture->remember(cmd, d.alloc);
+                r.capture->remember(cmd, s.alloc);
                 return hipSuccess;
             }
             auto e = submit(r);
@@ -1021,7 +1080,10 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
             };
             if (r.capture) {
                 r.capture->commands.emplace_back(hipGraphNodeTypeMemset, submit);
-                r.capture->remember(r.capture->commands.back(), d.alloc);
+                auto& cmd = r.capture->commands.back();
+                cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
+                    dst, sizeof(T), height, pitch, unsigned(value), count});
+                r.capture->remember(cmd, d.alloc);
                 return hipSuccess;
             }
             auto e = submit(r);
@@ -1516,6 +1578,8 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             Command command(type, {});
             Graph inputs;
             if (auto rc = prepare(r, inputs, command)) return rc;
+            if (command.child && !sameStructure(*old.commands[i].child, *command.child))
+                return hipErrorInvalidValue;
             auto next = std::make_shared<Graph>(old);
             next->commands[i] = std::move(command);
             next->allocations.clear();
@@ -1527,6 +1591,37 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             }
             if (target) target->data = std::move(next);
             else view.data = std::move(next);
+            return hipSuccess;
+        }
+        return hipErrorInvalidValue;
+    });
+}
+
+auto prepareChild(hipGraph_t child) {
+    return [child](Runtime& r, Graph& inputs, Command& command) {
+        auto it = r.graphs.find(child);
+        if (it == r.graphs.end()) return hipErrorInvalidValue;
+        command.child = it->second.data;
+        inputs.allocations = command.child->allocations;
+        command.refs.assign(inputs.allocations.begin(), inputs.allocations.end());
+        return hipSuccess;
+    };
+}
+
+template<class T>
+hipError_t readParams(hipGraphNode_t node, hipGraphNodeType kind, T* out) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        for (const auto& [handle, view] : r.graphs) {
+            auto i = view.index(node);
+            if (i == SIZE_MAX) continue;
+            const auto& command = view.data->commands[i];
+            if (command.type != kind) return hipErrorInvalidValue;
+            if (!command.params) return hipErrorNotSupported;
+            if constexpr (std::is_same_v<T, hipKernelNodeParams>)
+                *out = std::get<KernelParams>(*command.params).params;
+            else
+                *out = std::get<T>(*command.params);
             return hipSuccess;
         }
         return hipErrorInvalidValue;
@@ -1559,6 +1654,7 @@ static auto prepareMemset(const hipMemsetParams* params) {
         unsigned word = p.value;
         if (p.elementSize == 1) word = (word & 255u) * 0x01010101u;
         if (p.elementSize == 2) word = (word & 65535u) * 0x00010001u;
+        command.params = std::make_shared<NodeParams>(p);
         inputs.remember(command, d.alloc);
         command.run = [=](Runtime& ctx) {
             return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
@@ -1582,6 +1678,7 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params) {
             return hipErrorNotSupported;
         if (d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
             return hipErrorInvalidValue;
+        command.params = std::make_shared<NodeParams>(p);
         inputs.remember(command, d.span.alloc);
         inputs.remember(command, s.span.alloc);
         command.run = [=](Runtime& ctx) {
@@ -1609,6 +1706,10 @@ hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
     return appendNode(node, graph, deps, count, hipGraphNodeTypeKernel, prepareKernel(params));
 }
 
+hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams* params) {
+    return readParams(node, hipGraphNodeTypeKernel, params);
+}
+
 hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
                                         const hipKernelNodeParams* params) {
     return replaceNode(nullptr, node, hipGraphNodeTypeKernel, prepareKernel(params));
@@ -1619,7 +1720,6 @@ hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t n
     return replaceNode(&exec, node, hipGraphNodeTypeKernel, prepareKernel(params));
 }
 
-
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                                 const hipGraphNode_t* deps, size_t count) {
     return appendNode(node, graph, deps, count, hipGraphNodeTypeEmpty,
@@ -1629,21 +1729,22 @@ hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
 hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count, hipGraph_t child) {
     if (child == graph) return record(hipErrorInvalidValue);
-    return appendNode(node, graph, deps, count, hipGraphNodeTypeGraph,
-                      [&](Runtime& r, Graph& inputs, Command& command) {
-        auto it = r.graphs.find(child);
-        if (it == r.graphs.end()) return hipErrorInvalidValue;
-        command.child = it->second.data;
-        inputs.allocations = command.child->allocations;
-        command.refs.assign(inputs.allocations.begin(), inputs.allocations.end());
-        return hipSuccess;
-    });
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeGraph, prepareChild(child));
+}
+
+hipError_t hipGraphExecChildGraphNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                               hipGraph_t child) {
+    return replaceNode(&exec, node, hipGraphNodeTypeGraph, prepareChild(child));
 }
 
 hipError_t hipGraphAddMemsetNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipMemsetParams* params) {
     return appendNode(node, graph, deps, count, hipGraphNodeTypeMemset, prepareMemset(params));
+}
+
+hipError_t hipGraphMemsetNodeGetParams(hipGraphNode_t node, hipMemsetParams* params) {
+    return readParams(node, hipGraphNodeTypeMemset, params);
 }
 
 hipError_t hipGraphMemsetNodeSetParams(hipGraphNode_t node,
@@ -1656,11 +1757,14 @@ hipError_t hipGraphExecMemsetNodeSetParams(hipGraphExec_t exec, hipGraphNode_t n
     return replaceNode(&exec, node, hipGraphNodeTypeMemset, prepareMemset(params));
 }
 
-
 hipError_t hipGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipMemcpy3DParms* params) {
     return appendNode(node, graph, deps, count, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
+}
+
+hipError_t hipGraphMemcpyNodeGetParams(hipGraphNode_t node, hipMemcpy3DParms* params) {
+    return readParams(node, hipGraphNodeTypeMemcpy, params);
 }
 
 hipError_t hipGraphMemcpyNodeSetParams(hipGraphNode_t node,

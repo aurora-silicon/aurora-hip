@@ -186,6 +186,11 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
 hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
                            size_t shared = 0, hipStream_t stream = nullptr);
+hipError_t hipGraphExecChildGraphNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                               hipGraph_t child);
+hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams* params);
+hipError_t hipGraphMemcpyNodeGetParams(hipGraphNode_t node, hipMemcpy3DParms* params);
+hipError_t hipGraphMemsetNodeGetParams(hipGraphNode_t node, hipMemsetParams* params);
 hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
                                         const hipKernelNodeParams* params);
 hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,

@@ -329,3 +329,15 @@ command intact. Replacing the last use of an allocation removes it from
 that snapshot's preflight checks. Any remaining use, even in a nested
 graph, still requires the original allocation to be live. See the
 [parameter update client](../tests/graph_params.hip).
+
+`hipGraphKernelNodeGetParams`, `hipGraphMemsetNodeGetParams` and
+`hipGraphMemcpyNodeGetParams` read a graph node, including a captured
+operation. The kernel argument array and its slots belong to the graph.
+Treat them as read-only until the node changes or its graph is destroyed.
+For edits, pass a new argument array. A module dispatch without a registered
+host function and a captured volume fill with gaps between planes cannot
+be represented by those parameter structures and return `hipErrorNotSupported`.
+
+`hipGraphExecChildGraphNodeSetParams` replaces a nested snapshot when
+the replacement has the same edges, node kinds and nested structure.
+The replacement graph can close immediately after the call.
