@@ -727,3 +727,35 @@ checks including the sensitivity example. A separate NumPy comparison
 with seed 20261228 covered 96 random batched SYR2K shapes and 466,087
 output entries, including the untouched triangle. The largest absolute
 error against FP64 was 1.72e-6 or less. These were correctness tests.
+
+### December 28, 2026 – configured launches, external events and atomic counters
+
+At 9302897, the M1, M4 and M5 Max each passed 143 ARM64 programs,
+four capability overrides, live HIPRTC and 71 mapped tests on Linux
+daily41 with Vulkan Aurora 2084903cff9. This includes the previously
+pending M1 checks for graph composition, parameter changes and kernel
+libraries. All three matched every one of 282 FP32 and 282 Q4 decoder
+tokens. The [whitening example](../examples/mapped_whitening.py) checked
+16 input sets with eleven signals each against FP64. Maximum absolute
+errors were 1.03e-6 on M1 and 1.13e-6 on M4 and M5 Max.
+
+M4 and M5 Max also passed all 144 programs and four overrides at 5980cdb.
+The additions exercise three-dimensional launches with dynamic shared
+storage, packed arguments, timed launches of HIPRTC functions and
+[atomic bucket scatter](../examples/buckets.hip). All five input sets,
+including 8,197 observations in a single bin, passed the permutation
+and bucket-boundary checks. Nine shaders in four bundles passed Vulkan
+1.1 validation. M1 was reserved again for the expanded tests. M5 Ultra
+was occupied throughout this round.
+
+AMD gfx1151 passed 34 native SDK syntax checks and 70 executions. The
+expanded launch and HIPRTC library clients and the new bucket example
+also passed individually. Device-mode SYMM ran directly on AMD while
+Aurora captured both coefficient modes. Timestamp checks establish
+ordering and valid timing results only.
+
+At 5980cdb Framework passed 142 static checks with Clang validation
+and 200 shared checks. An additional 96 randomized mapped SYMM and TRSM
+cases with seed 327 covered both sides, both stored triangles and both
+transpose modes. Against FP64, the largest absolute residual across
+62,966 entries was below 1.46e-6.
