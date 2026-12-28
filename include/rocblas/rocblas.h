@@ -15,6 +15,7 @@ struct _rocblas_handle {
 using rocblas_handle = _rocblas_handle*;
 using rocblas_int = int32_t;
 using rocblas_stride = int64_t;
+enum rocblas_diagonal : int { rocblas_diagonal_non_unit = 131, rocblas_diagonal_unit = 132 };
 enum rocblas_side : int {
     rocblas_side_left = 141,
     rocblas_side_right = 142,
@@ -329,6 +330,29 @@ inline rocblas_status rocblas_ssyr2k(rocblas_handle h, rocblas_fill uplo, rocbla
         return rocblas_status_invalid_size;
     auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
     return status(hipblasSsyr2k(native(h), fill, op, n, k, alpha, a, lda, b, ldb, beta, c, ldc));
+}
+inline rocblas_status rocblas_strmm(rocblas_handle h, rocblas_side side, rocblas_fill uplo,
+                                    rocblas_operation trans, rocblas_diagonal diag, rocblas_int m,
+                                    rocblas_int n, const float* alpha, const float* a, rocblas_int lda,
+                                    const float* b, rocblas_int ldb, float* c, rocblas_int ldc) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t op;
+    if (!operation(trans, op) || (side != rocblas_side_left && side != rocblas_side_right) ||
+        (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper) ||
+        (diag != rocblas_diagonal_unit && diag != rocblas_diagonal_non_unit))
+        return rocblas_status_invalid_value;
+    const bool right = side == rocblas_side_right;
+    if (m < 0 || n < 0 || !validLd(lda, right ? n : m) || !validLd(ldb, m) || !validLd(ldc, m))
+        return rocblas_status_invalid_size;
+    if (b && b == c && ldb != ldc)
+        return rocblas_status_invalid_value;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    auto which = right ? HIPBLAS_SIDE_RIGHT : HIPBLAS_SIDE_LEFT;
+    auto diagonal = diag == rocblas_diagonal_unit ? HIPBLAS_DIAG_UNIT : HIPBLAS_DIAG_NON_UNIT;
+    return status(hipblasStrmm(native(h), which, fill, op, diagonal, m, n, alpha, a, lda,
+                               b, ldb, c, ldc));
 }
 inline rocblas_status rocblas_sdgmm(rocblas_handle h, rocblas_side side, rocblas_int m,
                                     rocblas_int n, const float* a, rocblas_int lda, const float* x,

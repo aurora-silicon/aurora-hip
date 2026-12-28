@@ -42,6 +42,18 @@ int main() {
     CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 14 && out[1] == 32 && out[2] == 128 && out[3] == 308);
 
+    // Apply the lower triangle of [[1,4],[2,5]] and solve it back.
+    CHECK(cublasStrmm(handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                      CUBLAS_DIAG_NON_UNIT, 2, 2, &one, x, 3, gram, 2, gram, 2)
+          == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 14 && out[1] == 188 && out[2] == 128 && out[3] == 1796);
+    CHECK(cublasStrsm(handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
+                      CUBLAS_DIAG_NON_UNIT, 2, 2, &one, x, 3, gram, 2)
+          == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 14 && out[1] == 32 && out[2] == 128 && out[3] == 308);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

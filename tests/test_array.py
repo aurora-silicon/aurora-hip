@@ -79,6 +79,89 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.dgmm(a, cols, a, left=False)
 
+    def test_trmm_graph(self):
+        rng = np.random.default_rng(599)
+        ctx = ar._context()
+        shape = (13, 21)
+        for upper, left, trans, unit in itertools.product((False, True), repeat=4):
+            order = shape[0 if left else 1]
+            with (self.subTest(upper=upper, left=left, transpose=trans, unit=unit),
+                  ar.Array((order, order)) as a, ar.Array(shape) as b, ar.Array(shape) as out):
+                with (patch.object(ctx, 'trmm', wraps=ctx.trmm) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    result = ar.trmm(a, b, out, upper=upper, left=left, transpose=trans,
+                                     unit=unit, alpha=-.75)
+                    self.assertIs(result, out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for slot, arr in ((8, a), (10, b), (12, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                mask = np.tri(order, k=-int(unit), dtype=bool)
+                for _ in range(2):
+                    raw = rng.integers(-5, 6, a.shape).astype(np.float32)
+                    stored = np.where(mask.T if upper else mask, raw, np.nan)
+                    a.numpy()[:] = stored
+                    data = rng.integers(-7, 8, shape).astype(np.float32)
+                    b.numpy()[:] = data
+                    out.numpy().fill(np.nan)
+                    mat = np.triu(raw) if upper else np.tril(raw)
+                    if unit:
+                        np.fill_diagonal(mat, 1)
+                    op = mat.T if trans else mat
+                    expected = -.75 * (op @ data if left else data @ op)
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(a.numpy(), stored)
+                    np.testing.assert_array_equal(b.numpy(), data)
+                graph.close()
+
+    def test_trmm_in_place(self):
+        # In-place traversal must consume the original values, even when
+        # there are more independent systems than lanes in a block.
+        rng = np.random.default_rng(329)
+        for left, upper, trans in itertools.product((True, False), repeat=3):
+            shape = (17, 133) if left else (133, 17)
+            with ar.Array((17, 17)) as a, ar.Array(shape) as b:
+                with ar.capture() as graph:
+                    ar.trmm(a, b, b, upper=upper, left=left, transpose=trans)
+                self.addCleanup(graph.close)
+                for _ in range(3):
+                    raw = rng.integers(-2, 3, a.shape).astype('f')
+                    tri = np.triu(raw) if upper else np.tril(raw)
+                    a.numpy()[:] = raw
+                    x = rng.integers(-7, 8, shape).astype('f')
+                    b.numpy()[:] = x
+                    op = tri.T if trans else tri
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(b.numpy(), op @ x if left else x @ op)
+                graph.close()
+
+    def test_trmm_zero_and_invalid(self):
+        with (ar.Array((3, 3)) as a, ar.Array((3, 2)) as b, ar.Array((3, 2)) as out,
+              ar.Array((3, 3)) as square, ar.Array(3) as vec,
+              ar.Array((3, 3), np.float16) as half):
+            for arr in (a, b, out):
+                arr.numpy().fill(np.nan)
+            ar.trmm(a, b, out, alpha=0)
+            ar.synchronize()
+            np.testing.assert_array_equal(out.numpy(), 0)
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                ar.trmm(a, square, a)
+            for args in ((a, b, square), (a, vec, out), (b, b, out), (a, vec, vec)):
+                with self.assertRaises(ValueError):
+                    ar.trmm(*args)
+            with self.assertRaises(ValueError):
+                ar.trmm(a, b, out, left=False)
+            for args in ((half, b, out), (a, half, square), (a, square, half)):
+                with self.assertRaises(TypeError):
+                    ar.trmm(*args)
+            out.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.trmm(a, b, out)
+
     def test_trsm_graph(self):
         rng = np.random.default_rng(254)
         ctx = ar._context()

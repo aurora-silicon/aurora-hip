@@ -722,6 +722,70 @@ class Frontend(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'one argument'):
                 hipvk.shader(args, f'out[0] = int({name}(1.0f, 2.0f));')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fast_math_client(self, compile_shader):
+        source = (Path(__file__).parent / 'fast_math.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            for op in ('saturatef', 'expf', 'exp10f', 'logf', 'log2f', 'log10f',
+                       'fdividef', 'powf', 'sinf', 'cosf', 'tanf'):
+                self.assertEqual(code.count(f'float hipvk_fast_{op}('), 1)
+                self.assertIn(f'= hipvk_fast_{op}(', code)
+            self.assertIn('mag == 0u || mag > 0x7f800000u', code)
+            self.assertIn('bits > 0x3f800000u ? 1.0 : x', code)
+            self.assertIn('return x / y;', code)
+            self.assertIn('return pow(x, y);', code)
+            self.assertIn('return exp2(x * 3.3219280948873623);', code)
+            self.assertIn('return log2(x) * 0.3010299956639812;', code)
+            self.assertEqual(code.count('void hipvk_sincosf('), 1)
+            self.assertLess(code.index('void hipvk_sincosf('), code.index('float hipvk_fast_sinf('))
+            self.assertIn('hipvk_sincosf(v_x, v_s, v_c);', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fast_math_reachability(self, compile_shader):
+        hipvk.translate("""
+            __device__ float fast(float x) { return __sinf(x); }
+            __global__ void trig(float* p) { p[0] = fast(p[1]); }
+            __global__ void other(float* p) { p[0] = expf(p[1]); }
+        """)
+        trig, other = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertIn('void hipvk_sincosf(', trig)
+        self.assertLess(trig.index('float hipvk_fast_sinf('), trig.index('float hipvk_fn_fast('))
+        self.assertNotIn('hipvk_fast_cosf', trig)
+        self.assertNotIn('hipvk_fast_', other)
+        self.assertNotIn('hipvk_sincosf', other)
+
+    def test_fast_math_evaluation(self):
+        code, info = hipvk.shader(hipvk.arguments('float* p'), """
+            unsigned i = 0u;
+            float x = 1.25f;
+            float s, c;
+            __sincosf(p[i++], &s, &c);
+            p[5] = __saturatef(__fdividef(__expf(x++), c)) + s;
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertEqual(code.count('v_x++'), 1)
+        self.assertIn('hipvk_fast_saturatef(hipvk_fast_fdividef(hipvk_fast_expf(v_x++), v_c))', code)
+        self.assertEqual((info.needs_half, info.subgroup_ops, info.static_bytes), (False, 0, 0))
+
+    def test_fast_math_limits(self):
+        args = hipvk.arguments('float* p, float x')
+        for expr in ['__saturatef()', '__expf(x, x)', '__log2f(x,)', '__sinf(x,x)',
+                     '__cosf()', '__fdividef(x)', '__fdividef(,x)', '__powf(x,x,x)',
+                     '__sincosf(x, &s)', '__sincosf(x, &s, &s)', '__sincosf(x, &s, &p[0])']:
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, expr.split('(')[0]):
+                hipvk.shader(args, f'float s, c; {expr};')
+
+    @unittest.skipUnless(shutil.which('clang++'), 'optional Clang HIP validation')
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fast_math_clang_diagnostics(self, compile_shader):
+        for expr in ['__fdividef(x)', '__expf(p)', '__sincosf(x, &s, &i)']:
+            with self.subTest(expr=expr), self.assertRaisesRegex(ValueError, 'Clang rejected'):
+                hipvk.translate('__global__ void k(float* p, float x) { float s; int i; '
+                                + expr + '; }', validate=True)
+        compile_shader.assert_not_called()
+
     def test_special_math(self):
         source = (Path(__file__).parent / 'special_math.hip').read_text()
         self.assertIn('hipError_t special_math', hipvk.translate(source))

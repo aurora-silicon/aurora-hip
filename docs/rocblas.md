@@ -14,7 +14,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
 | Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
-| Matrices | `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
+| Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
 New handles select the default stream and `rocblas_pointer_mode_host`.
@@ -34,6 +34,13 @@ length or increment yields zero. Use device pointer mode during graph
 capture and keep the handle alive through replay. See the
 [hipBLAS magnitude extrema notes](blas.md#fp32-magnitude-extrema)
 for tie handling and workspace lifetime.
+
+`rocblas_strmm` multiplies B by a triangular A on the left or right.
+Use `rocblas_diagonal_unit` to skip the stored diagonal or
+`rocblas_diagonal_non_unit` to read it. In-place multiplication requires
+B and C to have identical pointers and leading dimensions. See the
+[triangular product example](blas.md#fp32-triangular-matrix-multiplication)
+for storage and graph capture rules.
 
 `rocblas_sdgmm` scales rows with `rocblas_side_left` and columns with
 `rocblas_side_right`. The diagonal is a device vector and accepts signed

@@ -219,7 +219,28 @@ SPECIAL_MATH = {
                            (floatBitsToUint(y) & 0x80000000u));
 }""",
 }
+# Keep the shader's floating-point mode intact. Typed helper arguments
+# evaluate each operand once, even for the multi-step trig operations.
+FAST_MATH = {
+    '__saturatef': (1, """uint bits = floatBitsToUint(x);
+    uint mag = bits & 0x7fffffffu;
+    if (mag == 0u || mag > 0x7f800000u) return x;
+    if ((bits & 0x80000000u) != 0u) return 0.0;
+    return bits > 0x3f800000u ? 1.0 : x;"""),
+    '__expf': (1, 'return exp(x);'),
+    '__exp10f': (1, 'return exp2(x * 3.3219280948873623);'),
+    '__logf': (1, 'return log(x);'),
+    '__log2f': (1, 'return log2(x);'),
+    '__log10f': (1, 'return log2(x) * 0.3010299956639812;'),
+    '__fdividef': (2, 'return x / y;'),
+    '__powf': (2, 'return pow(x, y);'),
+    '__sinf': (1, 'float s, c; hipvk_sincosf(x, s, c); return s;'),
+    '__cosf': (1, 'float s, c; hipvk_sincosf(x, s, c); return c;'),
+    '__tanf': (1, 'float s, c; hipvk_sincosf(x, s, c); return s / c;'),
+}
 MATH = {
+    **{name: 'hipvk_fast_' + name[2:] for name in FAST_MATH},
+    '__sincosf': 'hipvk_sincosf',
     **{name: 'hipvk_' + name for name in SPECIAL_MATH},
     **{name: 'hipvk_' + name for name in ROUNDING},
     '__fsub_rn': 'hipvk_fsub_rn',
@@ -484,10 +505,14 @@ def clang_preamble():
         lines.append(f'__device__ {result} {name}({arg}, {arg});')
     lines.append('__device__ int __ffs(unsigned);')
     for name in MATH:
-        if name == 'sincosf':
-            lines.append('__device__ void sincosf(float, float*, float*);')
+        if name in ('sincosf', '__sincosf'):
+            lines.append(f'__device__ void {name}(float, float*, float*);')
             continue
-        arity = {'copysignf': 2, '__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
+        if name in FAST_MATH:
+            arity = FAST_MATH[name][0]
+        else:
+            arity = {'copysignf': 2, '__fsub_rn': 2, 'fmaf': 3,
+                     'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
     return '\n'.join(lines) + '\n'
 
@@ -1092,19 +1117,19 @@ def validate_reference_calls(body, helpers, references):
                     raise ValueError(f'{name}: reference calls require side-effect-free inputs')
 
 
-def sincos_call(body, start, storage, helpers, masks, references):
-    args, end = call_arguments(body, start, 'sincosf')
+def sincos_call(body, start, name, storage, helpers, masks, references):
+    args, end = call_arguments(body, start, name)
     if len(args) != 3 or not args[0]:
-        raise ValueError('expected sincosf(angle, &sine, &cosine)')
+        raise ValueError(f'expected {name}(angle, &sine, &cosine)')
     declared = writable_locals(body[:start], references)
     outputs = []
     for arg in args[1:]:
         address = re.fullmatch(rf'&\s*({IDENT})', arg)
         if not address or declared.get(address[1]) != 'float' or address[1] in storage:
-            raise ValueError('sincosf outputs must be addresses of writable local float variables')
+            raise ValueError(f'{name} outputs must be addresses of writable local float variables')
         outputs.append('v_' + address[1])
     if outputs[0] == outputs[1]:
-        raise ValueError('sincosf outputs must be distinct')
+        raise ValueError(f'{name} outputs must be distinct')
     angle = lower_body(args[0], storage, helpers, masks)
     return f'hipvk_sincosf({angle}, {outputs[0]}, {outputs[1]})', end
 
@@ -1336,8 +1361,14 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             arg = lower_body(args[0], storage, helpers, masks)
             output.append(BIT_OPS[value][2].format(arg))
             continue
-        elif value == 'sincosf':
-            expression, pos = sincos_call(body, match.end(), storage, helpers, masks, references)
+        elif value in FAST_MATH:
+            args, _ = call_arguments(body, match.end(), value)
+            arity = FAST_MATH[value][0]
+            if len(args) != arity or not all(args):
+                raise ValueError(f'{value} expects {arity} float argument(s)')
+            value = MATH[value]
+        elif value in ('sincosf', '__sincosf'):
+            expression, pos = sincos_call(body, match.end(), value, storage, helpers, masks, references)
             output.append(expression)
             continue
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
@@ -1516,6 +1547,12 @@ def shader(args, body, helpers=None):
         lines.insert(2, f'{shader_type(result)} hipvk_pack_{op}({fields}) {{ return {expr}; }}')
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
+    # Insert these before discovering special functions so the trigonometric
+    # wrappers can depend on the shared range-reduction implementation.
+    for name, (arity, implementation) in FAST_MATH.items():
+        if any(re.search(rf'\b{MATH[name]}\s*\(', line) for line in lines):
+            params = 'float x' if arity == 1 else 'float x, float y'
+            lines.insert(2, f'float {MATH[name]}({params}) {{\n    {implementation}\n}}')
     for name, implementation in SPECIAL_MATH.items():
         if any(re.search(rf'\b{MATH[name]}\s*\(', line) for line in lines):
             lines.insert(2, implementation)

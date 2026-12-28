@@ -180,6 +180,20 @@ inline cublasStatus_t cublasSdgmm(cublasHandle_t h, cublasSideMode_t side, int m
         m, n, a, lda, x, incx, c, ldc));
 }
 
+inline cublasStatus_t cublasStrmm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo,
+                                  cublasOperation_t op, cublasDiagType_t diag, int m, int n,
+                                  const float* alpha, const float* a, int lda, const float* b, int ldb,
+                                  float* c, int ldc) {
+    if ((side != CUBLAS_SIDE_LEFT && side != CUBLAS_SIDE_RIGHT) ||
+        (uplo != CUBLAS_FILL_MODE_LOWER && uplo != CUBLAS_FILL_MODE_UPPER) ||
+        (diag != CUBLAS_DIAG_NON_UNIT && diag != CUBLAS_DIAG_UNIT))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return aurora::cublas::status(hipblasStrmm(
+        h, side == CUBLAS_SIDE_LEFT ? HIPBLAS_SIDE_LEFT : HIPBLAS_SIDE_RIGHT,
+        uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER,
+        aurora::cublas::operation(op), diag == CUBLAS_DIAG_UNIT ? HIPBLAS_DIAG_UNIT : HIPBLAS_DIAG_NON_UNIT,
+        m, n, alpha, a, lda, b, ldb, c, ldc));
+}
 inline cublasStatus_t cublasStrsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo,
                                   cublasOperation_t op, cublasDiagType_t diag, int m, int n,
                                   const float* alpha, const float* a, int lda, float* b, int ldb) {

@@ -894,6 +894,36 @@ subsequent operation. The generated GLSL uses a `precise` intermediate.
 This keeps the centering step of softmax intact before exponentiation.
 Subnormal handling still depends on the Vulkan device.
 
+## Fast FP32 intrinsics
+
+The following HIP calls accept scalar FP32 arguments. They select
+individual operations and leave the rest of the shader's floating-point
+mode unchanged. Each argument is evaluated once.
+
+| HIP call | Vulkan shader calculation |
+| --- | --- |
+| `__saturatef(x)` | Clamp to [0, 1], preserving a NaN or either signed zero |
+| `__expf(x)`, `__logf(x)`, `__log2f(x)` | GLSL `exp`, `log`, `log2` |
+| `__exp10f(x)`, `__log10f(x)` | `exp2(x * log2(10))`, `log2(x) * log10(2)` with FP32 constants |
+| `__fdividef(x, y)`, `__powf(x, y)` | FP32 division, GLSL `pow` |
+| `__sinf(x)`, `__cosf(x)`, `__sincosf(x, &s, &c)` | The same radian range reduction and output rules as `sincosf` below |
+| `__tanf(x)` | Sine divided by cosine after the same reduction |
+
+For portable results use finite inputs, positive logarithm arguments
+and power bases, and nonzero divisors. Avoid tangent poles and ranges
+that overflow or underflow. Saturation also maps negative infinity to
+zero and positive infinity to one. Its NaN and signed-zero behavior
+follows the comparison-based AMD HIP implementation.
+
+The fast spellings provide source compatibility. Precision and throughput
+depend on the Vulkan implementation. There is no promise of a speedup,
+correct rounding or bitwise agreement with AMD native intrinsics.
+The [fast math test](../tests/fast_math.hip) checks saturation exactly
+(including zero signs and NaN classification). For the other operations
+it compares a bounded set of inputs against double-precision CPU results
+using `2e-5 * (1 + abs(reference))` as the allowed absolute error. This
+tolerance applies only to those samples.
+
 ## FP32 special functions
 
 `sincosf(x, &s, &c)` evaluates its angle in radians once and writes

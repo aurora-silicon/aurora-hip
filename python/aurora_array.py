@@ -111,8 +111,9 @@ class _Context:
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
-        self.trsm = _bind(blas, 'hipblasStrsm', _P, _I, _I, _I, _I, _I, _I,
-                          _FP, _P, _I, _P, _I)
+        triangular = (_P, _I, _I, _I, _I, _I, _I, _FP, _P, _I, _P, _I)
+        self.trsm = _bind(blas, 'hipblasStrsm', *triangular)
+        self.trmm = _bind(blas, 'hipblasStrmm', *triangular, _P, _I)
         self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
                           _FP, _P, _I, _FP, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
@@ -411,8 +412,7 @@ def dgmm(a, x, out, *, left=True):
     return out
 
 
-def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
-    """Multiply b by the symmetric matrix a using its selected triangle."""
+def _side_product(a, b, out, left, upper, *, inplace=False):
     mat, src, dst = map(_storage, (a, b, out))
     if any(t.dtype != np.float32 for t in (mat, src, dst)):
         raise TypeError('expected float32 matrices')
@@ -421,13 +421,30 @@ def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
     m, n = src.shape
     order = m if left else n
     if mat.shape != (order, order):
-        raise ValueError('incompatible symmetric matrix shape')
-    if dst is src or dst is mat:
-        raise ValueError('output must be distinct from inputs')
-    ctx = _context()
+        raise ValueError('incompatible square matrix shape')
+    if dst is mat or (dst is src and not inplace):
+        raise ValueError('output must be distinct from A and any read-only operand')
     # Transpose the row-major equation, reversing both side and triangle.
-    ctx.symm(ctx.handle, 142 if left else 141, 122 if upper else 121, n, m,
-             c.byref(_F(alpha)), mat.ptr, order, src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
+    return mat, src, dst, 142 if left else 141, 122 if upper else 121
+
+
+def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
+    """Multiply b by the symmetric matrix a using its selected triangle."""
+    mat, src, dst, side, triangle = _side_product(a, b, out, left, upper)
+    m, n = src.shape
+    ctx = _context()
+    ctx.symm(ctx.handle, side, triangle, n, m, c.byref(_F(alpha)), mat.ptr, mat.shape[0],
+             src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
+    return out
+
+
+def trmm(a, b, out, *, upper=False, left=True, transpose=False, unit=False, alpha=1):
+    """Queue out = alpha * op(a) @ b or alpha * b @ op(a) using triangular a."""
+    mat, src, dst, side, triangle = _side_product(a, b, out, left, upper, inplace=True)
+    m, n = src.shape
+    ctx = _context()
+    ctx.trmm(ctx.handle, side, triangle, 112 if transpose else 111, 132 if unit else 131,
+             n, m, c.byref(_F(alpha)), mat.ptr, mat.shape[0], src.ptr, n, dst.ptr, n)
     return out
 
 

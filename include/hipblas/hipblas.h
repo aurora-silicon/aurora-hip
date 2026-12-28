@@ -134,6 +134,10 @@ hipblasStatus_t hipblasSsyrkStridedBatched(
     hipblasHandle_t handle, hipblasFillMode_t uplo, hipblasOperation_t transA,
     int n, int k, const float* alpha, const float* a, int lda, hipblasStride strideA,
     const float* beta, float* c, int ldc, hipblasStride strideC, int batchCount);
+hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
+                             const float* alpha, const float* a, int lda, const float* b, int ldb,
+                             float* c, int ldc);
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
                              const float* alpha, const float* a, int lda, float* b, int ldb);

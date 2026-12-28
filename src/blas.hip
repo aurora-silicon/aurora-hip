@@ -739,6 +739,38 @@ __global__ void ssyr2k_kernel(unsigned n, unsigned k, unsigned upper,
     }
 }
 
+// Treat a right product as a left product on transposed views. In-place
+// launches use exactly one lane per independent vector. Traversing lower
+// products backwards (upper forwards) preserves all unread source entries.
+__global__ void strmm_kernel(unsigned order, unsigned systems, const float* a, unsigned a0,
+                             unsigned ar, unsigned ac, const float* b, unsigned b0, unsigned br,
+                             unsigned bc, float* c, unsigned c0, unsigned cr, unsigned cc,
+                             unsigned lower, unsigned unit, float hostAlpha, const float* coeff,
+                             unsigned coeff0, unsigned device, unsigned inplace) {
+    float alpha = device != 0u ? coeff[coeff0] : hostAlpha;
+    for (unsigned j = blockIdx.y * blockDim.y + threadIdx.y; j < systems; j += gridDim.y * blockDim.y) {
+        unsigned src = b0 + j * bc;
+        unsigned dst = c0 + j * cc;
+        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < order; i += gridDim.x * blockDim.x) {
+            unsigned row = lower != 0u ? order - 1u - i : i;
+            float result = 0.0f;
+            if (alpha != 0.0f) {
+                unsigned begin = lower != 0u ? 0u : row;
+                unsigned end = lower != 0u ? row + 1u : order;
+                float sum = 0.0f;
+                for (unsigned k = begin; k < end; ++k) {
+                    float element = 1.0f;
+                    if (unit == 0u || k != row) element = a[a0 + row * ar + k * ac];
+                    float value = inplace != 0u ? c[dst + k * cr] : b[src + k * br];
+                    sum += element * value;
+                }
+                result = alpha * sum;
+            }
+            c[dst + row * cr] = result;
+        }
+    }
+}
+
 // One invocation performs substitution for one independent right-hand
 // side. Previously solved components stay in B and have a single owner.
 // For right-side solves, the host passes strides for the transposed equation.
@@ -1530,6 +1562,65 @@ hipblasStatus_t hipblasSsyr2kStridedBatched(
     int ldc, hipblasStride strideC, int batchCount) {
     return symmetric_rank_k(handle, uplo, transA, n, k, alpha, a, lda, strideA, beta, c, ldc,
                             strideC, batchCount, true, b, ldb, strideB);
+}
+
+hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
+                             const float* alpha, const float* a, int lda, const float* b, int ldb,
+                             float* c, int ldc) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || (side != HIPBLAS_SIDE_LEFT && side != HIPBLAS_SIDE_RIGHT) ||
+        (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER) ||
+        (diag != HIPBLAS_DIAG_NON_UNIT && diag != HIPBLAS_DIAG_UNIT))
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    const bool right = side == HIPBLAS_SIDE_RIGHT;
+    const int order = right ? n : m;
+    const int systems = right ? m : n;
+    if (m < 0 || n < 0 || lda < std::max(1, order) || ldb < std::max(1, m) ||
+        ldc < std::max(1, m)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    const bool inplace = b == c;
+    if (!alpha || (inplace && ldb != ldc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    View vc;
+    const auto lastC = last_element(m, n, ldc);
+    if (!view(c, lastC, vc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto separate = [&](const float* ptr, uint64_t last, View& v) {
+        return view(ptr, last, v) && (v.base != vc.base || v.offset > vc.offset + lastC ||
+                                     vc.offset > v.offset + last);
+    };
+    auto ctx = static_cast<Context*>(handle);
+    bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    View va = vc, vb = vc, coeff = vc;
+    float scale = 0;
+    if (device && !separate(alpha, 0, coeff)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (device && (!a || !b)) {
+        // A device scalar can change between replays. Only allow a missing
+        // operand if we can verify zero alpha and freeze it for this launch.
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        device = false;
+    }
+    if (!device) {
+        auto rc = scalar(handle, alpha, scale);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+    }
+    if (device || scale != 0) {
+        if (!separate(a, last_element(order, order, lda), va) ||
+            (!inplace && !separate(b, last_element(m, n, ldb), vb)))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    const bool transpose = (transA != HIPBLAS_OP_N) != right;
+    const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
+    dim3 block = inplace ? dim3(1, 128) : dim3(16, 8);
+    dim3 grid(inplace ? 1u : groups(order, 16), groups(systems, block.y));
+    return status(hipLaunchKernelGGL(strmm_kernel, grid, block, 0, ctx->stream,
+        order, systems, va.base, va.offset, transpose ? lda : 1, transpose ? 1 : lda,
+        vb.base, vb.offset, right ? ldb : 1, right ? 1 : ldb,
+        vc.base, vc.offset, right ? ldc : 1, right ? 1 : ldc, unsigned(lower),
+        unsigned(diag == HIPBLAS_DIAG_UNIT), scale, coeff.base, coeff.offset,
+        unsigned(device), unsigned(inplace)));
 }
 
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

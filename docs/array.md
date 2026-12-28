@@ -137,6 +137,37 @@ square FP32 matrix `a`. The operation reflects the other triangle while
 reading. Supply separate FP32 matrices of identical shape for `b` and
 `out`. Host coefficients are copied during capture.
 
+### Triangular matrix products
+
+`ar.trmm(a, b, out, *, upper=False, left=True, transpose=False, unit=False, alpha=1)`
+multiplies a dense matrix by a triangular matrix and returns `out`.
+Use FP32 matrices with matching shapes for `b` and `out`. For an in-place
+product pass `b` itself as `out`. The kernel traverses each row or column
+in dependency order without a temporary allocation. A distinct output
+allows independent invocations for every element. Keep `a` separate from
+the output in both cases.
+
+| For B of shape (M, N) | Shape of A | Result |
+| --- | --- | --- |
+| `left=True` | (M, M) | `alpha * (op(A) @ B)` |
+| `left=False` | (N, N) | `alpha * (B @ op(A))` |
+
+The default reads the lower triangle. Set `upper=True` for the upper
+triangle. The selection applies to stored A before `transpose=True`
+transposes the triangular matrix. With `unit=True` the operation uses
+ones on the diagonal and ignores the stored diagonal entries. The
+operation captures the scalar and flags by value and reads the current
+matrix contents on each graph replay.
+
+```python
+with ar.Array((2, 2)) as a, ar.Array((2, 3)) as b, ar.Array((2, 3)) as out:
+    a.numpy()[:] = [[2, np.nan], [1, 3]]
+    b.numpy()[:] = [[1, 2, 3], [4, 5, 6]]
+    ar.trmm(a, b, out)
+    ar.synchronize()
+    np.testing.assert_array_equal(out.numpy(), [[2, 4, 6], [13, 17, 21]])
+```
+
 ## In-place triangular solves
 
 `ar.trsm(a, b, *, upper=False, left=True, transpose=False, unit=False, alpha=1)`

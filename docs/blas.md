@@ -34,6 +34,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSsyr2k` | Update one triangle of C with two symmetric product terms | Column-major matrices |
 | `hipblasSsyr2kStridedBatched` | One symmetric rank-2k update per batch | Strides count floats |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
+| `hipblasStrmm` | Multiply by a triangular matrix on either side | Column-major matrices |
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
@@ -59,13 +60,13 @@ with `hipblasDestroy` to release any temporary reduction storage.
   skips the old output value for zero β. A zero inner dimension in GEMM
   skips α too. Keep output and input views disjoint except for in-place
   SCAL, the right-hand side of TRSM, identical SAXPY vectors and the
-  exact in-place DGMM and GEAM cases below.
+  exact in-place DGMM, GEAM and TRMM cases below.
 - Strided batches use one dispatch with the batch index on the z axis.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -397,6 +398,46 @@ same alpha and beta. One GPU dispatch processes the entire batch.
 [The SYR2K test](../tests/syr2k.cpp) compares both triangles and all
 three transpose flags with a double-precision reference. It also checks
 zero coefficients, K = 0 and graph replay with changed input values.
+
+## FP32 triangular matrix multiplication
+
+`hipblasStrmm` multiplies a general M × N matrix B by a triangular
+matrix A and writes an M × N matrix C. Choose the side and size of A
+according to the desired product.
+
+| Side | Shape of A | Result |
+| --- | --- | --- |
+| `HIPBLAS_SIDE_LEFT` | M × M | C = α op(A) B |
+| `HIPBLAS_SIDE_RIGHT` | N × N | C = α B op(A) |
+
+The fill flag names the **stored** triangle of A, before applying
+the transpose. For FP32, `HIPBLAS_OP_T` and `HIPBLAS_OP_C` have the
+same effect. `HIPBLAS_DIAG_UNIT` treats the diagonal as ones without
+reading it. Choose `HIPBLAS_DIAG_NON_UNIT` to use the stored diagonal.
+Use column-major matrices with leading dimensions at least their row
+counts. For example, multiply B by a transposed unit lower triangular
+matrix on the right.
+
+```cpp
+const float alpha = 1;
+auto status = hipblasStrmm(handle, HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_LOWER,
+                          HIPBLAS_OP_T, HIPBLAS_DIAG_UNIT, m, n, &alpha,
+                          a, lda, b, ldb, c, ldc);
+```
+
+For separate outputs, each GPU lane computes one entry at a time.
+For in-place multiplication, pass B as C with `ldb == ldc`. A single
+lane then updates each independent column or row in an order that
+preserves unread values. This requires no workspace. Partial overlap
+between B and C is unsupported. Keep A and the device coefficient
+separate from C, including internal padding.
+
+Zero alpha writes zeros without reading A or B. Graph replay uses the
+captured host coefficient or the current device coefficient. Supply
+valid input buffers when capturing in device pointer mode. The
+[TRMM test](../tests/trmm.cpp) exercises both sides, both triangles,
+all transpose flags, unit and stored diagonals, separate and in-place
+outputs, and graph replay against dense CPU products.
 
 ## FP32 triangular solves
 

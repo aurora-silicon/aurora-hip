@@ -87,6 +87,8 @@ def main():
             ('tests/syr2k.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/symm.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/dgmm.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/trmm.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/fast_math.hip', []),
             ('tests/fixed_width.hip', []),
             ('tests/atomics.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
