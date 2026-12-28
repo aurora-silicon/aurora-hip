@@ -59,6 +59,42 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
 
+## Warp shuffles
+
+The device expression `warpSize` reports the native Vulkan subgroup size.
+Check `hipDeviceProp_t::hasShuffle` on the host before using shuffles.
+The corresponding host width is `hipDeviceProp_t::warpSize`. This can
+vary between GPUs. The compiler uses `gl_SubgroupInvocationID` for lane
+positions. It does not infer them from the workgroup's thread indices.
+
+For 32-bit `float`, `int` and `unsigned` values, the following forms
+exchange values between active lanes of the current subgroup.
+
+| Call | Source within each partition |
+| --- | --- |
+| `__shfl(x, source, width)` | Lane `source` modulo `width` |
+| `__shfl_xor(x, mask, width)` | Current lane XOR `mask`, with `mask < width` |
+| `__shfl_up(x, delta, width)` | Current lane minus `delta`, or itself below the lower bound |
+| `__shfl_down(x, delta, width)` | Current lane plus `delta`, or itself beyond the upper bound |
+
+Omit `width` or pass `warpSize` for a full subgroup. An explicit width
+must be a decimal power-of-two literal from 1 through 128, optionally
+suffixed with `u`. It divides the native subgroup into contiguous lane
+partitions. The runtime rejects widths larger than the native subgroup.
+Use nonnegative selectors. CUDA masked `_sync` variants are unsupported.
+
+All participating lanes must execute the same collective and every
+source lane must be active. Reading an inactive lane in a partial or
+divergent subgroup has undefined results. Prefer full subgroups. Code
+that assumes contiguous `threadIdx.x` values occupy adjacent lanes
+depends on device-specific mapping. The [shuffle test](../tests/shuffle.hip)
+discovers this mapping with broadcasts.
+
+Version 5 HIPRTC bundles add the required Vulkan subgroup operation bits
+and the largest explicit partition width. Only `warpSize` needs basic
+subgroup support alone. The four shuffle forms use the basic and shuffle
+features, including when called through a device helper.
+
 ## Half precision
 
 Include `<hip/hip_fp16.h>` in HIP source to use `half` or `__half`.

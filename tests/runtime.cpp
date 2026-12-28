@@ -66,7 +66,17 @@ int main() {
     REQUIRE(hipStreamCreate(&stream) == hipSuccess);
     REQUIRE(hipStreamDestroy(stream) == hipSuccess);
     hipStream_t nextStream;
-    REQUIRE(!hipStreamCreate(&nextStream));
+    REQUIRE(hipStreamCreateWithFlags(&nextStream, 2) == hipErrorInvalidValue);
+    REQUIRE(!hipStreamCreateWithFlags(&nextStream, hipStreamNonBlocking));
+    unsigned flags = 0;
+    REQUIRE(!hipStreamGetFlags(nextStream, &flags) && flags == hipStreamNonBlocking);
+    REQUIRE(!hipStreamGetFlags(nullptr, &flags) && flags == hipStreamDefault);
+    unsigned* result;
+    REQUIRE(!hipMallocManaged(&result, sizeof(*result)));
+    *result = 0;
+    REQUIRE(!hipMemsetAsync(result, 0x5a, sizeof(*result), nextStream));
+    REQUIRE(!hipDeviceSynchronize() && *result == 0x5a5a5a5au);
+    REQUIRE(!hipFree(result));
     REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
     REQUIRE(!hipStreamDestroy(nextStream));
     std::puts("allocation bounds, errors and handles passed");

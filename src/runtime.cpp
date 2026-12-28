@@ -10,6 +10,7 @@
 #include <utility>
 
 struct ihipStream_t {
+    unsigned flags{};
     uint64_t tail{};
 };
 struct ihipEvent_t {
@@ -57,7 +58,7 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
-    uint32_t family{}, timestampBits{}, subgroupSize{};
+    uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{};
     size_t totalGlobalMem{};
     bool hasHalf{};
     VkPhysicalDeviceProperties props{};
@@ -85,13 +86,20 @@ struct Runtime {
             return invalidate();
         return hipSuccess;
     }
-    uint64_t defaultTail{};
+    uint64_t defaultTail{}, blockingTail{};
     uint64_t tail(hipStream_t stream) const {
-        return stream ? std::max(streams.at(stream)->tail, defaultTail) : aurora::submitted();
+        if (!stream)
+            return blockingTail;
+        auto& info = *streams.at(stream);
+        return info.flags & hipStreamNonBlocking ? info.tail : std::max(info.tail, defaultTail);
     }
-    void mark(hipStream_t stream) {
-        (stream ? streams.at(stream)->tail : defaultTail) = aurora::submitted();
+    void depend(hipStream_t stream, uint64_t serial) {
+        auto& current = stream ? streams.at(stream)->tail : defaultTail;
+        current = std::max(current, serial);
+        if (!stream || !(streams.at(stream)->flags & hipStreamNonBlocking))
+            blockingTail = std::max(blockingTail, serial);
     }
+    void mark(hipStream_t stream) { depend(stream, aurora::submitted()); }
     bool valid(hipStream_t stream) const { return !stream || streams.count(stream); }
     hipError_t status;
 
@@ -196,6 +204,10 @@ struct Runtime {
                 properties.pNext = &subgroups;
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
                 subgroupSize = subgroups.subgroupSize;
+                if (subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
+                    subgroupOps = subgroups.supportedOperations;
+                if (std::getenv("AURORA_HIP_DISABLE_SHUFFLE"))
+                    subgroupOps &= ~VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
                 // Several types often reference the same physical heap.
                 // Count only heaps that can back our coherent allocations.
@@ -322,6 +334,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
     p->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     p->warpSize = runtime().subgroupSize;
+    p->hasShuffle = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
     p->totalGlobalMem = runtime().totalGlobalMem;
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
@@ -509,7 +522,13 @@ hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t 
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
     return hipMemset2D(dst, bytes, value, bytes, 1);
 }
-hipError_t hipDeviceSynchronize() { return hipStreamSynchronize(nullptr); }
+hipError_t hipDeviceSynchronize() {
+    return locked([](Runtime& r) {
+        if (r.capture)
+            return r.invalidate();
+        return aurora::synchronize(r.device);
+    });
+}
 hipError_t hipPeekAtLastError() { return last; }
 hipError_t hipGetLastError() { return std::exchange(last, hipSuccess); }
 const char* hipGetErrorName(hipError_t e) {
@@ -544,8 +563,10 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
                           size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
-                          bool needsHalf) {
+                          bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize) {
     return locked([&](Runtime& r) {
+        if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
+            return hipErrorNotSupported;
         if ((needsHalf || halfMask) && !r.hasHalf)
             return hipErrorNotSupported;
         if (shared && !dynamic)
@@ -610,10 +631,24 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
 // All streams currently share a single ordered compute queue. A wait may
 // therefore also finish unrelated work submitted from another stream.
 hipError_t hipStreamCreate(hipStream_t* stream) {
-    if (!stream)
+    return hipStreamCreateWithFlags(stream, hipStreamDefault);
+}
+hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags) {
+    if (!flags)
+        return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream))
+            return hipErrorInvalidResourceHandle;
+        *flags = stream ? r.streams.at(stream)->flags : hipStreamDefault;
+        return hipSuccess;
+    });
+}
+hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned flags) {
+    if (!stream || (flags & ~hipStreamNonBlocking))
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto item = std::make_unique<ihipStream_t>();
+        item->flags = flags;
         auto handle = aurora::newHandle<hipStream_t>();
         r.streams.emplace(handle, std::move(item));
         *stream = handle;
@@ -784,8 +819,7 @@ hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned fla
             return hipErrorInvalidResourceHandle;
         // All later submissions already follow this marker on our one queue.
         // Retain the dependency for queries even before another submission.
-        auto& tail = stream ? r.streams.at(stream)->tail : r.defaultTail;
-        tail = std::max(tail, r.events.at(event)->marker);
+        r.depend(stream, r.events.at(event)->marker);
         return hipSuccess;
     });
 }

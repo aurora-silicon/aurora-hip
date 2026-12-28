@@ -14,4 +14,8 @@ extern "C" __global__ void expand(const __half* src, float* dst, __half* rounded
     dst[i] = __half2float(src[i]);
     rounded[i] = __float2half_rn(dst[i] + 0.5f);
 }
+extern "C" __global__ void broadcast(unsigned* out) {
+    unsigned i = threadIdx.x;
+    out[i] = __shfl(i, 0);
+}
 )"

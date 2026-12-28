@@ -52,6 +52,7 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 - [PyTorch bridge](docs/torch.md) for explicit FP16/FP32 matrix multiplication and gradients.
 - [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
+- [Mapped NumPy arrays](docs/array.md) with persistent storage shared by the CPU and GPU.
 
 ## Scope
 

@@ -69,6 +69,7 @@ MATH = {
 ARGUMENT = re.compile(
     rf'(?:(const)\s+)?({TYPE}|half|__half)\b\s*(\*)?\s*({IDENT})'
 )
+SHUFFLES = {'__shfl': 'index', '__shfl_xor': 'xor', '__shfl_up': 'up', '__shfl_down': 'down'}
 BUILTINS = {
     'blockIdx': 'gl_WorkGroupID',
     'blockDim': 'gl_WorkGroupSize',
@@ -92,6 +93,8 @@ class KernelInfo:
     dynamic: bool
     half_mask: int
     needs_half: bool
+    subgroup_ops: int
+    min_warp_size: int
 
 
 def shader_type(kind):
@@ -112,7 +115,7 @@ def arguments(params, *, helper=False):
         const, kind, pointer, name = match.groups()
         if kind in HALF and not pointer:
             raise ValueError('half parameters must be pointers')
-        if name in HALF or name in BUILTINS or name.startswith('hipvk_') or any(a.name == name for a in result):
+        if name == 'warpSize' or name in HALF or name in BUILTINS or name.startswith('hipvk_') or any(a.name == name for a in result):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
                                bool(pointer), bool(const)))
@@ -179,10 +182,15 @@ def clang_preamble():
         '__device__ __half __float2half_rn(float);',
         'struct hipvk_dim { unsigned x, y, z; };',
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
+        'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
         '__device__ unsigned atomicAdd(unsigned*, unsigned);',
         '__device__ int atomicAdd(int*, int);',
     ]
+    for name in SHUFFLES:
+        for kind in ('float', 'int', 'unsigned'):
+            lines.append(f'template<class I> __device__ {kind} {name}({kind}, I);')
+            lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
     for name in MATH:
         arity = {'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
@@ -239,6 +247,60 @@ def validate_clang(kernel, name, previous, helper):
     raise ValueError('Clang did not find a HIP kernel definition')
 
 
+def shuffle_call(body, start, name, offsets, helpers):
+    # Split only at commas belonging to this call. A value or selector may
+    # contain pointer indexing, helper calls or another shuffle.
+    opening = re.compile(r'\s*\(').match(body, start)
+    if not opening:
+        raise ValueError(f'{name} requires a call')
+    first = opening.end()
+    depth = 0
+    args = []
+    for pos in range(first, len(body)):
+        ch = body[pos]
+        if not depth and ch in ',)':
+            args.append(body[first:pos].strip())
+            if ch == ')':
+                break
+            first = pos + 1
+        elif ch in '([':
+            depth += 1
+        elif ch in ')]':
+            depth -= 1
+    else:
+        raise ValueError(f'unterminated {name} call')
+    if len(args) not in (2, 3) or not all(args):
+        raise ValueError(f'expected {name}(value, selector[, width])')
+    width = args[2] if len(args) == 3 else 'warpSize'
+    if width == 'warpSize':
+        width = 'native'
+    elif re.fullmatch(r'(?:1|2|4|8|16|32|64|128)[uU]?', width):
+        width = width.rstrip('uU')
+    else:
+        raise ValueError(f'{name} width must be warpSize or a power-of-two literal from 1 to 128')
+    value, selector = (lower_body(expr, offsets, helpers) for expr in args[:2])
+    lane = f'hipvk_lane_{SHUFFLES[name]}_{width}(uint({selector}))'
+    return f'subgroupShuffle({value}, {lane})', pos + 1
+
+
+def shuffle_lane(mode, width):
+    # Compute a valid source before the collective. Lanes at an up/down
+    # boundary still participate so other invocations can read their values.
+    size = 'gl_SubgroupSize' if width == 'native' else width + 'u'
+    source = {
+        'index': '(lane - local_lane) + (selector & (width - 1u))',
+        'xor': 'selector < width ? lane ^ selector : lane',
+        'up': 'selector <= local_lane ? lane - selector : lane',
+        'down': 'selector < width - local_lane ? lane + selector : lane',
+    }[mode]
+    return f"""uint hipvk_lane_{mode}_{width}(uint selector) {{
+    uint lane = gl_SubgroupInvocationID;
+    uint width = {size};
+    uint local_lane = lane & (width - 1u);
+    return {source};
+}}"""
+
+
 def lower_body(body, offsets, helpers=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -283,6 +345,12 @@ def lower_body(body, offsets, helpers=()):
                 value = ')]'
         elif value.startswith('atomicAdd') and value.endswith('&'):
             value = 'atomicAdd('
+        elif value in SHUFFLES:
+            expression, pos = shuffle_call(body, match.end(), value, offsets, helpers)
+            output.append(expression)
+            continue
+        elif value == 'warpSize':
+            value = 'int(gl_SubgroupSize)'
         elif value == '__syncthreads':
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
@@ -389,10 +457,23 @@ def shader(args, body, helpers=None):
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
     needs_half = any(re.search(r'\bfloat16_t\b', line) for line in lines)
+    # Only reachable helper definitions contribute feature requirements.
+    lanes = {pair for line in lines for pair in
+             re.findall(r'\bhipvk_lane_(index|xor|up|down)_(native|\d+)\(', line)}
+    min_warp = max((int(width) for _, width in lanes if width != 'native'), default=0)
+    subgroup_ops = 0
+    if lanes or any('gl_SubgroupSize' in line for line in lines):
+        subgroup_ops = 1  # VK_SUBGROUP_FEATURE_BASIC_BIT
+        lines[2:2] = [shuffle_lane(*pair) for pair in sorted(lanes)]
+        lines.insert(1, '#extension GL_KHR_shader_subgroup_basic : require')
+        if lanes:
+            subgroup_ops |= 16  # VK_SUBGROUP_FEATURE_SHUFFLE_BIT
+            lines.insert(2, '#extension GL_KHR_shader_subgroup_shuffle : require')
     if needs_half:
         lines[1:1] = ['#extension GL_EXT_shader_16bit_storage : require',
                       '#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require']
-    return '\n'.join(lines) + '\n', KernelInfo(static_bytes, dynamic, half_mask, needs_half)
+    return '\n'.join(lines) + '\n', KernelInfo(
+        static_bytes, dynamic, half_mask, needs_half, subgroup_ops, min_warp)
 
 
 def compile_shader(source):
@@ -419,7 +500,7 @@ def wrapper(name, args, words, info):
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
                           hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
                           {info.static_bytes}, {str(info.dynamic).lower()}, true, {info.half_mask}u,
-                          {str(info.needs_half).lower()});
+                          {str(info.needs_half).lower()}, {info.subgroup_ops}u, {info.min_warp_size}u);
 }}"""
 
 

@@ -100,6 +100,25 @@ int main(int argc, char** argv) {
         std::puts("Unsupported FP16 module rejected, FP32 remains available");
     }
     CHECK(!hipFree(a) && !hipFree(b) && !hipFree(c));
+    hipFunction_t broadcast;
+    CHECK(!hipModuleGetFunction(&broadcast, module, "broadcast"));
+    hipDeviceProp_t props{};
+    CHECK(!hipGetDeviceProperties(&props, 0));
+    unsigned* lanes;
+    CHECK(!hipMallocManaged(&lanes, props.warpSize * sizeof(unsigned)));
+    void* shuffleArgs[] = {&lanes};
+    const auto shuffled = hipModuleLaunchKernel(broadcast, 1, 1, 1, props.warpSize, 1, 1, 0,
+                                                nullptr, shuffleArgs, nullptr);
+    if (props.hasShuffle) {
+        CHECK(!shuffled);
+        CHECK(!hipDeviceSynchronize());
+        CHECK(lanes[0] < unsigned(props.warpSize));
+        for (int i = 1; i < props.warpSize; ++i)
+            CHECK(lanes[i] == lanes[0]);
+    } else {
+        CHECK(shuffled == hipErrorNotSupported);
+    }
+    CHECK(!hipFree(lanes));
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);
@@ -121,5 +140,5 @@ int main(int argc, char** argv) {
         CHECK(y[i] == 2 * (scale * x[63 - i] + bias));
     CHECK(x[-1] == -76.0f && y[-1] == -76.0f);
     CHECK(!hipFree(x - 1) && !hipFree(y - 3));
-    std::puts("two module kernels and mixed argument layout passed");
+    std::puts("module kernels and mixed argument layout passed");
 }

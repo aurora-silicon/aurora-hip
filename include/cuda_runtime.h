@@ -66,7 +66,11 @@ inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 #define cudaMemset2D hipMemset2D
 #define cudaMemsetAsync hipMemsetAsync
 #define cudaDeviceSynchronize hipDeviceSynchronize
+inline constexpr auto cudaStreamDefault = hipStreamDefault;
+inline constexpr auto cudaStreamNonBlocking = hipStreamNonBlocking;
 #define cudaStreamCreate hipStreamCreate
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamGetFlags hipStreamGetFlags
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery

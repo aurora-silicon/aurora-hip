@@ -134,3 +134,20 @@ threads. `hipDeviceTotalMem` and `totalGlobalMem` sum the distinct memory
 heaps with a coherent host-visible type, counting each heap once. These
 are heap capacities. The OS, driver and other applications also consume
 memory, and a single allocation or binding can have a smaller limit.
+
+## Subgroup requirements
+
+Version 5 adds the required Vulkan subgroup operations and minimum native
+subgroup width after the binary16 fields. The runtime compares these
+requirements with the selected device's compute-stage support on every
+launch, before pipeline creation or graph capture. Use
+`hipDeviceProp_t::hasShuffle` to select portable kernels. Set
+`AURORA_HIP_DISABLE_SHUFFLE` before initialization to exercise the
+unsupported path without disabling unrelated kernels in the same image.
+
+## Stream flags
+
+Use `hipStreamCreateWithFlags` with `hipStreamNonBlocking` to omit the
+default stream's implicit dependency from that stream's queries and waits.
+Device-wide synchronization still waits for all outstanding commands.
+The queue itself remains ordered and may complete unrelated work.

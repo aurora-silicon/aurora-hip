@@ -10,11 +10,12 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 
 struct ihipFunction_t {
     hipFunction_t handle{};
     std::string layout;
-    uint32_t staticBytes{}, halfMask{};
+    uint32_t staticBytes{}, halfMask{}, subgroupOps{}, minWarpSize{};
     bool needsHalf{};
     bool dynamic{}, subviews{};
     std::vector<uint32_t> words;
@@ -31,12 +32,11 @@ std::map<hipFunction_t, const ihipFunction_t*> functions;
 
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
-    if (!std::getline(in, line) || (line != "AURORA_HIP_1" && line != "AURORA_HIP_2" &&
-                                    line != "AURORA_HIP_3" && line != "AURORA_HIP_4"))
+    constexpr std::string_view prefix = "AURORA_HIP_";
+    if (!std::getline(in, line) || line.size() != prefix.size() + 1 ||
+        line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '5')
         return false;
-    const bool hasSharedInfo = line != "AURORA_HIP_1";
-    const bool typed = line == "AURORA_HIP_4";
-    const bool subviews = typed || line == "AURORA_HIP_3";
+    const unsigned version = line.back() - '0';
     while (std::getline(in, line)) {
         // hiprtcGetCodeSize includes the terminating NUL. Accept a file
         // containing that complete image as well as the compiler's text.
@@ -51,10 +51,11 @@ bool parse(std::istream& in, ihipModule_t& module) {
         std::string name, layout, hex, extra;
         uint32_t staticBytes = 0;
         bool dynamic = false, needsHalf = false;
-        uint32_t halfMask = 0;
-        if (!(fields >> name >> layout) || (hasSharedInfo && !(fields >> staticBytes >> dynamic)) ||
-            (typed && !(fields >> halfMask >> needsHalf)) || !(fields >> hex) || fields >> extra ||
-            layout.find_first_not_of("ps") != std::string::npos ||
+        uint32_t halfMask = 0, subgroupOps = 0, minWarpSize = 0;
+        if (!(fields >> name >> layout) || (version >= 2 && !(fields >> staticBytes >> dynamic)) ||
+            (version >= 4 && !(fields >> halfMask >> needsHalf)) ||
+            (version >= 5 && !(fields >> subgroupOps >> minWarpSize)) || !(fields >> hex) ||
+            fields >> extra || layout.find_first_not_of("ps") != std::string::npos ||
             layout.find('p') == std::string::npos || hex.size() % 8 || hex.size() < 40)
             return false;
         auto [it, inserted] = module.functions.try_emplace(name);
@@ -69,7 +70,9 @@ bool parse(std::istream& in, ihipModule_t& module) {
         fn.layout = std::move(layout);
         fn.staticBytes = staticBytes;
         fn.dynamic = dynamic;
-        fn.subviews = subviews;
+        fn.subviews = version >= 3;
+        fn.subgroupOps = subgroupOps;
+        fn.minWarpSize = minWarpSize;
         fn.words.resize(hex.size() / 8);
         auto p = hex.data();
         for (auto& word : fn.words) {
@@ -186,6 +189,6 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
         return aurora::launch({gx, gy, gz}, {bx, by, bz}, shared, stream, fn->words.data(),
                               fn->words.size() * sizeof(uint32_t), pointers, std::move(scalars),
                               fn->staticBytes, fn->dynamic, fn->subviews, fn->halfMask,
-                              fn->needsHalf);
+                              fn->needsHalf, fn->subgroupOps, fn->minWarpSize);
     });
 }

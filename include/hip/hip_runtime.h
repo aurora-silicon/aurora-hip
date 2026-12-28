@@ -54,6 +54,7 @@ using hipFunction_t = struct ihipFunction_t*;
 using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
+constexpr unsigned hipStreamDefault = 0, hipStreamNonBlocking = 1;
 constexpr unsigned hipMemAttachGlobal = 1;
 enum hipMemoryType {
     hipMemoryTypeUnregistered,
@@ -90,7 +91,7 @@ struct hipDeviceProp_t {
     int integrated, warpSize;
     size_t totalGlobalMem;
     int canMapHostMemory;
-    int hasHalf;
+    int hasHalf, hasShuffle;
     int managedMemory, unifiedAddressing;
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
@@ -149,6 +150,8 @@ hipError_t hipEventQuery(hipEvent_t event);
 hipError_t hipEventSynchronize(hipEvent_t event);
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags);
 hipError_t hipStreamCreate(hipStream_t* stream);
+hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned flags);
+hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags);
 hipError_t hipStreamDestroy(hipStream_t stream);
 hipError_t hipStreamSynchronize(hipStream_t stream);
 hipError_t hipStreamQuery(hipStream_t stream);
@@ -190,6 +193,7 @@ template <class T> uint32_t bits(T value) {
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
                   size_t bytes, const std::vector<const void*>& pointers,
                   std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
-                  bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false);
+                  bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false,
+                  uint32_t subgroupOps = 0, uint32_t minWarpSize = 0);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

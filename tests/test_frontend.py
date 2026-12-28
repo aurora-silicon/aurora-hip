@@ -29,8 +29,8 @@ class Frontend(unittest.TestCase):
         result = compile_source(first + '\n' + second)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        self.assertRegex(result.stdout, r'^AURORA_HIP_4\nscale sp 0 0 0 0 07230203(?:[0-9a-f]{8})+\n'
-                                        r'copy pps 24 1 0 0 07230203(?:[0-9a-f]{8})+\n\Z')
+        self.assertRegex(result.stdout, r'^AURORA_HIP_5\nscale sp 0 0 0 0 0 0 07230203(?:[0-9a-f]{8})+\n'
+                                        r'copy pps 24 1 0 0 0 0 07230203(?:[0-9a-f]{8})+\n\Z')
         result = compile_source((Path(__file__).parent / 'device.hip').read_text())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[:2] for line in result.stdout.splitlines()[1:]],
@@ -42,6 +42,10 @@ class Frontend(unittest.TestCase):
             ['round_store', 'pps', '0', '0', '2', '1'],
             ['round_values', 'ps', '0', '0', '0', '1'],
         ])
+        result = compile_source((Path(__file__).parent / 'shuffle.hip').read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[6:8] for line in result.stdout.splitlines()[1:]],
+                         [['1', '0'], ['17', '0'], ['17', '4'], ['17', '128']])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -65,7 +69,7 @@ class Frontend(unittest.TestCase):
             glsl = compile_shader.call_args.args[0]
             self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
             self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
-            self.assertRegex(host, r'56, true, true, 0u,\s*false\);')
+            self.assertRegex(host, r'56, true, true, 0u,\s*false, 0u, 0u\);')
         for declaration in [
             'extern __shared__ float a[1];',
             'extern __shared__ float a[][2];',
@@ -137,9 +141,9 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('hipvk_half_rn', plain)
         self.assertNotIn('float16_t', plain)
         self.assertNotIn('#extension', plain)
-        self.assertRegex(host, r'0, false, true, 5u,\s*true\);')
-        self.assertRegex(host, r'0, false, true, 0u,\s*true\);')
-        self.assertRegex(host, r'0, false, true, 0u,\s*false\);')
+        self.assertRegex(host, r'0, false, true, 5u,\s*true, 0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u\);')
 
     def test_half_native_arithmetic(self):
         args = hipvk.arguments('half* a, const __half* b')
@@ -162,6 +166,42 @@ class Frontend(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 hipvk.translate(source)
         compile_shader.assert_not_called()
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_subgroup_features(self, compile_shader):
+        host = hipvk.translate("""
+            __device__ unsigned flip(unsigned x) { return __shfl_xor(x, 1u, 8); }
+            __global__ void native(int* a) { a[0] = warpSize; }
+            __global__ void plain(int* a) { a[0] = 1; }
+            __global__ void combine(unsigned* a) {
+                unsigned i = threadIdx.x;
+                a[i] = __shfl(flip(a[i]), __shfl_down(i, 1, 16), 4u);
+            }
+        """)
+        native, plain, combine = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertIn('gl_SubgroupSize', native)
+        self.assertNotIn('subgroupShuffle', native)
+        self.assertNotIn('#extension', plain)
+        self.assertIn('gl_SubgroupInvocationID', combine)
+        self.assertNotIn('gl_SubgroupID', combine)
+        self.assertIn('hipvk_lane_xor_8', combine)
+        self.assertIn('hipvk_lane_down_16', combine)
+        self.assertIn('hipvk_lane_index_4', combine)
+        self.assertEqual(combine.count('subgroupShuffle('), 3)
+        self.assertIn('false, 1u, 0u);', host)
+        self.assertIn('false, 0u, 0u);', host)
+        self.assertIn('false, 17u, 16u);', host)
+
+    def test_shuffle_rejections(self):
+        args = hipvk.arguments('int* a, int w')
+        for call in [
+            '__shfl(a[0])', '__shfl(a[0], 1, 2, 3)', '__shfl(a[0], 0, 0)',
+            '__shfl_xor(a[0], 1, 3)', '__shfl_down(a[0], 1, 256)',
+            '__shfl_up(a[0], 1, w)', '__shfl(a[0], 0, warpSize / 2)',
+            '__shfl_sync(0xffffffffu, a[0], 1)', '__shfl_up(a[0], 1, )',
+        ]:
+            with self.subTest(call=call), self.assertRaises(ValueError):
+                hipvk.shader(args, f'a[0] = {call};')
 
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
@@ -197,7 +237,7 @@ class Frontend(unittest.TestCase):
         host = hipvk.wrapper('scale_copy', args, [0x07230203], info)
         self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
         self.assertIn('0x07230203', host)
-        self.assertRegex(host, r'0, false, true, 0u,\s*false\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u\);')
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_host_preserved_and_nested_braces(self, compile_shader):

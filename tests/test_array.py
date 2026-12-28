@@ -1,0 +1,131 @@
+"""Check persistent mapped arrays against NumPy and verify the native call path."""
+import gc
+import itertools
+import unittest
+from unittest.mock import patch
+import weakref
+
+import numpy as np
+
+import aurora_array as ar
+
+
+class MappedArrays(unittest.TestCase):
+    def test_view_lifetime(self):
+        # NumPy's base chain must own the actual allocation, including when
+        # the wrapper is deleted without an explicit close.
+        for close in (True, False):
+            with self.subTest(close=close):
+                array = ar.Array((3, 5))
+                view = array.numpy()
+                self.assertFalse(view.flags.owndata)
+                self.assertTrue(np.shares_memory(view, array.numpy()))
+                view[:] = np.arange(15).reshape(3, 5)
+                owner = weakref.ref(view.base)
+                tail = view[1:, ::2]
+                del view
+                if close:
+                    array.close()
+                    array.close()
+                    with self.assertRaisesRegex(RuntimeError, 'closed'):
+                        array.numpy()
+                    with self.assertRaisesRegex(RuntimeError, 'closed'):
+                        ar.scal(1, array)
+                del array
+                gc.collect()
+                self.assertIsNotNone(owner())
+                np.testing.assert_array_equal(tail, [[5, 7, 9], [10, 12, 14]])
+                tail.fill(-2)
+                np.testing.assert_array_equal(tail, -2)
+                del tail
+                gc.collect()
+                self.assertIsNone(owner())
+
+    def test_close_waits_for_work(self):
+        with ar.Array(4099) as x:
+            view = x.numpy()
+            view.fill(1.5)
+            ar.scal(3, x)
+        np.testing.assert_array_equal(view, 4.5)
+
+    def test_level_one(self):
+        rng = np.random.default_rng(11)
+        x, y = rng.normal(size=(2, 16387)).astype(np.float32)
+        with ar.Array(x.shape) as a, ar.Array(y.shape) as b, ar.Array(x.shape) as tmp:
+            a.numpy()[:] = x
+            b.numpy()[:] = y
+            self.assertIs(ar.copy(a, tmp), tmp)
+            self.assertIs(ar.scal(0.5, tmp), tmp)
+            self.assertIs(ar.axpy(-0.25, tmp, b), b)
+            ar.swap(tmp, b)
+            ar.synchronize()
+            expected = y - 0.125 * x
+            np.testing.assert_array_equal(a.numpy(), x)
+            np.testing.assert_array_equal(b.numpy(), 0.5 * x)
+            np.testing.assert_array_equal(tmp.numpy(), expected)
+            np.testing.assert_allclose(ar.dot(a, tmp), np.dot(x, expected), rtol=2e-5)
+            np.testing.assert_allclose(ar.asum(tmp), np.abs(expected).sum(), rtol=2e-5)
+            np.testing.assert_allclose(ar.nrm2(tmp), np.linalg.norm(expected), rtol=2e-5)
+
+    def check_gemm(self, dtype):
+        ctx = ar._context()
+        fn = 'hgemm' if dtype == np.float16 else 'sgemm'
+        rng = np.random.default_rng(27)
+        for ta, tb in itertools.product([False, True], repeat=2):
+            with self.subTest(transpose_a=ta, transpose_b=tb):
+                x = rng.normal(size=(7, 13)).astype(dtype)
+                y = rng.normal(size=(13, 5)).astype(dtype)
+                lhs, rhs = x.T if ta else x, y.T if tb else y
+                with (ar.Array(lhs.shape, dtype) as a, ar.Array(rhs.shape, dtype) as b,
+                      ar.Array((7, 5), dtype) as out):
+                    a.numpy()[:] = lhs
+                    b.numpy()[:] = rhs
+                    result = out.numpy()
+                    result.fill(np.nan)
+                    product = x.astype(np.float32) @ y.astype(np.float32)
+                    # Check both submissions use the same mapped pointers
+                    # without allocating any staging buffers or new output.
+                    with (patch.object(ctx, fn, wraps=getattr(ctx, fn)) as calls,
+                          patch.object(ctx, 'malloc', side_effect=AssertionError('allocation'))):
+                        self.assertIs(ar.gemm(a, b, out, transpose_a=ta, transpose_b=tb), out)
+                        ar.gemm(a, b, out, alpha=-0.25, beta=0.5, transpose_a=ta, transpose_b=tb)
+                        ar.synchronize()
+                    self.assertEqual(calls.call_count, 2)
+                    for call in calls.call_args_list:
+                        for index, view in [(7, b.numpy()), (9, a.numpy()), (12, result)]:
+                            self.assertEqual(call.args[index].value, view.ctypes.data)
+                    expected = (-0.25 * product + 0.5 * product.astype(dtype).astype(np.float32))
+                    tol = 2e-3 if dtype == np.float16 else 2e-5
+                    np.testing.assert_allclose(result, expected.astype(dtype), rtol=tol, atol=tol)
+
+    def test_sgemm(self):
+        self.check_gemm(np.float32)
+
+    def test_hgemm(self):
+        if not ar.has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        self.check_gemm(np.float16)
+
+    def test_invalid(self):
+        for shape in [0, (), (7, -1), (2**20, 2**20)]:
+            with self.assertRaises(ValueError):
+                ar.Array(shape)
+        with self.assertRaises(TypeError):
+            ar.Array(4, np.float64)
+        with ar.Array((3, 3)) as a, ar.Array((2, 3)) as b, ar.Array((3, 3), np.float16) as h:
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                ar.gemm(a, a, a)
+            with self.assertRaisesRegex(ValueError, 'incompatible'):
+                ar.gemm(a, a, b)
+            with self.assertRaises(TypeError):
+                ar.gemm(a, a, h)
+            with self.assertRaises(TypeError):
+                ar.asum(h)
+            with self.assertRaises(ValueError):
+                ar.dot(a, b)
+            with self.assertRaises(TypeError):
+                ar.copy(a.numpy(), b)
+
+
+if __name__ == '__main__':
+    unittest.main()
