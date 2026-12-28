@@ -651,3 +651,21 @@ six-test rerun. Native AMD HIP passed 33 syntax checks and 54 programs,
 including symmetric BLAS and graph node controls. The update and heat
 clients passed separately, bringing total native executions to 56.
 M1 and M5 Ultra were reserved elsewhere during these checks.
+
+### December 28, 2026 – explicit graphs and decoder replay
+
+At ac81465, M1, M4, M5 Max and M5 Ultra each passed 135 native programs,
+four capability overrides, live HIPRTC, 58 mapped tests and the decoder
+examples on Linux 7.4.0-1-daily41+ with Vulkan Aurora 2084903cff9.
+Coverage includes kernel address dispatch, explicit graph nodes and joins,
+nested captures, scalar aliases, SYR and cross-channel LRN. Framework passed
+133 static and 189 shared checks with Clang validation. AMD gfx1151 passed
+34 syntax checks and 60 executions, plus the pitched graph volume case
+separately.
+
+At 7cb9372, M4 and M5 Max passed 59 mapped tests and the decoder examples.
+One parent graph replay generated 141 steps after closing the child graph.
+Both FP32 and Q4 matched every token against the dense FP64 reference.
+At 754299d both Macs and both Framework builds also passed the additional
+topology rollback and stale nested allocation checks. Those follow-ups
+remain unverified on M1 and M5 Ultra. These are correctness checks only.
