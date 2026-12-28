@@ -1224,3 +1224,43 @@ Batched volumes currently require direct linear storage. The four-byte
 vector types used for mixed dot products are local to device code.
 These checks establish correctness for the cases exercised, with no
 throughput claim.
+
+### Hermitian products, power iteration and short dot products
+
+On December 28 at 0acbd2b, Framework passed all 192 static tests with
+Clang validation and 267 shared tests. An earlier shared run mixed a
+new Python binding with the old library during development. Rebuilding
+the shared library and rerunning the full suite resolved the missing
+symbol. The native AMD gfx1151 checks for this revision were targeted
+to the mixed dot products, Hermitian products, strided batches and
+power iteration. The signed 16-bit case with all four inputs equal to
+−32768 remains outside the portable comparison.
+
+M4 and M5 Max each passed 195 ARM64 programs, five capability overrides,
+112 mapped tests and both 282-token decoder checks on daily41 with
+Mesa 2084903cff9. M1 and M5 Ultra were reserved elsewhere for this run.
+Each tested Mac recovered Fourier bin 7 with eigenvalue 8.249998 and
+residual norm 2.606e-6. The reference eigenvalue is 8.25. The GPU
+computed the powers of all 121 directions in one graph replay and
+recovered the 24-degree source. The mixed dot program checked 27,000
+results for signed and unsigned 8-bit and 16-bit lanes.
+
+#### Reproducing the imaginary diagonal difference
+
+The optional [diagonal probe](../tests/hemv_diagonal.cpp) multiplies a
+vector by an identity matrix of each order from 1 through 257. The
+leading dimension stays at 257. Only the imaginary diagonal varies.
+The probe checks each result and the unused tail of the destination.
+
+```sh
+AURORA_HIP_BUILD_DIR=$PWD/build tools/hipcc tests/hemv_diagonal.cpp -lhipblas -o build/hemv_diagonal
+build/hemv_diagonal
+```
+
+Aurora passed all 1,028 cases on M4, M5 Max and Framework. With the
+installed native AMD hipBLAS on gfx1151, the finite sentinel 57 passed
+for both triangles. A NaN sentinel passed for the upper triangle and
+failed for 253 of 257 sizes for the lower triangle. This is an observed
+difference with this installation. The regular native HIP comparison
+uses the finite sentinel while the Aurora test retains NaNs. The
+standalone probe returns nonzero on any mismatch.
