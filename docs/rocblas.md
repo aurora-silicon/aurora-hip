@@ -12,16 +12,21 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Handle | `rocblas_create_handle`, `rocblas_destroy_handle` |
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
-| Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
+| Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
 | Matrix and vector | `rocblas_sgemv`, `rocblas_sger` |
 | Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
 New handles select the default stream and `rocblas_pointer_mode_host`.
 Use `rocblas_pointer_mode_device` for device coefficients and reduction
-results. Device coefficients use hipBLAS's synchronous scalar readback.
+results. Some operations read device coefficients back synchronously.
 Host reduction results also wait for completion. Keep device buffers
 alive until all queued work finishes.
+
+`rocblas_srot` rotates pairs in two vectors with signed nonzero increments.
+Both host and device coefficients support graph capture. A device cosine
+or sine is read on each replay. See the [plane rotation example](blas.md#fp32-plane-rotations)
+for an interleaved layout.
 
 `rocblas_isamax` and `rocblas_isamin` write the first one-based index of
 the largest or smallest absolute value to a `rocblas_int`. Nonpositive

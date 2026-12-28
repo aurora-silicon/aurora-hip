@@ -31,6 +31,12 @@ skips the read of the old destination. An output may reuse an input at
 the same address and shape. Partial overlap and broadcasting from the
 destination are rejected.
 
+To copy between disjoint packed tensors, pass alpha 1 and beta 0 to
+`miopenTransformTensor`. Aurora queues a device transfer that preserves
+the FP32 bit patterns, including signed zeros, subnormals and NaN payloads.
+The [transform test](../tests/transform_tensor.cpp) captures the copy and
+an affine update in one graph and checks replay with new inputs.
+
 For example, multiply each row by a weight vector and add a residual.
 Here `d` describes the full tensor and `v` describes [1, 1, 1, W].
 
@@ -54,7 +60,11 @@ patterns for all four operations and replays an in-place graph twice.
 2. Use `miopenCreateTensorDescriptor` and `miopenSet4dTensorDescriptor` to
    describe packed `miopenFloat` input `[N,C,H,W]` and filter
    `[K,C/groups,R,S]`. The extended and generic descriptor setters accept
-   the equivalent packed strides.
+   the equivalent packed strides. `miopenSetTensorDescriptorV2` accepts
+   four `size_t` dimensions and optional `size_t` strides. Use null strides
+   for packed defaults. Dimensions, strides and the element count must
+   fit signed 32-bit indexing. When compiling against the AMD SDK, define
+   `MIOPEN_BETA_API` before including the header to expose the V2 setter.
 3. Call `miopenCreateConvolutionDescriptor`, then
    `miopenInitConvolutionDescriptor` with `miopenConvolution` and pairs of
    height and width values for padding, stride and dilation. Each axis has

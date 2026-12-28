@@ -702,6 +702,21 @@ miopenStatus_t miopenSetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDa
     if (!s) return miopenSet4dTensorDescriptor(desc, type, d[0], d[1], d[2], d[3]);
     return miopenSet4dTensorDescriptorEx(desc, type, d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3]);
 }
+miopenStatus_t miopenSetTensorDescriptorV2(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                           int rank, const size_t* dims, const size_t* strides) {
+    if (!desc || !dims) return miopenStatusBadParm;
+    if (rank != 4) return miopenStatusNotImplemented;
+    // The shader uses signed 32-bit indexing. Reject large dimensions and
+    // strides before narrowing, even when their low bits look packed.
+    int d[4], s[4];
+    for (int i = 0; i < 4; ++i) {
+        if (dims[i] > INT32_MAX || (strides && strides[i] > INT32_MAX))
+            return miopenStatusBadParm;
+        d[i] = static_cast<int>(dims[i]);
+        if (strides) s[i] = static_cast<int>(strides[i]);
+    }
+    return miopenSetTensorDescriptor(desc, type, rank, d, strides ? s : nullptr);
+}
 miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
                                          int* d, int* s) {
     if (!d || !s) return miopenStatusBadParm;
@@ -1565,9 +1580,14 @@ miopenStatus_t miopenTransformTensor(miopenHandle_t handle, const void* alpha,
     if (!alpha || !beta || !yDesc) return miopenStatusBadParm;
     Span dst{y, yDesc->elements() * sizeof(float)};
     if (!dst.valid() || !elementwise_input(xDesc, x, yDesc, dst)) return miopenStatusBadParm;
+    const float scale = *static_cast<const float*>(alpha);
+    const float accum = *static_cast<const float*>(beta);
+    // A pure copy between disjoint ranges can preserve every FP32 bit,
+    // including subnormals and NaN payloads, via a device copy.
+    if (x != y && scale == 1.0f && accum == 0.0f)
+        return status(hipMemcpyAsync(y, x, dst.bytes, hipMemcpyDeviceToDevice, handle->stream));
     return status(hipLaunchKernelGGL(tensor_transform, blocks(yDesc->elements()), 128, 0, handle->stream,
-        static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(),
-        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+        static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(), scale, accum));
 }
 
 namespace {

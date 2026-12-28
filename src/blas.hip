@@ -128,6 +128,64 @@ __global__ void swap_kernel(unsigned n, float* x, unsigned x0, unsigned incx,
     }
 }
 
+__global__ void rotation_kernel(unsigned n, float* x, unsigned x0, unsigned incx,
+                                float* y, unsigned y0, unsigned incy, float c, float s,
+                                const float* cosine, unsigned c0, const float* sine, unsigned s0,
+                                unsigned device) {
+    float co = device != 0u ? cosine[c0] : c;
+    float si = device != 0u ? sine[s0] : s;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+        unsigned xi = x0 + i * incx;
+        unsigned yi = y0 + i * incy;
+        float a = x[xi];
+        float b = y[yi];
+        x[xi] = co * a + si * b;
+        y[yi] = co * b - si * a;
+    }
+}
+
+// Compare actual element addresses, so even and odd views of one allocation
+// can be rotated together. Validated view endpoints fit unsigned 32 bits.
+struct RotationRange {
+    float* base;
+    int64_t first, last, step;
+
+    RotationRange(View v, int n, int inc) : base(v.base) {
+        int64_t end = v.offset + int64_t(n - 1) * inc;
+        first = std::min<int64_t>(v.offset, end);
+        last = std::max<int64_t>(v.offset, end);
+        step = inc < 0 ? -int64_t(inc) : inc;
+    }
+
+    bool contains(View v) const {
+        return base == v.base && first <= v.offset && v.offset <= last && (v.offset - first) % step == 0;
+    }
+
+    bool overlaps(const RotationRange& b) const {
+        if (base != b.base || first > b.last || b.first > last) return false;
+        // Solve first + i*step = b.first (mod b.step) by extended Euclid.
+        // Find the first solution in the intersecting address interval.
+        int64_t a0 = step, a1 = b.step, u0 = 1, u1 = 0;
+        while (a1) {
+            int64_t q = a0 / a1;
+            int64_t rem = a0 % a1, next = u0 - q * u1;
+            a0 = a1;
+            a1 = rem;
+            u0 = u1;
+            u1 = next;
+        }
+        int64_t delta = b.first - first;
+        if (delta % a0) return false;
+        int64_t period = b.step / a0;
+        int64_t i = ((delta / a0) % period * u0) % period;
+        if (i < 0) i += period;
+        int64_t pos = first + i * step;
+        int64_t stride = period * step;
+        if (pos < b.first) pos += ((b.first - pos + stride - 1) / stride) * stride;
+        return pos <= std::min(last, b.last);
+    }
+};
+
 // The first launch writes one partial sum per block. A second launch
 // sums those partials without floating-point atomics or a CPU reduction.
 __global__ void reduce_kernel(unsigned n, const float* x, unsigned x0, unsigned incx,
@@ -858,6 +916,26 @@ hipblasStatus_t hipblasSswap(hipblasHandle_t handle, int n, float* x, int incx, 
     auto stream = static_cast<Context*>(handle)->stream;
     return status(hipLaunchKernelGGL(swap_kernel, dim3(groups(n, 128)), dim3(128), 0, stream,
                                      n, vx.base, vx.offset, incx, vy.base, vy.offset, incy));
+}
+
+hipblasStatus_t hipblasSrot(hipblasHandle_t handle, int n, float* x, int incx, float* y, int incy,
+                            const float* c, const float* s) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (n <= 0) return HIPBLAS_STATUS_SUCCESS;
+    View vx, vy;
+    if (!c || !s || !vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    RotationRange rx(vx, n, incx), ry(vy, n, incy);
+    if (rx.overlaps(ry)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    View vc = vx, vs = vy;
+    if (device && (!view(c, 0, vc) || !view(s, 0, vs) ||
+                   rx.contains(vc) || ry.contains(vc) || rx.contains(vs) || ry.contains(vs)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    return status(hipLaunchKernelGGL(rotation_kernel, groups(n, 128), 128, 0, ctx->stream,
+        n, vx.base, vx.offset, incx, vy.base, vy.offset, incy, device ? 0.f : *c, device ? 0.f : *s,
+        vc.base, vc.offset, vs.base, vs.offset, unsigned(device)));
 }
 
 hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,

@@ -176,6 +176,14 @@ inline rocblas_status rocblas_sswap(rocblas_handle h, rocblas_int n, float* x, r
         return rocblas_status_invalid_size;
     return aurora::rocblas::status(hipblasSswap(aurora::rocblas::native(h), n, x, ix, y, iy));
 }
+inline rocblas_status rocblas_srot(rocblas_handle h, rocblas_int n, float* x, rocblas_int ix,
+                                   float* y, rocblas_int iy, const float* c, const float* s) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (n > 0 && (!ix || !iy))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasSrot(aurora::rocblas::native(h), n, x, ix, y, iy, c, s));
+}
 inline rocblas_status rocblas_sscal(rocblas_handle h, rocblas_int n, const float* alpha, float* x,
                                     rocblas_int ix) {
     return aurora::rocblas::status(hipblasSscal(aurora::rocblas::native(h), n, alpha, x, ix));

@@ -112,6 +112,8 @@ miopenStatus_t miopenGet4dTensorDescriptor(miopenTensorDescriptor_t desc, miopen
                                            int* ns, int* cs, int* hs, int* ws);
 miopenStatus_t miopenSetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t type,
                                          int rank, const int* dims, const int* strides);
+miopenStatus_t miopenSetTensorDescriptorV2(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                           int rank, const size_t* dims, const size_t* strides);
 miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
                                          int* dims, int* strides);
 miopenStatus_t miopenGetTensorDescriptorSize(miopenTensorDescriptor_t desc, int* rank);

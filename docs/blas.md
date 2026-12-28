@@ -8,6 +8,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | --- | --- | --- |
 | `hipblasScopy` | y = x | Signed, nonzero |
 | `hipblasSswap` | Exchange x and y | Signed, nonzero |
+| `hipblasSrot` | Apply a real plane rotation to x and y | Signed, nonzero |
 | `hipblasSscal` | x = αx | Positive, otherwise a no-op |
 | `hipblasSaxpy` | y = αx + y | Signed, nonzero |
 | `hipblasSdot` | result = xᵀy | Signed, nonzero |
@@ -58,7 +59,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYRK,
-  CSCAL and CAXPY can read device coefficients directly in the kernel. Other routines
+  CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
@@ -76,6 +77,29 @@ binaries. [The tests](../tests/blas.cpp)
 exercise non-square shapes, transposed storage, offsets, padding, signed
 increments, zero coefficients, a multi-pass GPU reduction and both pointer
 modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.
+
+## FP32 plane rotations
+
+`hipblasSrot` replaces each pair with `(c*x + s*y, c*y - s*x)`, using
+both original values. Supply the cosine and sine as pointers to FP32
+scalars. For example, rotate pairs in a device buffer containing
+`x0, y0, x1, y1, ...` with host pointer mode.
+
+```cpp
+const float c = 0.6f, s = 0.8f;
+auto status = hipblasSrot(handle, n, pairs, 2, pairs + 1, 2, &c, &s);
+```
+
+The two vectors may share an allocation if their accessed elements are
+disjoint. Overlapping elements and zero increments are rejected for
+positive lengths. A nonpositive length is a no-op. For negative strides
+pass the lowest address of each view.
+
+Both pointer modes support graph capture. The graph records host
+coefficients by value. Device coefficients are read by the kernel on
+each replay and must be disjoint from the updated elements. The
+[rotation test](../tests/rotation.cpp) exercises both in the same graph,
+including reversed and interleaved views.
 
 ## FP32 magnitude extrema
 

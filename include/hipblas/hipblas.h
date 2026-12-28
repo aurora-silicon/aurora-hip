@@ -79,6 +79,8 @@ hipblasStatus_t hipblasScopy(hipblasHandle_t handle, int n, const float* x, int 
                              float* y, int incy);
 hipblasStatus_t hipblasSswap(hipblasHandle_t handle, int n, float* x, int incx,
                              float* y, int incy);
+hipblasStatus_t hipblasSrot(hipblasHandle_t handle, int n, float* x, int incx, float* y, int incy,
+                            const float* c, const float* s);
 hipblasStatus_t hipblasSscal(hipblasHandle_t handle, int n, const float* alpha,
                              float* x, int incx);
 hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,
