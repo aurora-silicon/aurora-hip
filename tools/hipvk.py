@@ -146,7 +146,60 @@ ROUNDING = {
     'nearbyintf': 'float result = roundEven(mag);',
     'roundf': 'float result = trunc(mag); if (mag - result >= 0.5) result += 1.0;',
 }
+# Avoid subtracting nearly equal floats around zero. The degree-nine
+# exponential series and the odd log series through z^15 both have
+# truncation error below FP32 precision on the selected interval.
+SPECIAL_MATH = {
+    'expm1f': """float hipvk_expm1f(float x) {
+    uint mag = floatBitsToUint(x) & 0x7fffffffu;
+    if (mag < 0x33000000u || mag > 0x7f800000u) return x;
+    if (mag == 0x7f800000u) return x < 0.0 ? -1.0 : x;
+    if (mag > 0x3f000000u) return exp(x) - 1.0;
+    float p = 1.0 / 362880.0;
+    p = fma(x, p, 1.0 / 40320.0);
+    p = fma(x, p, 1.0 / 5040.0);
+    p = fma(x, p, 1.0 / 720.0);
+    p = fma(x, p, 1.0 / 120.0);
+    p = fma(x, p, 1.0 / 24.0);
+    p = fma(x, p, 1.0 / 6.0);
+    p = fma(x, p, 0.5);
+    return fma(x * x, p, x);
+}""",
+    'log1pf': """float hipvk_log1pf(float x) {
+    uint mag = floatBitsToUint(x) & 0x7fffffffu;
+    if (mag < 0x33000000u || mag > 0x7f800000u) return x;
+    if (x < -1.0) return uintBitsToFloat(0x7fc00000u);
+    if (x == -1.0) return uintBitsToFloat(0xff800000u);
+    if (mag == 0x7f800000u) return x;
+    if (mag > 0x3f000000u) return log(1.0 + x);
+    float z = x / (2.0 + x);
+    float u = z * z;
+    float p = 1.0 / 15.0;
+    p = fma(u, p, 1.0 / 13.0);
+    p = fma(u, p, 1.0 / 11.0);
+    p = fma(u, p, 1.0 / 9.0);
+    p = fma(u, p, 1.0 / 7.0);
+    p = fma(u, p, 1.0 / 5.0);
+    p = fma(u, p, 1.0 / 3.0);
+    return (2.0 * z) * fma(u, p, 1.0);
+}""",
+    'sincosf': """void hipvk_sincosf(float x, out float s, out float c) {
+    uint mag = floatBitsToUint(x) & 0x7fffffffu;
+    if (mag >= 0x7f800000u) {
+        s = uintBitsToFloat(0x7fc00000u);
+        c = s;
+    } else {
+        s = mag == 0u ? x : sin(x);
+        c = cos(x);
+    }
+}""",
+    'copysignf': """float hipvk_copysignf(float x, float y) {
+    return uintBitsToFloat((floatBitsToUint(x) & 0x7fffffffu) |
+                           (floatBitsToUint(y) & 0x80000000u));
+}""",
+}
 MATH = {
+    **{name: 'hipvk_' + name for name in SPECIAL_MATH},
     **{name: 'hipvk_' + name for name in ROUNDING},
     '__fsub_rn': 'hipvk_fsub_rn',
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
@@ -367,7 +420,10 @@ def clang_preamble():
         lines.append(f'__device__ {result} {name}({arg}, {arg});')
     lines.append('__device__ int __ffs(unsigned);')
     for name in MATH:
-        arity = {'__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
+        if name == 'sincosf':
+            lines.append('__device__ void sincosf(float, float*, float*);')
+            continue
+        arity = {'copysignf': 2, '__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
     return '\n'.join(lines) + '\n'
 
@@ -679,6 +735,32 @@ def check_shared_access(body, pos, name, storage):
         raise ValueError(message)
 
 
+def sincos_call(body, start, storage, helpers, masks):
+    args, end = call_arguments(body, start, 'sincosf')
+    if len(args) != 3 or not args[0]:
+        raise ValueError('expected sincosf(angle, &sine, &cosine)')
+    # Accept ordinary local float declarations including "float s, c;".
+    # Global buffers, indexed destinations and other pointer expressions
+    # cannot be passed through GLSL out parameters with this ABI.
+    declared = set()
+    for decl in re.finditer(r'(?:^|(?<=[;{}]))\s*float\s+([^;{}]+);', body[:start]):
+        items, _ = call_arguments('(' + decl[1] + ')', 0, 'local declaration')
+        for item in items:
+            match = re.fullmatch(rf'({IDENT})\s*(?:=.*)?', item, re.S)
+            if match:
+                declared.add(match[1])
+    outputs = []
+    for arg in args[1:]:
+        address = re.fullmatch(rf'&\s*({IDENT})', arg)
+        if not address or address[1] not in declared or address[1] in storage:
+            raise ValueError('sincosf outputs must be addresses of writable local float variables')
+        outputs.append('v_' + address[1])
+    if outputs[0] == outputs[1]:
+        raise ValueError('sincosf outputs must be distinct')
+    angle = lower_body(args[0], storage, helpers, masks)
+    return f'hipvk_sincosf({angle}, {outputs[0]}, {outputs[1]})', end
+
+
 def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -811,6 +893,10 @@ def lower_body(body, storage, helpers=(), masks=None):
                 raise ValueError(f'{value} requires one argument')
             arg = lower_body(args[0], storage, helpers, masks)
             output.append(BIT_OPS[value][2].format(arg))
+            continue
+        elif value == 'sincosf':
+            expression, pos = sincos_call(body, match.end(), storage, helpers, masks)
+            output.append(expression)
             continue
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
@@ -974,6 +1060,9 @@ def shader(args, body, helpers=None):
         lines.insert(2, f'{shader_type(result)} hipvk_pack_{op}({fields}) {{ return {expr}; }}')
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
+    for name, implementation in SPECIAL_MATH.items():
+        if any(re.search(rf'\b{MATH[name]}\s*\(', line) for line in lines):
+            lines.insert(2, implementation)
     for name, calculation in ROUNDING.items():
         if any(MATH[name] + '(' in line for line in lines):
             lines.insert(2, f'''float {MATH[name]}(float x) {{

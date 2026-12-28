@@ -35,6 +35,42 @@ class Spectral(unittest.TestCase):
                 self.check(model(x), compiled(x), (x,))
         self.assertEqual(self.fft.call_count, 16)
 
+    def test_volumes(self):
+        def complex_pair(x):
+            return torch.fft.fftn(x, norm='ortho'), torch.fft.ifftn(x, norm='forward')
+        def real_pair(a, b):
+            return (torch.fft.rfftn(a, dim=(3, 0, 2), norm='forward'),
+                    torch.fft.irfftn(b, s=(8, 4, 16), dim=(3, 0, 2), norm='ortho'))
+        x = torch.randn(4, 8, 16, dtype=torch.complex64, requires_grad=True)
+        run = torch.compile(complex_pair, backend=backend, fullgraph=True)
+        for ref, got in zip(complex_pair(x), run(x)):
+            self.check(ref, got, (x,))
+        a = torch.randn(4, 3, 16, 8, requires_grad=True)
+        # Arbitrary edge planes exercise conjugate reflection along both
+        # remaining transform axes rather than only one row at a time.
+        b = torch.randn(4, 3, 9, 8, dtype=torch.complex64, requires_grad=True)
+        run = torch.compile(real_pair, backend=backend, fullgraph=True)
+        for ref, got, source in zip(real_pair(a, b), run(a, b), (a, b)):
+            self.check(ref, got, (source,))
+        self.assertEqual(self.fft.call_count, 8)
+
+    def test_nd_defaults(self):
+        def model(x):
+            return (torch.fft.fftn(x, s=(8,)), torch.fft.rfftn(x, s=(-1, 8)),
+                    torch.fft.irfftn(torch.fft.rfftn(x), s=(-1, -1, -1)))
+        x = torch.randn(2, 4, 8)
+        run = torch.compile(model, backend=backend, fullgraph=True)
+        torch.testing.assert_close(run(x), model(x))
+        self.assertEqual(self.fft.call_count, 4)
+
+    def test_nd_fallback(self):
+        def model(x):
+            return torch.fft.fftn(x), torch.fft.rfftn(x, s=(16, 8)), torch.fft.fftn(x, dim=(0, 1))
+        x = torch.randn(3, 2, 4, 8)
+        run = torch.compile(model, backend=backend, fullgraph=True)
+        torch.testing.assert_close(run(x), model(x))
+        self.fft.assert_not_called()
+
     def test_image_batch(self):
         def model(x):
             return torch.fft.irfft2(x, s=(8, 16))
@@ -60,6 +96,21 @@ class Spectral(unittest.TestCase):
         compiled = torch.compile(model, backend=backend, fullgraph=True)
         torch.testing.assert_close(compiled(x), model(x), atol=2.e-5, rtol=2.e-5)
         self.assertEqual(self.fft.call_count, 4)
+
+    def test_inner_products(self):
+        import aurora_array as ar
+        def products(x, y):
+            return torch.dot(x, y), x.vdot(y)
+        run = torch.compile(products, backend=backend, fullgraph=True)
+        with patch.object(ar, 'dot', wraps=ar.dot) as dots:
+            for dtype in (torch.float32, torch.complex64):
+                x = torch.randn(514, dtype=dtype)[::2].requires_grad_()
+                y = torch.randn(257, dtype=dtype).conj().requires_grad_()
+                for ref, got in zip(products(x, y), run(x, y)):
+                    self.check(ref, got, (x, y))
+            for x in (torch.randn(21, dtype=torch.float64), torch.empty(0)):
+                torch.testing.assert_close(run(x, x), products(x, x))
+            self.assertEqual(dots.call_count, 4)
 
     def test_complex_products(self):
         rt = _backend()

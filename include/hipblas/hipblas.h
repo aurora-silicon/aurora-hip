@@ -61,6 +61,17 @@ hipblasStatus_t hipblasGetStream(hipblasHandle_t handle, hipStream_t* stream);
 hipblasStatus_t hipblasSetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t mode);
 hipblasStatus_t hipblasGetPointerMode(hipblasHandle_t handle, hipblasPointerMode_t* mode);
 
+hipblasStatus_t hipblasCscal(hipblasHandle_t handle, int n, const hipComplex* alpha,
+                             hipComplex* x, int incx);
+hipblasStatus_t hipblasCaxpy(hipblasHandle_t handle, int n, const hipComplex* alpha,
+                             const hipComplex* x, int incx, hipComplex* y, int incy);
+hipblasStatus_t hipblasCdotu(hipblasHandle_t handle, int n, const hipComplex* x, int incx,
+                             const hipComplex* y, int incy, hipComplex* result);
+hipblasStatus_t hipblasCdotc(hipblasHandle_t handle, int n, const hipComplex* x, int incx,
+                             const hipComplex* y, int incy, hipComplex* result);
+hipblasStatus_t hipblasScnrm2(hipblasHandle_t handle, int n, const hipComplex* x, int incx,
+                              float* result);
+
 hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,
                              const float* x, int incx, float* y, int incy);
 

@@ -198,3 +198,38 @@ def _backward(ctx, grad):
 
 mm.register_autograd(_backward, setup_context=_save)
 bmm.register_autograd(_backward, setup_context=_save)
+
+
+@torch.library.custom_op('aurora_hip::inner_product', mutates_args=())
+def inner_product(x: torch.Tensor, y: torch.Tensor, conjugate: bool) -> torch.Tensor:
+    """Return an FP32 or complex64 scalar from a pair of CPU vectors."""
+    import aurora_array as ar
+    if (x.ndim != 1 or x.shape != y.shape or not x.numel() or x.dtype != y.dtype
+            or x.dtype not in (torch.float32, torch.complex64)
+            or any(t.layout != torch.strided or t.device.type != 'cpu' for t in (x, y))):
+        raise ValueError('expected matching nonempty CPU FP32 or complex64 vectors')
+    dtype = 'complex64' if x.is_complex() else 'float32'
+    with ar.Array(x.shape, dtype) as a, ar.Array(y.shape, dtype) as b:
+        torch.from_numpy(a.numpy()).copy_(x)
+        torch.from_numpy(b.numpy()).copy_(y)
+        return x.new_tensor(ar.dot(a, b, conjugate=conjugate))
+
+
+@inner_product.register_fake
+def _fake_inner(x, y, conjugate):
+    return x.new_empty(())
+
+
+def _save_inner(ctx, inputs, output):
+    x, y, ctx.conjugate = inputs
+    ctx.save_for_backward(x, y)
+
+
+def _grad_inner(ctx, grad):
+    x, y = ctx.saved_tensors
+    if ctx.conjugate:
+        return grad.conj() * y, grad * x, None
+    return grad * y.conj(), grad * x.conj(), None
+
+
+inner_product.register_autograd(_grad_inner, setup_context=_save_inner)

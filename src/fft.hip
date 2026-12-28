@@ -6,7 +6,7 @@
 struct AuroraFftPlan {
     unsigned length, count;
     hipfftType type;
-    unsigned rows = 1;
+    unsigned rows = 1, depth = 1;
     hipStream_t stream = nullptr;
 };
 
@@ -134,21 +134,21 @@ __global__ void real_pairs(const float* input, unsigned src, float* output, unsi
     }
 }
 
-// Out-of-place 2D C2R has room for only N real values per output row.
-// Recover twice the spectrum of z[r,j] = x[r,2j] + i*x[r,2j+1] directly
-// into that space. For m = N/2, the missing X[u,k+m] is the conjugate
-// of X[-u,m-k]. The DC and Nyquist columns can be complex at nonzero u.
-__global__ void pack_inverse_2d(const float* input, unsigned src, float* output, unsigned dst,
-                                unsigned rows, unsigned m, unsigned count) {
+// The compact C2R output fits a spectrum of paired even and odd samples.
+// Recover twice that spectrum from the stored bins. The omitted bin at
+// (z,y,k+m) is the conjugate of (-z,-y,m-k) in the same batch.
+__global__ void pack_inverse(const float* input, unsigned src, float* output, unsigned dst,
+                             unsigned depth, unsigned rows, unsigned pitch, unsigned m, unsigned count) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += blockDim.x * gridDim.x) {
         unsigned u = i / m;
         unsigned k = i % m;
-        // Keep the conjugate partner in the same batched image.
-        unsigned localRow = u % rows;
-        unsigned opposite = localRow == 0u ? u : u - localRow + (rows - localRow);
-        unsigned a = src + 2u * (u * (m + 1u) + k);
-        unsigned b = src + 2u * (opposite * (m + 1u) + m - k);
+        unsigned z = (u / rows) % depth;
+        unsigned y = u % rows;
+        unsigned first = u - z * rows - y;
+        unsigned opposite = first + ((depth - z) % depth) * rows + (rows - y) % rows;
+        unsigned a = src + 2u * (u * pitch + k);
+        unsigned b = src + 2u * (opposite * pitch + m - k);
         float ar = input[a];
         float ai = input[a + 1u];
         float br = input[b];
@@ -218,6 +218,19 @@ hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned count, un
     return HIPFFT_SUCCESS;
 }
 
+// The innermost transform is already complete. Each further axis
+// starts one row or one plane apart, even in a compact real spectrum.
+hipfftResult outerAxes(hipfftHandle plan, View data, unsigned count, unsigned width,
+                       unsigned rows, unsigned depth, int direction) {
+    if (rows > 1) {
+        auto result = transform(plan, data, data, count, rows, width, direction);
+        if (result != HIPFFT_SUCCESS) return result;
+    }
+    if (depth > 1)
+        return transform(plan, data, data, count, depth, rows * width, direction);
+    return HIPFFT_SUCCESS;
+}
+
 hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* spectrum,
                            bool inverse) {
     if (!plan || plan->type != (inverse ? HIPFFT_C2R : HIPFFT_R2C))
@@ -235,40 +248,30 @@ hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* s
         freq.offset < data.offset + plan->count)
         return HIPFFT_INVALID_VALUE;
 
-    if (inverse && plan->rows > 1) {
+    if (inverse && (plan->rows > 1 || plan->depth > 1)) {
         if (!inplace) {
+            unsigned depth = plan->depth, rows = plan->rows, width = n, pitch = bins;
             if (n == 1) {
-                // A single stored column is a complete 1D spectrum. Its
-                // nonnegative half suffices to produce the compact output.
-                auto column = *plan;
-                column.length = plan->rows;
-                column.rows = 1;
-                column.count = column.length;
-                // Consecutive single-column images store full spectra,
-                // whereas a 1D inverse consumes only the positive half.
-                for (unsigned offset = 0; offset < plan->count; offset += column.length) {
-                    auto result = realTransform(&column, real + offset, spectrum + offset, true);
-                    if (result != HIPFFT_SUCCESS)
-                        return result;
-                }
-                return HIPFFT_SUCCESS;
+                // A trailing singleton stores the full spectrum of the
+                // next nontrivial axis. Pair along that axis instead.
+                width = rows > 1 ? rows : depth;
+                pitch = width;
+                rows = rows > 1 ? depth : 1;
+                depth = 1;
             }
             const unsigned count = plan->count / 2;
-            auto err =
-                hipLaunchKernelGGL(pack_inverse_2d, groups(count), 128, 0, plan->stream, freq.base,
-                                   freq.offset, data.base, data.offset, plan->rows, n / 2, count);
-            if (err != hipSuccess)
-                return status(err);
-            auto result = transform(plan, data, data, count, plan->rows, n / 2, HIPFFT_BACKWARD);
-            if (result != HIPFFT_SUCCESS)
-                return result;
-            return transform(plan, data, data, count, n / 2, 1, HIPFFT_BACKWARD);
+            auto err = hipLaunchKernelGGL(pack_inverse, groups(count), 128, 0, plan->stream,
+                                          freq.base, freq.offset, data.base, data.offset,
+                                          depth, rows, pitch, width / 2, count);
+            if (err != hipSuccess) return status(err);
+            auto result = outerAxes(plan, data, count, width / 2, rows, depth, HIPFFT_BACKWARD);
+            if (result != HIPFFT_SUCCESS) return result;
+            return transform(plan, data, data, count, width / 2, 1, HIPFFT_BACKWARD);
         }
-        // In place, the padded rows can hold the inverse column transform.
-        // This restores a Hermitian spectrum within each individual row.
-        auto result = transform(plan, freq, freq, batch * bins, plan->rows, bins, HIPFFT_BACKWARD);
-        if (result != HIPFFT_SUCCESS)
-            return result;
+        // In place the padded rows fit the full stored spectrum. Undo the
+        // outer transforms before applying a real inverse to each row.
+        auto result = outerAxes(plan, freq, batch * bins, bins, plan->rows, plan->depth, HIPFFT_BACKWARD);
+        if (result != HIPFFT_SUCCESS) return result;
     }
 
     if (!inverse && n > 1) {
@@ -288,8 +291,8 @@ hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* s
                            inverse ? realStep : packed, inverse, inplace || (!inverse && n > 1));
     if (err != hipSuccess)
         return status(err);
-    if (!inverse && plan->rows > 1)
-        return transform(plan, freq, freq, batch * bins, plan->rows, bins, HIPFFT_FORWARD);
+    if (!inverse)
+        return outerAxes(plan, freq, batch * bins, bins, plan->rows, plan->depth, HIPFFT_FORWARD);
     if (inverse && n > 1)
         return transform(plan, data, data, plan->count / 2, n / 2, 1, HIPFFT_BACKWARD, inplace);
     return HIPFFT_SUCCESS;
@@ -316,12 +319,17 @@ hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type) {
     return result;
 }
 
+hipfftResult hipfftPlan3d(hipfftHandle* plan, int nx, int ny, int nz, hipfftType type) {
+    int dims[] = {nx, ny, nz};
+    return hipfftPlanMany(plan, 3, dims, nullptr, 1, 0, nullptr, 1, 0, type, 1);
+}
+
 hipfftResult hipfftPlanMany(hipfftHandle* plan, int rank, int* n, int* inembed, int istride,
                             int idist, int* onembed, int ostride, int odist, hipfftType type,
                             int batch) {
     if (!plan || !n)
         return HIPFFT_INVALID_VALUE;
-    if (rank != 1 && rank != 2)
+    if (rank < 1 || rank > 3)
         return HIPFFT_NOT_SUPPORTED;
     if (inembed || onembed)
         return HIPFFT_NOT_SUPPORTED;
@@ -329,19 +337,23 @@ hipfftResult hipfftPlanMany(hipfftHandle* plan, int rank, int* n, int* inembed, 
     // unspecified strides and distances so no custom layout is lost.
     if (type != HIPFFT_C2C && type != HIPFFT_R2C && type != HIPFFT_C2R)
         return HIPFFT_INVALID_TYPE;
-    int rows = rank == 2 ? n[0] : 1;
+    int depth = rank == 3 ? n[0] : 1;
+    int rows = rank >= 2 ? n[rank - 2] : 1;
     int cols = n[rank - 1];
-    if (rows <= 0 || (rows & (rows - 1)) || cols <= 0 || (cols & (cols - 1)) ||
-        batch <= 0 || uint64_t(rows) * cols > uint64_t(INT32_MAX) / batch)
+    if (depth <= 0 || (depth & (depth - 1)) || rows <= 0 || (rows & (rows - 1)) ||
+        cols <= 0 || (cols & (cols - 1)) || batch <= 0 ||
+        uint64_t(rows) * cols > uint64_t(INT32_MAX) / batch / depth)
         return HIPFFT_INVALID_SIZE;
-    int real = rows * cols, bins = rows * (cols / 2 + 1);
+    int real = depth * rows * cols, bins = depth * rows * (cols / 2 + 1);
     if ((istride != 0 && istride != 1) || (ostride != 0 && ostride != 1) ||
         (idist && idist != (type == HIPFFT_C2R ? bins : real)) ||
         (odist && odist != (type == HIPFFT_R2C ? bins : real)))
         return HIPFFT_NOT_SUPPORTED;
-    auto result = hipfftPlan1d(plan, cols, type, rows * batch);
-    if (result == HIPFFT_SUCCESS)
+    auto result = hipfftPlan1d(plan, cols, type, depth * rows * batch);
+    if (result == HIPFFT_SUCCESS) {
         (*plan)->rows = rows;
+        (*plan)->depth = depth;
+    }
     return result;
 }
 
@@ -367,9 +379,8 @@ hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComple
         return HIPFFT_INVALID_VALUE;
 
     auto result = transform(plan, src, dst, count, plan->length, 1, direction);
-    if (result != HIPFFT_SUCCESS || plan->rows == 1)
-        return result;
-    return transform(plan, dst, dst, count, plan->rows, plan->length, direction);
+    if (result != HIPFFT_SUCCESS) return result;
+    return outerAxes(plan, dst, count, plan->length, plan->rows, plan->depth, direction);
 }
 
 hipfftResult hipfftExecR2C(hipfftHandle plan, hipfftReal* input, hipfftComplex* output) {

@@ -23,7 +23,7 @@ Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
 Use -x hip, -x cuda, -x c++ or -x none to select the input language.
 Use --hip-preprocess for macros and device headers. -D and -U enable it too.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
-runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
+runtime by default. Use -lhipblas, -lrocblas or -lcublas for BLAS, -lhipfft, -lrocfft or
 -lcufft for FFT, -lhiprand or -lcurand for random numbers, and
 -lhipsparse or -lcusparse for sparse matrix operations.
 Use -lhipsolver or -lcusolver for dense Cholesky and LU solves.
@@ -44,10 +44,10 @@ WITH_VALUE = {
 LIBRARIES = {
     'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim', 'hipcub': 'rocprim',
     'hipsolver': 'hipsolver', 'cusolver': 'hipsolver',
-    'hipblas': 'hipblas', 'cublas': 'hipblas',
+    'hipblas': 'hipblas', 'cublas': 'hipblas', 'rocblas': 'hipblas',
     'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
     'hiprand': 'hiprand', 'curand': 'hiprand',
-    'hipfft': 'hipfft', 'cufft': 'hipfft',
+    'hipfft': 'hipfft', 'cufft': 'hipfft', 'rocfft': 'hipfft',
     'hiprtc': 'hip', 'amdhip64': 'hip', 'cudart': 'hip',
 }
 NO_LINK = {'-c', '-S', '-E', '-fsyntax-only', '-M', '-MM'}

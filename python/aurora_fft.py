@@ -13,6 +13,7 @@ class _FFT:
         ref = c.POINTER(_P)
         self.plan1 = _bind(lib, 'hipfftPlan1d', ref, _I, _I, _I)
         self.plan2 = _bind(lib, 'hipfftPlan2d', ref, _I, _I, _I)
+        self.plan3 = _bind(lib, 'hipfftPlan3d', ref, _I, _I, _I, _I)
         self.many = _bind(lib, 'hipfftPlanMany', ref, _I, c.POINTER(_I), _P, _I, _I,
                           _P, _I, _I, _I, _I)
         self.stream = _bind(lib, 'hipfftSetStream', _P, _P)
@@ -23,10 +24,10 @@ class _FFT:
 
 
 def fft(x, out, *, inverse=False, dimensions=1):
-    """Queue a batch of 1D or 2D transforms. Inverse output is unnormalized."""
+    """Queue a batch of 1D, 2D or 3D transforms. Inverse output is unnormalized."""
     src, dst = _storage(x), _storage(out)
-    if dimensions not in (1, 2) or len(src.shape) < dimensions:
-        raise ValueError('expected a batch of 1D signals or 2D matrices')
+    if dimensions not in (1, 2, 3) or len(src.shape) < dimensions:
+        raise ValueError('expected a batch of 1D signals, 2D matrices or 3D volumes')
     if src.dtype == dst.dtype == np.complex64:
         kind, shape = 0x29, src.shape
         expected = shape
@@ -51,9 +52,12 @@ def fft(x, out, *, inverse=False, dimensions=1):
         api.plan1(c.byref(plan), shape[-1], kind, math.prod(shape[:-1]))
     elif len(shape) == 2:
         api.plan2(c.byref(plan), *shape, kind)
+    elif dimensions == len(shape) == 3:
+        api.plan3(c.byref(plan), *shape, kind)
     else:
-        sizes = (_I * 2)(*shape[-2:])
-        api.many(c.byref(plan), 2, sizes, None, 1, 0, None, 1, 0, kind, math.prod(shape[:-2]))
+        sizes = (_I * dimensions)(*shape[-dimensions:])
+        api.many(c.byref(plan), dimensions, sizes, None, 1, 0, None, 1, 0,
+                 kind, math.prod(shape[:-dimensions]))
     try:
         if ctx.capture is not None:
             api.stream(plan, ctx.capture._stream)

@@ -13,6 +13,11 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSdot` | result = xᵀy | Signed, nonzero |
 | `hipblasSasum` | Sum of absolute values | Positive, otherwise returns zero |
 | `hipblasSnrm2` | Euclidean norm | Positive, otherwise returns zero |
+| `hipblasCscal` | x = αx for complex FP32 | Positive, otherwise a no-op |
+| `hipblasCaxpy` | y = αx + y for complex FP32 | Signed, nonzero |
+| `hipblasCdotu` | Complex dot product xᵀy | Signed, nonzero |
+| `hipblasCdotc` | Complex dot product xᴴy | Signed, nonzero |
+| `hipblasScnrm2` | Real Euclidean norm of a complex vector | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
@@ -50,8 +55,8 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM and SYRK
-  can read device coefficients directly in the kernel. Other routines
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYRK,
+  CSCAL and CAXPY can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
@@ -210,6 +215,44 @@ construct B from known solutions using double-precision CPU products
 and check all 24 side, triangle, transpose and diagonal combinations.
 They also cover padding, unused entries filled with NaNs, device
 coefficients and graph replay.
+
+## Complex FP32 vectors
+
+Store each value as a `hipComplex` with real part `x` and imaginary part
+`y`. Increments count whole complex elements. For a negative increment,
+supply the lowest address of the vector. The first logical element is at
+the far end of the span. AXPY and both dot products accept signed nonzero
+increments. Scaling and the norm require positive increments.
+
+`hipblasCdotu` multiplies corresponding entries directly.
+`hipblasCdotc` conjugates the first vector before multiplication.
+For example, with x = [1 + 2i] and y = [3 + 4i], the results are
+−5 + 10i and 11 − 2i, respectively. Both return complex values.
+`hipblasScnrm2` returns a real `float` and scales the real and imaginary
+components during reduction to avoid overflow from squaring large inputs.
+
+```cpp
+// Host pointer mode. x and y are device arrays of hipComplex.
+const hipComplex alpha = make_hipComplex(0.5f, -0.25f);
+hipComplex dot{};
+float length{};
+hipblasCscal(handle, n, &alpha, x, 1);
+hipblasCaxpy(handle, n, &alpha, x, 1, y, 1);
+hipblasCdotc(handle, n, x, 1, y, 1, &dot);
+hipblasScnrm2(handle, n, y, 1, &length);
+```
+
+Host reduction results synchronize the handle's stream and are unavailable
+during capture. In device pointer mode all five calls can be captured
+together. The update kernels read the device coefficient on each replay.
+Keep coefficients and results in separate storage from the vectors.
+Complex dot products and norms use one workgroup with a shared-memory
+tree and write device results directly without handle-owned scratch.
+
+The CUDA adapter exposes `cublasCscal`, `cublasCaxpy`, `cublasCdotu`,
+`cublasCdotc` and `cublasScnrm2`. [The vector tests](../tests/cvector.cpp)
+use double-precision CPU references, signed increments, padded storage,
+large and small norms, and graph replay with changing coefficients.
 
 ## Complex FP32 matrix multiplication
 

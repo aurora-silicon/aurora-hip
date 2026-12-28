@@ -81,7 +81,8 @@ bool batch_view(const T* ptr, uint64_t last, int count, long long stride,
 
 // Negative BLAS increments start at the far end of the vector. The shader
 // uses unsigned arithmetic modulo 2^32 after we check both endpoints here.
-bool vector_view(const float* ptr, int n, int inc, View& result,
+template<class T>
+bool vector_view(const T* ptr, int n, int inc, BufferView<T>& result,
                  int count = 1, long long stride = 0, bool output = false) {
     uint64_t last = uint64_t(n - 1) * (inc < 0 ? -int64_t(inc) : inc);
     if (!inc || !batch_view(ptr, last, count, stride, output, result)) return false;
@@ -160,9 +161,11 @@ __global__ void norm_kernel(unsigned n, const float* x, unsigned x0, unsigned in
     float scale = 0.0f;
     float ssq = 0.0f;
     for (unsigned i = blockIdx.x * blockDim.x + lane; i < n; i += blockDim.x * gridDim.x) {
-        float other = fabsf(x[x0 + i * incx]);
+        // Mode 2 walks both components of a strided complex vector.
+        unsigned index = partials == 2u ? x0 + (i / 2u) * incx + i % 2u : x0 + i * incx;
+        float other = fabsf(x[index]);
         float weight = other == 0.0f ? 0.0f : 1.0f;
-        if (partials != 0u) weight = x[x0 + i * incx + 1u];
+        if (partials == 1u) weight = x[index + 1u];
         if (other > scale) {
             float ratio = scale / other;
             ssq = weight + ssq * ratio * ratio;
@@ -248,6 +251,130 @@ hipblasStatus_t reduce(hipblasHandle_t handle, Reduction op, int n, const float*
     if (err != hipSuccess) return status(err);
     if (!host) return HIPBLAS_STATUS_SUCCESS;
     err = hipMemcpyAsync(result, dst.base + dst.offset, sizeof(float), hipMemcpyDeviceToHost, ctx->stream);
+    return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+}
+
+using ComplexView = BufferView<hipComplex>;
+
+__global__ void complex_update(unsigned n, float ax, float ay, const float2* coefficient,
+                               unsigned alpha0, unsigned device, const float2* x, unsigned x0,
+                               unsigned ix, float2* y, unsigned y0, unsigned iy,
+                               unsigned add, unsigned same) {
+    float2 factor = make_float2(ax, ay);
+    if (device != 0u) factor = coefficient[alpha0];
+    if (add != 0u && factor.x == 0.0f && factor.y == 0.0f) return;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        unsigned pos = y0 + i * iy;
+        float2 z = same != 0u ? y[pos] : x[x0 + i * ix];
+        float real = factor.x * z.x - factor.y * z.y;
+        float imag = factor.x * z.y + factor.y * z.x;
+        if (add != 0u) {
+            float2 old = y[pos];
+            real += old.x;
+            imag += old.y;
+        }
+        y[pos] = make_float2(real, imag);
+    }
+}
+
+hipblasStatus_t updateComplex(hipblasHandle_t handle, int n, const hipComplex* alpha,
+                              const hipComplex* x, int ix, hipComplex* y, int iy, bool add) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (n <= 0 || (!add && ix <= 0)) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha || !ix || !iy) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    hipComplex scale{};
+    if (!device) {
+        scale = *alpha;
+        if (add && scale.x == 0 && scale.y == 0) return HIPBLAS_STATUS_SUCCESS;
+    }
+    ComplexView vx, vy;
+    if (!vector_view(x, n, ix, vx) || !vector_view(y, n, iy, vy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    ComplexView coeff = vx;
+    if (device && !view(alpha, 0, coeff)) return HIPBLAS_STATUS_INVALID_VALUE;
+    return status(hipLaunchKernelGGL(complex_update, groups(n, 128), 128, 0, ctx->stream, n,
+                                     scale.x, scale.y, coeff.base, coeff.offset, device,
+                                     vx.base, vx.offset, ix, vy.base, vy.offset, iy,
+                                     add, x == y && ix == iy));
+}
+
+// A single grid-stride workgroup writes the two components together.
+// Device-result capture therefore needs no handle-owned scratch buffer.
+__global__ void complex_dot(unsigned n, const float2* x, unsigned x0, unsigned ix,
+                            const float2* y, unsigned y0, unsigned iy, float sign,
+                            float2* result, unsigned offset) {
+    __shared__ float re[128];
+    __shared__ float im[128];
+    unsigned lane = threadIdx.x;
+    float real = 0.0f;
+    float imag = 0.0f;
+    for (unsigned i = lane; i < n; i += 128u) {
+        float2 a = x[x0 + i * ix];
+        float2 b = y[y0 + i * iy];
+        float ai = sign * a.y;
+        real += a.x * b.x - ai * b.y;
+        imag += a.x * b.y + ai * b.x;
+    }
+    re[lane] = real;
+    im[lane] = imag;
+    __syncthreads();
+    for (unsigned step = 64u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            re[lane] += re[lane + step];
+            im[lane] += im[lane + step];
+        }
+        __syncthreads();
+    }
+    if (lane == 0u) result[offset] = make_float2(re[0], im[0]);
+}
+
+template<class Result>
+hipblasStatus_t reduceComplex(hipblasHandle_t handle, int n, const hipComplex* x, int ix,
+                              const hipComplex* y, int iy, bool conjugate, Result* result) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!result) return HIPBLAS_STATUS_INVALID_VALUE;
+    constexpr bool norm = std::is_same_v<Result, float>;
+    auto ctx = static_cast<Context*>(handle);
+    const bool host = ctx->mode == HIPBLAS_POINTER_MODE_HOST;
+    if (host) {
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    }
+    if (n <= 0 || (norm && ix <= 0)) {
+        if (!host) return status(hipMemsetAsync(result, 0, sizeof(Result), ctx->stream));
+        *result = Result{};
+        return HIPBLAS_STATUS_SUCCESS;
+    }
+    ComplexView vx, vy;
+    BufferView<Result> dst{};
+    if (!vector_view(x, n, ix, vx) || (!norm && !vector_view(y, n, iy, vy)) ||
+        (!host && !view(result, 0, dst))) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (host) {
+        if (!ctx->workspace) {
+            auto err = hipMalloc(&ctx->workspace, (result_slot + 1) * sizeof(float));
+            if (err != hipSuccess) return status(err);
+        }
+        dst = {reinterpret_cast<Result*>(ctx->workspace), 0};
+    }
+    hipError_t err;
+    if constexpr (norm) {
+        if (uint64_t(vx.offset) + uint64_t(n-1) * ix >= UINT32_MAX / 2)
+            return HIPBLAS_STATUS_INVALID_VALUE;
+        err = hipLaunchKernelGGL(norm_kernel, 1, 128, 0, ctx->stream, unsigned(n) * 2u,
+                                 reinterpret_cast<const float*>(vx.base), vx.offset * 2u,
+                                 unsigned(ix) * 2u, 2u, dst.base, dst.offset);
+    } else {
+        err = hipLaunchKernelGGL(complex_dot, 1, 128, 0, ctx->stream, n,
+                                 vx.base, vx.offset, ix, vy.base, vy.offset, iy,
+                                 conjugate ? -1.0f : 1.0f, dst.base, dst.offset);
+    }
+    if (err != hipSuccess) return status(err);
+    if (!host) return HIPBLAS_STATUS_SUCCESS;
+    err = hipMemcpyAsync(result, dst.base, sizeof(Result), hipMemcpyDeviceToHost, ctx->stream);
     return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
 }
 
@@ -589,6 +716,25 @@ hipblasStatus_t hipblasGetPointerMode(hipblasHandle_t handle, hipblasPointerMode
     if (!mode) return HIPBLAS_STATUS_INVALID_VALUE;
     *mode = static_cast<Context*>(handle)->mode;
     return HIPBLAS_STATUS_SUCCESS;
+}
+
+hipblasStatus_t hipblasCscal(hipblasHandle_t h, int n, const hipComplex* alpha, hipComplex* x, int ix) {
+    return updateComplex(h, n, alpha, x, ix, x, ix, false);
+}
+hipblasStatus_t hipblasCaxpy(hipblasHandle_t h, int n, const hipComplex* alpha,
+                             const hipComplex* x, int ix, hipComplex* y, int iy) {
+    return updateComplex(h, n, alpha, x, ix, y, iy, true);
+}
+hipblasStatus_t hipblasCdotu(hipblasHandle_t h, int n, const hipComplex* x, int ix,
+                             const hipComplex* y, int iy, hipComplex* result) {
+    return reduceComplex(h, n, x, ix, y, iy, false, result);
+}
+hipblasStatus_t hipblasCdotc(hipblasHandle_t h, int n, const hipComplex* x, int ix,
+                             const hipComplex* y, int iy, hipComplex* result) {
+    return reduceComplex(h, n, x, ix, y, iy, true, result);
+}
+hipblasStatus_t hipblasScnrm2(hipblasHandle_t h, int n, const hipComplex* x, int ix, float* result) {
+    return reduceComplex(h, n, x, ix, nullptr, 0, false, result);
 }
 
 hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,

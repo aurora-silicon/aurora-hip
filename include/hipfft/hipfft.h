@@ -27,6 +27,8 @@ hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch
 // Row-major nx by ny matrix. Real transforms store nx by (ny / 2 + 1)
 // complex bins. In-place real rows occupy 2 * (ny / 2 + 1) floats.
 hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type);
+// Row-major nx by ny by nz volume. The last axis is contiguous.
+hipfftResult hipfftPlan3d(hipfftHandle* plan, int nx, int ny, int nz, hipfftType type);
 hipfftResult hipfftPlanMany(hipfftHandle* plan, int rank, int* n, int* inembed, int istride,
                             int idist, int* onembed, int ostride, int odist, hipfftType type,
                             int batch);

@@ -95,6 +95,27 @@ inline cublasStatus_t cublasGetPointerMode(cublasHandle_t h, cublasPointerMode_t
     return aurora::cublas::status(hipblasGetPointerMode(h, mode));
 }
 
+inline cublasStatus_t cublasCscal(cublasHandle_t h, int n, const cuComplex* alpha,
+                                  cuComplex* x, int ix) {
+    return aurora::cublas::status(hipblasCscal(h, n, alpha, x, ix));
+}
+inline cublasStatus_t cublasCaxpy(cublasHandle_t h, int n, const cuComplex* alpha,
+                                  const cuComplex* x, int ix, cuComplex* y, int iy) {
+    return aurora::cublas::status(hipblasCaxpy(h, n, alpha, x, ix, y, iy));
+}
+inline cublasStatus_t cublasCdotu(cublasHandle_t h, int n, const cuComplex* x, int ix,
+                                  const cuComplex* y, int iy, cuComplex* result) {
+    return aurora::cublas::status(hipblasCdotu(h, n, x, ix, y, iy, result));
+}
+inline cublasStatus_t cublasCdotc(cublasHandle_t h, int n, const cuComplex* x, int ix,
+                                  const cuComplex* y, int iy, cuComplex* result) {
+    return aurora::cublas::status(hipblasCdotc(h, n, x, ix, y, iy, result));
+}
+inline cublasStatus_t cublasScnrm2(cublasHandle_t h, int n, const cuComplex* x, int ix,
+                                   float* result) {
+    return aurora::cublas::status(hipblasScnrm2(h, n, x, ix, result));
+}
+
 inline cublasStatus_t cublasScopy(cublasHandle_t h, int n, const float* x, int ix, float* y, int iy) {
     return aurora::cublas::status(hipblasScopy(h, n, x, ix, y, iy));
 }

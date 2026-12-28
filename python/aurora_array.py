@@ -72,6 +72,12 @@ class _Context:
         self.scal = _bind(blas, 'hipblasSscal', _P, _I, _FP, _P, _I)
         self.axpy = _bind(blas, 'hipblasSaxpy', _P, _I, _FP, _P, _I, _P, _I)
         self.dot = _bind(blas, 'hipblasSdot', _P, _I, _P, _I, _P, _I, _FP)
+        cp = c.POINTER(_Complex)
+        self.cscal = _bind(blas, 'hipblasCscal', _P, _I, cp, _P, _I)
+        self.caxpy = _bind(blas, 'hipblasCaxpy', _P, _I, cp, _P, _I, _P, _I)
+        self.cdotu = _bind(blas, 'hipblasCdotu', _P, _I, _P, _I, _P, _I, cp)
+        self.cdotc = _bind(blas, 'hipblasCdotc', _P, _I, _P, _I, _P, _I, cp)
+        self.cnrm2 = _bind(blas, 'hipblasScnrm2', _P, _I, _P, _I, _FP)
         self.asum = _bind(blas, 'hipblasSasum', _P, _I, _P, _I, _FP)
         self.nrm2 = _bind(blas, 'hipblasSnrm2', _P, _I, _P, _I, _FP)
 
@@ -197,10 +203,11 @@ def _storage(array):
     return storage
 
 
-def _vectors(*arrays):
+def _vectors(*arrays, allow_complex=False):
     buffers = tuple(map(_storage, arrays))
-    if any(x.dtype != np.float32 for x in buffers):
-        raise TypeError('level 1 operations require float32 arrays')
+    allowed = (np.float32, np.complex64) if allow_complex else (np.float32,)
+    if buffers[0].dtype not in allowed or any(x.dtype != buffers[0].dtype for x in buffers):
+        raise TypeError('unsupported or mismatched vector dtypes')
     if any(x.shape != buffers[0].shape for x in buffers):
         raise ValueError('expected equal shapes')
     return buffers
@@ -225,31 +232,37 @@ def swap(x, y):
 
 def scal(alpha, x):
     """Scale x in place."""
-    a, = _vectors(x)
+    a, = _vectors(x, allow_complex=True)
     ctx = _context()
-    ctx.scal(ctx.handle, a.size, c.byref(_F(alpha)), a.ptr, 1)
+    fn, scalar = (ctx.cscal, _Complex) if a.dtype == np.complex64 else (ctx.scal, _F)
+    fn(ctx.handle, a.size, c.byref(scalar(alpha)), a.ptr, 1)
     return x
 
 
 def axpy(alpha, x, y):
     """Accumulate alpha * x into y."""
-    a, b = _vectors(x, y)
+    a, b = _vectors(x, y, allow_complex=True)
     ctx = _context()
-    ctx.axpy(ctx.handle, a.size, c.byref(_F(alpha)), a.ptr, 1, b.ptr, 1)
+    fn, scalar = (ctx.caxpy, _Complex) if a.dtype == np.complex64 else (ctx.axpy, _F)
+    fn(ctx.handle, a.size, c.byref(scalar(alpha)), a.ptr, 1, b.ptr, 1)
     return y
 
 
-def dot(x, y):
-    """Return the dot product of the flattened arrays as a host scalar."""
-    a, b = _vectors(x, y)
+def dot(x, y, *, conjugate=False):
+    """Return a flattened dot product, optionally conjugating the first input."""
+    a, b = _vectors(x, y, allow_complex=True)
     ctx = _context()
+    if a.dtype == np.complex64:
+        result = _Complex(0)
+        fn = ctx.cdotc if conjugate else ctx.cdotu
+        fn(ctx.handle, a.size, a.ptr, 1, b.ptr, 1, c.byref(result))
+        return complex(result.x, result.y)
     result = _F()
     ctx.dot(ctx.handle, a.size, a.ptr, 1, b.ptr, 1, c.byref(result))
     return result.value
 
 
-def _reduce(fn, x):
-    a, = _vectors(x)
+def _reduce(fn, a):
     result = _F()
     fn(_context().handle, a.size, a.ptr, 1, c.byref(result))
     return result.value
@@ -257,12 +270,15 @@ def _reduce(fn, x):
 
 def asum(x):
     """Return the sum of absolute values as a host scalar."""
-    return _reduce(_context().asum, x)
+    a, = _vectors(x)
+    return _reduce(_context().asum, a)
 
 
 def nrm2(x):
     """Return the Euclidean norm as a host scalar."""
-    return _reduce(_context().nrm2, x)
+    a, = _vectors(x, allow_complex=True)
+    ctx = _context()
+    return _reduce(ctx.cnrm2 if a.dtype == np.complex64 else ctx.nrm2, a)
 
 
 def _half(value):

@@ -3,7 +3,7 @@
 Include `<hipfft/hipfft.h>` and link `aurora_hipfft`. With the Aurora `hipcc`
 driver, use `-lhipfft` for HIP or `<cufft.h>` and `-lcufft` for CUDA source
 aliases. Plans support single-precision real and complex transforms
-in one or two dimensions. Each dimension must be a positive power of two.
+in one, two or three dimensions. Each dimension must be a positive power of two.
 One-dimensional plans take a positive batch count.
 Each batch follows the previous one immediately. Each
 `hipfftComplex` stores the real component in `x` and the imaginary component in
@@ -125,13 +125,61 @@ scratch. Create the plans before stream capture. Captured kernels retain
 their launch parameters, so plans can be destroyed after capture. Keep
 input and output allocations live through the final replay.
 
+## Three-dimensional transforms
+
+Use `hipfftPlan3d(&plan, depth, height, width, type)` or `cufftPlan3d`
+for a single volume. All three axes use power-of-two lengths and may be
+one. Arrays are row-major with width contiguous. A forward and inverse
+pair scales each element by `depth * height * width`.
+
+| Type | Shape of input | Shape of output |
+| --- | --- | --- |
+| `HIPFFT_C2C` | D × H × W complex | D × H × W complex |
+| `HIPFFT_R2C` | D × H × W real | D × H × (W/2 + 1) complex |
+| `HIPFFT_C2R` | D × H × (W/2 + 1) complex | D × H × W real |
+
+The complex transform runs along the width, height and depth axes using
+strides 1, W and H × W. For real input, only the width axis is compressed.
+Pad each in-place real row to `2 * (W / 2 + 1)` floats with integer
+division. Separate real buffers use exactly W floats per row.
+
+For example, these plans transform three 4 × 8 × 16 volumes. Each volume
+contains 512 real samples and 288 stored complex bins.
+
+```cpp
+int dims[] = {4, 8, 16};
+hipfftHandle forward{}, inverse{};
+hipfftPlanMany(&forward, 3, dims, nullptr, 1, 512, nullptr, 1, 288, HIPFFT_R2C, 3);
+hipfftPlanMany(&inverse, 3, dims, nullptr, 1, 288, nullptr, 1, 512, HIPFFT_C2R, 3);
+hipfftSetStream(forward, stream);
+hipfftSetStream(inverse, stream);
+hipfftExecR2C(forward, samples, bins);
+hipfftExecC2R(inverse, bins, restored);
+hipStreamSynchronize(stream);
+hipfftDestroy(forward);
+hipfftDestroy(inverse);
+```
+
+For a real volume the full spectrum satisfies
+`X[z,y,x] = conj(X[(-z) mod D, (-y) mod H, (-x) mod W])`.
+Preserve that symmetry in the DC and Nyquist planes when supplying your
+own inverse input. Out-of-place inverse transforms reconstruct the missing
+partners in the destination, preserving the input spectrum. If W is one,
+the spectrum already contains the full height axis. The kernel pairs samples
+along the next nontrivial axis instead.
+
+[The 3D FFT test](../tests/fft3.cpp) compares stored bins with a direct
+three-dimensional DFT in double precision. It checks in-place and separate
+buffers, compact batches, singleton axes, inverse scaling and repeated
+graph launches with changing volumes.
+
 ## Limits and checks
 
 The shader indexes interleaved floats with 32-bit offsets. The plan rejects
 more than 2,147,483,647 complex values across all batches. Device storage
 buffer limits may be lower. The same count limit applies to the real
 samples of a real plan. Other precisions, arbitrary user-specified strides
-and ranks above two are outside this subset.
+and ranks above three are outside this subset.
 
 The `fft` test checks both directions against an independent double-precision
 CPU DFT at lengths 1, 2, 8, 64 and 512 and on non-square matrices up to
@@ -159,7 +207,7 @@ time-domain inner products using Parseval's identity.
 
 ## Multiple transforms per plan
 
-`hipfftPlanMany` and `cufftPlanMany` support ranks one and two for
+`hipfftPlanMany` and `cufftPlanMany` support ranks one through three for
 contiguous batches. Set both embedding pointers to null. Strides may
 be zero or one. Distances may be zero or the compact number of elements
 per transform in the corresponding input or output type. Noncanonical

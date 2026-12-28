@@ -16,7 +16,7 @@ from aurora_conv import conv2d
 import aurora_linalg as la
 from aurora_pool import pool2d
 from aurora_softmax import softmax
-from aurora_torch import bmm, has_half, mm
+from aurora_torch import bmm, has_half, inner_product, mm
 from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
 from aurora_torch_scan import cumsum, segment_reduce
 from aurora_torch_sort import argsort, sort
@@ -84,6 +84,22 @@ def _product_eligible(a, b):
     return (_eligible(a, b) or _eligible(a, b, dtype=torch.complex64) or
             ((_eligible(a, b, dtype=torch.float16) or _eligible(a, b, dtype=torch.bfloat16))
              and has_half()))
+
+
+def _vector_pair(input, other, conjugate):
+    if (input.dtype in (torch.float32, torch.complex64)
+            and _eligible(input, other, dtype=input.dtype)
+            and input.ndim == 1 and input.shape == other.shape and input.numel()):
+        return inner_product(input, other, conjugate)
+    return (torch.vdot if conjugate else torch.dot)(input, other)
+
+
+def _dot(input, other):
+    return _vector_pair(input, other, False)
+
+
+def _vdot(input, other):
+    return _vector_pair(input, other, True)
 
 
 def _mm(input, mat2):
@@ -262,6 +278,8 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    torch.dot: _dot, torch.ops.aten.dot.default: _dot,
+    torch.vdot: _vdot, torch.ops.aten.vdot.default: _vdot,
     torch.segment_reduce: segment_reduce, torch.ops.aten.segment_reduce.default: segment_reduce,
     torch.cumsum: cumsum, torch.ops.aten.cumsum.default: cumsum,
     **FFT_FUNCTIONS,
@@ -295,10 +313,11 @@ _FUNCTIONS = {
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
-_METHODS = {'cumsum': cumsum, 'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
+_METHODS = {'dot': _dot, 'vdot': _vdot, 'cumsum': cumsum, 'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _dot: {'input', 'other'}, _vdot: {'input', 'other'},
     segment_reduce: {"data", "reduce", "lengths", "indices", "offsets", "axis", "unsafe", "initial"},
     cumsum: {"input", "dim", "dtype"},
     _qr: {'A', 'mode'},
@@ -308,7 +327,7 @@ _KEYWORDS = {
     _linear_solve: {'A', 'B', 'left'}, _inverse: {'A'},
     _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},
     _triangular: {'A', 'B', 'upper', 'left', 'unitriangular'},
-    **{fn: {"input", "dim", "norm", "s" if fn.__name__.endswith("2") else "n"}
+    **{fn: {"input", "dim", "norm", "s" if fn.__name__.endswith(("2", "n")) else "n"}
        for fn in FFT_FUNCTIONS.values()},
     _max_pool: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode', 'return_indices'},
     _max_indices: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode'},

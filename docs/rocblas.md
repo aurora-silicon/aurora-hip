@@ -1,0 +1,46 @@
+# rocBLAS FP32 source adapter
+
+C++17 callers can include `<rocblas/rocblas.h>` and use the Aurora
+`hipcc` driver with `-lrocblas`. For CMake, link `aurora_hipblas` in the
+source tree or `AuroraHIP::blas` from the installed package. Inline
+wrappers translate the public rocBLAS types and calls to
+[Aurora hipBLAS](blas.md). Recompile the application against Aurora's
+headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
+
+| Group | Supported routines |
+| --- | --- |
+| Handle | `rocblas_create_handle`, `rocblas_destroy_handle` |
+| Stream | `rocblas_set_stream`, `rocblas_get_stream` |
+| Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
+| Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2` |
+| Matrix and vector | `rocblas_sgemv`, `rocblas_sger` |
+| Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched` |
+| Diagnostics | `rocblas_status_to_string` |
+
+New handles select the default stream and `rocblas_pointer_mode_host`.
+Use `rocblas_pointer_mode_device` for device coefficients and reduction
+results. Device coefficients use hipBLAS's synchronous scalar readback.
+Host reduction results also wait for completion. Keep device buffers
+alive until all queued work finishes.
+
+For column-major A of shape M × K, B of shape K × N and C of shape
+M × N, the following call computes C = A B. It assumes positive
+dimensions, an initialized handle and device matrix pointers.
+
+```cpp
+const float one = 1.0f, zero = 0.0f;
+auto status = rocblas_sgemm(handle, rocblas_operation_none, rocblas_operation_none,
+                            m, n, k, &one, a, m, b, k, &zero, c, m);
+```
+
+Both transpose flags transpose real matrices. Matrix dimensions and
+leading dimensions use 32-bit `rocblas_int`. The 64-bit `rocblas_stride`
+counts elements. Multi-batch strides must be nonnegative and fit the
+GPU's 32-bit indexing. Input stride zero broadcasts a matrix. Output
+spans must be disjoint.
+
+Invalid handles, operation flags, pointer modes and matrix dimensions
+are checked separately. Once dimensions and flags pass validation, a
+hipBLAS invalid-value result maps to `rocblas_status_invalid_pointer`.
+The adapter exposes only the listed routines. [The adapter tests](../tests/rocblas.cpp)
+exercise status translation and handle state.

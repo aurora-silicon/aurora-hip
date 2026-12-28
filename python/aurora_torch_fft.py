@@ -8,7 +8,7 @@ def _shape(x, kind, dims, width):
     if (x.device.type != 'cpu' or x.layout != torch.strided or x.is_nested or x.ndim < 1
             or x.dtype != (torch.float32 if kind == 'rfft' else torch.complex64)):
         raise TypeError('unsupported FFT tensor')
-    if kind not in ('fft', 'ifft', 'rfft', 'irfft') or dims not in (1, 2):
+    if kind not in ('fft', 'ifft', 'rfft', 'irfft') or dims not in (1, 2, 3):
         raise ValueError('unsupported FFT operation')
     if x.ndim < dims:
         raise ValueError('insufficient FFT dimensions')
@@ -33,13 +33,18 @@ def spectral(x: torch.Tensor, kind: str, dims: int, width: int) -> torch.Tensor:
             ar.Array(shape, 'float32' if dtype == torch.float32 else 'complex64') as dst:
         packed = torch.from_numpy(src.numpy())
         packed.copy_(x)
-        if kind == 'irfft' and dims == 2:
+        if kind == 'irfft' and dims >= 2:
             # hipFFT expects Hermitian edge columns. PyTorch accepts
             # arbitrary complex values, discarding the anti-Hermitian
             # component when it takes the real part of the inverse.
-            opposite = (-torch.arange(x.shape[-2])) % x.shape[-2]
             for j in (0, width // 2) if width > 1 else (0,):
-                packed[..., j] = 0.5 * (x[..., j] + x[..., opposite, j].conj())
+                edge = x[..., j]
+                opposite = edge
+                for axis in range(x.ndim - dims, x.ndim - 1):
+                    n = x.size(axis)
+                    indices = (-torch.arange(n, device=x.device)) % n
+                    opposite = opposite.index_select(axis, indices)
+                packed[..., j] = 0.5 * edge + 0.5 * opposite.conj()
         fft(src, dst, inverse=kind in ('ifft', 'irfft'), dimensions=dims)
         return torch.from_dlpack(dst)
 
@@ -75,7 +80,7 @@ def _backward(ctx, grad):
 spectral.register_autograd(_backward, setup_context=_save)
 
 
-def _call(x, kind, dims, size, dim, norm, original):
+def _call(x, kind, dims, size, dim, norm, original, *, nd=False):
     def fallback():
         return original(x, size, dim, norm)
 
@@ -83,7 +88,7 @@ def _call(x, kind, dims, size, dim, norm, original):
             or x.device.type != 'cpu' or x.is_nested or torch.is_autocast_enabled('cpu')
             or norm not in (None, 'forward', 'backward', 'ortho')):
         return fallback()
-    selected = (dim,) if dims == 1 else tuple(dim)
+    selected = (dim,) if dims == 1 and not nd else tuple(dim)
     if len(selected) != dims or any(not isinstance(d, int) or not -x.ndim <= d < x.ndim
                                     for d in selected):
         return fallback()
@@ -92,14 +97,13 @@ def _call(x, kind, dims, size, dim, norm, original):
         return fallback()
     trailing = tuple(range(x.ndim - dims, x.ndim))
     packed = x.movedim(axes, trailing) if axes != trailing else x
-    if dims == 1:
+    if dims == 1 and not nd:
         width = size
     else:
-        if size is not None and (len(size) != 2 or size[0] not in (-1, packed.shape[-2])):
+        if size is not None and (len(size) != dims or any(
+                n not in (-1, actual) for n, actual in zip(size[:-1], packed.shape[-dims:-1]))):
             return fallback()
-        width = None if size is None else size[1]
-        if width == -1:
-            width = packed.shape[-1]
+        width = None if size is None or size[-1] == -1 else size[-1]
     if width is None:
         width = 2 * (packed.shape[-1] - 1) if kind == 'irfft' else packed.shape[-1]
     if kind in ('fft', 'ifft') and packed.dtype == torch.float32:
@@ -109,7 +113,7 @@ def _call(x, kind, dims, size, dim, norm, original):
     except (TypeError, ValueError):
         return fallback()
     y = spectral(packed, kind, dims, width)
-    count = width * (packed.shape[-2] if dims == 2 else 1)
+    count = width * math.prod(packed.shape[-dims:-1])
     if norm == 'ortho':
         y = y * (count ** -0.5)
     elif (kind in ('ifft', 'irfft')) != (norm == 'forward'):
@@ -119,7 +123,16 @@ def _call(x, kind, dims, size, dim, norm, original):
 
 def _wrapper(name, dims):
     op = getattr(torch.fft, name)
-    if dims == 1:
+    if dims is None:
+        def transform(input, s=None, dim=None, norm=None):
+            size = (s,) if isinstance(s, int) else s
+            axes = (dim,) if isinstance(dim, int) else dim
+            if axes is None:
+                axes = tuple(range(-len(size) if size is not None else -input.ndim, 0))
+            if not 1 <= len(axes) <= 3:
+                return op(input, s, dim, norm)
+            return _call(input, name[:-1], len(axes), size, axes, norm, op, nd=True)
+    elif dims == 1:
         def transform(input, n=None, dim=-1, norm=None):
             return _call(input, name, 1, n, dim, norm, op)
     else:
@@ -131,4 +144,4 @@ def _wrapper(name, dims):
 
 FUNCTIONS = {getattr(torch.fft, kind + suffix): _wrapper(kind + suffix, dims)
              for kind in ('fft', 'ifft', 'rfft', 'irfft')
-             for suffix, dims in (('', 1), ('2', 2))}
+             for suffix, dims in (('', 1), ('2', 2), ('n', None))}

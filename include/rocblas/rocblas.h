@@ -1,0 +1,254 @@
+#pragma once
+
+// FP32 source adapter. rocBLAS status codes and flags are translated
+// explicitly because the two libraries have separate public enums.
+#include <algorithm>
+#include <cstdint>
+#include <hipblas/hipblas.h>
+
+using rocblas_handle = struct _rocblas_handle*;
+using rocblas_int = int32_t;
+using rocblas_stride = int64_t;
+enum rocblas_operation : int {
+    rocblas_operation_none = 111,
+    rocblas_operation_transpose = 112,
+    rocblas_operation_conjugate_transpose = 113
+};
+enum rocblas_pointer_mode : int { rocblas_pointer_mode_host = 0, rocblas_pointer_mode_device = 1 };
+enum rocblas_status : int {
+    rocblas_status_success = 0,
+    rocblas_status_invalid_handle = 1,
+    rocblas_status_not_implemented = 2,
+    rocblas_status_invalid_pointer = 3,
+    rocblas_status_invalid_size = 4,
+    rocblas_status_memory_error = 5,
+    rocblas_status_internal_error = 6,
+    rocblas_status_perf_degraded = 7,
+    rocblas_status_size_query_mismatch = 8,
+    rocblas_status_size_increased = 9,
+    rocblas_status_size_unchanged = 10,
+    rocblas_status_invalid_value = 11,
+    rocblas_status_continue = 12,
+    rocblas_status_check_numerics_fail = 13,
+    rocblas_status_excluded_from_build = 14,
+    rocblas_status_arch_mismatch = 15,
+};
+inline const char* rocblas_status_to_string(rocblas_status s) {
+    constexpr const char* names[] = {
+        "rocblas_status_success",
+        "rocblas_status_invalid_handle",
+        "rocblas_status_not_implemented",
+        "rocblas_status_invalid_pointer",
+        "rocblas_status_invalid_size",
+        "rocblas_status_memory_error",
+        "rocblas_status_internal_error",
+        "rocblas_status_perf_degraded",
+        "rocblas_status_size_query_mismatch",
+        "rocblas_status_size_increased",
+        "rocblas_status_size_unchanged",
+        "rocblas_status_invalid_value",
+        "rocblas_status_continue",
+        "rocblas_status_check_numerics_fail",
+        "rocblas_status_excluded_from_build",
+        "rocblas_status_arch_mismatch",
+    };
+    return s >= rocblas_status_success && s <= rocblas_status_arch_mismatch
+               ? names[s]
+               : "rocblas_status_unknown";
+}
+
+namespace aurora::rocblas {
+inline rocblas_status status(hipblasStatus_t s) {
+    switch (s) {
+    case HIPBLAS_STATUS_SUCCESS:
+        return rocblas_status_success;
+    case HIPBLAS_STATUS_HANDLE_IS_NULLPTR:
+    case HIPBLAS_STATUS_NOT_INITIALIZED:
+        return rocblas_status_invalid_handle;
+    case HIPBLAS_STATUS_ALLOC_FAILED:
+    case HIPBLAS_STATUS_MAPPING_ERROR:
+        return rocblas_status_memory_error;
+    case HIPBLAS_STATUS_INVALID_ENUM:
+        return rocblas_status_invalid_value;
+    case HIPBLAS_STATUS_INVALID_VALUE:
+        return rocblas_status_invalid_pointer;
+    case HIPBLAS_STATUS_NOT_SUPPORTED:
+        return rocblas_status_not_implemented;
+    case HIPBLAS_STATUS_ARCH_MISMATCH:
+        return rocblas_status_arch_mismatch;
+    default:
+        return rocblas_status_internal_error;
+    }
+}
+inline bool operation(rocblas_operation op, hipblasOperation_t& out) {
+    switch (op) {
+    case rocblas_operation_none:
+        out = HIPBLAS_OP_N;
+        return true;
+    case rocblas_operation_transpose:
+        out = HIPBLAS_OP_T;
+        return true;
+    case rocblas_operation_conjugate_transpose:
+        out = HIPBLAS_OP_C;
+        return true;
+    default:
+        return false;
+    }
+}
+inline bool validLd(int ld, int rows) { return ld >= std::max(1, rows); }
+} // namespace aurora::rocblas
+
+inline rocblas_status rocblas_create_handle(rocblas_handle* handle) {
+    if (!handle)
+        return rocblas_status_invalid_pointer;
+    hipblasHandle_t h{};
+    auto result = hipblasCreate(&h);
+    *handle = static_cast<rocblas_handle>(h);
+    return aurora::rocblas::status(result);
+}
+inline rocblas_status rocblas_destroy_handle(rocblas_handle handle) {
+    return aurora::rocblas::status(hipblasDestroy(handle));
+}
+inline rocblas_status rocblas_set_stream(rocblas_handle h, hipStream_t stream) {
+    return aurora::rocblas::status(hipblasSetStream(h, stream));
+}
+inline rocblas_status rocblas_get_stream(rocblas_handle h, hipStream_t* stream) {
+    return aurora::rocblas::status(hipblasGetStream(h, stream));
+}
+inline rocblas_status rocblas_set_pointer_mode(rocblas_handle h, rocblas_pointer_mode mode) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (mode != rocblas_pointer_mode_host && mode != rocblas_pointer_mode_device)
+        return rocblas_status_invalid_value;
+    return aurora::rocblas::status(hipblasSetPointerMode(h, mode == rocblas_pointer_mode_host
+                                                                ? HIPBLAS_POINTER_MODE_HOST
+                                                                : HIPBLAS_POINTER_MODE_DEVICE));
+}
+inline rocblas_status rocblas_get_pointer_mode(rocblas_handle h, rocblas_pointer_mode* mode) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (!mode)
+        return rocblas_status_invalid_pointer;
+    hipblasPointerMode_t value;
+    auto result = hipblasGetPointerMode(h, &value);
+    if (result == HIPBLAS_STATUS_SUCCESS)
+        *mode = value == HIPBLAS_POINTER_MODE_HOST ? rocblas_pointer_mode_host
+                                                   : rocblas_pointer_mode_device;
+    return aurora::rocblas::status(result);
+}
+inline rocblas_status rocblas_scopy(rocblas_handle h, rocblas_int n, const float* x, rocblas_int ix,
+                                    float* y, rocblas_int iy) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (n > 0 && (!ix || !iy))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasScopy(h, n, x, ix, y, iy));
+}
+inline rocblas_status rocblas_sswap(rocblas_handle h, rocblas_int n, float* x, rocblas_int ix,
+                                    float* y, rocblas_int iy) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (n > 0 && (!ix || !iy))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasSswap(h, n, x, ix, y, iy));
+}
+inline rocblas_status rocblas_sscal(rocblas_handle h, rocblas_int n, const float* alpha, float* x,
+                                    rocblas_int ix) {
+    return aurora::rocblas::status(hipblasSscal(h, n, alpha, x, ix));
+}
+inline rocblas_status rocblas_saxpy(rocblas_handle h, rocblas_int n, const float* alpha,
+                                    const float* x, rocblas_int ix, float* y, rocblas_int iy) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (n > 0 && (!ix || !iy))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasSaxpy(h, n, alpha, x, ix, y, iy));
+}
+inline rocblas_status rocblas_sdot(rocblas_handle h, rocblas_int n, const float* x, rocblas_int ix,
+                                   const float* y, rocblas_int iy, float* result) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (n > 0 && (!ix || !iy))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasSdot(h, n, x, ix, y, iy, result));
+}
+inline rocblas_status rocblas_sasum(rocblas_handle h, rocblas_int n, const float* x, rocblas_int ix,
+                                    float* result) {
+    return aurora::rocblas::status(hipblasSasum(h, n, x, ix, result));
+}
+inline rocblas_status rocblas_snrm2(rocblas_handle h, rocblas_int n, const float* x, rocblas_int ix,
+                                    float* result) {
+    return aurora::rocblas::status(hipblasSnrm2(h, n, x, ix, result));
+}
+
+inline rocblas_status rocblas_sger(rocblas_handle h, rocblas_int m, rocblas_int n,
+                                   const float* alpha, const float* x, rocblas_int ix,
+                                   const float* y, rocblas_int iy, float* a, rocblas_int lda) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (m < 0 || n < 0 || !ix || !iy || !aurora::rocblas::validLd(lda, m))
+        return rocblas_status_invalid_size;
+    return aurora::rocblas::status(hipblasSger(h, m, n, alpha, x, ix, y, iy, a, lda));
+}
+inline rocblas_status rocblas_sgemv(rocblas_handle h, rocblas_operation op, rocblas_int m,
+                                    rocblas_int n, const float* alpha, const float* a,
+                                    rocblas_int lda, const float* x, rocblas_int ix,
+                                    const float* beta, float* y, rocblas_int iy) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t t;
+    if (!operation(op, t))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || !ix || !iy || !validLd(lda, m))
+        return rocblas_status_invalid_size;
+    return status(hipblasSgemv(h, t, m, n, alpha, a, lda, x, ix, beta, y, iy));
+}
+inline rocblas_status rocblas_sgeam(rocblas_handle h, rocblas_operation opA, rocblas_operation opB,
+                                    rocblas_int m, rocblas_int n, const float* alpha,
+                                    const float* a, rocblas_int lda, const float* beta,
+                                    const float* b, rocblas_int ldb, float* c, rocblas_int ldc) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t ta, tb;
+    if (!operation(opA, ta) || !operation(opB, tb))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || !validLd(lda, ta == HIPBLAS_OP_N ? m : n) ||
+        !validLd(ldb, tb == HIPBLAS_OP_N ? m : n) || !validLd(ldc, m))
+        return rocblas_status_invalid_size;
+    if (m && n && c &&
+        ((a == c && (ta != HIPBLAS_OP_N || lda != ldc)) ||
+         (b == c && (tb != HIPBLAS_OP_N || ldb != ldc))))
+        return rocblas_status_invalid_size;
+    return status(hipblasSgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc));
+}
+inline rocblas_status
+rocblas_sgemm_strided_batched(rocblas_handle h, rocblas_operation opA, rocblas_operation opB,
+                              rocblas_int m, rocblas_int n, rocblas_int k, const float* alpha,
+                              const float* a, rocblas_int lda, rocblas_stride sa, const float* b,
+                              rocblas_int ldb, rocblas_stride sb, const float* beta, float* c,
+                              rocblas_int ldc, rocblas_stride sc, rocblas_int count) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t ta, tb;
+    if (!operation(opA, ta) || !operation(opB, tb))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || k < 0 || count < 0 || !validLd(lda, ta == HIPBLAS_OP_N ? m : k) ||
+        !validLd(ldb, tb == HIPBLAS_OP_N ? k : n) || !validLd(ldc, m))
+        return rocblas_status_invalid_size;
+    if (count > 1 && m && n &&
+        (sa < 0 || sb < 0 || sc < rocblas_stride(n - 1) * ldc + m || sa > UINT32_MAX ||
+         sb > UINT32_MAX || sc > UINT32_MAX))
+        return rocblas_status_invalid_size;
+    return status(hipblasSgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb,
+                                             beta, c, ldc, sc, count));
+}
+inline rocblas_status rocblas_sgemm(rocblas_handle h, rocblas_operation opA, rocblas_operation opB,
+                                    rocblas_int m, rocblas_int n, rocblas_int k, const float* alpha,
+                                    const float* a, rocblas_int lda, const float* b,
+                                    rocblas_int ldb, const float* beta, float* c, rocblas_int ldc) {
+    return rocblas_sgemm_strided_batched(h, opA, opB, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c,
+                                         ldc, 0, 1);
+}

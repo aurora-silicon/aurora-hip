@@ -370,6 +370,50 @@ class Frontend(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'one argument'):
                 hipvk.shader(args, f'out[0] = int({name}(1.0f, 2.0f));')
 
+    def test_special_math(self):
+        source = (Path(__file__).parent / 'special_math.hip').read_text()
+        self.assertIn('hipError_t special_math', hipvk.translate(source))
+        args = hipvk.arguments('float* out, float x')
+        code, _ = hipvk.shader(args, """
+            float s = 0.0f;
+            float c;
+            unsigned i = 0u;
+            sincosf(out[i++], &s, &c);
+            out[1] = expm1f (s) + log1pf (c);
+            out[2] = copysignf(x, s);
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertIn('hipvk_sincosf(v_out[hipvk_offset_0 + (v_i++)], v_s, v_c)', code)
+        self.assertIn('float hipvk_expm1f(float x)', code)
+        self.assertIn('float hipvk_log1pf(float x)', code)
+        self.assertIn('float z = x / (2.0 + x);', code)
+        self.assertIn('return fma(x * x, p, x);', code)
+        plain, _ = hipvk.shader(args, 'out[0] = sinf(x) + cosf(x) + expf(x) + logf(x);')
+        self.assertNotIn('hipvk_sincosf', plain)
+        self.assertNotIn('hipvk_expm1f', plain)
+        self.assertNotIn('hipvk_log1pf', plain)
+
+    def test_special_math_helpers(self):
+        source = """
+            __device__ float combined(float x) {
+                float s, c;
+                sincosf(x, &s, &c);
+                return log1pf(s) + expm1f(c);
+            }
+            __global__ void combine(float* p) { p[0] = combined(p[0]); }
+        """
+        self.assertIn('hipError_t combine', hipvk.translate(source))
+
+    def test_sincos_destinations(self):
+        args = hipvk.arguments('float* out, float x')
+        for call in [
+            'sincosf(x, &s)', 'sincosf(x, &s, &s)', 'sincosf(x, s, &c)',
+            'sincosf(x, &out[0], &c)', 'sincosf(x, &s, &x)', 'sincosf(x, &s, &fixed)',
+            'sincosf(x, &s, &missing)', 'sincosf(x, &s, &idx)',
+        ]:
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, 'sincosf'):
+                hipvk.shader(args, 'float s, c; const float fixed = 0.0f; int idx;' + call + ';')
+
     def test_centered_exp(self):
         args = hipvk.arguments('float* a, float b')
         code, _ = hipvk.shader(args, 'a[0] = expf(__fsub_rn(a[0], b));')

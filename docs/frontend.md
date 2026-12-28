@@ -634,6 +634,36 @@ subsequent operation. The generated GLSL uses a `precise` intermediate.
 This keeps the centering step of softmax intact before exponentiation.
 Subnormal handling still depends on the Vulkan device.
 
+## FP32 special functions
+
+`sincosf(x, &s, &c)` evaluates its angle in radians once and writes
+the sine and cosine to two distinct writable local `float` variables.
+Declare the variables before the call. Device buffer addresses, array
+elements and general pointer expressions are unsupported as destinations.
+
+```cpp
+__global__ void rotate(float2* points, float angle) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float s, c;
+    sincosf(angle, &s, &c);
+    float2 p = points[i];
+    points[i] = make_float2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+```
+
+`copysignf(magnitude, sign)` copies the FP32 sign bit, including from
+negative zero. `expm1f(x)` computes exp(x) − 1 and `log1pf(x)` computes
+log(1 + x). Both preserve signed zero. Use them near zero to avoid
+losing significant digits in the subtraction or addition. For |x| ≤ 0.5
+the shader evaluates an exponential series or an odd series in
+x / (2 + x) using fused multiply-add. Larger finite inputs use the
+device exponential and logarithm. At −1, `log1pf` returns negative
+infinity. Below −1 it returns NaN.
+
+The [special math test](../tests/special_math.hip) compares all five
+outputs with host double-precision references, including tiny nonzero
+inputs, the branch boundary and nonfinite inputs.
+
 ## FP32 classification and rounding
 
 Use `isnan(x)`, `isinf(x)` and `isfinite(x)` on a float in a condition
