@@ -429,3 +429,34 @@ classified 36 of 36 held-out synthetic collections correctly and matched
 the eager training trajectory. A subsequent seeded test compared 96
 segment reductions and their gradients with PyTorch. Maximum absolute
 forward error was 1.91e-5. Empty means were compared as NaNs.
+
+## 2026-12-28, 3D FFTs, complex vectors and ROCm source adapters
+
+At `b76248f`, M1, M4, M5 Max and M5 Ultra each passed 94 ARM64
+programs and four capability overrides on daily41 with Borealis
+2084903cff9. The builds used four precompiled modules with nine
+validated Vulkan shaders. Tests covered padded in-place real volumes,
+complex transforms, independent DFT references, complex vector graph
+replay and rocFFT execution after destroying the captured plan.
+
+All four devices located the circular shift (3, −5, 7) at bin (3, 11, 7).
+Maximum absolute error across 4,096 correlations was 5.96e-8 on M1,
+2.54e-8 on each other Mac, 5.91e-8 on Radeon Vulkan and 2.98e-8 with
+native AMD HIP. The rocFFT client matched the expected complex phase
+for all 12 batched forward/inverse plan pairs. Five rocBLAS covariance
+matrices agreed with the CPU reference to 6.5e-7.
+
+At `bb941b6`, M1 returned zero for the sine of −1e-12. The corrected
+sincosf helper uses the angle magnitude and restores the sign. The M1
+passed a focused rerun before the complete four-machine check.
+Separately, native AMD gfx1151 returned +0 for expm1f(−0) even with
+signed zeros enabled. The SDK comparison reports that specific difference.
+Aurora must preserve the negative sign on all tested devices.
+
+Framework passed 94 static tests with Clang validation and 139 shared
+tests including 33 AMD executions and 22 SDK syntax checks. The 3D
+diffusion fit recovered 0.1149626 for a coefficient of 0.115.
+The extended spectral tests at `3378b90` checked six Hermitian wrappers
+and 192 batched volume transforms with gradients. Maximum absolute error
+in the volume sweep was 1.19e-6. All nine targeted checks passed after
+the Hermitian additions. Python runs used Radeon Vulkan.
