@@ -2,9 +2,13 @@
 
 #include <hipblas/hipblas.h>
 
-// Column-major, single-precision dense Cholesky subset.
+// Column-major, single-precision dense Cholesky and LU subset.
 using hipsolverHandle_t = void*;
 using hipsolverDnHandle_t = hipsolverHandle_t;
+using hipsolverOperation_t = hipblasOperation_t;
+#define HIPSOLVER_OP_N HIPBLAS_OP_N
+#define HIPSOLVER_OP_T HIPBLAS_OP_T
+#define HIPSOLVER_OP_C HIPBLAS_OP_C
 using hipsolverFillMode_t = hipblasFillMode_t;
 #define HIPSOLVER_FILL_MODE_UPPER HIPBLAS_FILL_MODE_UPPER
 #define HIPSOLVER_FILL_MODE_LOWER HIPBLAS_FILL_MODE_LOWER
@@ -51,4 +55,20 @@ hipsolverStatus_t hipsolverDnSpotrf(hipsolverHandle_t handle, hipblasFillMode_t 
     int n, float* A, int lda, float* work, int lwork, int* devInfo);
 hipsolverStatus_t hipsolverDnSpotrs(hipsolverHandle_t handle, hipblasFillMode_t uplo,
     int n, int nrhs, const float* A, int lda, float* B, int ldb, int* devInfo);
+
+hipsolverStatus_t hipsolverSgetrf_bufferSize(hipsolverHandle_t handle, int m, int n,
+    float* A, int lda, int* lwork);
+hipsolverStatus_t hipsolverSgetrf(hipsolverHandle_t handle, int m, int n,
+    float* A, int lda, float* work, int lwork, int* devIpiv, int* devInfo);
+hipsolverStatus_t hipsolverSgetrs_bufferSize(hipsolverHandle_t handle, hipsolverOperation_t trans,
+    int n, int nrhs, float* A, int lda, int* devIpiv, float* B, int ldb, int* lwork);
+hipsolverStatus_t hipsolverSgetrs(hipsolverHandle_t handle, hipsolverOperation_t trans,
+    int n, int nrhs, float* A, int lda, int* devIpiv, float* B, int ldb, float* work,
+    int lwork, int* devInfo);
+hipsolverStatus_t hipsolverDnSgetrf_bufferSize(hipsolverHandle_t handle, int m, int n,
+    float* A, int lda, int* lwork);
+hipsolverStatus_t hipsolverDnSgetrf(hipsolverHandle_t handle, int m, int n,
+    float* A, int lda, float* work, int* devIpiv, int* devInfo);
+hipsolverStatus_t hipsolverDnSgetrs(hipsolverHandle_t handle, hipblasOperation_t trans,
+    int n, int nrhs, const float* A, int lda, const int* devIpiv, float* B, int ldb, int* devInfo);
 }

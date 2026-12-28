@@ -1,4 +1,4 @@
-# Device-wide scans, reductions and selection
+# Device-wide scans, reductions, selection and run-length encoding
 
 For prefix sums, the Aurora rocPRIM subset provides `rocprim::inclusive_scan` and
 `rocprim::exclusive_scan` for addition over 32-bit `int` and `unsigned`
@@ -153,3 +153,47 @@ Keep it disjoint from the data and count. The scan limits and capture
 rules above apply. Replaying a graph reads current flags and values
 from device memory. [The selection tests](../tests/select.cpp) compare
 results and counts against stable CPU filtering.
+
+## Run-length encoding
+
+`rocprim::run_length_encode` groups consecutive equal keys in input order.
+For example, `[7, 7, -1, 7, 7, 7]` produces keys `[7, -1, 7]`, lengths
+`[2, 1, 3]` and a device run count of 3. Equal keys separated by a
+different key belong to different runs.
+
+Include `<rocprim/device/device_run_length_encode.hpp>` or
+`<rocprim/rocprim.hpp>`. The size argument is an `unsigned int` and
+precedes the three output pointers.
+
+```cpp
+// input and keys point to int arrays. lengths and runs point to unsigned
+// arrays with space for size entries and one entry, respectively.
+size_t bytes = 0;
+void* scratch = nullptr;
+auto status = rocprim::run_length_encode(nullptr, bytes, input, size,
+                                         keys, lengths, runs);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::run_length_encode(scratch, bytes, input, size,
+                                        keys, lengths, runs, stream);
+```
+
+Input and output keys must have the same type, either `int` or `unsigned`.
+The lengths and total can independently use signed or unsigned 32-bit or
+64-bit integers. Supply naturally aligned, disjoint device ranges. Both
+output arrays need room for every run. Allocate `size` elements each if
+the number of runs is unknown. The GPU leaves the unused tail untouched.
+For zero input, it writes zero to the run count. The key and length
+arrays may then be null.
+
+The GPU marks each run start and scans those markers in place. Each
+start writes its key and a temporary input offset to the corresponding
+length slot. Each run end replaces that offset with the final length.
+The workspace uses one 32-bit rank per input key plus the scan workspace.
+The scan count limit and capture rules above apply. Graph replay reads
+the current input and recomputes the number of runs without a host wait.
+
+[The run-length tests](../tests/run_length.cpp) compare against sequential
+CPU encoding. They check long runs, alternating keys, empty inputs and
+replay with compact output buffers across scan boundaries.

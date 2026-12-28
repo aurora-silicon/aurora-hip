@@ -138,6 +138,23 @@ ATOMICS = {
     'atomicAnd': 'atomicAnd', 'atomicOr': 'atomicOr', 'atomicXor': 'atomicXor',
     'atomicExch': 'atomicExchange', 'atomicCAS': 'atomicCompSwap',
 }
+BLOCK_VOTES = ('__syncthreads_count', '__syncthreads_and', '__syncthreads_or')
+# The predicate is a function argument, evaluated exactly once before any
+# thread can enter the vote. The final barrier protects late readers from
+# the next vote resetting the same counter, including in a loop.
+BLOCK_COUNT = """shared uint hipvk_vote_total;
+uint hipvk_block_count(bool predicate) {
+    if (gl_LocalInvocationIndex == 0u)
+        hipvk_vote_total = 0u;
+    groupMemoryBarrier();
+    barrier();
+    if (predicate)
+        atomicAdd(hipvk_vote_total, 1u);
+    barrier();
+    uint result = hipvk_vote_total;
+    barrier();
+    return result;
+}"""
 VOTES = {'__all': 'subgroupAll', '__any': 'subgroupAny', '__ballot': 'subgroupBallot'}
 BALLOT_LOCAL = re.compile(
     rf'\b(?:uint64_t|unsigned\s+long\s+long|auto)\s+({IDENT})\s*=\s*(?=__ballot\s*\()')
@@ -285,6 +302,8 @@ def clang_preamble():
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
     ]
+    for name in BLOCK_VOTES:
+        lines.append(f'template<class P> __device__ int {name}(P);')
     # Clang's extended vector type supports the same xyzw component
     # selections as the GLSL generated for device code.
     for name in VECTORS:
@@ -328,7 +347,8 @@ def check_ast(node):
         'ExtVectorElementExpr',
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
-        'IfStmt', 'ForStmt', 'ReturnStmt', 'NullStmt',
+        'IfStmt', 'ForStmt', 'WhileStmt', 'DoStmt', 'BreakStmt', 'ContinueStmt',
+        'CXXBoolLiteralExpr', 'ReturnStmt', 'NullStmt',
     }:
         raise ValueError(f'unsupported HIP AST expression {kind}')
     typ = node.get('type', {}).get('qualType', '')
@@ -474,6 +494,15 @@ def vote_call(body, start, name, storage, helpers, masks):
     if len(args) != 1 or not args[0]:
         raise ValueError(f'expected {name}(predicate)')
     predicate = lower_body(args[0], storage, helpers, masks)
+    if name in BLOCK_VOTES:
+        # HIP takes an int predicate. Count failures for AND, so neither
+        # operation needs the (potentially multidimensional) workgroup size.
+        test = f'bool(int({predicate}))'
+        if name == '__syncthreads_and':
+            return f'int(hipvk_block_count(!{test}) == 0u)', end
+        if name == '__syncthreads_or':
+            return f'int(hipvk_block_count({test}) != 0u)', end
+        return f'int(hipvk_block_count({test}))', end
     vote = f'{VOTES[name]}(bool({predicate}))'
     if name == '__ballot':
         # Vulkan returns 128 bits. HIP exposes up to 64, ordered low word
@@ -507,7 +536,7 @@ def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
-    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})\b', body):
+    for local in re.findall(rf'\b(?:bool|float|int|unsigned|uint32_t|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})\b', body):
         if local in storage:
             raise ValueError(f'local variable shadows storage {local}')
     bracket_after = re.compile(r'\s*\[')
@@ -588,7 +617,7 @@ def lower_body(body, storage, helpers=(), masks=None):
             raise ValueError(f'unsupported atomic operation {value}')
         elif value in masks or value == '__ballot':
             raise ValueError('use unsigned(mask) or unsigned(mask >> 32) to extract ballot words')
-        elif value in VOTES:
+        elif value in VOTES or value in BLOCK_VOTES:
             expression, pos = vote_call(body, match.end(), value, storage, helpers, masks)
             output.append(expression)
             continue
@@ -640,7 +669,8 @@ def lower_body(body, storage, helpers=(), masks=None):
             value = ''
         elif value.startswith('__') or value in BUILTINS:
             raise ValueError(f'unsupported kernel builtin {value!r}')
-        elif value not in ('float', 'int', 'if', 'else', 'for', 'return') and re.fullmatch(IDENT, value):
+        elif value not in ('float', 'int', 'bool', 'true', 'false', 'if', 'else', 'for', 'while',
+                           'do', 'break', 'continue', 'return') and re.fullmatch(IDENT, value):
             value = 'v_' + value
         output.append(value)
         pos = match.end()
@@ -652,7 +682,7 @@ def lower_body(body, storage, helpers=(), masks=None):
 def lower_helper(name, result, args, body, helpers):
     if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name in ATOMICS:
         raise ValueError('reserved device helper name')
-    if re.search(r'\b(?:__shared__|__syncthreads)\b', body) or any(
+    if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
     if not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
@@ -667,6 +697,7 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
+    block_votes = any(re.search(rf'\b{name}\b', body) for name in BLOCK_VOTES)
     half_mask = vec2_mask = vec4_mask = 0
     scalars = []
     storage = {}
@@ -684,6 +715,8 @@ def shader(args, body, helpers=None):
                     vec4_mask |= 1 << binding
             storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly)
             access = 'readonly ' if arg.readonly else ''
+            if block_votes:
+                access = 'coherent ' + access
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
                          f'{{ {arg.shader_type} v_{arg.name}[]; }};')
         else:
@@ -694,7 +727,9 @@ def shader(args, body, helpers=None):
     lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
     # Workgroup arrays are module-scoped in GLSL. Preserve their launch
     # requirements even if the shader compiler removes unused storage.
-    static_bytes = 0
+    static_bytes = 4 if block_votes else 0
+    if block_votes:
+        lines.append(BLOCK_COUNT)
     dynamic = False
 
     def declare_shared(match):

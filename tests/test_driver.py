@@ -95,6 +95,8 @@ int main() {
         for source, flags in [
             ('tests/templates.hip', ['--hip-preprocess']),
             ('examples/bf_projection.hip', ['-lhipblas']),
+            ('examples/pagerank.cpp', ['-lhipsolver']),
+            ('examples/intervals.hip', ['-lrocprim']),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),
             ('examples/diffusion.cpp', ['-lhipsparse']),

@@ -328,6 +328,72 @@ class Frontend(unittest.TestCase):
         self.assertIn('subgroupAll(bool(uint(v_bits.y) == 0u))', code)
         self.assertRegex(host, r'false, 11u, 0u,\s*0u, 0u\);')
 
+    def test_block_votes(self):
+        source = (Path(__file__).parent / 'block_vote.hip').read_text()
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info: kernels.append(info))
+        self.assertEqual(len(kernels), 1)
+        self.assertEqual(kernels[0].static_bytes, 4 * (120 + 1))
+        self.assertEqual(kernels[0].subgroup_ops, 0)
+        self.assertEqual(kernels[0].min_warp_size, 0)
+
+    def test_block_vote_barriers(self):
+        args = hipvk.arguments('int* result, const unsigned* input')
+        code, info = hipvk.shader(args, """
+            extern __shared__ int scratch[];
+            unsigned i = threadIdx.x;
+            int visits = 0;
+            int total = __syncthreads_count(++visits);
+            int any = __syncthreads_or(input[i]);
+            int all = __syncthreads_and(total > 0);
+            result[i] = total + any + all;
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic), (4, True))
+        self.assertEqual(code.count('shared uint hipvk_vote_total;'), 1)
+        self.assertEqual(code.count('++v_visits'), 1)
+        self.assertIn('gl_LocalInvocationIndex == 0u', code)
+        self.assertIn('coherent readonly buffer', code)
+        self.assertIn('coherent buffer', code)
+        self.assertRegex(code, r'groupMemoryBarrier\(\);\s*barrier\(\);')
+        self.assertRegex(code, r'barrier\(\);\s*uint result = hipvk_vote_total;\s*barrier\(\);')
+        self.assertNotIn('subgroup', code)
+        plain, info = hipvk.shader(args, 'result[0] = int(input[0]);')
+        self.assertEqual(info.static_bytes, 0)
+        self.assertNotIn('hipvk_vote_total', plain)
+        self.assertNotIn('coherent', plain)
+
+    def test_block_vote_rejections(self):
+        for name in hipvk.BLOCK_VOTES:
+            for args in ['', '1, 0']:
+                with self.subTest(name=name, args=args), self.assertRaisesRegex(ValueError, 'predicate'):
+                    hipvk.shader(hipvk.arguments('int* x'), f'x[0] = {name}({args});')
+            helper = f'__device__ int f(int x) {{ return {name}(x); }}'
+            with self.assertRaisesRegex(ValueError, 'barriers'):
+                hipvk.translate(helper + '__global__ void k(int* x) { x[0] = f(1); }')
+        with self.assertRaisesRegex(ValueError, 'static shared storage exceeds'):
+            hipvk.shader(hipvk.arguments('int* x'), """
+                __shared__ int tile[1073741823];
+                x[0] = __syncthreads_count(1);
+            """)
+
+    def test_while_and_loop_control(self):
+        source = """
+            __global__ void loops(unsigned* out, unsigned limit) {
+                unsigned i = 0u;
+                bool running = true;
+                do {
+                    ++i;
+                    if (i < 3u) continue;
+                    running = false;
+                } while (running);
+                while (true) {
+                    if (++i >= limit) break;
+                }
+                out[threadIdx.x] = i;
+            }
+        """
+        self.assertIn('hipError_t loops', hipvk.translate(source))
+
     def test_vote_rejections(self):
         args = hipvk.arguments('int* out')
         for body in ['out[0] = __all();', 'out[0] = __any(1, 0);',
@@ -702,7 +768,7 @@ class Frontend(unittest.TestCase):
             ('a[0] = 0.5;', 'implicit FloatingCast'),
             ('a[0] = (a + 1)[0];', 'pointer arithmetic'),
             ('a[0] = (a[1], a[2]);', 'comma expressions'),
-            ('while (a[0] > 0.0f) a[0] -= 1.0f;', 'WhileStmt'),
+            ('switch (threadIdx.x) { case 0: break; }', 'SwitchStmt'),
         ]:
             with self.subTest(body=body), self.assertRaisesRegex(ValueError, message):
                 hipvk.translate('__global__ void f(float* a) {' + body + '}', validate=True)
