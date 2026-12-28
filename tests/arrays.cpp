@@ -1,5 +1,8 @@
 #include <cstdio>
+#include <cstring>
+#include <hip/hip_image_functions.h>
 #include <hip/hip_vmm_arrays.h>
+#include <hip/surface_types.h>
 #include <vector>
 
 #define CHECK(x)                                                                                   \
@@ -291,6 +294,239 @@ static int mipmaps() {
     return 0;
 }
 
+// Read a descriptor as a kernel does, from the handle and its own texels.
+static unsigned word(const void* handle, unsigned at) {
+    return static_cast<const unsigned*>(handle)[at];
+}
+
+static int textureObjects() {
+    namespace image = aurora::image;
+    auto desc = hipCreateChannelDesc<uchar4>();
+    hipArray_t array{};
+    CHECK(!hipMallocArray(&array, &desc, 8, 4));
+    std::vector<unsigned> texels(32);
+    for (unsigned i = 0; i < 32; ++i)
+        texels[i] = i * 0x01020304u;
+    CHECK(!hipMemcpy2DToArray(array, 0, 0, texels.data(), 32, 32, 4, hipMemcpyHostToDevice));
+    hipResourceDesc res{};
+    res.resType = hipResourceTypeArray;
+    res.res.array.array = array;
+    hipTextureDesc tex{};
+    tex.readMode = hipReadModeNormalizedFloat;
+    tex.filterMode = hipFilterModeLinear;
+    tex.normalizedCoords = tex.sRGB = 1;
+    tex.borderColor[3] = 1;
+    hipTextureObject_t object{};
+    CHECK(!hipCreateTextureObject(&object, &res, &tex, nullptr));
+    CHECK(uintptr_t(object) % image::slotBytes == 0);
+    CHECK(word(object, image::Width) == 8 && word(object, image::Height) == 4 &&
+          word(object, image::Depth) == 1 && word(object, image::Element) == 4 &&
+          word(object, image::Levels) == 1 && word(object, image::Decode) == image::UnsignedNorm);
+    CHECK(word(object, image::Flags) == (image::Normalized | image::Linear | image::Srgb));
+    CHECK(word(object, image::Border + 3) == 0x3f800000u);
+    CHECK(!hipDeviceSynchronize());
+    CHECK(!std::memcmp(reinterpret_cast<char*>(object) + word(object, image::Texels), texels.data(),
+                       128));
+    hipResourceDesc gotRes{};
+    hipTextureDesc gotTex{};
+    CHECK(!hipGetTextureObjectResourceDesc(&gotRes, object) && gotRes.res.array.array == array);
+    CHECK(!hipGetTextureObjectTextureDesc(&gotTex, object) && gotTex.sRGB == 1);
+    CHECK(hipGetTextureObjectTextureDesc(nullptr, object) == hipErrorInvalidValue);
+    CHECK(hipGetTextureObjectResourceDesc(&gotRes, nullptr) == hipErrorInvalidValue);
+    // The two kinds of objects do not share handles.
+    CHECK(hipDestroySurfaceObject(reinterpret_cast<hipSurfaceObject_t>(object)) ==
+          hipErrorInvalidValue);
+
+    // A view narrows the image and must match the size of its texels.
+    hipResourceViewDesc view{};
+    view.format = hipResViewFormatFloat1;
+    view.width = 6;
+    hipTextureObject_t viewed{};
+    CHECK(!hipCreateTextureObject(&viewed, &res, &tex, &view));
+    CHECK(viewed != object && word(viewed, image::Width) == 6 &&
+          word(viewed, image::RowPitch) == 32 && word(viewed, image::Decode) == image::Float);
+    CHECK(!hipDestroyTextureObject(viewed));
+    CHECK(hipGetTextureObjectResourceViewDesc(&view, viewed) == hipErrorInvalidValue);
+    view.format = hipResViewFormatFloat4;
+    CHECK(hipCreateTextureObject(&viewed, &res, &tex, &view) == hipErrorInvalidValue);
+
+    // Every slot can be reused, and running out of them is an error.
+    std::vector<hipTextureObject_t> many;
+    for (hipTextureObject_t next{}; !hipCreateTextureObject(&next, &res, &tex, nullptr);)
+        many.push_back(next);
+    CHECK(many.size() == 31 && hipGetLastError() == hipErrorOutOfMemory);
+    for (auto next : many)
+        CHECK(!hipDestroyTextureObject(next));
+    for (int i = 0; i < 100; ++i) {
+        CHECK(!hipCreateTextureObject(&viewed, &res, &tex, nullptr));
+        CHECK(viewed != object && !hipDestroyTextureObject(viewed));
+    }
+    // Objects keep the storage of a freed array until they are destroyed.
+    CHECK(!hipFreeArray(array));
+    CHECK(hipCreateTextureObject(&viewed, &res, &tex, nullptr) == hipErrorInvalidHandle);
+    CHECK(word(object, image::Width) == 8);
+    CHECK(!hipDestroyTextureObject(object) && !hipDestroyTextureObject(nullptr));
+    CHECK(hipDestroyTextureObject(object) == hipErrorInvalidValue);
+    return 0;
+}
+
+static int memoryTextures() {
+    namespace image = aurora::image;
+    float* data{};
+    CHECK(!hipMalloc(&data, 1024));
+    hipResourceDesc res{};
+    hipTextureDesc tex{};
+    hipTextureObject_t object{};
+    aurora::TextureCopy copy{};
+    res.resType = hipResourceTypeLinear;
+    res.res.linear = {data, hipCreateChannelDesc<float>(), 1000};
+    CHECK(!hipCreateTextureObject(&object, &res, &tex, nullptr));
+    CHECK(word(object, image::Width) == 250);
+    CHECK(aurora::textureCopy(object, copy) && copy.source == data && copy.width == 1000 &&
+          copy.height == 1);
+    CHECK(copy.texels == reinterpret_cast<char*>(object) + word(object, image::Texels));
+    CHECK(!aurora::textureCopy(data, copy));
+    CHECK(!hipDestroyTextureObject(object) && !aurora::textureCopy(object, copy));
+    hipResourceViewDesc view{};
+    CHECK(hipCreateTextureObject(&object, &res, &tex, &view) == hipErrorInvalidValue);
+    for (size_t bytes : {size_t(1028), size_t(6), SIZE_MAX}) {
+        res.res.linear.sizeInBytes = bytes;
+        CHECK(hipCreateTextureObject(&object, &res, &tex, nullptr) == hipErrorInvalidValue);
+    }
+    res.res.linear.sizeInBytes = 0;
+    CHECK(!hipCreateTextureObject(&object, &res, &tex, nullptr));
+    CHECK(!aurora::textureCopy(object, copy) && !hipDestroyTextureObject(object));
+    res.res.linear.devPtr = nullptr;
+    CHECK(hipCreateTextureObject(&object, &res, &tex, nullptr) == hipErrorInvalidValue);
+
+    res = {};
+    res.resType = hipResourceTypePitch2D;
+    res.res.pitch2D = {data, hipCreateChannelDesc<float>(), 10, 8, 128};
+    CHECK(!hipCreateTextureObject(&object, &res, &tex, nullptr));
+    CHECK(aurora::textureCopy(object, copy) && copy.sourcePitch == 128 && copy.pitch == 40 &&
+          copy.width == 40 && copy.height == 8);
+    CHECK(!hipDestroyTextureObject(object));
+    for (size_t pitch : {size_t(1), size_t(36), size_t(129), SIZE_MAX}) {
+        res.res.pitch2D.pitchInBytes = pitch;
+        CHECK(hipCreateTextureObject(&object, &res, &tex, nullptr) == hipErrorInvalidValue);
+    }
+
+    // The driver interface reports its own errors and converts back.
+    HIP_RESOURCE_DESC driver{}, queried{};
+    HIP_TEXTURE_DESC state{}, queriedState{};
+    state.flags = HIP_TRSF_READ_AS_INTEGER | HIP_TRSF_NORMALIZED_COORDINATES;
+    driver.resType = HIP_RESOURCE_TYPE_LINEAR;
+    driver.res.linear.format = HIP_AD_FORMAT_HALF;
+    driver.res.linear.numChannels = 2;
+    driver.res.linear.sizeInBytes = 512;
+    CHECK(hipTexObjectCreate(&object, &driver, &state, nullptr) ==
+          hipErrorInvalidChannelDescriptor);
+    driver.res.linear.devPtr = reinterpret_cast<hipDeviceptr_t>(data);
+    CHECK(!hipTexObjectCreate(&object, &driver, &state, nullptr));
+    CHECK(!hipTexObjectGetResourceDesc(&queried, object));
+    CHECK(queried.res.linear.format == HIP_AD_FORMAT_HALF && queried.res.linear.numChannels == 2 &&
+          queried.res.linear.sizeInBytes == 512);
+    CHECK(!hipTexObjectGetTextureDesc(&queriedState, object) && queriedState.flags == state.flags);
+    CHECK(hipTexObjectGetResourceDesc(nullptr, object) == hipErrorInvalidValue);
+    CHECK(!hipTexObjectDestroy(object));
+    CHECK(!hipFree(data));
+    return 0;
+}
+
+static int surfaces() {
+    namespace image = aurora::image;
+    auto desc = hipCreateChannelDesc<short2>();
+    hipMipmappedArray_t mip{};
+    hipArray_t level{};
+    CHECK(!hipMallocMipmappedArray(&mip, &desc, {8, 8, 0}, 3, hipArraySurfaceLoadStore));
+    CHECK(!hipGetMipmappedArrayLevel(&level, mip, 1));
+    hipResourceDesc res{}, queried{};
+    res.resType = hipResourceTypeArray;
+    res.res.array.array = level;
+    hipSurfaceObject_t surface{};
+    CHECK(!hipCreateSurfaceObject(&surface, &res));
+    CHECK(word(surface, image::Width) == 4 && word(surface, image::Decode) == image::Signed);
+    CHECK(!hipGetSurfaceObjectResourceDesc(&queried, surface) && queried.res.array.array == level);
+    CHECK(!hipDestroySurfaceObject(surface) && !hipDestroySurfaceObject(nullptr));
+    CHECK(hipDestroySurfaceObject(surface) == hipErrorInvalidValue);
+    res.resType = hipResourceTypeLinear;
+    CHECK(hipCreateSurfaceObject(&surface, &res) == hipErrorInvalidValue);
+
+    // Mipmapped textures address each level and need normalized coordinates.
+    res = {};
+    res.resType = hipResourceTypeMipmappedArray;
+    res.res.mipmap.mipmap = mip;
+    hipTextureDesc tex{};
+    hipTextureObject_t object{};
+    CHECK(hipCreateTextureObject(&object, &res, &tex, nullptr) == hipErrorInvalidValue);
+    tex.normalizedCoords = 1;
+    CHECK(!hipCreateTextureObject(&object, &res, &tex, nullptr));
+    CHECK(word(object, image::Levels) == 3);
+    CHECK(word(object, image::LevelOffset + 1) - word(object, image::LevelOffset) == 256 &&
+          word(object, image::LevelOffset + 2) - word(object, image::LevelOffset + 1) == 64);
+    CHECK(!hipFreeMipmappedArray(mip) && !hipDestroyTextureObject(object));
+    return 0;
+}
+
+static int textureReferences() {
+    texture<float, 2> tex;
+    const textureReference* ref{};
+    CHECK(!hipGetTextureReference(&ref, &tex) && ref == &tex);
+    CHECK(tex.channelDesc.x == 32 && tex.readMode == hipReadModeElementType);
+    size_t offset = 1;
+    hipDeviceptr_t address{};
+    CHECK(hipGetTextureAlignmentOffset(&offset, &tex) == hipErrorInvalidTexture);
+    CHECK(hipTexRefGetAddress(&address, &tex) == hipErrorInvalidValue);
+    float* data{};
+    CHECK(!hipMalloc(&data, 256));
+    CHECK(hipBindTexture(&offset, nullptr, data, &tex.channelDesc, 256) == hipErrorInvalidSymbol);
+    CHECK(hipBindTexture(&offset, tex, nullptr, 256) == hipErrorNotFound);
+    CHECK(hipBindTexture(&offset, tex, data, hipCreateChannelDesc<double>(), 256) ==
+          hipErrorInvalidChannelDescriptor);
+    CHECK(!tex.textureObject && !aurora::boundTexture(&tex));
+    CHECK(!hipBindTexture(&offset, tex, data) && !offset); // The default size is the rest.
+    CHECK(tex.textureObject && aurora::boundTexture(&tex) == tex.textureObject);
+    CHECK(word(tex.textureObject, aurora::image::Width) == 64);
+    CHECK(!hipTexRefGetAddress(&address, &tex) &&
+          address == reinterpret_cast<hipDeviceptr_t>(data));
+
+    // Setters apply to an existing binding.
+    CHECK(!hipTexRefSetFilterMode(&tex, hipFilterModeLinear));
+    CHECK(word(tex.textureObject, aurora::image::Flags) == aurora::image::Linear);
+    float border[4] = {1, 2, 3, 4}, color[4]{};
+    CHECK(!hipTexRefSetBorderColor(&tex, border) && !hipTexRefGetBorderColor(color, &tex));
+    CHECK(!std::memcmp(border, color, sizeof(border)));
+    CHECK(word(tex.textureObject, aurora::image::Border + 1) == 0x40000000u);
+    unsigned flags{};
+    CHECK(!hipTexRefSetFlags(&tex, HIP_TRSF_NORMALIZED_COORDINATES));
+    CHECK(!hipTexRefGetFlags(&flags, &tex) && flags == HIP_TRSF_NORMALIZED_COORDINATES);
+    CHECK(hipTexRefSetAddressMode(&tex, 3, hipAddressModeWrap) == hipErrorInvalidValue);
+
+    hipArray_t array{}, bound{};
+    HIP_ARRAY_DESCRIPTOR desc{8, 4, HIP_AD_FORMAT_UNSIGNED_INT16, 2};
+    CHECK(!hipArrayCreate(&array, &desc));
+    CHECK(hipTexRefGetArray(&bound, &tex) == hipErrorInvalidValue);
+    CHECK(!hipTexRefSetArray(&tex, array, HIP_TRSA_OVERRIDE_FORMAT));
+    CHECK(!hipTexRefGetArray(&bound, &tex) && bound == array);
+    hipArray_Format format{};
+    int channels{};
+    CHECK(!hipTexRefGetFormat(&format, &channels, &tex));
+    CHECK(format == HIP_AD_FORMAT_UNSIGNED_INT16 && channels == 2);
+    CHECK(!hipFreeArray(array) && !hipUnbindTexture(tex));
+    CHECK(!tex.textureObject && !aurora::boundTexture(&tex));
+    CHECK(hipUnbindTexture(nullptr) == hipErrorInvalidValue);
+    CHECK(!hipFree(data) && !aurora::hasImages());
+    textureReference* found{};
+    CHECK(hipModuleGetTexRef(&found, nullptr, "") == hipErrorInvalidValue);
+    CHECK(hipModuleGetTexRef(&found, nullptr, "tex") == hipErrorInvalidResourceHandle);
+    size_t width{};
+    CHECK(!hipDeviceGetTexture1DLinearMaxWidth(&width, &tex.channelDesc, 0) && width);
+    CHECK(hipDeviceGetTexture1DLinearMaxWidth(nullptr, &tex.channelDesc, 0) ==
+          hipErrorInvalidValue);
+    return 0;
+}
+
+
 int main() {
     hipDeviceProp_t device{};
     CHECK(!hipGetDeviceProperties(&device, 0));
@@ -302,6 +538,10 @@ int main() {
     CHECK(!volumes(stream));
     CHECK(!driverCopies(stream));
     CHECK(!mipmaps());
+    CHECK(!textureObjects());
+    CHECK(!memoryTextures());
+    CHECK(!surfaces());
+    CHECK(!textureReferences());
     CHECK(!hipStreamDestroy(stream));
     return 0;
 }

@@ -680,6 +680,8 @@ hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
     return hipErrorOutOfMemory;
 }
 
+uint64_t timestampSerial(const std::shared_ptr<Timestamp>& sample) { return sample->serial; }
+
 hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
                    const std::shared_ptr<Timestamp>& stop, float period, uint32_t validBits) {
     if (!ms)

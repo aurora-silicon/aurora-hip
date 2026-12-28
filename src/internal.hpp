@@ -34,6 +34,7 @@ void abandonQueueAfterFork();
 // Only record on queue families with timestampValidBits != 0. Release the
 // event's shared ownership before destroying the runtime device.
 struct Timestamp;
+uint64_t timestampSerial(const std::shared_ptr<Timestamp>& sample);
 hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
                            std::shared_ptr<Timestamp>& out);
 hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,

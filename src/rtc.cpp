@@ -129,7 +129,8 @@ hiprtcResult compile(_hiprtcProgram& program, const std::vector<std::string>& op
     // An unresolved device call is legal in a relocatable compilation.
     // Native LLVM bitcode has no executable image until an external link.
     program.relocatable = bundle.compare(0, 4, "BC\xc0\xde") == 0;
-    if (!program.relocatable && bundle.find("AURORA_HIP_6\n") != 0 && bundle.find("AURORA_HIP_7\n") != 0)
+    if (!program.relocatable && bundle.find("AURORA_HIP_6\n") != 0 &&
+        bundle.find("AURORA_HIP_7\n") != 0 && bundle.find("AURORA_HIP_8\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;
@@ -278,6 +279,11 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char* const* 
         } else if (arg.compare(0, 8, "-include") == 0) {
             if (arg.size() == 8 && i + 1 < n && options[i + 1]) arg += options[++i];
             if (arg.size() == 8) return HIPRTC_ERROR_INVALID_OPTION;
+        } else if (arg == "-mllvm") {
+            // The value is a separate argument, which can itself look like an option.
+            if (i + 1 == n || !options[i + 1] || !*options[i + 1]) return HIPRTC_ERROR_INVALID_OPTION;
+            args.push_back(std::move(arg));
+            arg = options[++i];
         } else if (arg.compare(0, 28, "--gpu-max-threads-per-block=") == 0) {
             if (arg.size() == 28 || arg.find_first_not_of("0123456789", 28) != std::string::npos)
                 return HIPRTC_ERROR_INVALID_OPTION;
@@ -363,19 +369,20 @@ const char* hiprtcGetErrorString(hiprtcResult status) {
 // Self-contained SPIR-V bundles are linkable as-is. Native relocatable
 // bitcode is binary and has no trailing NUL.
 hiprtcResult hiprtcGetBitcodeSize(hiprtcProgram prog, size_t* size) {
+    if (!size) return HIPRTC_ERROR_INVALID_INPUT; // Before reading a possibly invalid program.
     if (!prog || !prog->relocatable || prog->code.empty()) return hiprtcGetCodeSize(prog, size);
-    if (!size) return HIPRTC_ERROR_INVALID_INPUT;
     *size = prog->code.size();
     return HIPRTC_SUCCESS;
 }
 hiprtcResult hiprtcGetBitcode(hiprtcProgram prog, char* code) {
-    if (!prog || !prog->relocatable || prog->code.empty()) return hiprtcGetCode(prog, code);
     if (!code) return HIPRTC_ERROR_INVALID_INPUT;
+    if (!prog || !prog->relocatable || prog->code.empty()) return hiprtcGetCode(prog, code);
     std::memcpy(code, prog->code.data(), prog->code.size());
     return HIPRTC_SUCCESS;
 }
 
 namespace aurora {
+hipError_t recordError(hipError_t error);
 hipError_t validateJitOptions(unsigned count, hipJitOption* options, void** values);
 bool linkBundles(const std::vector<std::string>& inputs, std::string& output);
 }
@@ -475,4 +482,66 @@ hiprtcResult hiprtcLinkComplete(hiprtcLinkState state, void** image, size_t* siz
 hiprtcResult hiprtcLinkDestroy(hiprtcLinkState state) {
     std::lock_guard guard(linkMutex);
     return links.erase(state) ? HIPRTC_SUCCESS : HIPRTC_ERROR_INVALID_INPUT;
+}
+
+// The driver linker accepts the same images as HIPRTC but reports HIP errors.
+namespace {
+hipError_t linkError(hiprtcResult rc) {
+    switch (rc) {
+    case HIPRTC_SUCCESS: return hipSuccess;
+    case HIPRTC_ERROR_OUT_OF_MEMORY: return aurora::recordError(hipErrorOutOfMemory);
+    case HIPRTC_ERROR_LINKING: return aurora::recordError(hipErrorInvalidImage);
+    case HIPRTC_ERROR_PROGRAM_CREATION_FAILURE: return aurora::recordError(hipErrorInvalidConfiguration);
+    default: return aurora::recordError(hipErrorInvalidValue);
+    }
+}
+hiprtcLinkState linkHandle(hipLinkState_t state) { return reinterpret_cast<hiprtcLinkState>(state); }
+bool validLink(hipLinkState_t state) {
+    std::lock_guard guard(linkMutex);
+    return links.count(linkHandle(state));
+}
+} // namespace
+
+hipError_t hipLinkCreate(unsigned count, hipJitOption* options, void** values, hipLinkState_t* state) {
+    if (!state || (count && (!options || !values))) return aurora::recordError(hipErrorInvalidValue);
+    // Register, target and cache options select CUDA code generation. Reject
+    // them before reading any value, since their arrays may be shorter.
+    for (unsigned i = 0; i < count; ++i) {
+        switch (options[i]) {
+        case hipJitOptionWallTime:
+        case hipJitOptionInfoLogBuffer:
+        case hipJitOptionInfoLogBufferSizeBytes:
+        case hipJitOptionErrorLogBuffer:
+        case hipJitOptionErrorLogBufferSizeBytes:
+        case hipJitOptionOptimizationLevel:
+        case hipJitOptionGenerateDebugInfo:
+        case hipJitOptionLogVerbose:
+        case hipJitOptionIRtoISAOptExt:
+        case hipJitOptionIRtoISAOptCountExt: break;
+        default: return aurora::recordError(hipErrorInvalidValue);
+        }
+    }
+    hiprtcLinkState handle{};
+    if (auto rc = linkError(hiprtcLinkCreate(count, options, values, &handle))) return rc;
+    *state = reinterpret_cast<hipLinkState_t>(handle);
+    return hipSuccess;
+}
+hipError_t hipLinkAddData(hipLinkState_t state, hipJitInputType type, void* image, size_t size,
+                          const char* name, unsigned count, hipJitOption* options, void** values) {
+    if (!validLink(state)) return aurora::recordError(hipErrorInvalidHandle);
+    return linkError(hiprtcLinkAddData(linkHandle(state), type, image, size, name, count, options, values));
+}
+hipError_t hipLinkAddFile(hipLinkState_t state, hipJitInputType type, const char* path,
+                          unsigned count, hipJitOption* options, void** values) {
+    if (!validLink(state)) return aurora::recordError(hipErrorInvalidHandle);
+    return linkError(hiprtcLinkAddFile(linkHandle(state), type, path, count, options, values));
+}
+hipError_t hipLinkComplete(hipLinkState_t state, void** image, size_t* size) {
+    if (!image || !size) return aurora::recordError(hipErrorInvalidValue);
+    if (!validLink(state)) return aurora::recordError(hipErrorInvalidHandle);
+    return linkError(hiprtcLinkComplete(linkHandle(state), image, size));
+}
+hipError_t hipLinkDestroy(hipLinkState_t state) {
+    if (!validLink(state)) return aurora::recordError(hipErrorInvalidHandle);
+    return linkError(hiprtcLinkDestroy(linkHandle(state)));
 }

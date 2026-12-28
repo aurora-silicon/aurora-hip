@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ endfunction()
 function(record_artifact)
   set(previous "")
   foreach(arg IN LISTS ARGN)
-    if(previous STREQUAL "-o" AND arg MATCHES "[.](code|co|hsaco|so|s)$")
+    if(previous STREQUAL "-o" AND arg MATCHES "[.](code|co|hsaco|spv|so|s)$")
       get_filename_component(output "${arg}" NAME)
     elseif(arg MATCHES "[.](cc|cpp|hip|cu)$")
       get_filename_component(input "${arg}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -117,6 +118,7 @@ class Test:
     helpers: tuple[Path, ...]
     companions: tuple[tuple[str, Path], ...]
     artifacts: tuple[tuple[str, Path], ...]
+    shared: bool  # Loads the runtime or a HIP library with dlopen.
 
 
 def discover(unit, suites, limit, work):
@@ -163,7 +165,8 @@ def discover(unit, suites, limit, work):
             references = code + "".join(src.read_text() for _, src in children)
             files = tuple((output, src) for output, src in artifacts[suite].items()
                           if output in references)
-            groups[suite][name] = Test(source, tuple(dict.fromkeys(helpers)), children, files)
+            shared = "libamdhip64.so" in code or any(out.endswith(".so") for out, _ in files)
+            groups[suite][name] = Test(source, tuple(dict.fromkeys(helpers)), children, files, shared)
     tests = []
     for suite, group in groups.items():
         if not group:
@@ -229,21 +232,46 @@ class Runner:
         self.support = {}
         self.artifacts = {}
         self.env = dict(os.environ, AURORA_HIPRTC_COMPILER=str(RTC))
-        # dlopen clients must see the same runtime as the linked executable.
-        shared = args.build_dir / "libaurora_hip.so"
-        if shared.is_file():
-            (work / "libamdhip64.so").symlink_to(shared)
-            self.env["LD_LIBRARY_PATH"] = os.pathsep.join(
-                [str(work), *filter(None, [os.environ.get("LD_LIBRARY_PATH")])])
+        self.shared_env = None  # Link environment for tests that use dlopen.
 
-    def compile(self, source, obj, host=False):
+    def shared_runtime(self):
+        # dlopen clients must see the same runtime as the linked executable,
+        # as with ROCm. A static archive cannot provide that, so build a shared
+        # one next to it. Parallel runs may use the same build directory.
+        args = self.args
+        shared = args.build_dir / "libaurora_hip.so"
+        if not shared.is_file():
+            build = args.build_dir / "hip-tests-shared"
+            build.mkdir(exist_ok=True)
+            with (build / "lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                env = {k: v for k, v in os.environ.items() if k != "CXX"}
+                for command in (["cmake", "-S", HIPCC.parent.parent, "-B", build, "-DBUILD_SHARED_LIBS=ON",
+                                 "-DCMAKE_BUILD_TYPE=Release"],
+                                ["cmake", "--build", build, "--target", "aurora_hip", "-j", str(args.jobs)]):
+                    code, log = run(command, self.work, env=env)
+                    if code:
+                        raise RuntimeError(f"shared runtime build failed\n{log}")
+                # Isolate this run from a later rebuild.
+                shared = Path(shutil.copy2(build / "libaurora_hip.so", self.work / "libaurora_hip.so"))
+        (self.work / "libamdhip64.so").symlink_to(shared)
+        self.env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [str(self.work), *filter(None, [os.environ.get("LD_LIBRARY_PATH")])])
+        self.shared_env = dict(os.environ, AURORA_HIP_BUILD_DIR=str(shared.parent))
+
+    def compile(self, source, obj, host=False, defines=()):
         backend = ["--clang-spv"] if self.args.backend == "clang-spv" and not host else []
         mode = "c++" if host else "hip"
-        includes = []
+        includes = list(defines)
         if str(source) in self.per_thread:
             includes.append("-DHIP_API_PER_THREAD_DEFAULT_STREAM=1")
         if source.name == "hipGetFuncBySymbol_exe.cc":
             includes += ["-include", "cstdio"]
+        if source.name in ("loadlib_rtc.cc", "rtc_coop.cc"):
+            # libstdc++ 15 enables its assertions by default without -O.
+            # Upstream indexes a reserved but empty vector in the first test
+            # and passes a wrapped unsigned range to a distribution in the other.
+            includes.append("-D_GLIBCXX_NO_ASSERTIONS")
         if not self.args.raw_headers and source.name in ("hipStreamSynchronize.cc", "hipModule.cc"):
             # The launch scanner needs three adjacent closing chevrons.
             # Also keep the module test's generated source private to its run.
@@ -255,7 +283,7 @@ class Runner:
         cmd = [HIPCC, *backend, "-x", mode, *self.flags, *includes, "-c", source, "-o", obj]
         code, log = run(cmd, self.work)
         if code and backend and "no top-level HIP kernels found" in log:
-            return self.compile(source, obj, host=True)
+            return self.compile(source, obj, host=True, defines=defines)
         return messages(log, code) if code else []
 
     def artifact(self, key, output):
@@ -269,7 +297,7 @@ class Runner:
         elif suffix == ".so":
             flags = ["--clang-spv"] if self.args.backend == "clang-spv" else []
             code, log = run([HIPCC, *flags, "-x", "hip", *self.flags, "-include", "cstdio", "-fPIC", "-shared",
-                             source, "-o", output], self.work)
+                             source, "-o", output], self.work, env=self.shared_env)
         else:
             with source.open("rb") as data, output.open("wb") as bundle:
                 result = subprocess.run([RTC, "--module", f"-I{source.parent}",
@@ -286,6 +314,16 @@ class Runner:
                                   copy_function=shutil.copyfile)
         common = headers / "hip_test_common.hh"
         code = common.read_text()
+        # Aurora's host stub for a kernel takes the launch configuration first
+        # and returns a status. Match both so upstream's exact comparison of
+        # the kernel's own argument types still applies.
+        expected = "template <typename... FArgs> std::tuple<FArgs...> getExpectedArgs(void(FArgs...)){};"
+        if expected in code and not self.args.raw_headers:
+            code = code.replace(expected, expected + """
+template <typename... FArgs> std::tuple<FArgs...> getExpectedArgs(
+    hipError_t(dim3, dim3, size_t, hipStream_t, FArgs...)) { return {}; }
+""")
+            common.write_text(code)
         launch = "kernel<<<numBlocks, numThreads, memPerBlock, stream>>>("
         if launch in code and not self.args.raw_headers:
             print("Using hipLaunchKernelGGL for HipTest::launchKernel", file=sys.stderr)
@@ -340,6 +378,8 @@ static __global__ void WaitForHostRelease(int* flag) {
         objects = [self.work / f"helper-{i}.o" for i in range(len(helpers))]
         for src, obj, errors in zip(helpers, objects, pool.map(self.compile, helpers, objects)):
             self.support[src] = (obj, errors)
+        if any(test.shared for test in tests):
+            self.shared_runtime()
         # Architecture and compression variants share Aurora's portable image.
         keys = sorted({(src, Path(name).suffix) for test in tests for name, src in test.artifacts})
         outputs = [self.work / f"artifact-{i}" for i in range(len(keys))]
@@ -381,9 +421,21 @@ static __global__ void WaitForHostRelease(int* flag) {
                     self.lib, "-pthread", "-ldl", "-lrt", "-o", exe]
             if result["suite"] == "memory":
                 link.append("-lnuma")
-            code, log = run(link, cwd)
+            env = self.shared_env if test.shared else None
+            code, log = run(link, cwd, env=env)
             if code:
                 return dict(result, status="CompileFail", messages=messages(log, code))
+            if source.name == "hipSquareGenericTarget.cc":
+                # Upstream starts a second build of this test restricted to
+                # generic targets. Aurora's image is the same for every target.
+                child = cwd / "child.o"
+                errors = self.compile(source, child, defines=("-DNO_GENERIC_TARGET_ONLY_TEST",))
+                if not errors:
+                    link[1], link[-1] = child, cwd / "hipSquareGenericTargetOnly"
+                    code, log = run(link, cwd)
+                    errors = messages(log, code) if code else []
+                if errors:
+                    return dict(result, status="CompileFail", messages=errors)
             if result["suite"] == "rtc":
                 for name in ("saxpy.h", "headers", "RtcConfig.json"):
                     (cwd / name).symlink_to(source.parent / name)
@@ -402,6 +454,19 @@ static __global__ void WaitForHostRelease(int* flag) {
 
     def execute(self, exe, cwd):
         command = [exe, "--reporter", "compact", "--colour-mode", "none"]
+        if exe.name == "hiprtcComplrOptnTesting":
+            # Over 100 compilations. Upstream's CTest gives each case its own
+            # process and time limit, so do the same here.
+            cases = re.findall(r"HIP_TEST_CASE\((\w+)\)",
+                               (self.catch / "unit/rtc" / f"{exe.name}.cc").read_text())
+            with ThreadPoolExecutor(min(4, self.args.jobs)) as pool:
+                results = list(pool.map(lambda case: run([*command, case], cwd, self.args.timeout,
+                                                         self.env), cases))
+            failed = [(code, f"{case}: {log}") for case, (code, log) in zip(cases, results)
+                      if code not in (0, 4)]
+            if failed:
+                return failed[0][0], "\n".join(log for _, log in failed)
+            return (4 if all(code == 4 for code, _ in results) else 0), ""
         if exe.name != "hipGraphCollapseSmallKernels":
             return run(command, cwd, self.args.timeout, self.env)
         # Upstream's two CTest entries must set different flags before HIP init.

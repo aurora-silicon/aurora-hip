@@ -27,7 +27,10 @@ def read_source(directory):
         requests.append(expression)
     flags = ('-D', '-U', '-I', '-std=', '-O', '-W', '-w', '-f', '-Rpass=', '-include',
              '--gpu-max-threads-per-block=')
-    if count < 0 or any(not opt.startswith(flags) for opt in options):
+    # An LLVM option follows as its own argument.
+    values = {i + 1 for i, opt in enumerate(options) if opt == '-mllvm'}
+    if count < 0 or len(options) in values or any(
+            not opt.startswith((*flags, '-mllvm')) for i, opt in enumerate(options) if i not in values):
         raise ValueError('invalid compiler arguments')
     parts = sys.stdin.buffer.read().split(b'\0')
     if len(parts) != 2 * count + 1:
@@ -47,6 +50,8 @@ def fast_source(source, runtime, options, directory):
     # Raw offline input can contain host includes that belong to hipcc.
     if not options and not (runtime and re.search(r'^\s*#', source, re.M)):
         return source
+    if '-mllvm' in options:
+        raise ValueError('LLVM options require the Clang backend')
     options = [f for f in options if f not in ('-fgpu-rdc', '-fno-gpu-rdc')]
     flags = ['-D__HIPCC_RTC__=1'] if runtime else []
     result = subprocess.run(['c++', '-E', '-P', '-x', 'c++', '-std=c++17',
@@ -69,7 +74,33 @@ def bitcode(spv, module):
         spv.llvm.DisposeMemoryBuffer(buf)
 
 
-def clang_kernels(source, runtime, options, requests, directory, emit):
+def has_globals(source):
+    # The fast translator drops unused file-scope device variables, but the
+    # host can still look them up in the module. Functions have a parenthesis
+    # before any initializer, body or semicolon.
+    if re.search(r'\btexture\s*<[^;{}()]*>\s*\w+\s*[;(={]', source):
+        return True
+    return any('constexpr' not in m[0] and 'operator' not in m[0] for m in
+               re.finditer(r'\b(?:__device__|__constant__|__managed__)\b[^(){};=\[]*[;={\[]', source))
+
+
+def device_globals(spv, tu, module):
+    # Keep variables no kernel references. hipModuleGetGlobal finds those too.
+    variables = spv.device_variables(tu)
+    shader = spv.Shader(module, variables)
+    found = {}
+    for v in spv.walk(spv.llvm.GetFirstGlobal(module), spv.llvm.GetNextGlobal):
+        name = spv.symbol_name(v)
+        if name not in variables:
+            continue
+        symbol = shader.symbol(v)
+        # Managed storage sits beside a pointer of the same name.
+        if name not in found or symbol.managed:
+            found[name] = symbol
+    return list(found.values())
+
+
+def clang_kernels(source, runtime, options, requests, directory, emit, emit_global):
     import hip_clang_spv as spv
     kind = spv.ci.CursorKind
     # Clang's normal HIP headers need the full libdevice declarations.
@@ -77,6 +108,8 @@ def clang_kernels(source, runtime, options, requests, directory, emit):
     if runtime:
         source = ('#include <hip/hip_complex.h>\n#include <hip/hip_math_constants.h>\n'
                   '#include <hip/hip_bfloat16.h>\n#include <hip/hip_cooperative_groups.h>\n'
+                  # HIPRTC predeclares these types too. The header is large.
+                  + ('#include <hip/hip_fp8.h>\n' if '__hip_fp8' in source else '') +
                   '#define __HIPCC_RTC__ 1\n'
                   '#if __HIPRTC_PTRDIFF_T_IS_LONG_LONG__\n'
                   '#define ptrdiff_t long long\n#endif\n#line 1\n' + source)
@@ -103,6 +136,7 @@ def clang_kernels(source, runtime, options, requests, directory, emit):
             if any(a.unused_object for a in args):
                 raise ValueError('unused object arguments require a typed host wrapper')
             emit(name, args, words, info)
+        kernel.symbols = True
 
         def module_code(tu, path, module, header_dir):
             rdc = next((f == '-fgpu-rdc' for f in reversed(options)
@@ -140,6 +174,8 @@ def clang_kernels(source, runtime, options, requests, directory, emit):
                 # Preserve Aurora's plain lookup for unregistered kernels.
                 name = symbol if symbol in names else fn.spelling
                 spv.wrapper(module, fn, name, emit_kernel=kernel)
+            for symbol in device_globals(spv, tu, module):
+                emit_global(symbol)
             return names, None
 
         flags = ['-I' + str(directory), *options]
@@ -149,6 +185,16 @@ def clang_kernels(source, runtime, options, requests, directory, emit):
 def main():
     rows = []
     symbols = set()
+    variables = {}
+
+    def emit_global(symbol):
+        if symbol.init is None:
+            raise ValueError(f'unresolved device variable {symbol.name}')
+        if not symbol.name.isascii():
+            raise ValueError(f'invalid device variable name {symbol.name!r}')
+        # Zero storage is implicit, which keeps large arrays out of the image.
+        init = symbol.init.hex() if any(symbol.init) else '-'
+        variables[symbol.name] = f'global {symbol.name} {symbol.bytes} {2 if symbol.texture else int(symbol.managed)} {init}'
 
     def emit_kernel(name, args, words, info):
         if not name.isascii() or name in symbols:
@@ -165,7 +211,8 @@ def main():
         code = ''.join(f'{word:08x}' for word in words)
         rows.append((f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
                      f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} '
-                     f'{info.vec2_mask} {info.vec4_mask}', info.max_threads, code))
+                     f'{info.vec2_mask} {info.vec4_mask}', info.max_threads,
+                     tuple(getattr(info, 'symbols', ())), code))
 
     try:
         with tempfile.TemporaryDirectory(prefix='hiprtc-') as tmp:
@@ -174,6 +221,8 @@ def main():
             try:
                 text = fast_source(source, runtime, options, directory)
                 expressions = {key: key for key in requests}
+                if has_globals(text):
+                    raise ValueError('device variables require the Clang backend')
                 hipvk.compile_kernels(text, emit_kernel, expressions=expressions)
                 lowered = [expressions[key] for key in requests]
                 if any(symbol not in symbols for symbol in lowered):
@@ -186,7 +235,8 @@ def main():
                 rows.clear()
                 symbols.clear()
                 try:
-                    lowered, obj = clang_kernels(source, runtime, options, requests, directory, emit_kernel)
+                    lowered, obj = clang_kernels(source, runtime, options, requests, directory,
+                                                 emit_kernel, emit_global)
                     if obj is not None:
                         prefix = ''.join(name + '\n' for name in lowered).encode()
                         sys.stdout.buffer.write(prefix + obj)
@@ -199,11 +249,17 @@ def main():
                     raise
                 except ImportError as exc:
                     raise ValueError(f'{error} (Clang backend unavailable: {exc})') from exc
-        bounded = any(limit for _, limit, _ in rows)
-        lines = lowered + ['AURORA_HIP_7' if bounded else 'AURORA_HIP_6']
-        for metadata, limit, code in rows:
-            if bounded:
+        for _, _, used, _ in rows:
+            for symbol in used:
+                emit_global(symbol)
+        bounded = any(limit for _, limit, _, _ in rows)
+        version = 8 if variables else 7 if bounded else 6
+        lines = lowered + [f'AURORA_HIP_{version}', *variables.values()]
+        for metadata, limit, used, code in rows:
+            if version >= 7:
                 metadata += f' {limit}'
+            if version >= 8:
+                metadata += ' ' + (','.join(symbol.name for symbol in used) or '-')
             lines.append(f'{metadata} {code}')
         # Publish only complete bundles. A later kernel can still fail.
         sys.stdout.write('\n'.join(lines) + '\n')

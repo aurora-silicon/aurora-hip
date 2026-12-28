@@ -12,6 +12,118 @@
 #define OK(x) CHECK((x) == hipSuccess)
 
 #ifndef __HIP_PLATFORM_AMD__
+// Device variables live as long as their module. Initializers, host access,
+// unreferenced variables and linking must all agree on the same storage.
+static int build(const char* source, std::vector<char>& image) {
+    hiprtcProgram program{};
+    CHECK(!hiprtcCreateProgram(&program, source, "globals.hip", 0, nullptr, nullptr));
+    if (hiprtcCompileProgram(program, 0, nullptr)) {
+        size_t size{};
+        hiprtcGetProgramLogSize(program, &size);
+        std::string log(size, '\0');
+        if (size) hiprtcGetProgramLog(program, log.data());
+        std::fprintf(stderr, "%s\n", log.c_str());
+        return 1;
+    }
+    size_t size{};
+    CHECK(!hiprtcGetCodeSize(program, &size));
+    image.resize(size);
+    CHECK(!hiprtcGetCode(program, image.data()));
+    CHECK(!hiprtcDestroyProgram(&program));
+    return 0;
+}
+
+static int globalsTest() {
+    std::vector<char> first, second;
+    CHECK(!build(R"(
+__device__ int offset = 40;
+__device__ double spare[3] = {1, 2, 3};
+__device__ int zeros[4];
+extern "C" __global__ void bump(int* out) { out[0] = ++offset; zeros[1] = offset; }
+)", first));
+    CHECK(!build("extern \"C\" __global__ void two(int* out) { out[0] = 2; }", second));
+    // Link through the driver API so that the merged image is covered too.
+    hipLinkState_t link{};
+    OK(hipLinkCreate(0, nullptr, nullptr, &link));
+    OK(hipLinkAddData(link, hipJitInputSpirv, first.data(), first.size(), "first", 0, nullptr, nullptr));
+    CHECK(hipLinkAddData(link, hipJitInputSpirv, nullptr, 0, "none", 0, nullptr, nullptr) ==
+          hipErrorInvalidValue);
+    OK(hipLinkAddData(link, hipJitInputSpirv, second.data(), second.size(), "second", 0, nullptr, nullptr));
+    void* linked{};
+    size_t linkedSize{};
+    OK(hipLinkComplete(link, &linked, &linkedSize));
+    CHECK(linked && linkedSize > first.size());
+    int* out{};
+    OK(hipMallocManaged(&out, sizeof(int)));
+    void* args[] = {&out};
+    for (const void* image : {static_cast<const void*>(first.data()), static_cast<const void*>(linked)}) {
+        hipModule_t module{}, other{};
+        OK(hipModuleLoadFatBinary(&module, image));
+        OK(hipModuleLoadData(&other, image));
+        hipDeviceptr_t offset{}, spare{}, zeros{}, separate{};
+        size_t bytes{};
+        OK(hipModuleGetGlobal(&offset, &bytes, module, "offset"));
+        CHECK(offset && bytes == sizeof(int));
+        OK(hipModuleGetGlobal(&spare, &bytes, module, "spare"));
+        CHECK(bytes == 3 * sizeof(double));
+        OK(hipModuleGetGlobal(&zeros, &bytes, module, "zeros"));
+        CHECK(bytes == 4 * sizeof(int));
+        OK(hipModuleGetGlobal(&separate, nullptr, other, "offset"));
+        CHECK(separate != offset);
+        CHECK(hipModuleGetGlobal(&separate, nullptr, module, "absent") == hipErrorNotFound);
+        double values[3]{};
+        OK(hipMemcpy(values, reinterpret_cast<void*>(spare), sizeof(values), hipMemcpyDeviceToHost));
+        CHECK(values[0] == 1 && values[1] == 2 && values[2] == 3);
+        hipFunction_t bump{};
+        OK(hipModuleGetFunction(&bump, module, "bump"));
+        OK(hipModuleLaunchKernel(bump, 1,1,1, 1,1,1, 0, nullptr, args, nullptr));
+        OK(hipDeviceSynchronize());
+        CHECK(*out == 41);
+        int host = 70, seen[4]{};
+        OK(hipMemcpy(reinterpret_cast<void*>(offset), &host, sizeof(host), hipMemcpyHostToDevice));
+        OK(hipModuleLaunchKernel(bump, 1,1,1, 1,1,1, 0, nullptr, args, nullptr));
+        OK(hipMemcpy(seen, reinterpret_cast<void*>(zeros), sizeof(seen), hipMemcpyDeviceToHost));
+        CHECK(*out == 71 && !seen[0] && seen[1] == 71 && !seen[2] && !seen[3]);
+        OK(hipModuleGetFunction(&bump, other, "bump"));
+        OK(hipModuleLaunchKernel(bump, 1,1,1, 1,1,1, 0, nullptr, args, nullptr));
+        OK(hipDeviceSynchronize());
+        CHECK(*out == 41);
+        OK(hipModuleUnload(other));
+        OK(hipModuleUnload(module));
+        // Unloading releases the storage with the module.
+        hipPointerAttribute_t attributes{};
+        OK(hipPointerGetAttributes(&attributes, reinterpret_cast<void*>(offset)));
+        CHECK(attributes.type == hipMemoryTypeUnregistered);
+    }
+    OK(hipLinkDestroy(link));
+    CHECK(hipLinkDestroy(link) == hipErrorInvalidHandle);
+    // One partial group per dimension runs only the requested threads.
+    std::vector<char> image;
+    CHECK(!build("extern \"C\" __global__ void count(int* out) { atomicAdd(out, blockDim.x); }", image));
+    hipModule_t module{};
+    hipFunction_t count{};
+    OK(hipModuleLoadData(&module, image.data()));
+    OK(hipModuleGetFunction(&count, module, "count"));
+    *out = 0;
+    OK(hipExtModuleLaunchKernel(count, 3,1,1, 64,1,1, 0, nullptr, args, nullptr));
+    OK(hipDeviceSynchronize());
+    CHECK(*out == 9);
+    CHECK(hipExtModuleLaunchKernel(count, 65,1,1, 64,1,1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidValue);
+    OK(hipModuleUnload(module));
+    OK(hipFree(out));
+    // The lookup must work without dlsym, which cannot see a static runtime.
+    void* entry{};
+    int version{};
+    OK(hipRuntimeGetVersion(&version));
+    OK(hipGetProcAddress("hipModuleUnload", &entry, version, 0, nullptr));
+    CHECK(entry == reinterpret_cast<void*>(&hipModuleUnload));
+    hipDriverProcAddressQueryResult status{};
+    CHECK(hipGetProcAddress("hipNoSuchFunction", &entry, version, 0, &status) == hipErrorNotFound || !entry);
+    CHECK(status == HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND);
+    return 0;
+}
+
 // Compile without a host launch. The high half of q must survive both
 // argument APIs and the narrow arguments must not consume adjacent bytes.
 static int packedTest() {
@@ -212,6 +324,7 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
 #ifndef __HIP_PLATFORM_AMD__
     CHECK(!linkTest(image));
     CHECK(!packedTest());
+    CHECK(!globalsTest());
 #endif
     hipLibrary_t library{};
     OK(hipLibraryLoadData(&library, image.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));

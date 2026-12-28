@@ -133,6 +133,11 @@ int main(int argc, char** argv) {
         CHECK(!hiprtcAddNameExpression(prog, "bucket<7>"));
         const char* option = "--unsupported";
         CHECK(hiprtcCompileProgram(prog, 1, &option) == HIPRTC_ERROR_INVALID_OPTION);
+        // LLVM options take a separate value, which selects the Clang backend.
+        const char* llvm[] = {"-mllvm", "-inline-threshold=1"};
+        CHECK(hiprtcCompileProgram(prog, 1, llvm) == HIPRTC_ERROR_INVALID_OPTION);
+        CHECK(!hiprtcCompileProgram(prog, 2, llvm));
+        CHECK(hiprtcGetBitcodeSize(prog, nullptr) == HIPRTC_ERROR_INVALID_INPUT);
         CHECK(!hiprtcCompileProgram(prog, 0, nullptr));
         const char* lowered;
         CHECK(!hiprtcGetLoweredName(prog, "bucket<7>", &lowered));

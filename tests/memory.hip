@@ -29,7 +29,7 @@ int main() {
     CHECK(hipMemset(matrix, 0x55, pitch * h) == hipSuccess);
     CHECK(hipMemset2D(matrix, pitch, 0, row, h + 1) == hipErrorInvalidValue);
     CHECK(hipMemcpy2D(matrix, pitch, input.data(), row - 1, row, h, hipMemcpyHostToDevice) ==
-          hipErrorInvalidValue);
+          hipErrorInvalidPitchValue);
     CHECK(hipMemcpy2D(matrix, pitch, input.data(), row, row, h, hipMemcpyHostToDevice) ==
           hipSuccess);
     for (auto i = 0u; i < input.size(); ++i)

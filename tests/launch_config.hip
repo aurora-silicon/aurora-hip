@@ -134,26 +134,26 @@ int main() {
     OK(hipGraphExecDestroy(exec));
     attrs[1].id = hipLaunchAttributeCooperative;
     attrs[1].val.cooperative = 1;
-    CHECK(hipLaunchKernelExC(&cfg, fn, args) == hipErrorNotSupported);
+    OK(hipLaunchKernelExC(&cfg, fn, args));
     cfg.attrs = nullptr;
     CHECK(hipLaunchKernelExC(&cfg, fn, args) == hipErrorInvalidValue);
-    CHECK(hipExtModuleLaunchKernel(handle, 191,1,1, 64,1,1, 0, stream, args, nullptr) == hipErrorNotSupported);
+    CHECK(hipExtModuleLaunchKernel(handle, 191,1,1, 64,1,1, 0, stream, args, nullptr) == hipErrorInvalidValue);
     CHECK(hipExtLaunchKernel(fn, 3, 64, args, 0, stream, start, stop, 2) == hipErrorInvalidValue);
     hipStreamAttrValue attr{};
     attr.priority = -10;
     OK(hipStreamSetAttribute(stream, hipStreamAttributePriority, &attr));
     OK(hipStreamGetAttribute(stream, hipStreamAttributePriority, &attr));
-    CHECK(attr.priority == 0);
+    CHECK(attr.priority == greatest);
     OK(hipStreamCopyAttributes(stream, nullptr));
     OK(hipStreamSynchronize(stream));
-    for (unsigned i = 0; i < count; ++i) CHECK(out[i] == 9.f * (i + 1));
+    for (unsigned i = 0; i < count; ++i) CHECK(out[i] == 11.f * (i + 1));
 #endif
     OK(hipEventDestroy(start));
     OK(hipEventDestroy(stop));
 #ifndef __HIP_PLATFORM_AMD__
     CHECK(hipExtLaunchKernel(fn, 3, 64, args, 0, stream, nullptr, stop, 0) == hipErrorInvalidResourceHandle);
     OK(hipStreamSynchronize(stream));
-    CHECK(out[0] == 9.f);
+    CHECK(out[0] == 11.f);
 #endif
     OK(hipStreamDestroy(stream));
     OK(hipFree(out));

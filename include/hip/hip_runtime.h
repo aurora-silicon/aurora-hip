@@ -228,6 +228,7 @@ struct hipMemPoolProps {
 enum hipMemAccessFlags {
     hipMemAccessFlagsProtNone = 0, hipMemAccessFlagsProtRead = 1, hipMemAccessFlagsProtReadWrite = 3
 };
+struct hipMemPoolPtrExportData { unsigned char reserved[64]; };
 struct hipMemAccessDesc { hipMemLocation location; hipMemAccessFlags flags; };
 enum hipMemPoolAttr {
     hipMemPoolReuseFollowEventDependencies = 1,
@@ -271,10 +272,14 @@ enum hipGraphNodeType {
     hipGraphNodeTypeEmpty = 5,
     hipGraphNodeTypeWaitEvent = 6,
     hipGraphNodeTypeEventRecord = 7,
+    hipGraphNodeTypeExtSemaphoreSignal = 8,
+    hipGraphNodeTypeExtSemaphoreWait = 9,
     hipGraphNodeTypeMemAlloc = 10,
     hipGraphNodeTypeMemFree = 11,
     hipGraphNodeTypeMemcpyFromSymbol = 12,
-    hipGraphNodeTypeMemcpyToSymbol = 13
+    hipGraphNodeTypeMemcpyToSymbol = 13,
+    hipGraphNodeTypeBatchMemOp = 14,
+    hipGraphNodeTypeCount
 };
 struct hipKernelNodeParams {
     dim3 blockDim;
@@ -457,10 +462,14 @@ struct hipAccessPolicyWindow {
     hipAccessProperty missProp;
     size_t num_bytes;
 };
+enum hipSynchronizationPolicy {
+    hipSyncPolicyAuto = 1, hipSyncPolicySpin = 2, hipSyncPolicyYield = 3, hipSyncPolicyBlockingSync = 4
+};
 enum hipLaunchAttributeID {
     hipLaunchAttributeAccessPolicyWindow = 1,
     hipLaunchAttributeIgnore = 0,
     hipLaunchAttributeCooperative = 2,
+    hipLaunchAttributeSynchronizationPolicy = 3,
     hipLaunchAttributeClusterDimension = 4,
     hipLaunchAttributePriority = 8
 };
@@ -468,6 +477,7 @@ union hipLaunchAttributeValue {
     char pad[64];
     hipAccessPolicyWindow accessPolicyWindow;
     int cooperative, priority;
+    hipSynchronizationPolicy syncPolicy;
     struct { unsigned x, y, z; } clusterDim;
 };
 struct hipLaunchAttribute {
@@ -475,6 +485,10 @@ struct hipLaunchAttribute {
     char pad[8 - sizeof(hipLaunchAttributeID)];
     union { hipLaunchAttributeValue val, value; };
 };
+#define hipDrvLaunchAttribute hipLaunchAttribute
+#define hipDrvLaunchAttributeID hipLaunchAttributeID
+#define hipDrvLaunchAttributeValue hipLaunchAttributeValue
+#define hipDrvLaunchAttributeCooperative hipLaunchAttributeCooperative
 struct hipLaunchConfig_t {
     dim3 gridDim, blockDim;
     size_t dynamicSmemBytes;
@@ -497,6 +511,78 @@ constexpr auto hipKernelNodeAttributeAccessPolicyWindow = hipLaunchAttributeAcce
 using hipStreamAttrID = hipLaunchAttributeID;
 using hipStreamAttrValue = hipLaunchAttributeValue;
 constexpr auto hipStreamAttributePriority = hipLaunchAttributePriority;
+constexpr auto hipStreamAttributeSynchronizationPolicy = hipLaunchAttributeSynchronizationPolicy;
+typedef struct hipLaunchParams_t {
+    void* func;
+    dim3 gridDim, blockDim;
+    void** args;
+    size_t sharedMem;
+    hipStream_t stream;
+} hipLaunchParams;
+struct hipFunctionLaunchParams {
+    hipFunction_t function;
+    unsigned gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes;
+    hipStream_t hStream;
+    void** kernelParams;
+};
+#define hipCooperativeLaunchMultiDeviceNoPreSync 0x01u
+#define hipCooperativeLaunchMultiDeviceNoPostSync 0x02u
+using hipExternalMemory_t = void*;
+using hipExternalSemaphore_t = void*;
+enum hipExternalMemoryHandleType {
+    hipExternalMemoryHandleTypeOpaqueFd = 1, hipExternalMemoryHandleTypeOpaqueWin32 = 2,
+    hipExternalMemoryHandleTypeOpaqueWin32Kmt = 3, hipExternalMemoryHandleTypeD3D12Heap = 4,
+    hipExternalMemoryHandleTypeD3D12Resource = 5, hipExternalMemoryHandleTypeD3D11Resource = 6,
+    hipExternalMemoryHandleTypeD3D11ResourceKmt = 7, hipExternalMemoryHandleTypeNvSciBuf = 8
+};
+struct hipExternalMemoryHandleDesc {
+    hipExternalMemoryHandleType type;
+    union { int fd; struct { void* handle; const void* name; } win32; const void* nvSciBufObject; } handle;
+    unsigned long long size;
+    unsigned flags, reserved[16];
+};
+struct hipExternalMemoryBufferDesc { unsigned long long offset, size; unsigned flags, reserved[16]; };
+enum hipExternalSemaphoreHandleType {
+    hipExternalSemaphoreHandleTypeOpaqueFd = 1, hipExternalSemaphoreHandleTypeOpaqueWin32 = 2,
+    hipExternalSemaphoreHandleTypeOpaqueWin32Kmt = 3, hipExternalSemaphoreHandleTypeD3D12Fence = 4,
+    hipExternalSemaphoreHandleTypeD3D11Fence = 5, hipExternalSemaphoreHandleTypeNvSciSync = 6,
+    hipExternalSemaphoreHandleTypeKeyedMutex = 7, hipExternalSemaphoreHandleTypeKeyedMutexKmt = 8,
+    hipExternalSemaphoreHandleTypeTimelineSemaphoreFd = 9,
+    hipExternalSemaphoreHandleTypeTimelineSemaphoreWin32 = 10
+};
+struct hipExternalSemaphoreHandleDesc {
+    hipExternalSemaphoreHandleType type;
+    union { int fd; struct { void* handle; const void* name; } win32; const void* NvSciSyncObj; } handle;
+    unsigned flags, reserved[16];
+};
+struct hipExternalSemaphoreSignalParams {
+    struct {
+        struct { unsigned long long value; } fence;
+        union { void* fence; unsigned long long reserved; } nvSciSync;
+        struct { unsigned long long key; } keyedMutex;
+        unsigned reserved[12];
+    } params;
+    unsigned flags, reserved[16];
+};
+struct hipExternalSemaphoreWaitParams {
+    struct {
+        struct { unsigned long long value; } fence;
+        union { void* fence; unsigned long long reserved; } nvSciSync;
+        struct { unsigned long long key; unsigned timeoutMs; } keyedMutex;
+        unsigned reserved[10];
+    } params;
+    unsigned flags, reserved[16];
+};
+struct hipExternalSemaphoreSignalNodeParams {
+    hipExternalSemaphore_t* extSemArray;
+    const hipExternalSemaphoreSignalParams* paramsArray;
+    unsigned numExtSems;
+};
+struct hipExternalSemaphoreWaitNodeParams {
+    hipExternalSemaphore_t* extSemArray;
+    const hipExternalSemaphoreWaitParams* paramsArray;
+    unsigned numExtSems;
+};
 constexpr unsigned hipMemAttachGlobal = 1, hipMemAttachHost = 2, hipMemAttachSingle = 4;
 constexpr int hipCpuDeviceId = -1, hipInvalidDeviceId = -2;
 enum hipMemoryAdvise {
@@ -609,6 +695,19 @@ enum hipDriverProcAddressQueryResult {
     HIP_GET_PROC_ADDRESS_SUCCESS = 0,
     HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND = 1,
     HIP_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT = 2
+};
+enum hipDriverEntryPointQueryResult {
+    hipDriverEntryPointSuccess = 0,
+    hipDriverEntryPointSymbolNotFound = 1,
+    hipDriverEntryPointVersionNotSufficent = 2
+};
+#define hipEnableDefault 0x0
+#define hipEnableLegacyStream 0x1
+#define hipEnablePerThreadDefaultStream 0x2
+typedef struct ihipLinkState_t* hipLinkState_t;
+enum hipDeviceP2PAttr {
+    hipDevP2PAttrPerformanceRank = 0, hipDevP2PAttrAccessSupported,
+    hipDevP2PAttrNativeAtomicSupported, hipDevP2PAttrHipArrayAccessSupported
 };
 enum hipComputeMode {
     hipComputeModeDefault = 0,
@@ -939,8 +1038,45 @@ hipError_t hipMemcpyWithStream(void* dst, const void* src, size_t sizeBytes, hip
 hipError_t hipHostRegister(void* hostPtr, size_t sizeBytes, unsigned flags);
 hipError_t hipHostUnregister(void* hostPtr);
 hipError_t hipMallocHost(void** ptr, size_t size);
+hipError_t hipMemAllocHost(void** ptr, size_t size);
 hipError_t hipFreeHost(void* ptr);
 hipError_t hipHostAlloc(void** ptr, size_t size, unsigned flags);
+hipError_t hipSetValidDevices(int* devices, int count);
+hipError_t hipExtGetLinkTypeAndHopCount(int device1, int device2, uint32_t* linkType, uint32_t* hops);
+hipError_t hipDeviceGetP2PAttribute(int* value, hipDeviceP2PAttr attr, int srcDevice, int dstDevice);
+hipError_t hipCtxEnablePeerAccess(hipCtx_t peerCtx, unsigned flags);
+hipError_t hipCtxDisablePeerAccess(hipCtx_t peerCtx);
+hipError_t hipExtEnableLogging();
+hipError_t hipExtDisableLogging();
+hipError_t hipExtSetLoggingParams(size_t level, size_t size, size_t mask);
+const char* hipApiName(uint32_t id);
+hipError_t hipGetDriverEntryPoint(const char* symbol, void** function, unsigned long long flags,
+                                  hipDriverEntryPointQueryResult* status);
+hipError_t hipGetDriverEntryPoint_spt(const char* symbol, void** function, unsigned long long flags,
+                                      hipDriverEntryPointQueryResult* status);
+hipError_t hipLinkCreate(unsigned count, hipJitOption* options, void** values, hipLinkState_t* out);
+hipError_t hipLinkAddData(hipLinkState_t state, hipJitInputType type, void* data, size_t size,
+                          const char* name, unsigned count, hipJitOption* options, void** values);
+hipError_t hipLinkAddFile(hipLinkState_t state, hipJitInputType type, const char* path, unsigned count,
+                          hipJitOption* options, void** values);
+hipError_t hipLinkComplete(hipLinkState_t state, void** image, size_t* size);
+hipError_t hipLinkDestroy(hipLinkState_t state);
+hipError_t hipModuleLoadFatBinary(hipModule_t* module, const void* image);
+hipError_t hipKernelSetAttribute(hipFunction_attribute attr, int value, hipKernel_t kernel, hipDevice_t device);
+hipError_t hipModuleLaunchCooperativeKernelMultiDevice(hipFunctionLaunchParams* list, unsigned devices,
+                                                       unsigned flags);
+hipError_t hipLaunchCooperativeKernelMultiDevice(hipLaunchParams* list, int devices, unsigned flags = 0);
+hipError_t hipExtLaunchMultiKernelMultiDevice(hipLaunchParams* list, int devices, unsigned flags);
+hipError_t hipImportExternalMemory(hipExternalMemory_t* out, const hipExternalMemoryHandleDesc* desc);
+hipError_t hipExternalMemoryGetMappedBuffer(void** ptr, hipExternalMemory_t memory,
+                                            const hipExternalMemoryBufferDesc* desc);
+hipError_t hipDestroyExternalMemory(hipExternalMemory_t memory);
+hipError_t hipImportExternalSemaphore(hipExternalSemaphore_t* out, const hipExternalSemaphoreHandleDesc* desc);
+hipError_t hipDestroyExternalSemaphore(hipExternalSemaphore_t semaphore);
+hipError_t hipSignalExternalSemaphoresAsync(const hipExternalSemaphore_t* list,
+        const hipExternalSemaphoreSignalParams* params, unsigned count, hipStream_t stream);
+hipError_t hipWaitExternalSemaphoresAsync(const hipExternalSemaphore_t* list,
+        const hipExternalSemaphoreWaitParams* params, unsigned count, hipStream_t stream);
 hipError_t hipDeviceCanAccessPeer(int* canAccessPeer, int deviceId, int peerDeviceId);
 hipError_t hipDeviceEnablePeerAccess(int peerDeviceId, unsigned flags);
 hipError_t hipDeviceDisablePeerAccess(int peerDeviceId);
@@ -990,6 +1126,26 @@ hipError_t hipGraphMemFreeNodeGetParams(hipGraphNode_t node, void* dev_ptr);
 hipError_t hipDeviceGetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* value);
 hipError_t hipDeviceSetGraphMemAttribute(int device, hipGraphMemAttributeType attr, void* value);
 hipError_t hipDeviceGraphMemTrim(int device);
+hipError_t hipGetSymbolAddress(void** devPtr, const void* symbol);
+hipError_t hipGetSymbolSize(size_t* size, const void* symbol);
+hipError_t hipMemcpyToSymbol(const void* symbol, const void* src, size_t sizeBytes, size_t offset = 0,
+                             hipMemcpyKind kind = hipMemcpyHostToDevice);
+hipError_t hipMemcpyToSymbolAsync(const void* symbol, const void* src, size_t sizeBytes, size_t offset,
+                                  hipMemcpyKind kind, hipStream_t stream = nullptr);
+hipError_t hipMemcpyFromSymbol(void* dst, const void* symbol, size_t sizeBytes, size_t offset = 0,
+                               hipMemcpyKind kind = hipMemcpyDeviceToHost);
+hipError_t hipMemcpyFromSymbolAsync(void* dst, const void* symbol, size_t sizeBytes, size_t offset,
+                                    hipMemcpyKind kind, hipStream_t stream = nullptr);
+hipError_t hipGraphMemcpyNodeSetParamsToSymbol(hipGraphNode_t node, const void* symbol, const void* src,
+                                               size_t count, size_t offset, hipMemcpyKind kind);
+hipError_t hipGraphExecMemcpyNodeSetParamsToSymbol(hipGraphExec_t exec, hipGraphNode_t node,
+                                                   const void* symbol, const void* src, size_t count,
+                                                   size_t offset, hipMemcpyKind kind);
+hipError_t hipGraphMemcpyNodeSetParamsFromSymbol(hipGraphNode_t node, void* dst, const void* symbol,
+                                                 size_t count, size_t offset, hipMemcpyKind kind);
+hipError_t hipGraphExecMemcpyNodeSetParamsFromSymbol(hipGraphExec_t exec, hipGraphNode_t node, void* dst,
+                                                     const void* symbol, size_t count, size_t offset,
+                                                     hipMemcpyKind kind);
 hipError_t hipGraphAddMemcpyNodeToSymbol(hipGraphNode_t* pGraphNode, hipGraph_t graph,
                                          const hipGraphNode_t* pDependencies,
                                          size_t numDependencies, const void* symbol,
@@ -1032,6 +1188,7 @@ hipError_t hipStreamBeginCapture(hipStream_t stream, hipStreamCaptureMode mode);
 hipError_t hipStreamBeginCaptureToGraph(hipStream_t stream, hipGraph_t graph,
         const hipGraphNode_t* dependencies, const hipGraphEdgeData* dependencyData,
         size_t count, hipStreamCaptureMode mode);
+hipError_t hipThreadExchangeStreamCaptureMode(hipStreamCaptureMode* mode);
 hipError_t hipStreamGetCaptureInfo_v2(hipStream_t stream, hipStreamCaptureStatus* status,
         unsigned long long* id = nullptr, hipGraph_t* graph = nullptr,
         const hipGraphNode_t** dependencies = nullptr, size_t* count = nullptr);
@@ -1059,6 +1216,8 @@ hipError_t hipGraphKernelNodeGetParams(hipGraphNode_t node, hipKernelNodeParams*
 hipError_t hipDrvGraphAddMemsetNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count,
                                      const hipMemsetParams* params, hipCtx_t ctx);
+hipError_t hipDrvGraphExecMemsetNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                              const hipMemsetParams* params, hipCtx_t ctx);
 hipError_t hipDrvGraphAddMemFreeNode(hipGraphNode_t* node, hipGraph_t graph,
                                       const hipGraphNode_t* deps, size_t count, hipDeviceptr_t ptr);
 hipError_t hipDrvGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
@@ -1223,6 +1382,15 @@ hipError_t hipMemPoolGetAccess(hipMemAccessFlags* flags, hipMemPool_t pool, hipM
 hipError_t hipMemPoolSetAccess(hipMemPool_t pool, const hipMemAccessDesc* descriptions, size_t count);
 hipError_t hipMemPoolTrimTo(hipMemPool_t pool, size_t minimum);
 hipError_t hipMemPoolGetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);
+hipError_t hipMemPoolExportToShareableHandle(void* handle, hipMemPool_t pool,
+                                             hipMemAllocationHandleType type, unsigned flags);
+hipError_t hipMemPoolImportFromShareableHandle(hipMemPool_t* pool, void* handle,
+                                               hipMemAllocationHandleType type, unsigned flags);
+hipError_t hipMemPoolExportPointer(hipMemPoolPtrExportData* data, void* ptr);
+hipError_t hipMemPoolImportPointer(void** ptr, hipMemPool_t pool, hipMemPoolPtrExportData* data);
+hipError_t hipMemSetMemPool(hipMemLocation* location, hipMemAllocationType type, hipMemPool_t pool);
+hipError_t hipMemGetMemPool(hipMemPool_t* pool, hipMemLocation* location, hipMemAllocationType type);
+hipError_t hipMemGetDefaultMemPool(hipMemPool_t* pool, hipMemLocation* location, hipMemAllocationType type);
 hipError_t hipMemPoolSetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags = hipHostMallocDefault);
 hipError_t hipHostFree(void* ptr);
@@ -1232,6 +1400,7 @@ hipError_t hipMemGetInfo(size_t* free, size_t* total);
 hipError_t hipPointerGetAttribute(void* data, hipPointer_attribute attribute, hipDeviceptr_t ptr);
 hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attributes,
                                        void** data, hipDeviceptr_t ptr);
+hipError_t hipPointerSetAttribute(const void* value, hipPointer_attribute attribute, hipDeviceptr_t ptr);
 hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr);
 hipError_t hipMemAdvise(const void* ptr, size_t bytes, hipMemoryAdvise advice, int device);
 hipError_t hipMemAdvise_v2(const void* ptr, size_t bytes, hipMemoryAdvise advice, hipMemLocation location);
@@ -1361,7 +1530,62 @@ hipError_t hipStreamBatchMemOp(hipStream_t stream, unsigned count, hipStreamBatc
                                unsigned flags);
 hipError_t hipGetProcAddress_spt(const char* symbol, void** pfn, int hipVersion, uint64_t flags,
                                  hipDriverProcAddressQueryResult* symbolStatus);
+hipError_t hipStreamAttachMemAsync(hipStream_t stream, void* ptr, size_t length = 0,
+                                   unsigned flags = hipMemAttachSingle);
+hipError_t hipGraphAddBatchMemOpNode(hipGraphNode_t* node, hipGraph_t graph, const hipGraphNode_t* deps,
+                                     size_t count, const hipBatchMemOpNodeParams* params);
+hipError_t hipGraphBatchMemOpNodeGetParams(hipGraphNode_t node, hipBatchMemOpNodeParams* params);
+hipError_t hipGraphBatchMemOpNodeSetParams(hipGraphNode_t node, hipBatchMemOpNodeParams* params);
+hipError_t hipGraphExecBatchMemOpNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                               const hipBatchMemOpNodeParams* params);
+
+// Variants whose null stream is the calling thread's default stream.
 hipError_t hipMemcpy_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
+hipError_t hipMemcpyToSymbol_spt(const void* symbol, const void* src, size_t bytes, size_t offset = 0,
+                                 hipMemcpyKind kind = hipMemcpyHostToDevice);
+hipError_t hipMemcpyFromSymbol_spt(void* dst, const void* symbol, size_t bytes, size_t offset = 0,
+                                   hipMemcpyKind kind = hipMemcpyDeviceToHost);
+hipError_t hipMemcpyToSymbolAsync_spt(const void* symbol, const void* src, size_t bytes, size_t offset,
+                                      hipMemcpyKind kind, hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpyFromSymbolAsync_spt(void* dst, const void* symbol, size_t bytes, size_t offset,
+                                        hipMemcpyKind kind, hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpy2D_spt(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                           size_t height, hipMemcpyKind kind);
+hipError_t hipMemcpy3D_spt(const hipMemcpy3DParms* params);
+hipError_t hipMemset_spt(void* dst, int value, size_t bytes);
+hipError_t hipMemsetAsync_spt(void* dst, int value, size_t bytes, hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemset2D_spt(void* dst, size_t pitch, int value, size_t width, size_t height);
+hipError_t hipMemset2DAsync_spt(void* dst, size_t pitch, int value, size_t width, size_t height,
+                                hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemset3D_spt(hipPitchedPtr dst, int value, hipExtent extent);
+hipError_t hipMemset3DAsync_spt(hipPitchedPtr dst, int value, hipExtent extent,
+                                hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpyAsync_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
+                              hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpy2DAsync_spt(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                                size_t height, hipMemcpyKind kind, hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpy3DAsync_spt(const hipMemcpy3DParms* params, hipStream_t stream = hipStreamPerThread);
+hipError_t hipStreamQuery_spt(hipStream_t stream);
+hipError_t hipStreamSynchronize_spt(hipStream_t stream);
+hipError_t hipStreamGetPriority_spt(hipStream_t stream, int* priority);
+hipError_t hipStreamGetFlags_spt(hipStream_t stream, unsigned* flags);
+hipError_t hipStreamWaitEvent_spt(hipStream_t stream, hipEvent_t event, unsigned flags);
+hipError_t hipStreamAddCallback_spt(hipStream_t stream, hipStreamCallback_t callback, void* data,
+                                    unsigned flags);
+hipError_t hipEventRecord_spt(hipEvent_t event, hipStream_t stream = hipStreamPerThread);
+hipError_t hipLaunchCooperativeKernel_spt(const void* fn, dim3 grid, dim3 block, void** args,
+                                          uint32_t shared, hipStream_t stream);
+hipError_t hipLaunchKernel_spt(const void* fn, dim3 grid, dim3 block, void** args, size_t shared,
+                               hipStream_t stream);
+hipError_t hipGraphLaunch_spt(hipGraphExec_t exec, hipStream_t stream);
+hipError_t hipStreamBeginCapture_spt(hipStream_t stream, hipStreamCaptureMode mode);
+hipError_t hipStreamEndCapture_spt(hipStream_t stream, hipGraph_t* graph);
+hipError_t hipStreamIsCapturing_spt(hipStream_t stream, hipStreamCaptureStatus* status);
+hipError_t hipStreamGetCaptureInfo_spt(hipStream_t stream, hipStreamCaptureStatus* status,
+                                       unsigned long long* id);
+hipError_t hipStreamGetCaptureInfo_v2_spt(hipStream_t stream, hipStreamCaptureStatus* status,
+        unsigned long long* id, hipGraph_t* graph, const hipGraphNode_t** dependencies, size_t* count);
+hipError_t hipLaunchHostFunc_spt(hipStream_t stream, hipHostFn_t fn, void* data);
 hipError_t hipStreamCreate(hipStream_t* stream);
 hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned flags);
 hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags);
@@ -1394,6 +1618,34 @@ hipError_t hipMallocAsync(T** ptr, size_t bytes, hipMemPool_t pool, hipStream_t 
 }
 template <class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
     return hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+}
+
+// HIP_SYMBOL(x) names the variable itself. Forward its shadow address.
+template <class T> hipError_t hipGetSymbolAddress(void** device, const T& symbol) {
+    return ::hipGetSymbolAddress(device, static_cast<const void*>(&symbol));
+}
+template <class T> hipError_t hipGetSymbolSize(size_t* size, const T& symbol) {
+    return ::hipGetSymbolSize(size, static_cast<const void*>(&symbol));
+}
+template <class T>
+hipError_t hipMemcpyToSymbol(const T& symbol, const void* src, size_t bytes, size_t offset = 0,
+                             hipMemcpyKind kind = hipMemcpyHostToDevice) {
+    return ::hipMemcpyToSymbol(static_cast<const void*>(&symbol), src, bytes, offset, kind);
+}
+template <class T>
+hipError_t hipMemcpyToSymbolAsync(const T& symbol, const void* src, size_t bytes, size_t offset,
+                                  hipMemcpyKind kind, hipStream_t stream = nullptr) {
+    return ::hipMemcpyToSymbolAsync(static_cast<const void*>(&symbol), src, bytes, offset, kind, stream);
+}
+template <class T>
+hipError_t hipMemcpyFromSymbol(void* dst, const T& symbol, size_t bytes, size_t offset = 0,
+                               hipMemcpyKind kind = hipMemcpyDeviceToHost) {
+    return ::hipMemcpyFromSymbol(dst, static_cast<const void*>(&symbol), bytes, offset, kind);
+}
+template <class T>
+hipError_t hipMemcpyFromSymbolAsync(void* dst, const T& symbol, size_t bytes, size_t offset,
+                                    hipMemcpyKind kind, hipStream_t stream = nullptr) {
+    return ::hipMemcpyFromSymbolAsync(dst, static_cast<const void*>(&symbol), bytes, offset, kind, stream);
 }
 
 template <class T>
@@ -1483,6 +1735,13 @@ struct KernelInfo {
     bool dynamic, needsHalf;
     uint32_t maxThreads, halfMask, subgroupOps, minWarpSize, vec2Mask, vec4Mask;
     const char* name;
+    // Host shadow keys of the globals bound after all explicit pointers.
+    // The layout above lists only explicit arguments.
+    const void* const* symbols = nullptr;
+    uint32_t symbolCount = 0;
+    // Binding i accepts a null pointer when bit i is set. Its subview word is
+    // then UINT32_MAX and the kernel must not access the binding.
+    uint32_t nullMask = 0;
 };
 struct KernelRegistration {
     const void* address;
@@ -1494,6 +1753,25 @@ struct KernelRegistration {
     KernelRegistration(const KernelRegistration&) = delete;
     KernelRegistration& operator=(const KernelRegistration&) = delete;
 };
+// One device global per host shadow address. Header globals can register in
+// several translation units and share one buffer. Like kernels, registration
+// never creates a Vulkan device. Storage is allocated on first use.
+struct SymbolRegistration {
+    const void* address;
+    const char* name;
+    size_t bytes;
+    const void* init; // `bytes` initial bytes, or nullptr for zeros.
+    SymbolRegistration* next;
+    SymbolRegistration(const void* address, const char* name, size_t bytes, const void* init);
+    ~SymbolRegistration();
+    SymbolRegistration(const SymbolRegistration&) = delete;
+    SymbolRegistration& operator=(const SymbolRegistration&) = delete;
+};
+// Device storage for a host shadow. Returns null and records an error for an
+// unknown key or a failed allocation.
+void* symbolAddress(const void* address);
+// Managed storage shared by every caller using the same name.
+void* managedSymbol(const char* name, size_t bytes, const void* init);
 // Divide the limit instead of multiplying three potentially large dimensions.
 inline bool fitsLaunchBounds(dim3 block, uint32_t limit) {
     return block.x && block.y && block.z && block.x <= limit / block.y / block.z;
@@ -1524,7 +1802,7 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
                   bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false,
                   uint32_t subgroupOps = 0, uint32_t minWarpSize = 0,
                   uint32_t vec2Mask = 0, uint32_t vec4Mask = 0,
-                  hipEvent_t start = nullptr, hipEvent_t stop = nullptr);
+                  hipEvent_t start = nullptr, hipEvent_t stop = nullptr, uint32_t nullMask = 0);
 } // namespace aurora
 #ifndef HIP_SYMBOL
 #define HIP_SYMBOL(X) X
@@ -1541,89 +1819,25 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
 
 #include <hip/hip_vmm_arrays.h>
 
-// Direct inclusion of hip_vmm_arrays.h reaches this point before it has
-// defined the channel descriptors used by texture resources.
 #ifdef hipArrayDefault
-using hipSurfaceObject_t = struct __hip_surface*;
-enum hipResourceType {
-    hipResourceTypeArray, hipResourceTypeMipmappedArray, hipResourceTypeLinear, hipResourceTypePitch2D
-};
-enum hipTextureAddressMode {
-    hipAddressModeWrap, hipAddressModeClamp, hipAddressModeMirror, hipAddressModeBorder
-};
-enum hipTextureFilterMode { hipFilterModePoint, hipFilterModeLinear };
-enum hipTextureReadMode { hipReadModeElementType, hipReadModeNormalizedFloat };
-enum hipResourceViewFormat {
-    hipResViewFormatNone,
-    hipResViewFormatUnsignedChar1, hipResViewFormatUnsignedChar2, hipResViewFormatUnsignedChar4,
-    hipResViewFormatSignedChar1, hipResViewFormatSignedChar2, hipResViewFormatSignedChar4,
-    hipResViewFormatUnsignedShort1, hipResViewFormatUnsignedShort2, hipResViewFormatUnsignedShort4,
-    hipResViewFormatSignedShort1, hipResViewFormatSignedShort2, hipResViewFormatSignedShort4,
-    hipResViewFormatUnsignedInt1, hipResViewFormatUnsignedInt2, hipResViewFormatUnsignedInt4,
-    hipResViewFormatSignedInt1, hipResViewFormatSignedInt2, hipResViewFormatSignedInt4,
-    hipResViewFormatHalf1, hipResViewFormatHalf2, hipResViewFormatHalf4,
-    hipResViewFormatFloat1, hipResViewFormatFloat2, hipResViewFormatFloat4,
-    hipResViewFormatUnsignedBlockCompressed1, hipResViewFormatUnsignedBlockCompressed2,
-    hipResViewFormatUnsignedBlockCompressed3, hipResViewFormatUnsignedBlockCompressed4,
-    hipResViewFormatSignedBlockCompressed4, hipResViewFormatUnsignedBlockCompressed5,
-    hipResViewFormatSignedBlockCompressed5, hipResViewFormatUnsignedBlockCompressed6H,
-    hipResViewFormatSignedBlockCompressed6H, hipResViewFormatUnsignedBlockCompressed7
-};
-struct hipResourceDesc {
-    hipResourceType resType;
-    union {
-        struct { hipArray_t array; } array;
-        struct { hipMipmappedArray_t mipmap; } mipmap;
-        struct { void* devPtr; hipChannelFormatDesc desc; size_t sizeInBytes; } linear;
-        struct { void* devPtr; hipChannelFormatDesc desc; size_t width, height, pitchInBytes; } pitch2D;
-    } res;
-};
-struct hipResourceViewDesc {
-    hipResourceViewFormat format;
-    size_t width, height, depth;
-    unsigned firstMipmapLevel, lastMipmapLevel, firstLayer, lastLayer;
-};
-struct hipTextureDesc {
-    hipTextureAddressMode addressMode[3];
-    hipTextureFilterMode filterMode;
-    hipTextureReadMode readMode;
-    int sRGB;
-    float borderColor[4];
-    int normalizedCoords;
-    unsigned maxAnisotropy;
-    hipTextureFilterMode mipmapFilterMode;
-    float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp;
-};
-struct textureReference {
-    int normalized;
-    hipTextureReadMode readMode;
-    hipTextureFilterMode filterMode;
-    hipTextureAddressMode addressMode[3];
-    hipChannelFormatDesc channelDesc;
-    int sRGB;
-    unsigned maxAnisotropy;
-    hipTextureFilterMode mipmapFilterMode;
-    float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp;
-    hipTextureObject_t textureObject;
-    int numChannels;
-    hipArray_Format format;
-};
-using hipTexRef = textureReference*;
-constexpr int hipTextureType1D = 1, hipTextureType2D = 2, hipTextureType3D = 3,
-              hipTextureTypeCubemap = 12, hipTextureType1DLayered = 0xf1,
-              hipTextureType2DLayered = 0xf2, hipTextureTypeCubemapLayered = 0xfc;
 extern "C" {
-hipError_t hipCreateTextureObject(hipTextureObject_t* object, const hipResourceDesc* resource,
-                                  const hipTextureDesc* texture, const hipResourceViewDesc* view = nullptr);
-hipError_t hipDestroyTextureObject(hipTextureObject_t object);
-hipError_t hipGetTextureObjectResourceDesc(hipResourceDesc* out, hipTextureObject_t object);
-hipError_t hipGetTextureObjectTextureDesc(hipTextureDesc* out, hipTextureObject_t object);
-hipError_t hipGetTextureObjectResourceViewDesc(hipResourceViewDesc* out, hipTextureObject_t object);
-hipError_t hipCreateSurfaceObject(hipSurfaceObject_t* object, const hipResourceDesc* resource);
-hipError_t hipDestroySurfaceObject(hipSurfaceObject_t object);
-hipError_t hipGetSurfaceObjectResourceDesc(hipResourceDesc* out, hipSurfaceObject_t object);
+hipError_t hipMemcpyFromArray_spt(void* dst, hipArray_const_t src, size_t x, size_t y, size_t count,
+                                  hipMemcpyKind kind);
+hipError_t hipMemcpy2DFromArray_spt(void* dst, size_t dpitch, hipArray_const_t src, size_t x, size_t y,
+                                    size_t width, size_t height, hipMemcpyKind kind);
+hipError_t hipMemcpy2DToArray_spt(hipArray_t dst, size_t x, size_t y, const void* src, size_t spitch,
+                                  size_t width, size_t height, hipMemcpyKind kind);
+hipError_t hipMemcpy2DFromArrayAsync_spt(void* dst, size_t dpitch, hipArray_const_t src, size_t x, size_t y,
+                                         size_t width, size_t height, hipMemcpyKind kind,
+                                         hipStream_t stream = hipStreamPerThread);
+hipError_t hipMemcpy2DToArrayAsync_spt(hipArray_t dst, size_t x, size_t y, const void* src, size_t spitch,
+                                       size_t width, size_t height, hipMemcpyKind kind,
+                                       hipStream_t stream = hipStreamPerThread);
 }
 #endif
+
+// ROCm's runtime header also provides these, including global min and max.
+#include <hip/device_functions.h>
 
 #ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
 #define hipGetProcAddress hipGetProcAddress_spt

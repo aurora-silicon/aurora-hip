@@ -1,4 +1,6 @@
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <thread>
 #include <vulkan/vulkan.h>
@@ -10,6 +12,63 @@
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
+// Shadows only identify a global. Their host bytes are never read or written.
+static int shadow, zeroShadow[3];
+static const int symbolInit = 41, otherInit = 7;
+static aurora::SymbolRegistration symbolA(&shadow, "shadow", sizeof(shadow), &symbolInit);
+static aurora::SymbolRegistration symbolB(&shadow, "shadow", sizeof(shadow), &symbolInit);
+static aurora::SymbolRegistration symbolZero(zeroShadow, "zero", sizeof(zeroShadow), nullptr);
+static int checkSymbols() {
+    void *a{}, *zero{};
+    size_t bytes{};
+    REQUIRE(!hipGetSymbolAddress(&a, shadow) && a && a == aurora::symbolAddress(&shadow));
+    REQUIRE(!hipGetSymbolSize(&bytes, zeroShadow) && bytes == sizeof(zeroShadow));
+    REQUIRE(!hipGetSymbolAddress(&zero, &zeroShadow[0]) || hipGetLastError() == hipErrorInvalidSymbol);
+    int value = 0, row[3] = {1, 2, 3};
+    REQUIRE(!hipMemcpyFromSymbol(&value, shadow, sizeof(value)) && value == 41);
+    REQUIRE(!hipMemcpyFromSymbol(row, zeroShadow, sizeof(row)) && !row[0] && !row[1] && !row[2]);
+    value = 9;
+    REQUIRE(!hipMemcpyToSymbol(zeroShadow, &value, sizeof(value), 4));
+    REQUIRE(!hipMemcpyFromSymbolAsync(row, zeroShadow, sizeof(row), 0, hipMemcpyDeviceToHost));
+    REQUIRE(!hipDeviceSynchronize() && !row[0] && row[1] == 9 && !row[2]);
+    REQUIRE(hipMemcpyToSymbol(zeroShadow, &value, sizeof(value), 12) == hipErrorInvalidValue);
+    REQUIRE(hipMemcpyToSymbol(shadow, nullptr, sizeof(value)) == hipErrorInvalidValue);
+    REQUIRE(hipMemcpyToSymbol(value, &value, sizeof(value)) == hipErrorInvalidSymbol);
+    REQUIRE(!aurora::symbolAddress(&value) && hipGetLastError() == hipErrorInvalidSymbol);
+    REQUIRE(hipFree(a) == hipErrorInvalidDevicePointer);
+
+    // A captured symbol copy resolves the shared allocation.
+    hipGraph_t graph;
+    hipGraphNode_t node;
+    hipGraphExec_t exec;
+    int* out;
+    REQUIRE(!hipMalloc(&out, sizeof(int)) && !hipGraphCreate(&graph, 0));
+    REQUIRE(!hipGraphAddMemcpyNodeFromSymbol(&node, graph, nullptr, 0, out, &shadow, sizeof(int), 0,
+                                            hipMemcpyDeviceToDevice));
+    REQUIRE(!hipGraphInstantiate(&exec, graph) && !hipGraphLaunch(exec, nullptr));
+    REQUIRE(!hipDeviceSynchronize() && *out == 41);
+    REQUIRE(!hipGraphExecDestroy(exec) && !hipGraphDestroy(graph) && !hipFree(out));
+
+    // Unloading the last registration retires the storage with its key.
+    {
+        aurora::SymbolRegistration temporary(&value, "temporary", sizeof(value), &symbolInit);
+        REQUIRE(!hipMemcpyFromSymbol(row, value, sizeof(int)) && row[0] == 41);
+    }
+    aurora::SymbolRegistration temporary(&value, "temporary", sizeof(value), &otherInit);
+    REQUIRE(!hipMemcpyFromSymbol(row, value, sizeof(int)) && row[0] == 7);
+
+    auto managed = static_cast<int*>(aurora::managedSymbol("managed", sizeof(int), &symbolInit));
+    REQUIRE(managed && *managed == 41 && managed == aurora::managedSymbol("managed", sizeof(int), nullptr));
+    void* managedAddress{};
+    REQUIRE(!hipGetSymbolAddress(&managedAddress, *managed) && managedAddress == managed);
+    REQUIRE(!hipGetSymbolSize(&bytes, *managed) && bytes == sizeof(int));
+    REQUIRE(hipFree(managed) == hipErrorInvalidDevicePointer);
+    *managed = 5;
+    REQUIRE(!hipDeviceReset() && *managed == 5);
+    REQUIRE(managed == aurora::managedSymbol("managed", sizeof(int), nullptr));
+    REQUIRE(!hipMemcpyFromSymbol(row, zeroShadow, sizeof(row)) && !row[1]);
+    return 0;
+}
 // Compare against a second Vulkan instance. Comparing two Aurora queries
 // alone would also accept an uninitialized UUID or a double-counted heap.
 static int checkPhysicalDevice(const hipDeviceProp_t& device) {
@@ -55,6 +114,73 @@ static int checkPhysicalDevice(const hipDeviceProp_t& device) {
 }
 
 static int checkLegacyProperties(const hipDeviceProp_t& props);
+// Graph nodes accept what the direct calls accept: single planes without a
+// slice height, arrays, and fills that do not cover whole words.
+static int checkGraphCopies() {
+    unsigned char *a, *b, host[64];
+    REQUIRE(!hipMalloc(&a, 64) && !hipMalloc(&b, 64));
+    for (unsigned i = 0; i < 64; ++i) host[i] = static_cast<unsigned char>(i);
+    REQUIRE(!hipMemcpy(a, host, 64, hipMemcpyHostToDevice));
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hipGraphNode_t fill, copy, node;
+    REQUIRE(!hipGraphCreate(&graph, 0));
+    hipMemsetParams set{a + 1, 1, 2, 9, 0xab, 5};
+    REQUIRE(!hipGraphAddMemsetNode(&fill, graph, nullptr, 0, &set));
+    hipMemcpy3DParms p{};
+    p.srcPtr = make_hipPitchedPtr(a, 64, 64, 0);
+    p.dstPtr = make_hipPitchedPtr(b, 64, 64, 0);
+    p.extent = make_hipExtent(64, 1, 1);
+    p.kind = hipMemcpyDeviceToDevice;
+    REQUIRE(!hipGraphAddMemcpyNode(&copy, graph, &fill, 1, &p));
+    p.srcPtr.pitch = 63;
+    REQUIRE(hipGraphAddMemcpyNode(&node, graph, nullptr, 0, &p) == hipErrorInvalidPitchValue);
+
+    auto desc = hipCreateChannelDesc<int>();
+    hipArray_t array;
+    int out[4]{};
+    REQUIRE(!hipMallocArray(&array, &desc, 4, 2, 0));
+    hipMemcpy3DParms in{}, back{}, stored{};
+    in.srcPtr = make_hipPitchedPtr(b, 16, 4, 2);
+    in.dstArray = array;
+    in.extent = make_hipExtent(4, 2, 1);
+    in.kind = hipMemcpyDeviceToDevice;
+    REQUIRE(!hipGraphAddMemcpyNode(&node, graph, &copy, 1, &in));
+    REQUIRE(!hipGraphMemcpyNodeGetParams(node, &stored));
+    REQUIRE(stored.dstArray == array && stored.extent.width == 4 && !stored.dstPtr.ptr);
+    back.srcArray = array;
+    back.srcPos = make_hipPos(0, 1, 0);
+    back.dstPtr = make_hipPitchedPtr(out, 16, 4, 1);
+    back.extent = make_hipExtent(4, 1, 1);
+    back.kind = hipMemcpyDeviceToHost;
+    REQUIRE(!hipGraphAddMemcpyNode(&copy, graph, &node, 1, &back));
+
+    REQUIRE(!hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    set.width = 6;
+    REQUIRE(hipGraphExecMemsetNodeSetParams(exec, fill, &set) == hipErrorInvalidValue);
+    REQUIRE(!hipGraphLaunch(exec, nullptr) && !hipDeviceSynchronize());
+    for (unsigned i = 1; i < 6; ++i) host[i] = host[i + 9] = 0xab;
+    REQUIRE(!hipMemcpy(a, b, 64, hipMemcpyDeviceToDevice) && !hipDeviceSynchronize());
+    REQUIRE(!std::memcmp(a, host, 64) && !std::memcmp(out, host + 16, 16));
+    REQUIRE(!hipGraphExecDestroy(exec) && !hipGraphDestroy(graph));
+    REQUIRE(!hipFreeArray(array) && !hipFree(a) && !hipFree(b));
+    return 0;
+}
+
+// A poll of busy work is an answer, not an error.
+static int checkPending() {
+    static_cast<void>(hipGetLastError());
+    std::atomic<bool> release{};
+    REQUIRE(!hipLaunchHostFunc(nullptr, [](void* p) {
+        while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield();
+    }, &release));
+    const auto query = hipStreamQuery(nullptr);
+    const auto last = hipGetLastError();
+    release = true;
+    REQUIRE(query == hipErrorNotReady && last == hipSuccess && !hipDeviceSynchronize());
+    return 0;
+}
+
 int main() {
     int count = 0;
     REQUIRE(hipGetDeviceCount(&count) == hipSuccess && count == 1);
@@ -124,7 +250,8 @@ int main() {
     REQUIRE(!hipStreamCreateWithFlags(&nextStream, hipStreamNonBlocking));
     unsigned flags = 0;
     REQUIRE(!hipStreamGetFlags(nextStream, &flags) && flags == hipStreamNonBlocking);
-    REQUIRE(!hipStreamGetFlags(nullptr, &flags) && flags == hipStreamDefault);
+    REQUIRE(hipStreamGetFlags(nullptr, &flags) == hipErrorInvalidValue);
+    REQUIRE(!hipStreamGetFlags(hipStreamLegacy, &flags) && flags == hipStreamDefault);
     unsigned* result;
     REQUIRE(!hipMallocManaged(&result, sizeof(*result)));
     *result = 0;
@@ -133,7 +260,11 @@ int main() {
     REQUIRE(!hipFree(result));
     REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
     REQUIRE(!hipStreamDestroy(nextStream));
-    std::puts("allocation bounds, errors and handles passed");
+    REQUIRE(!checkGraphCopies());
+    REQUIRE(!checkPending());
+    // Last, because it resets the device.
+    REQUIRE(!checkSymbols());
+    std::puts("allocation bounds, errors, handles and symbols passed");
 }
 
 static_assert(hipDeviceAttributeMaxSharedMemoryPerBlock == 74);

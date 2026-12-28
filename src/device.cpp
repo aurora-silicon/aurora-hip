@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
-#include <dlfcn.h>
+#include <string>
 
 hipError_t hipDeviceComputeCapability(int* major, int* minor, hipDevice_t device) {
     if (!major || !minor) return aurora::recordError(hipErrorInvalidValue);
@@ -50,6 +50,219 @@ hipError_t hipRuntimeGetVersion(int* version) {
 }
 hipError_t hipDriverGetVersion(int* version) { return hipRuntimeGetVersion(version); }
 
+// A static runtime leaves no dynamic symbols for dlsym, and in a process with
+// several HIP libraries dlsym may return another one's. Name every entry point
+// instead. Weak references resolve an API this build does not define to null.
+// This file's own definitions need a separate list: a weak reference in the
+// same object would make the definition weak too.
+#define AURORA_LOCAL_API(X) \
+    X(hipChooseDevice) X(hipCtxGetCacheConfig) X(hipCtxGetSharedMemConfig) X(hipCtxSetCacheConfig) \
+    X(hipCtxSetSharedMemConfig) X(hipDeviceCanAccessPeer) X(hipDeviceComputeCapability) \
+    X(hipDeviceDisablePeerAccess) X(hipDeviceEnablePeerAccess) X(hipDeviceGet) \
+    X(hipDeviceGetByPCIBusId) X(hipDeviceGetCacheConfig) X(hipDeviceGetLuid) X(hipDeviceGetName) \
+    X(hipDeviceGetPCIBusId) X(hipDeviceGetSharedMemConfig) X(hipDeviceGetUuid) \
+    X(hipDeviceSetCacheConfig) X(hipDeviceSetSharedMemConfig) X(hipDeviceTotalMem) \
+    X(hipDriverGetVersion) X(hipGetDriverEntryPoint) X(hipGetDriverEntryPoint_spt) \
+    X(hipGetProcAddress) X(hipGetProcAddress_spt) X(hipMemcpyPeer) X(hipMemcpyPeerAsync) \
+    X(hipMemcpy_spt) X(hipRuntimeGetVersion)
+#define AURORA_API(X) \
+    X(__hipPopCallConfiguration) X(__hipPushCallConfiguration) X(hipApiName) X(hipArray3DCreate) \
+    X(hipArray3DGetDescriptor) X(hipArrayCreate) X(hipArrayDestroy) X(hipArrayGetDescriptor) \
+    X(hipArrayGetInfo) X(hipBindTexture) X(hipBindTexture2D) X(hipBindTextureToArray) \
+    X(hipBindTextureToMipmappedArray) X(hipChooseDeviceR0000) X(hipChooseDeviceR0600) \
+    X(hipConfigureCall) X(hipCreateChannelDesc) X(hipCreateSurfaceObject) X(hipCreateTextureObject) \
+    X(hipCtxCreate) X(hipCtxDestroy) X(hipCtxDisablePeerAccess) X(hipCtxEnablePeerAccess) \
+    X(hipCtxGetApiVersion) X(hipCtxGetCurrent) X(hipCtxGetDevice) X(hipCtxGetFlags) \
+    X(hipCtxPopCurrent) X(hipCtxPushCurrent) X(hipCtxSetCurrent) X(hipCtxSynchronize) \
+    X(hipDestroyExternalMemory) X(hipDestroyExternalSemaphore) X(hipDestroySurfaceObject) \
+    X(hipDestroyTextureObject) X(hipDevResourceGenerateDesc) X(hipDevSmResourceSplit) \
+    X(hipDevSmResourceSplitByCount) X(hipDeviceFlushGPUDirectRDMAWrites) \
+    X(hipDeviceGetDefaultMemPool) X(hipDeviceGetDevResource) X(hipDeviceGetExecutionCtx) \
+    X(hipDeviceGetGraphMemAttribute) X(hipDeviceGetLimit) X(hipDeviceGetMemPool) \
+    X(hipDeviceGetP2PAttribute) X(hipDeviceGetStreamPriorityRange) \
+    X(hipDeviceGetTexture1DLinearMaxWidth) X(hipDeviceGraphMemTrim) X(hipDevicePrimaryCtxGetState) \
+    X(hipDevicePrimaryCtxRelease) X(hipDevicePrimaryCtxReset) X(hipDevicePrimaryCtxRetain) \
+    X(hipDevicePrimaryCtxSetFlags) X(hipDeviceReset) X(hipDeviceSetGraphMemAttribute) \
+    X(hipDeviceSetLimit) X(hipDeviceSetMemPool) X(hipDeviceSynchronize) X(hipDrvGetErrorName) \
+    X(hipDrvGetErrorString) X(hipDrvGraphAddMemFreeNode) X(hipDrvGraphAddMemcpyNode) \
+    X(hipDrvGraphAddMemsetNode) X(hipDrvGraphExecMemcpyNodeSetParams) \
+    X(hipDrvGraphExecMemsetNodeSetParams) X(hipDrvGraphMemcpyNodeGetParams) \
+    X(hipDrvGraphMemcpyNodeSetParams) X(hipDrvLaunchKernelEx) \
+    X(hipDrvMemDiscardAndPrefetchBatchAsync) X(hipDrvMemDiscardBatchAsync) \
+    X(hipDrvMemcpy2DUnaligned) X(hipDrvMemcpy3D) X(hipDrvMemcpy3DAsync) \
+    X(hipDrvPointerGetAttributes) X(hipEventCreate) X(hipEventCreateWithFlags) X(hipEventDestroy) \
+    X(hipEventElapsedTime) X(hipEventQuery) X(hipEventRecord) X(hipEventRecordWithFlags) \
+    X(hipEventRecord_spt) X(hipEventSynchronize) X(hipExecutionCtxDestroy) \
+    X(hipExecutionCtxGetDevResource) X(hipExecutionCtxGetDevice) X(hipExecutionCtxGetId) \
+    X(hipExecutionCtxRecordEvent) X(hipExecutionCtxStreamCreate) X(hipExecutionCtxSynchronize) \
+    X(hipExecutionCtxWaitEvent) X(hipExtDisableLogging) X(hipExtEnableLogging) X(hipExtGetLastError) \
+    X(hipExtGetLinkTypeAndHopCount) X(hipExtLaunchKernel) X(hipExtLaunchMultiKernelMultiDevice) \
+    X(hipExtMallocWithFlags) X(hipExtModuleLaunchKernel) X(hipExtSetLoggingParams) \
+    X(hipExtStreamCreateWithCUMask) X(hipExtStreamGetCUMask) X(hipExternalMemoryGetMappedBuffer) \
+    X(hipExternalMemoryGetMappedMipmappedArray) X(hipFree) X(hipFreeArray) X(hipFreeAsync) \
+    X(hipFreeHost) X(hipFreeMipmappedArray) X(hipFuncGetAttribute) X(hipFuncGetAttributes) \
+    X(hipFuncSetAttribute) X(hipFuncSetCacheConfig) X(hipFuncSetSharedMemConfig) \
+    X(hipGetChannelDesc) X(hipGetDevice) X(hipGetDeviceCount) X(hipGetDeviceFlags) \
+    X(hipGetDeviceProperties) X(hipGetDevicePropertiesR0000) X(hipGetDevicePropertiesR0600) \
+    X(hipGetErrorName) X(hipGetErrorString) X(hipGetFuncBySymbol) X(hipGetLastError) \
+    X(hipGetMipmappedArrayLevel) X(hipGetStreamDeviceId) X(hipGetSurfaceObjectResourceDesc) \
+    X(hipGetSymbolAddress) X(hipGetSymbolSize) X(hipGetTextureAlignmentOffset) \
+    X(hipGetTextureObjectResourceDesc) X(hipGetTextureObjectResourceViewDesc) \
+    X(hipGetTextureObjectTextureDesc) X(hipGetTextureReference) X(hipGraphAddBatchMemOpNode) \
+    X(hipGraphAddChildGraphNode) X(hipGraphAddDependencies) X(hipGraphAddEmptyNode) \
+    X(hipGraphAddEventRecordNode) X(hipGraphAddEventWaitNode) \
+    X(hipGraphAddExternalSemaphoresSignalNode) X(hipGraphAddExternalSemaphoresWaitNode) \
+    X(hipGraphAddHostNode) X(hipGraphAddKernelNode) X(hipGraphAddMemAllocNode) \
+    X(hipGraphAddMemFreeNode) X(hipGraphAddMemcpyNode) X(hipGraphAddMemcpyNode1D) \
+    X(hipGraphAddMemcpyNodeFromSymbol) X(hipGraphAddMemcpyNodeToSymbol) X(hipGraphAddMemsetNode) \
+    X(hipGraphAddNode) X(hipGraphBatchMemOpNodeGetParams) X(hipGraphBatchMemOpNodeSetParams) \
+    X(hipGraphChildGraphNodeGetGraph) X(hipGraphClone) X(hipGraphCreate) X(hipGraphDebugDotPrint) \
+    X(hipGraphDestroy) X(hipGraphDestroyNode) X(hipGraphEventRecordNodeGetEvent) \
+    X(hipGraphEventRecordNodeSetEvent) X(hipGraphEventWaitNodeGetEvent) \
+    X(hipGraphEventWaitNodeSetEvent) X(hipGraphExecBatchMemOpNodeSetParams) \
+    X(hipGraphExecChildGraphNodeSetParams) X(hipGraphExecDestroy) \
+    X(hipGraphExecEventRecordNodeSetEvent) X(hipGraphExecEventWaitNodeSetEvent) \
+    X(hipGraphExecExternalSemaphoresSignalNodeSetParams) \
+    X(hipGraphExecExternalSemaphoresWaitNodeSetParams) X(hipGraphExecGetFlags) \
+    X(hipGraphExecHostNodeSetParams) X(hipGraphExecKernelNodeSetParams) \
+    X(hipGraphExecMemcpyNodeSetParams) X(hipGraphExecMemcpyNodeSetParams1D) \
+    X(hipGraphExecMemcpyNodeSetParamsFromSymbol) X(hipGraphExecMemcpyNodeSetParamsToSymbol) \
+    X(hipGraphExecMemsetNodeSetParams) X(hipGraphExecNodeSetParams) X(hipGraphExecUpdate) \
+    X(hipGraphExternalSemaphoresSignalNodeGetParams) \
+    X(hipGraphExternalSemaphoresSignalNodeSetParams) X(hipGraphExternalSemaphoresWaitNodeGetParams) \
+    X(hipGraphExternalSemaphoresWaitNodeSetParams) X(hipGraphGetEdges) X(hipGraphGetNodes) \
+    X(hipGraphGetRootNodes) X(hipGraphHostNodeGetParams) X(hipGraphHostNodeSetParams) \
+    X(hipGraphInstantiate) X(hipGraphInstantiateWithFlags) X(hipGraphInstantiateWithParams) \
+    X(hipGraphKernelNodeCopyAttributes) X(hipGraphKernelNodeGetAttribute) \
+    X(hipGraphKernelNodeGetParams) X(hipGraphKernelNodeSetAttribute) X(hipGraphKernelNodeSetParams) \
+    X(hipGraphLaunch) X(hipGraphLaunch_spt) X(hipGraphMemAllocNodeGetParams) \
+    X(hipGraphMemFreeNodeGetParams) X(hipGraphMemcpyNodeGetParams) X(hipGraphMemcpyNodeSetParams) \
+    X(hipGraphMemcpyNodeSetParams1D) X(hipGraphMemcpyNodeSetParamsFromSymbol) \
+    X(hipGraphMemcpyNodeSetParamsToSymbol) X(hipGraphMemsetNodeGetParams) \
+    X(hipGraphMemsetNodeSetParams) X(hipGraphNodeFindInClone) X(hipGraphNodeGetDependencies) \
+    X(hipGraphNodeGetDependentNodes) X(hipGraphNodeGetEnabled) X(hipGraphNodeGetType) \
+    X(hipGraphNodeSetEnabled) X(hipGraphNodeSetParams) X(hipGraphReleaseUserObject) \
+    X(hipGraphRemoveDependencies) X(hipGraphRetainUserObject) X(hipGraphUpload) \
+    X(hipGraphicsMapResources) X(hipGraphicsResourceGetMappedPointer) \
+    X(hipGraphicsSubResourceGetMappedArray) X(hipGraphicsUnmapResources) \
+    X(hipGraphicsUnregisterResource) X(hipGreenCtxCreate) X(hipHccModuleLaunchKernel) \
+    X(hipHostAlloc) X(hipHostFree) X(hipHostGetDevicePointer) X(hipHostGetFlags) X(hipHostMalloc) \
+    X(hipHostRegister) X(hipHostUnregister) X(hipImportExternalMemory) X(hipImportExternalSemaphore) \
+    X(hipInit) X(hipInitDevice) X(hipIpcCloseMemHandle) X(hipIpcGetEventHandle) \
+    X(hipIpcGetMemHandle) X(hipIpcOpenEventHandle) X(hipIpcOpenMemHandle) X(hipKernelGetAttribute) \
+    X(hipKernelGetFunction) X(hipKernelGetLibrary) X(hipKernelGetName) X(hipKernelGetParamInfo) \
+    X(hipKernelNameRef) X(hipKernelNameRefByPtr) X(hipKernelSetAttribute) \
+    X(hipKernelSetAttributeForDevice) X(hipLaunchByPtr) X(hipLaunchCooperativeKernel) \
+    X(hipLaunchCooperativeKernelMultiDevice) X(hipLaunchCooperativeKernel_spt) X(hipLaunchHostFunc) \
+    X(hipLaunchHostFunc_spt) X(hipLaunchKernel) X(hipLaunchKernelExC) X(hipLaunchKernel_spt) \
+    X(hipLibraryEnumerateKernels) X(hipLibraryGetGlobal) X(hipLibraryGetKernel) \
+    X(hipLibraryGetKernelCount) X(hipLibraryGetManaged) X(hipLibraryGetModule) X(hipLibraryLoadData) \
+    X(hipLibraryLoadFromFile) X(hipLibraryUnload) X(hipLinkAddData) X(hipLinkAddFile) \
+    X(hipLinkComplete) X(hipLinkCreate) X(hipLinkDestroy) X(hipMalloc) X(hipMalloc3D) \
+    X(hipMalloc3DArray) X(hipMallocArray) X(hipMallocAsync) X(hipMallocFromPoolAsync) \
+    X(hipMallocHost) X(hipMallocManaged) X(hipMallocMipmappedArray) X(hipMallocPitch) \
+    X(hipMemAddressFree) X(hipMemAddressReserve) X(hipMemAdvise) X(hipMemAdvise_v2) \
+    X(hipMemAllocHost) X(hipMemAllocPitch) X(hipMemCreate) X(hipMemDiscardAndPrefetchBatchAsync) \
+    X(hipMemDiscardBatchAsync) X(hipMemExportToShareableHandle) X(hipMemGetAccess) \
+    X(hipMemGetAddressRange) X(hipMemGetAllocationGranularity) \
+    X(hipMemGetAllocationPropertiesFromHandle) X(hipMemGetDefaultMemPool) \
+    X(hipMemGetHandleForAddressRange) X(hipMemGetInfo) X(hipMemGetMemPool) \
+    X(hipMemImportFromShareableHandle) X(hipMemMap) X(hipMemMapArrayAsync) X(hipMemPoolCreate) \
+    X(hipMemPoolDestroy) X(hipMemPoolExportPointer) X(hipMemPoolExportToShareableHandle) \
+    X(hipMemPoolGetAccess) X(hipMemPoolGetAttribute) X(hipMemPoolImportFromShareableHandle) \
+    X(hipMemPoolImportPointer) X(hipMemPoolSetAccess) X(hipMemPoolSetAttribute) X(hipMemPoolTrimTo) \
+    X(hipMemPrefetchAsync) X(hipMemPrefetchAsync_v2) X(hipMemPrefetchBatchAsync) X(hipMemPtrGetInfo) \
+    X(hipMemRangeGetAttribute) X(hipMemRangeGetAttributes) X(hipMemRelease) \
+    X(hipMemRetainAllocationHandle) X(hipMemSetAccess) X(hipMemSetMemPool) X(hipMemUnmap) \
+    X(hipMemcpy) X(hipMemcpy2D) X(hipMemcpy2DArrayToArray) X(hipMemcpy2DArrayToArrayAsync) \
+    X(hipMemcpy2DAsync) X(hipMemcpy2DAsync_spt) X(hipMemcpy2DFromArray) X(hipMemcpy2DFromArrayAsync) \
+    X(hipMemcpy2DFromArrayAsync_spt) X(hipMemcpy2DFromArray_spt) X(hipMemcpy2DToArray) \
+    X(hipMemcpy2DToArrayAsync) X(hipMemcpy2DToArrayAsync_spt) X(hipMemcpy2DToArray_spt) \
+    X(hipMemcpy2D_spt) X(hipMemcpy3D) X(hipMemcpy3DAsync) X(hipMemcpy3DAsync_spt) \
+    X(hipMemcpy3DBatchAsync) X(hipMemcpy3DPeer) X(hipMemcpy3DPeerAsync) X(hipMemcpy3D_spt) \
+    X(hipMemcpyAsync) X(hipMemcpyAsync_spt) X(hipMemcpyAtoA) X(hipMemcpyAtoD) X(hipMemcpyAtoH) \
+    X(hipMemcpyAtoHAsync) X(hipMemcpyBatchAsync) X(hipMemcpyDtoA) X(hipMemcpyDtoD) \
+    X(hipMemcpyDtoDAsync) X(hipMemcpyDtoH) X(hipMemcpyDtoHAsync) X(hipMemcpyFromArray) \
+    X(hipMemcpyFromArrayAsync) X(hipMemcpyFromSymbol) X(hipMemcpyFromSymbolAsync) X(hipMemcpyHtoA) \
+    X(hipMemcpyHtoAAsync) X(hipMemcpyHtoD) X(hipMemcpyHtoDAsync) X(hipMemcpyParam2D) \
+    X(hipMemcpyParam2DAsync) X(hipMemcpyToArray) X(hipMemcpyToArrayAsync) X(hipMemcpyToSymbol) \
+    X(hipMemcpyToSymbolAsync) X(hipMemcpyWithStream) X(hipMemset) X(hipMemset2D) X(hipMemset2DAsync) \
+    X(hipMemset2DAsync_spt) X(hipMemset2D_spt) X(hipMemset3D) X(hipMemset3DAsync) \
+    X(hipMemset3DAsync_spt) X(hipMemset3D_spt) X(hipMemsetAsync) X(hipMemsetAsync_spt) \
+    X(hipMemsetD16) X(hipMemsetD16Async) X(hipMemsetD2D16) X(hipMemsetD2D16Async) X(hipMemsetD2D32) \
+    X(hipMemsetD2D32Async) X(hipMemsetD2D8) X(hipMemsetD2D8Async) X(hipMemsetD32) \
+    X(hipMemsetD32Async) X(hipMemsetD8) X(hipMemsetD8Async) X(hipMemset_spt) \
+    X(hipMipmappedArrayCreate) X(hipMipmappedArrayDestroy) X(hipMipmappedArrayGetLevel) \
+    X(hipMipmappedArrayGetMemoryRequirements) X(hipModuleEnumerateFunctions) X(hipModuleGetFunction) \
+    X(hipModuleGetFunctionCount) X(hipModuleGetGlobal) X(hipModuleGetTexRef) \
+    X(hipModuleLaunchCooperativeKernel) X(hipModuleLaunchCooperativeKernelMultiDevice) \
+    X(hipModuleLaunchKernel) X(hipModuleLoad) X(hipModuleLoadData) X(hipModuleLoadDataEx) \
+    X(hipModuleLoadFatBinary) X(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor) \
+    X(hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags) \
+    X(hipModuleOccupancyMaxPotentialBlockSize) X(hipModuleOccupancyMaxPotentialBlockSizeWithFlags) \
+    X(hipModuleUnload) X(hipOccupancyAvailableDynamicSMemPerBlock) \
+    X(hipOccupancyMaxActiveBlocksPerMultiprocessor) \
+    X(hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags) X(hipOccupancyMaxActiveClusters) \
+    X(hipOccupancyMaxPotentialBlockSize) X(hipOccupancyMaxPotentialBlockSizeWithFlags) \
+    X(hipOccupancyMaxPotentialClusterSize) X(hipPeekAtLastError) X(hipPointerGetAttribute) \
+    X(hipPointerGetAttributes) X(hipPointerSetAttribute) X(hipProfilerStart) X(hipProfilerStop) \
+    X(hipSetDevice) X(hipSetDeviceFlags) X(hipSetValidDevices) X(hipSetupArgument) \
+    X(hipSignalExternalSemaphoresAsync) X(hipStreamAddCallback) X(hipStreamAddCallback_spt) \
+    X(hipStreamAttachMemAsync) X(hipStreamBatchMemOp) X(hipStreamBeginCapture) \
+    X(hipStreamBeginCaptureToGraph) X(hipStreamBeginCapture_spt) X(hipStreamCopyAttributes) \
+    X(hipStreamCreate) X(hipStreamCreateWithFlags) X(hipStreamCreateWithPriority) \
+    X(hipStreamDestroy) X(hipStreamEndCapture) X(hipStreamEndCapture_spt) X(hipStreamGetAttribute) \
+    X(hipStreamGetCaptureInfo) X(hipStreamGetCaptureInfo_spt) X(hipStreamGetCaptureInfo_v2) \
+    X(hipStreamGetCaptureInfo_v2_spt) X(hipStreamGetDevResource) X(hipStreamGetDevice) \
+    X(hipStreamGetFlags) X(hipStreamGetFlags_spt) X(hipStreamGetId) X(hipStreamGetPriority) \
+    X(hipStreamGetPriority_spt) X(hipStreamIsCapturing) X(hipStreamIsCapturing_spt) \
+    X(hipStreamQuery) X(hipStreamQuery_spt) X(hipStreamSetAttribute) X(hipStreamSynchronize) \
+    X(hipStreamSynchronize_spt) X(hipStreamUpdateCaptureDependencies) X(hipStreamWaitEvent) \
+    X(hipStreamWaitEvent_spt) X(hipStreamWaitValue32) X(hipStreamWaitValue64) \
+    X(hipStreamWriteValue32) X(hipStreamWriteValue64) X(hipTexObjectCreate) X(hipTexObjectDestroy) \
+    X(hipTexObjectGetResourceDesc) X(hipTexObjectGetResourceViewDesc) X(hipTexObjectGetTextureDesc) \
+    X(hipTexRefGetAddress) X(hipTexRefGetAddressMode) X(hipTexRefGetArray) \
+    X(hipTexRefGetBorderColor) X(hipTexRefGetFilterMode) X(hipTexRefGetFlags) X(hipTexRefGetFormat) \
+    X(hipTexRefGetMaxAnisotropy) X(hipTexRefGetMipMappedArray) X(hipTexRefGetMipmapFilterMode) \
+    X(hipTexRefGetMipmapLevelBias) X(hipTexRefGetMipmapLevelClamp) X(hipTexRefSetAddress) \
+    X(hipTexRefSetAddress2D) X(hipTexRefSetAddressMode) X(hipTexRefSetArray) \
+    X(hipTexRefSetBorderColor) X(hipTexRefSetFilterMode) X(hipTexRefSetFlags) X(hipTexRefSetFormat) \
+    X(hipTexRefSetMaxAnisotropy) X(hipTexRefSetMipmapFilterMode) X(hipTexRefSetMipmapLevelBias) \
+    X(hipTexRefSetMipmapLevelClamp) X(hipTexRefSetMipmappedArray) \
+    X(hipThreadExchangeStreamCaptureMode) X(hipUnbindTexture) X(hipUserObjectCreate) \
+    X(hipUserObjectRelease) X(hipUserObjectRetain) X(hipWaitExternalSemaphoresAsync)
+#define DECLARE(name) extern "C" __attribute__((weak)) void auroraEntry_##name() __asm__(#name);
+AURORA_API(DECLARE)
+#undef DECLARE
+
+namespace {
+void* entryPoint(const char* name) {
+    struct Entry { const char* name; void* address; };
+#define LOCAL(name) {#name, reinterpret_cast<void*>(&name)},
+#define ENTRY(name) {#name, reinterpret_cast<void*>(&auroraEntry_##name)},
+    static const Entry entries[] = {
+        // The historical exports have different struct sizes and attribute IDs.
+        {"hipGetDeviceProperties", reinterpret_cast<void*>(&auroraHipGetDevicePropertiesV4)},
+        {"hipGetDevicePropertiesR0600", reinterpret_cast<void*>(&auroraHipGetDevicePropertiesV4)},
+        {"hipDeviceGetAttribute", reinterpret_cast<void*>(&auroraHipDeviceGetAttributeV2)},
+        {"hipChooseDeviceR0600", reinterpret_cast<void*>(&hipChooseDevice)},
+        AURORA_LOCAL_API(LOCAL)
+        AURORA_API(ENTRY)
+    };
+#undef LOCAL
+#undef ENTRY
+    for (const auto& entry : entries)
+        if (!std::strcmp(entry.name, name)) return entry.address;
+    return nullptr;
+}
+
+void* entryPoint(const char* name, bool perThread) {
+    if (perThread)
+        if (void* address = entryPoint((std::string(name) + "_spt").c_str())) return address;
+    return entryPoint(name);
+}
+} // namespace
+
 hipError_t hipGetProcAddress(const char* name, void** out, int version, uint64_t flags,
                              hipDriverProcAddressQueryResult* status) {
     if (!name || !*name || !out || flags > HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM || version < 0)
@@ -59,15 +272,7 @@ hipError_t hipGetProcAddress(const char* name, void** out, int version, uint64_t
         if (status) *status = HIP_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
         return aurora::recordError(hipErrorNotFound);
     }
-    // The historical exports have different struct sizes and attribute IDs.
-    if (!std::strcmp(name, "hipGetDeviceProperties")) name = "auroraHipGetDevicePropertiesV4";
-    if (!std::strcmp(name, "hipDeviceGetAttribute")) name = "auroraHipDeviceGetAttributeV2";
-    if (flags == HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM) {
-        char perThread[128];
-        int n = std::snprintf(perThread, sizeof(perThread), "%s_spt", name);
-        if (n > 0 && size_t(n) < sizeof(perThread)) *out = dlsym(RTLD_DEFAULT, perThread);
-    }
-    if (!*out) *out = dlsym(RTLD_DEFAULT, name);
+    *out = entryPoint(name, flags == HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM);
     if (status) *status = *out ? HIP_GET_PROC_ADDRESS_SUCCESS : HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
     return *out ? hipSuccess : aurora::recordError(hipErrorNotFound);
 }
@@ -76,6 +281,20 @@ hipError_t hipGetProcAddress_spt(const char* name, void** out, int version, uint
                                  hipDriverProcAddressQueryResult* status) {
     return hipGetProcAddress(name, out, version,
                              flags ? flags : HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM, status);
+}
+
+// The older query predates versions and shares the flag encoding.
+hipError_t hipGetDriverEntryPoint(const char* name, void** out, unsigned long long flags,
+                                  hipDriverEntryPointQueryResult* status) {
+    if (!name || !*name || !out || flags > hipEnablePerThreadDefaultStream)
+        return aurora::recordError(hipErrorInvalidValue);
+    *out = entryPoint(name, flags == hipEnablePerThreadDefaultStream);
+    if (status) *status = *out ? hipDriverEntryPointSuccess : hipDriverEntryPointSymbolNotFound;
+    return *out ? hipSuccess : aurora::recordError(hipErrorNotFound);
+}
+hipError_t hipGetDriverEntryPoint_spt(const char* name, void** out, unsigned long long flags,
+                                      hipDriverEntryPointQueryResult* status) {
+    return hipGetDriverEntryPoint(name, out, flags ? flags : hipEnablePerThreadDefaultStream, status);
 }
 hipError_t hipMemcpy_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
     if (auto rc = hipMemcpyAsync(dst, src, bytes, kind, hipStreamPerThread)) return rc;

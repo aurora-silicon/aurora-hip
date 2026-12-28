@@ -244,3 +244,6 @@ inline hipChannelFormatDesc hipCreateChannelDescHalf2() {
 inline hipChannelFormatDesc hipCreateChannelDescHalf4() {
     return {16, 16, 16, 16, hipChannelFormatKindFloat};
 }
+
+// Texture and surface types need the declarations above.
+#include <hip/texture_types.h>

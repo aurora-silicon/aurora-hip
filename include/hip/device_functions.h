@@ -53,9 +53,28 @@ __device__ float __saturatef(float);
 #endif
 
 #if defined(__HIP_PLATFORM_AURORA__)
+// Name the standard templates instead of declaring our own. Unqualified calls
+// then stay unambiguous in sources that also use namespace std.
 #include <algorithm>
+#include <type_traits>
 using std::max;
 using std::min;
+// The standard templates reject operands of different types, such as a size_t
+// and an int. HIP accepts them with the usual arithmetic conversions.
+template <class A, class B,
+          std::enable_if_t<std::is_arithmetic_v<A> && std::is_arithmetic_v<B> &&
+                               !std::is_same_v<A, B>, int> = 0>
+constexpr std::common_type_t<A, B> min(A a, B b) {
+    using T = std::common_type_t<A, B>;
+    return T(b) < T(a) ? T(b) : T(a);
+}
+template <class A, class B,
+          std::enable_if_t<std::is_arithmetic_v<A> && std::is_arithmetic_v<B> &&
+                               !std::is_same_v<A, B>, int> = 0>
+constexpr std::common_type_t<A, B> max(A a, B b) {
+    using T = std::common_type_t<A, B>;
+    return T(a) < T(b) ? T(b) : T(a);
+}
 #elif defined(__HIP__)
 AURORA_INTRINSIC int min(int a, int b) { return a < b ? a : b; }
 AURORA_INTRINSIC int max(int a, int b) { return a > b ? a : b; }

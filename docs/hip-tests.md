@@ -195,3 +195,47 @@ Top remaining `clang-spv` clusters targeted by Wave 7:
 - `hipMemPoolPtrExportData` / `hipMemPoolExportToShareableHandle` / `hipPointerSetAttribute` / `hipGraphAddBatchMemOpNode` / `_spt` & `hipGetProcAddress` symbol table gaps (35+ files)
 - Compiler SPIR-V gaps: `pointer phi/select across different allocations`, `fence` (void result), `insertelement` vector types, `llvm.usub.sat.i64`, `llvm.memset.p5.i64`, 16-bit atomics, missing FP64/FP16 OCML math (`cospi`, `log10`, `nextafter`, `j0`, `cos_2f16`), `i128`
 - Runtime conformance: `graph` (35 RuntimeFails: `hipGraphAddMemcpyNode`/memset `operation not supported`, cycle/capture checks), `memory` (41 RuntimeFails: invalid-arg, `device not ready`/async stream query semantics, capture checks), `stream` (7: non-zero priority range, flags/legacy), `device`/`dynamicLoading` (`hipGetProcAddress` + IPC handles).
+
+### Wave 7 full sweep (2026-12-28)
+
+After integrating all five Wave 7 streams — Clang SPIR-V device/constant/managed
+globals (`aurora::SymbolRegistration`), fences, vectors, pointer phi/select,
+OCML FP64 math, 16-bit atomics, `i128`, and real-time clock loops; Vulkan 1.1
+colocated-descriptor textures and surfaces (`hip/texture_types.h`,
+`hip/surface_types.h`, `hip/hip_image_functions.h`, `hipModuleGetTexRef`,
+driver `hipTexObject*`); trivially-copyable struct `__half`/`__half2`,
+`HIP_vector_type`, `hip_bfloat162`, `hip_fp8.h`, `math_functions.h`,
+`hip_deprecated.h`; static-archive `hipGetProcAddress` (~520 symbols + `_spt` +
+`hipGetDriverEntryPoint`), module globals (bundle v8), `hipLink*`, `syncthreads`
+fixes; and runtime graph/memory/stream/event fixes (including CPU-cached
+pinned/managed memory, 688× faster host reads on APU) — all **215/215 Aurora
+CTests** and `test_coop_groups` passed on `ewb-pc` (AMD Radeon RX 7900 XTX,
+RADV NAVI31).
+
+Full 779-file `--backend clang-spv` sweep on `ewb-pc` (`graph,memory` at
+`--jobs 1`, remaining 40 suites at `--jobs 6`, `--timeout 25`):
+
+| Wave | Backend | Total | Compiled | Passed | Skipped | RuntimeFail | CompileFail |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pre-Wave 5 | `hipvk` | 779 | 0 | 0 | 0 | 0 | 779 |
+| Wave 5 | `clang-spv` | 779 | 292 | 129 | 20 | 143 | 487 |
+| Wave 6 | `clang-spv` | 779 | 519 | 350 | 48 | 121 | 260 |
+| **Wave 7** | **`clang-spv`** | **779** | **744 (95.5%)** | **560 (71.9%)** | **64** | **120** | **35** |
+
+Suite highlights:
+- **100% pass/skip across all files:** `virtualMemoryManagement` (14/14),
+  `surface` (8/8), `callback` (4/4), `compiler` (4/4), `dynamicLoading` (4/4),
+  `library` (4/4), `multiThread` (4/4), `syncthreads` (4/4), `threadfence` (3/3),
+  `vector_types` (2/2), `p2p` (2/2 skip), `channelDescriptor` (1/1),
+  `hip_specific` (1/1).
+- **Zero RuntimeFails among compiled files:** `atomics` (28 pass, 8 skip, 1
+  CompileFail), `module` (23 pass, 3 skip, 2 CompileFail), `kernel` (16 pass, 3
+  CompileFail), `occupancy` (7 pass, 2 CompileFail), `streamperthread` (5 pass,
+  1 CompileFail), `printf` (12 skip, 2 CompileFail).
+- **Major jumps:** `texture` 11 → **70/75 pass** (75/75 compiled, 3 upstream-empty,
+  1 skip), `graph` 68 → **100/125 pass** (125/125 compiled), `memory` 63 →
+  **90/151 pass** (+20 skip, 150/151 compiled), `deviceLib` 30 → **47/64 pass**
+  (+1 skip), `stream` 16 → **26/31 pass** (31/31 compiled), `rtc` 20 → **23/26
+  pass** (+1 skip, 26/26 compiled), `errorHandling` 5 → **8/9 pass** (9/9
+  compiled), `math` 0 → **18/20 compiled** (8 of 13 fails are a single HIPRTC
+  error-code mismatch `5 == 6` and 4 are FP32 denormals).

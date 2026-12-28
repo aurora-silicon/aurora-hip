@@ -33,7 +33,7 @@ def check(build, validator):
         launches = CASES / 'clang_spv_launches.cpp'
         sources = [CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
                    CASES / 'clang_spv_math.hip', special, host, launches, registration,
-                   CASES / 'clang_spv_wide.hip',
+                   *(CASES / f'clang_spv_{x}.hip' for x in ('wide', 'globals', 'lowering', 'library_math')),
                    ROOT / 'tests/half.hip', ROOT / 'tests/special_math.hip',
                    fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
@@ -105,12 +105,27 @@ int main() {
         run(ROOT / 'tools/hip_clang_spv.py', *flags,
             '--clang-arg', '-Werror', source, work / 'flags.cpp')
 
-        for qualifier in ('__device__', '__constant__'):
-            source.write_text(qualifier + ' int total; __global__ void read_total(int* x) { *x = total; }')
-            result = subprocess.run([DRIVER, '--clang-spv', source, '-c', '-o', work / 'bad.o'],
-                                    env=env, text=True, capture_output=True)
-            if not result.returncode or 'mutable or external device global total' not in result.stderr:
-                raise AssertionError(f'expected mutable global diagnostic\n{result.stderr}')
+        # Storage defined by another object resolves when the program links.
+        source.write_text('''
+#include <hip/hip_runtime.h>
+extern __device__ int total;
+__global__ void add_total(int* x) { *x = total += 2; }
+int main() {
+    int* out;
+    if (hipMallocManaged(&out, sizeof(int))) return 1;
+    add_total<<<1, 1>>>(out);
+    if (hipGetLastError() || hipDeviceSynchronize() || *out != 42) return 2;
+    return hipFree(out);
+}
+''')
+        storage = work / 'storage.hip'
+        storage.write_text('#include <hip/hip_runtime.h>\n__device__ int total = 40;\n')
+        objects = []
+        for path in (source, storage):
+            objects.append(work / (path.stem + '.o'))
+            run(DRIVER, '--clang-spv', '-fgpu-rdc', '-c', path, '-o', objects[-1])
+        run(DRIVER, '--clang-spv', *objects, '-o', work / 'external')
+        run(work / 'external')
 
 if __name__ == '__main__':
     check(Path(sys.argv[1]), sys.argv[2])
