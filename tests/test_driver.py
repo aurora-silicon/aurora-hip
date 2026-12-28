@@ -205,6 +205,20 @@ int main() {
         run(driver, 'macros.hip', '-I', headers, '-D', 'FACTOR=7', '-DDISABLE',
             '-UDISABLE', '-o', 'macros')
         run(cwd / 'macros')
+        # Query dependencies without compiling any shader. A temporary .ii
+        # name would break the next incremental build after hipcc exits.
+        run(driver, 'macros.hip', '-I', headers, '-DFACTOR=7', '-MM',
+            '-MT', 'result.o', '-MF', 'result.d')
+        deps = (cwd / 'result.d').read_text()
+        if not all(part in deps for part in ('result.o:', 'macros.hip', 'compute.h', 'hip_runtime.h')):
+            raise RuntimeError(f'incomplete dependency scan: {deps}')
+        run(driver, '-xhip', '-', '-E', '-P', '-o', 'device.ii',
+            source='#define V 99\n__global__ void k(double* x) { x[0] = V; }')
+        if '__global__ void k(double* x) { x[0] = 99; }' not in (cwd / 'device.ii').read_text():
+            raise RuntimeError('preprocessing unexpectedly translated a kernel')
+        deps = run(driver, '-M', 'bad.hip')
+        if 'bad.hip' not in deps or 'hip_runtime.h' not in deps:
+            raise RuntimeError('dependency scan did not use original source')
         run(driver, '--genco', '-I', headers, '-DFACTOR=7', 'macros.hip', '-o', 'macros.bundle')
         if b'\napply p ' not in (cwd / 'macros.bundle').read_bytes():
             raise RuntimeError('preprocessed module lacks apply')

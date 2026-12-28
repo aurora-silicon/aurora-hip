@@ -106,10 +106,18 @@ include other response files up to 32 levels deep. All paths resolve
 from the invocation directory. No shell commands or variable substitutions
 run during expansion.
 
-AMD GPU target flags and device linking are unsupported. Temporary C++ files disappear
-after each call, so compiler-generated dependency files may refer to
-paths that no longer exist. For build systems that need persistent
-generated sources, invoke `hipvk.py` directly.
+Use `-E` to inspect expanded source and `-M` or `-MM` to scan dependencies
+without translating or compiling device code. The host preprocessor reads
+the original source with the corresponding runtime header. Use separate
+invocations for HIP and CUDA so that forced includes stay language-specific.
+
+```sh
+tools/hipcc -MM -MF build/add.d -MT build/add.o examples/vector_add.hip
+```
+
+Combined compilation and dependency flags like `-MMD` may refer to temporary
+files. For persistent generated sources, invoke `hipvk.py` directly.
+AMD GPU target flags and device linking are unsupported.
 
 Run `python3 tests/test_driver.py build` for the end-to-end driver test.
 Append an installed `hipcc` path to exercise a staged installation.
@@ -142,8 +150,7 @@ separate AMD device pass. After expansion, all ordinary kernel language
 restrictions still apply. Preprocessing a large host include tree adds
 translation cost. The driver uses a temporary `.ii` file to prevent the
 host compiler from expanding the output a second time. Compiler diagnostics
-can refer to expanded source lines. For dependency generation, invoke the
-host preprocessor on the original file with the same definitions and includes.
+can refer to expanded source lines. For dependency generation, run `hipcc -MM` with the same definitions and includes.
 
 [The RMSNorm client](../examples/rmsnorm.cpp) uses an
 [included kernel](../examples/rmsnorm_kernel.h) with a compile-time
@@ -200,7 +207,7 @@ AURORA_HIP_VALIDATE_CLANG=1 tools/portable-suite build-arm build-shared
 ```
 
 [The packer](../tools/portable-suite) reads the executable list generated
-by CMake, builds five CUDA library probes and two RMSNorm variants with
+by CMake, builds five CUDA library probes and three RMSNorm variants with
 `CXX` (default `aarch64-linux-gnu-g++`), and compiles the HIPRTC fixture.
 It requires `spirv-val` and checks every module and the ELF architecture
 of each executable. Use a fresh build or rebuild all targets after source
@@ -214,7 +221,7 @@ there and remove the directory afterwards. The runner requires GNU
 unsupported features. Its checksums detect accidental file changes.
 It also reruns the vote and module clients with vote, ballot, FP16 and
 shuffle support disabled individually.
-Pass `--live-rtc` to also package the translator and two HIPRTC clients.
+Pass `--live-rtc` to also package the translator and three HIPRTC clients.
 The target needs Python 3, c++ and glslc on PATH. The runner compiles
 the module fixture locally in addition to loading the bundled image,
 then checks virtual headers and runtime template name resolution.

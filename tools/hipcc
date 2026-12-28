@@ -22,6 +22,7 @@ HELP = """Usage: hipcc [host options] [-c] input.hip|input.cu ... [-lLIB] [-o ou
 Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
 Use -x hip, -x cuda, -x c++ or -x none to select the input language.
 Read one source from - with an explicit language. Expand @file response files.
+Use -E to preprocess, or -M and -MM to report dependencies of original sources.
 Use --hip-preprocess for macros and device headers. -D and -U enable it too.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas, -lrocblas or -lcublas for BLAS, -lhipfft, -lrocfft or
@@ -142,6 +143,17 @@ def command(args, temp):
         raise ValueError('empty CXX command')
     result = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
     preprocess = preprocessor(args, compiler)
+    # Dependency and preprocessing jobs need original paths and directives.
+    # Option values such as "-MT -E" must not select a different phase.
+    scan = iter(args)
+    preprocess_only = False
+    for option in scan:
+        if option in WITH_VALUE or option == '-x':
+            next(scan, None)
+        elif option in ('-E', '-M', '-MM'):
+            preprocess_only = True
+    headers = []
+    reset_language = False
     link = True
     requested = set()
     output = None
@@ -190,19 +202,33 @@ def command(args, temp):
             mode = language
             if mode == 'none':
                 mode = {'.hip': 'hip', '.cu': 'cuda'}.get(path.suffix)
-            if mode in ('hip', 'cuda'):
+            if reset_language:
+                result.extend(['-x', 'none'])
+                reset_language = False
+            if preprocess_only and mode in ('hip', 'cuda'):
+                header = 'cuda_runtime.h' if mode == 'cuda' else 'hip/hip_runtime.h'
+                if header not in headers:
+                    headers.append(header)
+                result.extend(['-x', 'c++', arg])
+                reset_language = True
+            elif mode in ('hip', 'cuda'):
                 result.extend(lower(path, temp / str(len(sources)), mode == 'cuda', preprocess))
             elif mode == 'c++':
                 # Reset after this file so the compiler never parses an
                 # archive or an object from the link step as C++ source.
-                result.extend(['-x', 'c++', arg, '-x', 'none'])
+                result.extend(['-x', 'c++', arg])
+                reset_language = True
             else:
                 result.append(arg)
+    for header in headers:
+        result.extend(['-include', header])
     if not sources:
         raise ValueError('no input files')
     if output and any(Path(output).resolve() == source.resolve() for source in sources):
         raise ValueError('output would overwrite an input file')
     if link:
+        if reset_language:
+            result.extend(['-x', 'none'])
         result.extend(link_libraries(requested))
     return result
 
