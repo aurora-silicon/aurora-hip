@@ -1,4 +1,4 @@
-"""A torch.compile backend for selected FP32 and FP16 products in CPU graphs.
+"""A torch.compile backend for selected matrix products and convolutions in CPU graphs.
 
 Dynamo captures the forward graph. The replacement functions use the Aurora
 custom operators, so autograd applies their registered rules during backward.
@@ -91,6 +91,16 @@ def _conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
     return F.conv2d(input, weight, bias, stride, padding, dilation, groups)
 
 
+def _convolution(input, weight, bias, stride, padding, dilation, transposed, output_padding, groups):
+    # Exported and decomposed PyTorch graphs use the generalized ATen
+    # signature even for a regular 2D convolution.
+    if (input.ndim == 4 and weight.ndim == 4 and not transposed
+            and len(output_padding) == 2 and not any(output_padding)):
+        return _conv2d(input, weight, bias, stride, padding, dilation, groups)
+    return torch.ops.aten.convolution.default(input, weight, bias, stride, padding, dilation,
+                                              transposed, output_padding, groups)
+
+
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
@@ -98,6 +108,7 @@ _FUNCTIONS = {
     torch.bmm: _bmm, torch.ops.aten.bmm.default: _bmm,
     torch.matmul: _matmul, operator.matmul: _matmul, torch.ops.aten.matmul.default: _matmul,
     torch.addmm: _addmm, torch.ops.aten.addmm.default: _addmm,
+    torch.ops.aten.convolution.default: _convolution,
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
@@ -105,6 +116,8 @@ _METHODS = {'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
     _mm: {'input', 'mat2'}, _bmm: {'input', 'mat2'}, _matmul: {'input', 'other'},
     _addmm: {'input', 'mat1', 'mat2', 'alpha', 'beta'},
+    _convolution: {'input', 'weight', 'bias', 'stride', 'padding', 'dilation',
+                   'transposed', 'output_padding', 'groups'},
     _conv2d: {'input', 'weight', 'bias', 'stride', 'padding', 'dilation', 'groups'},
     _linear: {'input', 'weight', 'bias'},
 }

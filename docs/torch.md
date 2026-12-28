@@ -153,6 +153,11 @@ y.square().mean().backward()
 The first backward pass computes only the requested input, filter and
 bias gradients with MIOpen. Higher-order differentiation uses PyTorch's
 differentiable CPU gradient functions when `create_graph=True`.
+The backend recognizes `conv2d` and regular 2D calls expressed as
+`aten.convolution.default`. Transposed and other dimensionalities stay
+in PyTorch. To lower an exported model after ATen decomposition, use
+`gm = torch.export.export(model, (x,)).run_decompositions().module()`
+and `forward = backend(gm, [x])`. The backend rewrites the graph in place.
 The compiled path leaves unbatched input, string padding, empty tensors,
 autocast, unsupported dtypes and noncontiguous convolution input or
 weights with native PyTorch. Intermediate tensors still return to CPU

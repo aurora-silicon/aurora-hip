@@ -48,6 +48,26 @@ class Convolution(unittest.TestCase):
             self.compare(compiled(x), model(x), (x, *model.parameters()))
         self.assertEqual(self.dispatch.call_count, 4)
 
+    def test_aten_convolution(self):
+        def forward(x, w, transposed):
+            return torch.ops.aten.convolution.default(
+                x, w, None, [2, 1], [1, 1], [1, 1], transposed, [0, 0], 1)
+
+        compiled = torch.compile(forward, backend=backend, fullgraph=True)
+        x, w = self.rand(2, 3, 7, 11), self.rand(3, 3, 3, 3)
+        for transposed in (False, True):
+            self.compare(compiled(x, w, transposed), forward(x, w, transposed), (x, w))
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertEqual([op.call_count for op in self.grads], [1, 1, 0])
+
+    def test_decomposed_export(self):
+        x = self.rand(2, 4, 9, 11)
+        model = torch.nn.Conv2d(4, 6, 3, groups=2)
+        gm = torch.export.export(model, (x,)).run_decompositions().module()
+        forward = backend(gm, [x])
+        self.compare(forward(x), model(x), (x, *model.parameters()))
+        self.assertEqual(self.dispatch.call_count, 1)
+
     def test_fallback(self):
         compiled = torch.compile(F.conv2d, backend=backend, fullgraph=True)
         x, w = self.rand(2, 3, 9, 8), self.rand(4, 3, 3, 3)
