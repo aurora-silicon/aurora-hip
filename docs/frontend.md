@@ -378,3 +378,15 @@ Use `__fsub_rn(a, b)` to preserve a separate FP32 subtraction before a
 subsequent operation. The generated GLSL uses a `precise` intermediate.
 This keeps the centering step of softmax intact before exponentiation.
 Subnormal handling still depends on the Vulkan device.
+
+## 32-bit bit operations
+
+`__popc`, `__clz`, `__ffs` and `__brev` operate on one 32-bit word.
+The first set bit counts from one at the least significant end. Zero
+has no set bits, so `__ffs(0)` gives zero and `__clz(0)` gives 32.
+Use `__clz(int(x))` for an unsigned input with Clang validation.
+`__int_as_float`, `__uint_as_float`, `__float_as_int` and
+`__float_as_uint` reinterpret bits without a numeric conversion.
+The [device test](../tests/bits.hip) includes both signs of zero and
+normal FP32 values. NaN payload preservation across arithmetic and
+subnormal behavior are device dependent.

@@ -65,6 +65,18 @@ SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{VECTOR_TYPE})\s+({IDENT})'
     rf'((?:\s*\[\s*(?:[1-9]\d*[uU]?)?\s*\])+)\s*;'
 )
+# HIP's first-set position is one-based. GLSL returns -1 for zero in
+# both bit searches. Always search unsigned bits for the highest set bit.
+BIT_OPS = {
+    '__popc': ('unsigned', 'unsigned', 'uint(bitCount(uint({})))'),
+    '__clz': ('int', 'int', '(31 - findMSB(uint({})))'),
+    '__ffs': ('int', 'int', '(findLSB(uint({})) + 1)'),
+    '__brev': ('unsigned', 'unsigned', 'bitfieldReverse(uint({}))'),
+    '__float_as_int': ('int', 'float', 'floatBitsToInt({})'),
+    '__float_as_uint': ('unsigned', 'float', 'floatBitsToUint({})'),
+    '__int_as_float': ('float', 'int', 'intBitsToFloat({})'),
+    '__uint_as_float': ('float', 'unsigned', 'uintBitsToFloat({})'),
+}
 MATH = {
     '__fsub_rn': 'hipvk_fsub_rn',
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
@@ -234,6 +246,9 @@ def clang_preamble():
         for kind in ('float', 'int', 'unsigned'):
             lines.append(f'template<class I> __device__ {kind} {name}({kind}, I);')
             lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
+    for name, (result, arg, _) in BIT_OPS.items():
+        lines.append(f'__device__ {result} {name}({arg});')
+    lines.append('__device__ int __ffs(unsigned);')
     for name in MATH:
         arity = {'__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
@@ -510,6 +525,13 @@ def lower_body(body, storage, helpers=(), masks=None):
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
             value = 'hipvk_fn_' + value
+        elif value in BIT_OPS:
+            args, pos = call_arguments(body, match.end(), value)
+            if len(args) != 1 or not args[0]:
+                raise ValueError(f'{value} requires one argument')
+            arg = lower_body(args[0], storage, helpers, masks)
+            output.append(BIT_OPS[value][2].format(arg))
+            continue
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
         elif value in VECTORS:

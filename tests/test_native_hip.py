@@ -24,6 +24,7 @@ def main():
         for source, libs in [
             ('examples/vector_add.hip', []), ('examples/attention.hip', []),
             ('tests/vectors.hip', []), ('tests/templates.hip', []),
+            ('tests/bits.hip', []),
             ('examples/mlp.hip', ['-lhipblas']),
             ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
         ]:
