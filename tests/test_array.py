@@ -176,6 +176,83 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trmm(a, b, out)
 
+    def test_triangular_band_graph(self):
+        rng = np.random.default_rng(741)
+        ctx = ar._context()
+        n, k = 139, 5
+        for upper, trans, unit in itertools.product((False, True), repeat=3):
+            opts = dict(bandwidth=k, upper=upper, transpose=trans, unit=unit)
+            with (self.subTest(**opts), ar.Array((n, k + 3)) as bands, ar.Array(n) as x,
+                  ar.Array(n) as rhs):
+                with (patch.object(ctx, 'tbmv', wraps=ctx.tbmv) as mv,
+                      patch.object(ctx, 'tbsv', wraps=ctx.tbsv) as sv,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.tbmv(bands, x, **opts), x)
+                    self.assertIs(ar.tbsv(bands, rhs, **opts), rhs)
+                self.addCleanup(graph.close)
+                for fn, vec in ((mv, x), (sv, rhs)):
+                    fn.assert_called_once()
+                    self.assertEqual(fn.call_args.args[6].value, bands.numpy().ctypes.data)
+                    self.assertEqual(fn.call_args.args[8].value, vec.numpy().ctypes.data)
+                for _ in range(2):
+                    packed = np.full(bands.shape, np.nan, dtype=np.float32)
+                    dense = np.eye(n) * (1 if unit else 1.25)
+                    if not unit:
+                        packed[:, k if upper else 0] = 1.25
+                    for d in range(1, k + 1):
+                        v = rng.integers(-6, 7, n - d) / 128.
+                        indices = np.arange(n - d)
+                        dense[indices + d, indices] = v
+                        if upper:
+                            packed[d:, k - d] = v
+                        else:
+                            packed[:n - d, d] = v
+                    if upper:
+                        dense = dense.T
+                    op = dense.T if trans else dense
+                    bands.numpy()[:] = packed
+                    x.numpy()[:] = rng.normal(size=n)
+                    product = op @ x.numpy()
+                    solution = rng.normal(size=n)
+                    rhs.numpy()[:] = op @ solution
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_allclose(x.numpy(), product, atol=3.e-6, rtol=4.e-6)
+                    np.testing.assert_allclose(rhs.numpy(), solution, atol=3.e-6, rtol=4.e-6)
+                    np.testing.assert_array_equal(bands.numpy(), packed)
+                graph.close()
+
+    def test_triangular_band_diagonal(self):
+        with ar.Array((3, 1)) as bands, ar.Array(3) as x:
+            bands.numpy()[:, 0] = [2, -4, 8]
+            x.numpy()[:] = [1, 2, 3]
+            ar.tbmv(bands, x, bandwidth=0)
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), [2, -8, 24])
+            ar.tbsv(bands, x, bandwidth=0)
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), [1, 2, 3])
+
+    def test_triangular_band_invalid(self):
+        with (ar.Array((4, 3)) as bands, ar.Array(4) as x, ar.Array(3) as short,
+              ar.Array(4, np.int32) as integer):
+            for fn in (ar.tbmv, ar.tbsv):
+                for width in (-1, 3, 2**32):
+                    with self.assertRaises(ValueError):
+                        fn(bands, x, bandwidth=width)
+                for args in ((x, x), (bands, short), (bands, bands)):
+                    with self.assertRaises(ValueError):
+                        fn(*args, bandwidth=1)
+                with self.assertRaises(TypeError):
+                    fn(bands, x, bandwidth=1.5)
+                with self.assertRaises(TypeError):
+                    fn(bands, integer, bandwidth=1)
+            bands.close()
+            for fn in (ar.tbmv, ar.tbsv):
+                with self.assertRaisesRegex(RuntimeError, 'closed'):
+                    fn(bands, x, bandwidth=1)
+
     def test_triangular_vector_graph(self):
         rng = np.random.default_rng(913)
         ctx = ar._context()

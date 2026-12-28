@@ -109,11 +109,63 @@ class Frontend(unittest.TestCase):
             'extern __shared__ float a[][2];',
             '__shared__ float a[];',
             '__shared__ float a[65536][65536];',
-            'extern __shared__ float a[]; extern __shared__ int b[];',
+            'extern __shared__ float a[]; extern __shared__ int a[];',
         ]:
             with self.subTest(declaration=declaration), self.assertRaises(ValueError):
                 hipvk.translate('__global__ void f(float* out) {' + declaration + '}')
         self.assertEqual(compile_shader.call_count, 3)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_shared_aliases(self, compile_shader):
+        source = (Path(__file__).parent / 'shared_alias.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertEqual(code.count('constant_id=3'), 1)
+            self.assertEqual(code.count('[hipvk_dynamic_words]'), 1)
+            self.assertIn('shared uint v_values[hipvk_dynamic_words]', code)
+            self.assertNotIn('v_signed_words', code)
+            self.assertNotIn('v_bits', code)
+            self.assertNotIn('v_other', code)
+            self.assertIn('uintBitsToFloat(v_values[', code)
+            self.assertIn('int(v_values[', code)
+            self.assertRegex(host, r'8, true, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
+        args = hipvk.arguments('unsigned* out')
+        code, info = hipvk.shader(args, """
+            extern __shared__ unsigned x[];
+            extern __shared__ unsigned y[];
+            x[0] = 0u;
+            out[0] = atomicInc(&y[0], 5u);
+            out[1] = atomicAdd(y, 3u);
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic), (0, True))
+        self.assertIn('atomicCompSwap(v_x[i0]', code)
+        self.assertIn('atomicAdd(v_x[0]', code)
+        self.assertNotIn('v_y[', code)
+        code, _ = hipvk.shader(args, """
+            extern __shared__ float f[];
+            extern __shared__ unsigned u[];
+            unsigned i = 0u;
+            f[i++] = f[u[1]] + 1.0f;
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertIn('uintBitsToFloat(v_f[(v_f[1])])', code)
+
+    def test_shared_alias_errors(self):
+        args = hipvk.arguments('unsigned* out, int n')
+        declarations = 'extern __shared__ int a[]; extern __shared__ float f[];'
+        for body, error in [
+            ('extern __shared__ int n[];', 'duplicate storage'),
+            ('{ extern __shared__ int inner[]; }', 'kernel scope'),
+            ('out[0] = b[1]; extern __shared__ unsigned b[];', 'before declaration'),
+            (declarations + 'a[0] += 2;', 'compound stores'),
+            (declarations + '++f[0];', 'compound stores'),
+            (declarations + 'atomicMin(a, 3);', 'unsigned atomic'),
+            (declarations + 'out[0] = unsigned(a[0][0]);', 'complete indices'),
+            (declarations + 'f[-1] = 0.0f;', 'out of bounds'),
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, error):
+                hipvk.shader(args, body)
 
     def test_launch_bounds(self):
         source = (Path(__file__).parent / 'launch_bounds.hip').read_text()
@@ -1319,11 +1371,32 @@ class Frontend(unittest.TestCase):
         hipvk.compile_kernels(source, inspect)
         self.assertEqual(kernels, ['tickets', 'mixed'])
 
+    def test_shared_float_atomic(self):
+        args = hipvk.arguments('float* out')
+        code, info = hipvk.shader(args, '''
+            __shared__ float totals[4];
+            extern __shared__ unsigned raw[];
+            extern __shared__ float x[];
+            extern __shared__ float y[];
+            unsigned i = 0u;
+            totals[0] = 0.f;
+            raw[0] = 0u;
+            out[0] = atomicAdd(&x[i++], 1.f);
+            out[1] = atomicAdd(y, atomicAdd(totals, 2.f));
+            out[2] = totals[0] + x[0];
+        ''')
+        self.assertTrue(info.dynamic)
+        self.assertEqual(info.static_bytes, 16)
+        self.assertEqual(code.count('atomicCompSwap('), 2)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertEqual(code.count('hipvk_atomic_add_raw('), 3)
+
     def test_float_atomic_rejections(self):
         args = hipvk.arguments('const float* src, float* a')
         for statement in [
             'atomicAdd(src, 1.0f);',
-            '__shared__ float tile[1]; atomicAdd(&tile[0], 1.0f);',
+            '__shared__ float tile[1][2]; atomicAdd(&tile[0][1], 1.0f);',
+            '__shared__ float tile[1]; atomicAdd(&tile[1], 1.0f);',
             'atomicAdd(a, 1.0f); atomicExch(a, 0.0f);',
             'atomicAdd(a, 1.0f); atomicCAS(a, 0.0f, 1.0f);',
             'atomicAdd(a, 1.0f); a[0] += 2.0f;',

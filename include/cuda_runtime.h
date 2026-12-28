@@ -57,6 +57,24 @@ inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceProperties hipGetDeviceProperties
 using cudaMemPool_t = hipMemPool_t;
+using cudaMemLocationType = hipMemLocationType;
+using cudaMemLocation = hipMemLocation;
+using cudaMemAllocationType = hipMemAllocationType;
+using cudaMemAllocationHandleType = hipMemAllocationHandleType;
+using cudaMemPoolProps = hipMemPoolProps;
+using cudaMemAccessFlags = hipMemAccessFlags;
+using cudaMemAccessDesc = hipMemAccessDesc;
+inline constexpr auto cudaMemLocationTypeDevice = hipMemLocationTypeDevice;
+inline constexpr auto cudaMemAllocationTypePinned = hipMemAllocationTypePinned;
+inline constexpr auto cudaMemHandleTypeNone = hipMemHandleTypeNone;
+inline constexpr auto cudaMemHandleTypePosixFileDescriptor = hipMemHandleTypePosixFileDescriptor;
+inline constexpr auto cudaMemAccessFlagsProtNone = hipMemAccessFlagsProtNone;
+inline constexpr auto cudaMemAccessFlagsProtRead = hipMemAccessFlagsProtRead;
+inline constexpr auto cudaMemAccessFlagsProtReadWrite = hipMemAccessFlagsProtReadWrite;
+#define cudaMemPoolCreate hipMemPoolCreate
+#define cudaMemPoolDestroy hipMemPoolDestroy
+#define cudaMemPoolGetAccess hipMemPoolGetAccess
+#define cudaMemPoolSetAccess hipMemPoolSetAccess
 using cudaMemPoolAttr = hipMemPoolAttr;
 inline constexpr auto cudaDevAttrMemoryPoolsSupported = hipDeviceAttributeMemoryPoolsSupported;
 inline constexpr auto cudaMemPoolAttrReleaseThreshold = hipMemPoolAttrReleaseThreshold;

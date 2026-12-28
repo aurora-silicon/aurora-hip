@@ -388,6 +388,8 @@ class Storage:
     readonly: bool = False
     extents: tuple = (None,)  # Descriptors and dynamic arrays have no static bound.
     float_atomic: bool = False
+    shared_name: str = ''  # Dynamic aliases share one GLSL workgroup array.
+    encoded_shared: bool = False  # Mixed-type aliases store raw uint bits.
 
     @property
     def rank(self):
@@ -774,7 +776,7 @@ def counter_helper(operation, name, target):
     parameters = ', '.join('uint ' + index for index in indices)
     if target.offset:
         indices[0] = f'{target.offset} + {indices[0]}'
-    address = f'v_{name}' + ''.join(f'[{index}]' for index in indices)
+    address = f'v_{target.shared_name or name}' + ''.join(f'[{index}]' for index in indices)
     return f"""uint {ATOMICS[operation]}_{name}({parameters}, uint limit) {{
     uint observed = 0u;
     uint expected;
@@ -793,6 +795,8 @@ def atomic_call(body, start, name, storage, helpers, masks):
     if len(args) != arity or not all(args):
         raise ValueError(f'{name} requires {arity} arguments')
     address, target = atomic_address(args[0], storage)
+    if target.encoded_shared and target.shader_type != 'float':
+        raise ValueError(f'{name}: mixed dynamic shared arrays require unsigned atomic targets')
     if name in COUNTER_OPS:
         if target.readonly or target.shader_type != 'uint':
             raise ValueError(f'{name} requires a writable unsigned 32-bit address')
@@ -803,11 +807,12 @@ def atomic_call(body, start, name, storage, helpers, masks):
         return f'{ATOMICS[name]}_{pointer}({", ".join(operands)})', end
     if target.shader_type == 'float':
         if name != 'atomicAdd' or not target.float_atomic or target.readonly:
-            raise ValueError(f'{name}: only atomicAdd on writable float device buffers is supported')
-        pointer, index = address.split('[', 1)
-        index = lower_body(index[:-1], storage, helpers, masks)
+            raise ValueError(f'{name}: expected atomicAdd on a writable float buffer or 1D shared array')
+        pointer = address.split('[', 1)[0].strip()
+        index, = checked_indices(address, len(pointer), pointer, target)
+        index = lower_body(index, storage, helpers, masks)
         delta = lower_body(args[1], storage, helpers, masks)
-        return f'hipvk_atomic_add_{pointer.strip()}(uint({index}), float({delta}))', end
+        return f'hipvk_atomic_add_{target.shared_name or pointer}(uint({index}), float({delta}))', end
     if target.readonly or target.shader_type not in ('int', 'uint'):
         raise ValueError(f'{name} requires a writable 32-bit integer address')
     args[0] = address
@@ -1354,8 +1359,15 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             pos = bracket.end()
             continue
         elif value in storage:
-            checked_indices(body, match.end(), value, storage[value])
-            value = 'v_' + value
+            target = storage[value]
+            checked_indices(body, match.end(), value, target)
+            if target.encoded_shared:
+                bracket = bracket_after.match(body, match.end())
+                subscripts.append((len(output), target, pos))
+                output.append(f'v_{target.shared_name}[(')
+                pos = bracket.end()
+                continue
+            value = 'v_' + (target.shared_name or value)
         elif value == '[':
             subscripts.append(False)
         elif value == ']':
@@ -1365,7 +1377,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             if pointer:
                 start, buffer, pointer_pos = pointer
                 value = ')]'
-                if buffer.shader_type == 'uint16_t' or buffer.float_atomic:
+                if buffer.shader_type == 'uint16_t' or buffer.float_atomic or buffer.encoded_shared:
                     store = re.compile(r'\s*=(?!=)').match(body, match.end())
                     if store:
                         end = body.find(';', store.end())
@@ -1375,12 +1387,23 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                         if prefix and not re.search(r'[;{}:)]$|\belse$', prefix):
                             raise ValueError('encoded buffer stores must be standalone assignments')
                         rhs = lower_body(body[store.end():end], storage, helpers, masks)
-                        bits = (f'floatBitsToUint({rhs})' if buffer.float_atomic
-                                else f'uint16_t(({rhs}).bits)')
+                        if buffer.encoded_shared:
+                            bits = (f'floatBitsToUint(float({rhs}))' if buffer.shader_type == 'float'
+                                    else f'uint(int({rhs}))')
+                        else:
+                            bits = (f'floatBitsToUint({rhs})' if buffer.float_atomic
+                                    else f'uint16_t(({rhs}).bits)')
                         output.append(f')] = {bits}')
                         pos = end
                         continue
-                    if buffer.float_atomic:
+                    if buffer.encoded_shared:
+                        if (body[:pointer_pos].rstrip().endswith(('++', '--')) or
+                                re.match(r'\s*(?:[+*/%&|^-]=|<<=|>>=|\+\+|--)', body[match.end():])):
+                            raise ValueError('compound stores on encoded dynamic shared arrays are unsupported')
+                        decode = 'uintBitsToFloat' if buffer.shader_type == 'float' else 'int'
+                        output[start] = decode + '(' + output[start]
+                        value += ')'
+                    elif buffer.float_atomic:
                         if re.match(r'\s*(?:[+*/%-]=|\+\+|--)', body[match.end():]):
                             raise ValueError('compound stores on float atomic buffers are unsupported')
                         output[start] = 'uintBitsToFloat(' + output[start]
@@ -1551,10 +1574,10 @@ def shader(args, body, helpers=None):
     static_bytes = 4 if block_votes else 0
     if block_votes:
         lines.append(BLOCK_COUNT)
-    dynamic = False
+    dynamic_names = []
 
     def declare_shared(match):
-        nonlocal static_bytes, dynamic
+        nonlocal static_bytes
         external, kind, name, dimensions = match.groups()
         if kind in BFLOAT:
             raise ValueError('bfloat16 shared arrays are unsupported')
@@ -1566,25 +1589,54 @@ def shader(args, body, helpers=None):
             raise ValueError(f'duplicate storage name {name}')
         sizes = [part.strip() for part in re.findall(r'\[([^\]]*)\]', dimensions)]
         if external:
-            if dynamic or sizes != ['']:
-                raise ValueError('expected one extern __shared__ array with empty brackets')
-            dynamic = True
-            lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;')
-            dimensions = '[hipvk_dynamic_words]'
-            extents = (None,)
-        else:
-            if '' in sizes:
-                raise ValueError('unsized shared array requires extern')
-            extents = tuple(shared_extent(name, part) for part in sizes)
-            dimensions = ''.join(f'[{size}]' for size in extents)
-            static_bytes += 4 * math.prod(extents)
-            if static_bytes > 0xffffffff:
-                raise ValueError('static shared storage exceeds 32-bit size')
-        storage[name] = Storage(shader_type(kind), extents=extents)
-        lines.append(f'shared {shader_type(kind)} v_{name}{dimensions};')
+            if sizes != ['']:
+                raise ValueError('expected extern __shared__ array with empty brackets')
+            if name in {arg.name for arg in args}:
+                raise ValueError(f'duplicate storage name {name}')
+            prefix = match.string[:match.start()]
+            if prefix.count('{') != prefix.count('}'):
+                raise ValueError('dynamic shared declarations require kernel scope')
+            if re.search(rf'\b{name}\b', re.sub(rf'\.\s*{IDENT}', '', prefix)):
+                raise ValueError(f'{name}: dynamic shared array used before declaration')
+            dynamic_names.append(name)
+            storage[name] = Storage(shader_type(kind))
+            return ''
+        if '' in sizes:
+            raise ValueError('unsized shared array requires extern')
+        extents = tuple(shared_extent(name, part) for part in sizes)
+        dimensions = ''.join(f'[{size}]' for size in extents)
+        static_bytes += 4 * math.prod(extents)
+        if static_bytes > 0xffffffff:
+            raise ValueError('static shared storage exceeds 32-bit size')
+        atomic = shader_type(kind) == 'float' and name in add_targets
+        if atomic and len(extents) != 1:
+            raise ValueError('float atomicAdd requires a one-dimensional shared array')
+        storage[name] = Storage(shader_type(kind), extents=extents, float_atomic=atomic,
+                                shared_name=name, encoded_shared=atomic)
+        element = 'uint' if atomic else shader_type(kind)
+        lines.append(f'shared {element} v_{name}{dimensions};')
+        if atomic:
+            lines.append(float_atomic_helper(name, '0u'))
         return ''
 
     body = SHARED.sub(declare_shared, body)
+    dynamic = bool(dynamic_names)
+    if dynamic:
+        # HIP gives every extern array the same byte base. Keep a typed
+        # lvalue for homogeneous declarations, including signed atomics.
+        kinds = {storage[name].shader_type for name in dynamic_names}
+        atomic = any(name in add_targets and storage[name].shader_type == 'float'
+                     for name in dynamic_names)
+        kind = next(iter(kinds)) if len(kinds) == 1 and not atomic else 'uint'
+        base = dynamic_names[0]
+        lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;')
+        lines.append(f'shared {kind} v_{base}[hipvk_dynamic_words];')
+        if atomic:
+            lines.append(float_atomic_helper(base, '0u'))
+        for name in dynamic_names:
+            storage[name] = replace(storage[name], shared_name=base,
+                                    float_atomic=atomic and storage[name].shader_type == 'float',
+                                    encoded_shared=storage[name].shader_type != kind)
     validate_reference_calls(body, helpers, {})
     main = lower_body(body, storage, helpers)
     for operation in COUNTER_OPS:

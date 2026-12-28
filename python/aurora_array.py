@@ -116,6 +116,9 @@ class _Context:
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
         triangular_vector = (_P, _I, _I, _I, _I, _P, _I, _P, _I)
+        triangular_band = (_P, _I, _I, _I, _I, _I, _P, _I, _P, _I)
+        self.tbmv = _bind(blas, 'hipblasStbmv', *triangular_band)
+        self.tbsv = _bind(blas, 'hipblasStbsv', *triangular_band)
         self.trmv = _bind(blas, 'hipblasStrmv', *triangular_vector)
         self.trsv = _bind(blas, 'hipblasStrsv', *triangular_vector)
         triangular = (_P, _I, _I, _I, _I, _I, _I, _FP, _P, _I, _P, _I)
@@ -414,15 +417,20 @@ def gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0)
     return out
 
 
-def sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0):
-    """Queue out = alpha * A @ x + beta * out from one symmetric band triangle."""
-    matrix, src, dst = _matvec(bands, x, out)
+def _band_shape(matrix, bandwidth):
     bandwidth = operator.index(bandwidth)
     if len(matrix.shape) != 2:
-        raise ValueError('expected symmetric band storage of shape (n, lda)')
+        raise ValueError('expected band storage of shape (n, lda)')
     n, lda = matrix.shape
     if not 0 <= bandwidth < lda:
         raise ValueError('expected nonnegative bandwidth and lda >= bandwidth + 1')
+    return n, lda, bandwidth
+
+
+def sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0):
+    """Queue out = alpha * A @ x + beta * out from one symmetric band triangle."""
+    matrix, src, dst = _matvec(bands, x, out)
+    n, lda, bandwidth = _band_shape(matrix, bandwidth)
     if src.shape != (n,) or dst.shape != (n,):
         raise ValueError('incompatible sbmv vector shapes')
     # Each mapped row already stores one BLAS column. Keep the triangle
@@ -489,6 +497,31 @@ def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
     ctx.symm(ctx.handle, side, triangle, n, m, c.byref(_F(alpha)), mat.ptr, mat.shape[0],
              src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
     return out
+
+
+def _triangular_band(bands, x, bandwidth, upper, transpose, unit, *, solve):
+    matrix, vec = map(_storage, (bands, x))
+    if matrix.dtype != np.float32 or vec.dtype != np.float32:
+        raise TypeError('expected float32 bands and vector')
+    n, lda, bandwidth = _band_shape(matrix, bandwidth)
+    if vec.shape != (n,):
+        raise ValueError('expected one vector entry per band column')
+    ctx = _context()
+    op = ctx.tbsv if solve else ctx.tbmv
+    # Packed rows are already BLAS columns, so neither flag is reversed.
+    op(ctx.handle, 121 if upper else 122, 112 if transpose else 111, 132 if unit else 131,
+       n, bandwidth, matrix.ptr, lda, vec.ptr, 1)
+    return x
+
+
+def tbmv(bands, x, *, bandwidth, upper=False, transpose=False, unit=False):
+    """Overwrite x with op(A) @ x for a packed triangular band matrix A."""
+    return _triangular_band(bands, x, bandwidth, upper, transpose, unit, solve=False)
+
+
+def tbsv(bands, x, *, bandwidth, upper=False, transpose=False, unit=False):
+    """Overwrite x with the solution of op(A) @ result = x for packed triangular bands."""
+    return _triangular_band(bands, x, bandwidth, upper, transpose, unit, solve=True)
 
 
 def _triangular_vector(a, x, upper, transpose, unit, *, solve):

@@ -36,6 +36,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSsyr2k` | Update one triangle of C with two symmetric product terms | Column-major matrices |
 | `hipblasSsyr2kStridedBatched` | One symmetric rank-2k update per batch | Strides count floats |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
+| `hipblasStbmv` | Multiply x by a triangular band matrix in place | Signed, nonzero |
+| `hipblasStbsv` | Solve a triangular band system in place | Signed, nonzero |
 | `hipblasStrmv` | Multiply x by a triangular matrix in place | Signed, nonzero |
 | `hipblasStrsv` | Solve a triangular system in place | Signed, nonzero |
 | `hipblasStrmm` | Multiply by a triangular matrix on either side | Column-major matrices |
@@ -502,6 +504,20 @@ Both operations support graph capture and use the current matrix and
 vector contents at each replay. The [triangular vector tests](../tests/triangular_vector.cpp)
 compare products against a dense CPU reference and solve systems with
 known solutions. They include vectors longer than the workgroup width.
+
+### Triangular band storage
+
+`hipblasStbmv` and `hipblasStbsv` take an extra argument `k` immediately
+after `n`. It counts the stored off-diagonals. Set `k >= 0` and
+`lda >= k + 1`. For zero-based row i and column j, store A(i,j) at
+`a[k + i - j + j*lda]` in the upper case or `a[i - j + j*lda]` in the
+lower case. For example, an upper matrix with one superdiagonal uses
+row 0 for that superdiagonal and row 1 for the main diagonal.
+
+The kernel visits only the selected band. The signed increment, diagonal,
+transpose, disjoint storage and graph replay rules above apply unchanged.
+The [band tests](../tests/triangular_band.cpp) leave NaNs in padding,
+unused corners and implicit unit diagonals and compare with dense products.
 
 ## FP32 triangular matrix multiplication
 

@@ -191,6 +191,28 @@ against an independent FP64 prediction based on discrete cosine modes.
 It also verifies that mean temperature is conserved and temperature
 contrast decreases.
 
+### Triangular band products and solves
+
+`ar.tbmv(bands, x, *, bandwidth=k, upper=False, transpose=False, unit=False)`
+overwrites the FP32 vector `x` with `op(A) @ x`. With the same arguments,
+`ar.tbsv` replaces the right-hand side with the solution to `op(A) @ result = x`.
+Both return `x`. Supply a nonsingular matrix for the solve.
+
+Use an FP32 array of shape `(n, lda)` for a length-`n` vector with
+`0 <= k < lda`. Each mapped row holds one BLAS column. For lower storage put
+`A[i,j]` in `bands[j,i-j]` for `0 <= i-j <= k`. For upper storage put it in
+`bands[j,k+i-j]` for `0 <= j-i <= k`. The diagonal occupies slot zero or
+slot `k`, respectively. Setting `unit=True` assumes ones without reading those
+slots. Setting `transpose=True` applies the transpose without changing the
+packing. For graph replay, synchronize before refilling the vector or bands.
+
+Run `PYTHONPATH=python python3 -B examples/banded_cholesky.py` to solve for the
+deflection of a beam on an elastic foundation under six moving point loads.
+The host computes a three-diagonal Cholesky factor in FP64. Each replay uses
+two FP32 band solves to obtain the displacement and two band products to
+reconstruct the load. An independent dense FP64 solve checks displacement,
+and the original stiffness matrix checks the residual.
+
 ### Row and column scaling
 
 `ar.dgmm(a, x, out, *, left=True)` applies a diagonal matrix without

@@ -75,11 +75,43 @@ be reused once the corresponding fence retires. Reusing an exact-size
 block assigns a fresh allocation ID, so a captured graph that used the
 old allocation fails with `hipErrorInvalidDevicePointer`.
 
-Device zero has one default pool. `hipDeviceGetDefaultMemPool` and
-`hipDeviceGetMemPool` return it. `hipDeviceSetMemPool` accepts that same
-handle. `hipMallocFromPoolAsync` and the four-argument `hipMallocAsync`
-select it explicitly. `hipDeviceAttributeMemoryPoolsSupported` and
-`memoryPoolsSupported` report stream-ordered allocator support.
+`hipDeviceGetDefaultMemPool` returns the permanent default pool.
+`hipDeviceGetMemPool` returns the pool currently used by `hipMallocAsync`.
+Use `hipDeviceSetMemPool` to change that selection for all threads.
+`hipMallocFromPoolAsync` and the four-argument `hipMallocAsync` accept a
+specific pool without changing that selection. `hipDeviceAttributeMemoryPoolsSupported`
+and `memoryPoolsSupported` report stream-ordered allocator support.
+
+To isolate an allocation budget, create a device-zero pool. Check the
+return codes in production code as in the [pool client](../tests/pools.cpp).
+
+```cpp
+hipMemPoolProps props{};
+props.allocType = hipMemAllocationTypePinned;
+props.location = {hipMemLocationTypeDevice, 0};
+props.handleTypes = hipMemHandleTypeNone;
+props.maxSize = 16u << 20;
+hipMemPool_t pool{};
+hipMemPoolCreate(&pool, &props);
+float* scratch{};
+hipMallocFromPoolAsync(&scratch, 4096 * sizeof(float), pool, stream);
+// Enqueue work using scratch on this stream.
+hipFreeAsync(scratch, stream);
+hipMemPoolDestroy(pool);
+```
+
+`maxSize` limits Vulkan reservation bytes, including allocation padding.
+Zero leaves the pool uncapped. If necessary, Aurora releases idle blocks
+from that pool to satisfy the limit. Each pool has its own cache and
+counters. `hipMemPoolGetAccess` reports read/write access for device zero,
+the only supported location. `hipMemPoolSetAccess` accepts the same grant.
+
+Destroying a custom pool immediately invalidates the handle and drops idle
+blocks. Destroying the current pool also restores the default selection.
+Outstanding allocations keep their storage through their final free.
+`HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE` reports the originating handle,
+including for interior pointers, or null for ordinary allocations.
+A handle returned after pool destruction cannot be used for new allocations.
 
 Use `uint64_t` storage for these pool attributes.
 
@@ -93,7 +125,7 @@ Use `uint64_t` storage for these pool attributes.
 `hipMemPoolTrimTo(pool, minimum)` releases idle blocks without crossing
 the specified floor. Synchronization can release a whole block even if
 this drops below the release threshold. Memory pressure can also evict
-idle blocks. Custom pools, reuse-policy switches and IPC are unavailable.
+idle blocks. Reuse-policy switches and IPC are unavailable.
 Allocating or freeing asynchronously during graph capture invalidates
 capture. Allocate before capture and keep the allocation live through
 the final replay.

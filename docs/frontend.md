@@ -42,9 +42,9 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   as conditions. Use unsigned indices. Scalar conversions accept
   `float(i)`, `(float)i` and `static_cast<float>(i)`.
 - Declare static workgroup arrays at kernel scope with positive constant
-  dimensions, for example `__shared__ float tile[8][8 + 1];`. One
-  additional array may take its length from the launch configuration
-  using `extern __shared__ float scratch[];`. Both forms support the
+  dimensions, for example `__shared__ float tile[8][8 + 1];`. Dynamic
+  arrays such as `extern __shared__ float scratch[];` share a single
+  allocation sized at launch. Both forms support the
   same 32-bit element types as kernel arguments.
 - All threads in the block must reach each `__syncthreads()` together.
   This maps to GLSL `barrier()` for shared memory. Do not use it to
@@ -443,9 +443,16 @@ Each atomic target uses one four-byte buffer view. Plain indexed reads
 and standalone assignments on the same argument preserve float bits
 and use the same subview offset. Do not race ordinary accesses against
 atomic writes. Compound assignments and increments on that buffer,
-read-only or shared float targets, and other float atomic operations
-are unsupported. See [the FP32 atomic test](../tests/float_atomic.hip)
+read-only targets and other float atomic operations are unsupported. See [the FP32 atomic test](../tests/float_atomic.hip)
 for contention, subviews, ordinary accesses, signed zero and NaN.
+
+One-dimensional static and dynamic FP32 shared arrays also support
+`atomicAdd`. All dynamic aliases use the same workgroup array, including
+when an unsigned view initializes the bits. Use a block barrier between
+plain accesses and concurrent atomic updates. The [shared atomic test](../tests/shared_atomic.hip)
+checks the old values returned to 128 contending threads and the totals
+read through a second alias. Multidimensional FP32 atomic targets are
+unsupported.
 
 ## Block-wide votes
 
@@ -838,6 +845,28 @@ dynamic storage against the device's `sharedMemPerBlock`. Allocate
 enough elements for every index the kernel uses. The runtime cannot infer
 that bound. See [the dynamic array test](../tests/dynamic.hip) for a
 kernel that combines fixed and dynamic storage.
+
+Declare each dynamic array at kernel scope before its first use, with
+one empty pair of brackets. All declarations start at byte zero, even
+when their element types differ. For example, after a block barrier,
+`bits[i]` reads the FP32 representation stored by thread `i` here.
+
+```cpp
+extern __shared__ float values[];
+extern __shared__ unsigned bits[];
+unsigned i = threadIdx.x;
+values[i] = float(i) + 0.5f;
+__syncthreads();
+out[i] = bits[i];
+```
+
+This needs four bytes per thread. Use explicit index offsets to keep
+regions separate. With one element type, aliases support the same
+operations as a single dynamic array. With mixed types, the shader
+stores unsigned words. Use plain assignments for float and signed
+integer stores, and use the unsigned view for integer atomics.
+The [alias test](../tests/shared_alias.hip) checks cross-thread reads
+through four names at three allocation sizes.
 
 The frontend counts static array bytes from the declared dimensions.
 It emits specialization ID 3 for the dynamic length in 32-bit words.

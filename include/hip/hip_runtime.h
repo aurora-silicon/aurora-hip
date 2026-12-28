@@ -68,6 +68,33 @@ inline hipExtent make_hipExtent(size_t width, size_t height, size_t depth) {
 inline hipPos make_hipPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
 
 using hipMemPool_t = struct ihipMemPoolHandle_t*;
+enum hipMemLocationType {
+    hipMemLocationTypeInvalid = 0, hipMemLocationTypeNone = 0,
+    hipMemLocationTypeDevice = 1, hipMemLocationTypeHost = 2,
+    hipMemLocationTypeHostNuma = 3, hipMemLocationTypeHostNumaCurrent = 4
+};
+struct hipMemLocation { hipMemLocationType type; int id; };
+enum hipMemAllocationType {
+    hipMemAllocationTypeInvalid = 0, hipMemAllocationTypePinned = 1,
+    hipMemAllocationTypeManaged = 2, hipMemAllocationTypeUncached = 0x40000000,
+    hipMemAllocationTypeMax = 0x7fffffff
+};
+enum hipMemAllocationHandleType {
+    hipMemHandleTypeNone = 0, hipMemHandleTypePosixFileDescriptor = 1,
+    hipMemHandleTypeWin32 = 2, hipMemHandleTypeWin32Kmt = 4, hipMemHandleTypeFabric = 8
+};
+struct hipMemPoolProps {
+    hipMemAllocationType allocType;
+    hipMemAllocationHandleType handleTypes;
+    hipMemLocation location;
+    void* win32SecurityAttributes;
+    size_t maxSize;
+    unsigned char reserved[56];
+};
+enum hipMemAccessFlags {
+    hipMemAccessFlagsProtNone = 0, hipMemAccessFlagsProtRead = 1, hipMemAccessFlagsProtReadWrite = 3
+};
+struct hipMemAccessDesc { hipMemLocation location; hipMemAccessFlags flags; };
 enum hipMemPoolAttr {
     hipMemPoolReuseFollowEventDependencies = 1,
     hipMemPoolReuseAllowOpportunistic = 2,
@@ -436,6 +463,10 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream);
 hipError_t hipDeviceGetDefaultMemPool(hipMemPool_t* pool, int device);
 hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device);
 hipError_t hipDeviceSetMemPool(int device, hipMemPool_t pool);
+hipError_t hipMemPoolCreate(hipMemPool_t* pool, const hipMemPoolProps* props);
+hipError_t hipMemPoolDestroy(hipMemPool_t pool);
+hipError_t hipMemPoolGetAccess(hipMemAccessFlags* flags, hipMemPool_t pool, hipMemLocation* location);
+hipError_t hipMemPoolSetAccess(hipMemPool_t pool, const hipMemAccessDesc* descriptions, size_t count);
 hipError_t hipMemPoolTrimTo(hipMemPool_t pool, size_t minimum);
 hipError_t hipMemPoolGetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);
 hipError_t hipMemPoolSetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);

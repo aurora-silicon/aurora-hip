@@ -777,7 +777,7 @@ __global__ void ssyr2k_kernel(unsigned n, unsigned k, unsigned upper,
 // traversal so the broadcast reads an original, still untouched value.
 __global__ void triangular_vector_kernel(unsigned n, const float* a, unsigned a0,
     unsigned ar, unsigned ac, float* x, unsigned x0, unsigned incx,
-    unsigned lower, unsigned unit, unsigned solve) {
+    unsigned lower, unsigned unit, unsigned solve, unsigned bandwidth) {
     __shared__ float pivot[1];
     unsigned lane = threadIdx.x;
     for (unsigned step = 0u; step < n; ++step) {
@@ -795,10 +795,12 @@ __global__ void triangular_vector_kernel(unsigned n, const float* a, unsigned a0
             pivot[0] = solve != 0u ? -value : original;
         }
         __syncthreads();
-        unsigned begin = lower != 0u ? (j / blockDim.x) * blockDim.x : 0u;
-        unsigned end = lower != 0u ? n : j;
+        unsigned first = lower != 0u ? j + 1u : (j > bandwidth ? j - bandwidth : 0u);
+        unsigned limit = j + bandwidth + 1u;
+        unsigned end = lower != 0u ? (limit < n ? limit : n) : j;
+        unsigned begin = (first / blockDim.x) * blockDim.x;
         for (unsigned i = begin + lane; i < end; i += blockDim.x) {
-            if (lower == 0u || i > j)
+            if (i >= first)
                 x[x0 + i * incx] += a[column + i * ar] * pivot[0];
         }
         __syncthreads();
@@ -1704,25 +1706,30 @@ hipblasStatus_t hipblasSsyr2kStridedBatched(
 namespace {
 hipblasStatus_t triangular_vector(hipblasHandle_t handle, hipblasFillMode_t uplo,
     hipblasOperation_t transA, hipblasDiagType_t diag, int n, const float* a, int lda,
-    float* x, int incx, bool solve) {
+    float* x, int incx, bool solve, bool banded = false, int k = 0) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(transA) || (uplo != HIPBLAS_FILL_MODE_LOWER && uplo != HIPBLAS_FILL_MODE_UPPER) ||
         (diag != HIPBLAS_DIAG_UNIT && diag != HIPBLAS_DIAG_NON_UNIT))
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || lda < std::max(1, n) || !incx) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || !incx || (banded ? (k < 0 || lda <= k) : lda < std::max(1, n)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     View va, vx;
-    const auto last = last_element(n, n, lda);
+    const auto last = last_element(banded ? k + 1 : n, n, lda);
     if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
     VectorRange out(vx, n, incx);
     if (va.base == vx.base && va.offset <= out.last && out.first <= int64_t(va.offset + last))
         return HIPBLAS_STATUS_INVALID_VALUE;
     const bool transpose = transA != HIPBLAS_OP_N;
     const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
+    // Band column j stores row i at (upper ? k : 0) + i - j.
+    // Fold the -j into the column stride before transposing the view.
+    const unsigned origin = va.offset + (banded && uplo == HIPBLAS_FILL_MODE_UPPER ? k : 0);
+    const int pitch = banded ? lda - 1 : lda;
     auto stream = static_cast<Context*>(handle)->stream;
     return status(hipLaunchKernelGGL(triangular_vector_kernel, 1, 128, 0, stream, n, va.base,
-        va.offset, transpose ? lda : 1, transpose ? 1 : lda, vx.base, vx.offset, incx,
-        unsigned(lower), unsigned(diag == HIPBLAS_DIAG_UNIT), unsigned(solve)));
+        origin, transpose ? pitch : 1, transpose ? 1 : pitch, vx.base, vx.offset, incx,
+        unsigned(lower), unsigned(diag == HIPBLAS_DIAG_UNIT), unsigned(solve), banded ? k : n - 1));
 }
 } // namespace
 
@@ -1736,6 +1743,18 @@ hipblasStatus_t hipblasStrsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, hipblasDiagType_t diag, int n,
                              const float* a, int lda, float* x, int incx) {
     return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, true);
+}
+
+hipblasStatus_t hipblasStbmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n, int k,
+                             const float* a, int lda, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, false, true, k);
+}
+
+hipblasStatus_t hipblasStbsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n, int k,
+                             const float* a, int lda, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, true, true, k);
 }
 
 hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,

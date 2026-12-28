@@ -116,6 +116,9 @@ It checks every circular shift against a direct spatial calculation.
   nested graphs and optional launch parameters.
   [Stream-ordered allocation](tests/async_alloc.hip) shares temporary
   buffers between streams using events and reuses completed allocations.
+  [Custom pools](tests/pools.cpp) provide independent allocation limits
+  and lifetime tracking. [Shared FP32 atomics](tests/shared_atomic.hip)
+  support block-local accumulation through dynamic aliases.
   The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
@@ -141,6 +144,8 @@ It checks every circular shift against a direct spatial calculation.
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
   See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
+  [Beam deflection](examples/banded_cholesky.py) solves six moving loads
+  with a three-diagonal factor and checks reconstructed forces.
   [Heat diffusion](examples/banded_heat.py) applies a symmetric band
   operator to an insulated plate and checks its discrete cosine modes.
   [Banded smoothing](examples/banded.py) reuses two packed matrix products
