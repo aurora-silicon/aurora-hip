@@ -32,6 +32,8 @@ hipError_t launchGemm(const gemm_spv::Shader& shader, dim3 grid, dim3 block, siz
         sc,
         aurora::bits(alpha),
         aurora::bits(beta),
+        grid.x,
+        grid.y,
     };
     return aurora::launch(grid, block, 0, stream, shader.words, shader.bytes,
                           {baseA, baseB, baseC}, std::move(scalars), staticBytes,
@@ -67,30 +69,43 @@ hipError_t fastGemm(bool isHalfIn, bool isHalfOut, bool ta, bool tb,
         if (!alignedA8 || !alignedB8 || !alignedC)
             return hipSuccess;
 
-        // Direct global coopMatLoad path: beats shared memory on Wave64 RDNA3.5 (1024^3+)
-        // and on Apple M5 Ultra for large grids (>= 1024 tiles, e.g. 2048^3+).
-        if (!ta && !tb && m % 64 == 0 && n % 64 == 0 && k % 16 == 0 &&
+        // Direct swizzled + register-prefetched 64x64 path (no shared memory or barriers).
+        // Wins across all sizes 1024^3..4096^3 on both Apple M5 (Wave32) and RDNA3.5 (Wave64).
+        if (m % 64 == 0 && n % 64 == 0 && k % 16 == 0 &&
             m / 64 <= 65535 && n / 64 <= 65535) {
-            const uint64_t tiles = uint64_t(m / 64) * uint64_t(n / 64) * uint64_t(batchCount);
-            if (sg == 64 && 64 <= caps.maxInvocations) {
-                const auto& sh = isHalfOut ? gemm_spv::h_coop_dir_4x4_1sg_nn
-                                           : gemm_spv::hf_coop_dir_4x4_1sg_nn;
+            if (sg == 32 && 64 <= caps.maxInvocations) {
+                static const gemm_spv::Shader hDir32[4] = {
+                    gemm_spv::h_coop_dir_4x2_2sg_nn, gemm_spv::h_coop_dir_4x2_2sg_nt,
+                    gemm_spv::h_coop_dir_4x2_2sg_tn, gemm_spv::h_coop_dir_4x2_2sg_tt,
+                };
+                static const gemm_spv::Shader hfDir32[4] = {
+                    gemm_spv::hf_coop_dir_4x2_2sg_nn, gemm_spv::hf_coop_dir_4x2_2sg_nt,
+                    gemm_spv::hf_coop_dir_4x2_2sg_tn, gemm_spv::hf_coop_dir_4x2_2sg_tt,
+                };
                 handled = true;
-                return launchGemm(sh, dim3(m / 64, n / 64, batchCount), dim3(64, 1, 1), 0, true,
+                return launchGemm(isHalfOut ? hDir32[mode] : hfDir32[mode],
+                                  dim3(m / 64, n / 64, batchCount), dim3(64, 1, 1), 0, true,
                                   stream, baseA, offA, lda, strideA, baseB, offB, ldb, strideB,
                                   baseC, offC, ldc, strideC, k, batchCount, alpha, beta);
             }
-            if (sg == 32 && tiles >= 1024 && 64 <= caps.maxInvocations) {
-                const auto& sh = isHalfOut ? gemm_spv::h_coop_dir_4x2_2sg_nn
-                                           : gemm_spv::hf_coop_dir_4x2_2sg_nn;
+            if (sg == 64 && 64 <= caps.maxInvocations) {
+                static const gemm_spv::Shader hDir64[4] = {
+                    gemm_spv::h_coop_dir_4x4_1sg_nn, gemm_spv::h_coop_dir_4x4_1sg_nt,
+                    gemm_spv::h_coop_dir_4x4_1sg_tn, gemm_spv::h_coop_dir_4x4_1sg_tt,
+                };
+                static const gemm_spv::Shader hfDir64[4] = {
+                    gemm_spv::hf_coop_dir_4x4_1sg_nn, gemm_spv::hf_coop_dir_4x4_1sg_nt,
+                    gemm_spv::hf_coop_dir_4x4_1sg_tn, gemm_spv::hf_coop_dir_4x4_1sg_tt,
+                };
                 handled = true;
-                return launchGemm(sh, dim3(m / 64, n / 64, batchCount), dim3(64, 1, 1), 0, true,
+                return launchGemm(isHalfOut ? hDir64[mode] : hfDir64[mode],
+                                  dim3(m / 64, n / 64, batchCount), dim3(64, 1, 1), 0, true,
                                   stream, baseA, offA, lda, strideA, baseB, offB, ldb, strideB,
                                   baseC, offC, ldc, strideC, k, batchCount, alpha, beta);
             }
         }
 
-        // Shared-memory tiled 32x64 (BK=32, 4 subgroups) handles all 4 transpose modes.
+        // Shared-memory tiled 32x64 fallback when M is a multiple of 32 but not 64.
         if (m % 32 == 0 && n % 64 == 0 && k % 32 == 0 &&
             m / 32 <= 65535 && n / 64 <= 65535 && sg * 4 <= caps.maxInvocations) {
             static const gemm_spv::Shader hSm[4] = {
@@ -121,18 +136,29 @@ hipError_t fastGemm(bool isHalfIn, bool isHalfOut, bool ta, bool tb,
         return hipSuccess;
 
     // Tier 1: FP32 8x8x8 cooperative matrix (Apple M5 Neural Accelerators).
-    if ((caps.mask & aurora::CoopMatFP32_8x8x8_F32) && alignedC4 &&
-        sg >= 16 && sg <= 64 && sg * 2 <= caps.maxInvocations &&
-        m % 32 == 0 && n % 32 == 0 && k % 16 == 0 &&
-        m / 32 <= 65535 && n / 32 <= 65535) {
-        static const gemm_spv::Shader sCoop[4] = {
-            gemm_spv::s_coop_sm_nn, gemm_spv::s_coop_sm_nt,
-            gemm_spv::s_coop_sm_tn, gemm_spv::s_coop_sm_tt,
-        };
-        handled = true;
-        return launchGemm(sCoop[mode], dim3(m / 32, n / 32, batchCount), dim3(sg * 2, 1, 1), 4864,
-                          false, stream, baseA, offA, lda, strideA, baseB, offB, ldb, strideB,
-                          baseC, offC, ldc, strideC, k, batchCount, alpha, beta);
+    if ((caps.mask & aurora::CoopMatFP32_8x8x8_F32) && alignedC4 && sg >= 16 && sg <= 64) {
+        if (m % 64 == 0 && n % 32 == 0 && k % 8 == 0 &&
+            m / 64 <= 65535 && n / 32 <= 65535 && sg * 4 <= caps.maxInvocations) {
+            static const gemm_spv::Shader sDir[4] = {
+                gemm_spv::s_coop_dir_4x2_4sg_nn, gemm_spv::s_coop_dir_4x2_4sg_nt,
+                gemm_spv::s_coop_dir_4x2_4sg_tn, gemm_spv::s_coop_dir_4x2_4sg_tt,
+            };
+            handled = true;
+            return launchGemm(sDir[mode], dim3(m / 64, n / 32, batchCount), dim3(sg * 4, 1, 1), 0,
+                              false, stream, baseA, offA, lda, strideA, baseB, offB, ldb, strideB,
+                              baseC, offC, ldc, strideC, k, batchCount, alpha, beta);
+        }
+        if (m % 32 == 0 && n % 32 == 0 && k % 16 == 0 &&
+            m / 32 <= 65535 && n / 32 <= 65535 && sg * 2 <= caps.maxInvocations) {
+            static const gemm_spv::Shader sCoop[4] = {
+                gemm_spv::s_coop_sm_nn, gemm_spv::s_coop_sm_nt,
+                gemm_spv::s_coop_sm_tn, gemm_spv::s_coop_sm_tt,
+            };
+            handled = true;
+            return launchGemm(sCoop[mode], dim3(m / 32, n / 32, batchCount), dim3(sg * 2, 1, 1), 4864,
+                              false, stream, baseA, offA, lda, strideA, baseB, offB, ldb, strideB,
+                              baseC, offC, ldc, strideC, k, batchCount, alpha, beta);
+        }
     }
 
     // Tier 2: Portable Vulkan 1.1 shared-memory 64x64 SGEMM (Radeon 8060S, M1, M4).

@@ -215,6 +215,11 @@ int main() {
                                     (opA == HIPBLAS_OP_N ? 64 : 48),
                                     (opB == HIPBLAS_OP_N ? 48 : 64),
                                     64, 0, 0, 0, 3, 16, 8, 12, -0.75f, 0.5f, false, 1e-4, false);
+            // Single K-step (k == 8) + non-8-multiple tilesN (n=96 -> 3 tiles) exercises swizzle & prefetch epilogue.
+            checkGemm<float, float>(h, opA, opB, 64, 96, 8,
+                                    (opA == HIPBLAS_OP_N ? 64 : 8) + 4,
+                                    (opB == HIPBLAS_OP_N ? 8 : 96) + 4,
+                                    64 + 4, 8, 4, 4, 1, 0, 0, 0, 1.0f, 0.25f, false, 1e-4, false);
         }
     }
     // Unaligned lda/offset hits gemm_tile fallback cleanly.
@@ -232,6 +237,11 @@ int main() {
             for (auto opB : ops) {
                 checkGemm<hipblasHalf, hipblasHalf>(h, opA, opB, 64, 64, 64,
                     64 + 8, 64 + 16, 64 + 8, 16, 24, 16, 1, 0, 0, 0, 1.0f, 0.0f, true, 2e-2, false);
+                // Single K-step (k == 16) + non-8-multiple tilesN (n=192 -> 3 tiles) exercises swizzle & prefetch epilogue.
+                checkGemm<hipblasHalf, hipblasHalf>(h, opA, opB, 64, 192, 16,
+                    (opA == HIPBLAS_OP_N ? 64 : 16) + 8,
+                    (opB == HIPBLAS_OP_N ? 16 : 192) + 8,
+                    64 + 8, 8, 8, 8, 1, 0, 0, 0, 0.75f, 0.5f, false, 2e-2, false);
                 checkGemm<hipblasHalf, hipblasHalf>(h, opA, opB, 32, 64, 32,
                     (opA == HIPBLAS_OP_N ? 32 : 32) + 8,
                     (opB == HIPBLAS_OP_N ? 32 : 64) + 8,

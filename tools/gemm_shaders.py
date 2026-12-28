@@ -4,9 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Shared-memory tiled 16x16x16 FP16->FP32 cooperative matrix GEMM.
-# Supports all four transpose modes (TA, TB), FP16 or FP32 output (C_F32),
-# strided batching, subview element offsets, and BLAS alpha/beta semantics.
+# Shared-memory tiled 16x16x16 FP16->FP32 cooperative matrix GEMM (32x64 fallback
+# when M is a multiple of 32 but not 64).
 H_COOP_SM = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -36,6 +35,8 @@ layout(push_constant) uniform Params {
     uint strideC;
     float alpha;
     float beta;
+    uint tilesM;
+    uint tilesN;
 };
 
 #define BM (SG_M * RM * 16)
@@ -82,53 +83,37 @@ void main() {
 
     for (uint p = 0; p < k; p += BK) {
 #if TA
-        // Stored A is K x M column-major: op(A)(r, p) = A[r * lda + p].
         for (uint idx = tid; idx < (BK >> 3) * BM; idx += nthreads) {
             uint k4 = idx % (BK >> 3);
             uint r = idx / (BK >> 3);
             uvec4 v = a4[a04 + (row0 + r) * lda4 + (p >> 3) + k4];
             uint dst = (r * SM_A >> 1) + (k4 << 2);
-            As[dst + 0] = v.x;
-            As[dst + 1] = v.y;
-            As[dst + 2] = v.z;
-            As[dst + 3] = v.w;
+            As[dst + 0] = v.x; As[dst + 1] = v.y; As[dst + 2] = v.z; As[dst + 3] = v.w;
         }
 #else
-        // Stored A is M x K column-major: op(A)(r, p) = A[p * lda + r].
         for (uint idx = tid; idx < (BM >> 3) * BK; idx += nthreads) {
             uint r4 = idx % (BM >> 3);
             uint kk = idx / (BM >> 3);
             uvec4 v = a4[a04 + (p + kk) * lda4 + (row0 >> 3) + r4];
             uint dst = (kk * SM_A >> 1) + (r4 << 2);
-            As[dst + 0] = v.x;
-            As[dst + 1] = v.y;
-            As[dst + 2] = v.z;
-            As[dst + 3] = v.w;
+            As[dst + 0] = v.x; As[dst + 1] = v.y; As[dst + 2] = v.z; As[dst + 3] = v.w;
         }
 #endif
 #if TB
-        // Stored B is N x K column-major: op(B)(p, c) = B[p * ldb + c].
         for (uint idx = tid; idx < (BN >> 3) * BK; idx += nthreads) {
             uint c4 = idx % (BN >> 3);
             uint kk = idx / (BN >> 3);
             uvec4 v = b4[b04 + (p + kk) * ldb4 + (col0 >> 3) + c4];
             uint dst = (kk * SM_B >> 1) + (c4 << 2);
-            Bs[dst + 0] = v.x;
-            Bs[dst + 1] = v.y;
-            Bs[dst + 2] = v.z;
-            Bs[dst + 3] = v.w;
+            Bs[dst + 0] = v.x; Bs[dst + 1] = v.y; Bs[dst + 2] = v.z; Bs[dst + 3] = v.w;
         }
 #else
-        // Stored B is K x N column-major: op(B)(p, c) = B[c * ldb + p].
         for (uint idx = tid; idx < (BK >> 3) * BN; idx += nthreads) {
             uint k4 = idx % (BK >> 3);
             uint cc = idx / (BK >> 3);
             uvec4 v = b4[b04 + (col0 + cc) * ldb4 + (p >> 3) + k4];
             uint dst = (cc * SM_B >> 1) + (k4 << 2);
-            Bs[dst + 0] = v.x;
-            Bs[dst + 1] = v.y;
-            Bs[dst + 2] = v.z;
-            Bs[dst + 3] = v.w;
+            Bs[dst + 0] = v.x; Bs[dst + 1] = v.y; Bs[dst + 2] = v.z; Bs[dst + 3] = v.w;
         }
 #endif
         barrier();
@@ -183,8 +168,9 @@ void main() {
 }
 '''
 
-# Direct global 16x16x16 FP16->FP32 cooperative matrix GEMM (no barriers).
-# Wins on large grids on Apple M5 (86+ TFLOPS at 2048^3) and on Wave64 RDNA3.5 (22+ TFLOPS at 1024^3).
+# Direct 16x16x16 FP16->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
+# and register-pipelined K prefetch (zero shared memory, zero barriers).
+# Supports all four transpose modes (TA, TB), FP16 or FP32 output, and batching.
 H_COOP_DIR = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -214,6 +200,8 @@ layout(push_constant) uniform Params {
     uint strideC;
     float alpha;
     float beta;
+    uint tilesM;
+    uint tilesN;
 };
 
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -222,6 +210,17 @@ layout(push_constant) uniform Params {
 #define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 void main() {
+    uint wgx = gl_WorkGroupID.x;
+    uint wgy = gl_WorkGroupID.y;
+    uint lin = wgy * tilesM + wgx;
+    uint strip_tiles = tilesM * 8u;
+    uint strip = lin / strip_tiles;
+    uint rem = lin - strip * strip_tiles;
+    uint first_n = strip * 8u;
+    uint width_n = min(8u, tilesN - first_n);
+    wgy = first_n + (rem % width_n);
+    wgx = rem / width_n;
+
     uint sg = gl_LocalInvocationIndex / gl_SubgroupSize;
     uint sg_m = sg % SG_M;
     uint sg_n = sg / SG_M;
@@ -230,25 +229,81 @@ void main() {
     uint b0 = baseB + batch * strideB;
     uint c0 = baseC + batch * strideC;
 
-    uint row = (gl_WorkGroupID.x * SG_M + sg_m) * (16 * RM);
-    uint col = (gl_WorkGroupID.y * SG_N + sg_n) * (16 * RN);
+    uint row = (wgx * SG_M + sg_m) * (16u * RM);
+    uint col = (wgy * SG_N + sg_n) * (16u * RN);
     MC acc[RM * RN];
     for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
 
-    for (uint p = 0; p < k; p += 16) {
+#if PREFETCH
+    MA x0[RM];
+    MB y0[RN];
+    for (int i = 0; i < RM; ++i) {
+#if TA
+        coopMatLoad(x0[i], a, a0 + (row + i * 16u) * lda, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(x0[i], a, a0 + row + i * 16u, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    }
+    for (int j = 0; j < RN; ++j) {
+#if TB
+        coopMatLoad(y0[j], b, b0 + col + j * 16u, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(y0[j], b, b0 + (col + j * 16u) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    }
+    for (uint p = 16u; p < k; p += 16u) {
+        MA x1[RM];
+        MB y1[RN];
+        for (int i = 0; i < RM; ++i) {
+#if TA
+            coopMatLoad(x1[i], a, a0 + (row + i * 16u) * lda + p, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(x1[i], a, a0 + row + i * 16u + p * lda, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j) {
+#if TB
+            coopMatLoad(y1[j], b, b0 + p * ldb + col + j * 16u, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(y1[j], b, b0 + p + (col + j * 16u) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j)
+            for (int i = 0; i < RM; ++i)
+                acc[j * RM + i] = coopMatMulAdd(x0[i], y0[j], acc[j * RM + i]);
+        for (int i = 0; i < RM; ++i) x0[i] = x1[i];
+        for (int j = 0; j < RN; ++j) y0[j] = y1[j];
+    }
+    for (int j = 0; j < RN; ++j)
+        for (int i = 0; i < RM; ++i)
+            acc[j * RM + i] = coopMatMulAdd(x0[i], y0[j], acc[j * RM + i]);
+#else
+    for (uint p = 0u; p < k; p += 16u) {
         MA x[RM];
         MB y[RN];
-        for (int i = 0; i < RM; ++i)
-            coopMatLoad(x[i], a, a0 + row + i * 16 + p * lda, lda, gl_CooperativeMatrixLayoutColumnMajor);
-        for (int j = 0; j < RN; ++j)
-            coopMatLoad(y[j], b, b0 + p + (col + j * 16) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+        for (int i = 0; i < RM; ++i) {
+#if TA
+            coopMatLoad(x[i], a, a0 + (row + i * 16u) * lda + p, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(x[i], a, a0 + row + i * 16u + p * lda, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j) {
+#if TB
+            coopMatLoad(y[j], b, b0 + p * ldb + col + j * 16u, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(y[j], b, b0 + p + (col + j * 16u) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
         for (int j = 0; j < RN; ++j)
             for (int i = 0; i < RM; ++i)
                 acc[j * RM + i] = coopMatMulAdd(x[i], y[j], acc[j * RM + i]);
     }
+#endif
+
     for (int j = 0; j < RN; ++j) {
         for (int i = 0; i < RM; ++i) {
-            uint off = c0 + row + i * 16 + (col + j * 16) * ldc;
+            uint off = c0 + row + i * 16u + (col + j * 16u) * ldc;
             MC res = acc[j * RM + i] * alpha;
 #if C_F32
             if (beta != 0.0) {
@@ -270,7 +325,124 @@ void main() {
 }
 '''
 
-# Shared-memory tiled 8x8x8 FP32->FP32 cooperative matrix GEMM (M5 Neural Accelerators).
+# Direct 8x8x8 FP32->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
+# and register-pipelined K prefetch (zero shared memory, zero barriers).
+S_COOP_DIR = r'''#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer A { float a[]; };
+layout(binding=1) readonly buffer B { float b[]; };
+layout(binding=2) buffer C { float c[]; };
+layout(push_constant) uniform Params {
+    uint k;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint baseA;
+    uint baseB;
+    uint baseC;
+    uint strideA;
+    uint strideB;
+    uint strideC;
+    float alpha;
+    float beta;
+    uint tilesM;
+    uint tilesN;
+};
+
+#define MA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+void main() {
+    uint wgx = gl_WorkGroupID.x;
+    uint wgy = gl_WorkGroupID.y;
+    uint lin = wgy * tilesM + wgx;
+    uint strip_tiles = tilesM * 8u;
+    uint strip = lin / strip_tiles;
+    uint rem = lin - strip * strip_tiles;
+    uint first_n = strip * 8u;
+    uint width_n = min(8u, tilesN - first_n);
+    wgy = first_n + (rem % width_n);
+    wgx = rem / width_n;
+
+    uint sg = gl_LocalInvocationIndex / gl_SubgroupSize;
+    uint sg_m = sg % SG_M;
+    uint sg_n = sg / SG_M;
+    uint batch = gl_WorkGroupID.z;
+    uint a0 = baseA + batch * strideA;
+    uint b0 = baseB + batch * strideB;
+    uint c0 = baseC + batch * strideC;
+
+    uint row = (wgx * SG_M + sg_m) * (8u * RM);
+    uint col = (wgy * SG_N + sg_n) * (8u * RN);
+    MC acc[RM * RN];
+    for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
+
+    MA x0[RM];
+    MB y0[RN];
+    for (int i = 0; i < RM; ++i) {
+#if TA
+        coopMatLoad(x0[i], a, a0 + (row + i * 8u) * lda, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(x0[i], a, a0 + row + i * 8u, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    }
+    for (int j = 0; j < RN; ++j) {
+#if TB
+        coopMatLoad(y0[j], b, b0 + col + j * 8u, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(y0[j], b, b0 + (col + j * 8u) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    }
+    for (uint p = 8u; p < k; p += 8u) {
+        MA x1[RM];
+        MB y1[RN];
+        for (int i = 0; i < RM; ++i) {
+#if TA
+            coopMatLoad(x1[i], a, a0 + (row + i * 8u) * lda + p, lda, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(x1[i], a, a0 + row + i * 8u + p * lda, lda, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j) {
+#if TB
+            coopMatLoad(y1[j], b, b0 + p * ldb + col + j * 8u, ldb, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(y1[j], b, b0 + p + (col + j * 8u) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        }
+        for (int j = 0; j < RN; ++j)
+            for (int i = 0; i < RM; ++i)
+                acc[j * RM + i] = coopMatMulAdd(x0[i], y0[j], acc[j * RM + i]);
+        for (int i = 0; i < RM; ++i) x0[i] = x1[i];
+        for (int j = 0; j < RN; ++j) y0[j] = y1[j];
+    }
+    for (int j = 0; j < RN; ++j)
+        for (int i = 0; i < RM; ++i)
+            acc[j * RM + i] = coopMatMulAdd(x0[i], y0[j], acc[j * RM + i]);
+
+    for (int j = 0; j < RN; ++j) {
+        for (int i = 0; i < RM; ++i) {
+            uint off = c0 + row + i * 8u + (col + j * 8u) * ldc;
+            MC res = acc[j * RM + i] * alpha;
+            if (beta != 0.0) {
+                MC oldc;
+                coopMatLoad(oldc, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
+                res = res + oldc * beta;
+            }
+            coopMatStore(res, c, off, ldc, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}
+'''
+
+# Shared-memory tiled 8x8x8 FP32->FP32 cooperative matrix GEMM (32x32 fallback
+# when M is a multiple of 32 but not 64).
 S_COOP_SM = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -294,6 +466,8 @@ layout(push_constant) uniform Params {
     uint strideC;
     float alpha;
     float beta;
+    uint tilesM;
+    uint tilesN;
 };
 
 #define BM (SG_M * RM * 8)
@@ -344,10 +518,7 @@ void main() {
             uint r = idx / (BK >> 2);
             vec4 v = a4[a04 + (row0 + r) * lda4 + (p >> 2) + k4];
             uint dst = r * SM_A + (k4 << 2);
-            As[dst + 0] = v.x;
-            As[dst + 1] = v.y;
-            As[dst + 2] = v.z;
-            As[dst + 3] = v.w;
+            As[dst + 0] = v.x; As[dst + 1] = v.y; As[dst + 2] = v.z; As[dst + 3] = v.w;
         }
 #else
         for (uint idx = tid; idx < (BM >> 2) * BK; idx += nthreads) {
@@ -355,10 +526,7 @@ void main() {
             uint kk = idx / (BM >> 2);
             vec4 v = a4[a04 + (p + kk) * lda4 + (row0 >> 2) + r4];
             uint dst = kk * SM_A + (r4 << 2);
-            As[dst + 0] = v.x;
-            As[dst + 1] = v.y;
-            As[dst + 2] = v.z;
-            As[dst + 3] = v.w;
+            As[dst + 0] = v.x; As[dst + 1] = v.y; As[dst + 2] = v.z; As[dst + 3] = v.w;
         }
 #endif
 #if TB
@@ -367,10 +535,7 @@ void main() {
             uint kk = idx / (BN >> 2);
             vec4 v = b4[b04 + (p + kk) * ldb4 + (col0 >> 2) + c4];
             uint dst = kk * SM_B + (c4 << 2);
-            Bs[dst + 0] = v.x;
-            Bs[dst + 1] = v.y;
-            Bs[dst + 2] = v.z;
-            Bs[dst + 3] = v.w;
+            Bs[dst + 0] = v.x; Bs[dst + 1] = v.y; Bs[dst + 2] = v.z; Bs[dst + 3] = v.w;
         }
 #else
         for (uint idx = tid; idx < (BK >> 2) * BN; idx += nthreads) {
@@ -378,10 +543,7 @@ void main() {
             uint cc = idx / (BK >> 2);
             vec4 v = b4[b04 + (col0 + cc) * ldb4 + (p >> 2) + k4];
             uint dst = cc * SM_B + (k4 << 2);
-            Bs[dst + 0] = v.x;
-            Bs[dst + 1] = v.y;
-            Bs[dst + 2] = v.z;
-            Bs[dst + 3] = v.w;
+            Bs[dst + 0] = v.x; Bs[dst + 1] = v.y; Bs[dst + 2] = v.z; Bs[dst + 3] = v.w;
         }
 #endif
         barrier();
@@ -428,7 +590,6 @@ void main() {
 '''
 
 # Portable Vulkan 1.1 shared-memory + 4x4 register-tiled SGEMM (64x64 tile, 16x16 threads, BK=16).
-# Accelerates all Vulkan 1.1 GPUs without FP32 cooperative matrix (Radeon 8060S, M1, M4).
 S_PORT_SM = r'''#version 450
 layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
 layout(binding=0) readonly buffer A { vec4 a4[]; };
@@ -447,6 +608,8 @@ layout(push_constant) uniform Params {
     uint strideC;
     float alpha;
     float beta;
+    uint tilesM;
+    uint tilesN;
 };
 
 shared float As[16][68];
@@ -470,40 +633,30 @@ void main() {
 
     for (uint p = 0; p < k; p += 16) {
 #if TA
-        // Stored A is K x M column-major: op(A)(r, p) = A[r * lda + p].
         uint ak4 = tid & 3u;
         uint ar = tid >> 2u;
         vec4 va = a4[a04 + (row0 + ar) * lda4 + (p >> 2) + ak4];
-        As[ak4 * 4 + 0][ar] = va.x;
-        As[ak4 * 4 + 1][ar] = va.y;
-        As[ak4 * 4 + 2][ar] = va.z;
-        As[ak4 * 4 + 3][ar] = va.w;
+        As[ak4 * 4 + 0][ar] = va.x; As[ak4 * 4 + 1][ar] = va.y;
+        As[ak4 * 4 + 2][ar] = va.z; As[ak4 * 4 + 3][ar] = va.w;
 #else
         uint ar4 = tid & 15u;
         uint ak = tid >> 4u;
         vec4 va = a4[a04 + (p + ak) * lda4 + (row0 >> 2) + ar4];
-        As[ak][ar4 * 4 + 0] = va.x;
-        As[ak][ar4 * 4 + 1] = va.y;
-        As[ak][ar4 * 4 + 2] = va.z;
-        As[ak][ar4 * 4 + 3] = va.w;
+        As[ak][ar4 * 4 + 0] = va.x; As[ak][ar4 * 4 + 1] = va.y;
+        As[ak][ar4 * 4 + 2] = va.z; As[ak][ar4 * 4 + 3] = va.w;
 #endif
 #if TB
-        // Stored B is N x K column-major: op(B)(p, c) = B[p * ldb + c].
         uint bc4 = tid & 15u;
         uint bk = tid >> 4u;
         vec4 vb = b4[b04 + (p + bk) * ldb4 + (col0 >> 2) + bc4];
-        Bs[bc4 * 4 + 0][bk] = vb.x;
-        Bs[bc4 * 4 + 1][bk] = vb.y;
-        Bs[bc4 * 4 + 2][bk] = vb.z;
-        Bs[bc4 * 4 + 3][bk] = vb.w;
+        Bs[bc4 * 4 + 0][bk] = vb.x; Bs[bc4 * 4 + 1][bk] = vb.y;
+        Bs[bc4 * 4 + 2][bk] = vb.z; Bs[bc4 * 4 + 3][bk] = vb.w;
 #else
         uint bk4 = tid & 3u;
         uint bc = tid >> 2u;
         vec4 vb = b4[b04 + (col0 + bc) * ldb4 + (p >> 2) + bk4];
-        Bs[bc][bk4 * 4 + 0] = vb.x;
-        Bs[bc][bk4 * 4 + 1] = vb.y;
-        Bs[bc][bk4 * 4 + 2] = vb.z;
-        Bs[bc][bk4 * 4 + 3] = vb.w;
+        Bs[bc][bk4 * 4 + 0] = vb.x; Bs[bc][bk4 * 4 + 1] = vb.y;
+        Bs[bc][bk4 * 4 + 2] = vb.z; Bs[bc][bk4 * 4 + 3] = vb.w;
 #endif
         barrier();
 
@@ -530,10 +683,7 @@ void main() {
         if (beta != 0.0) {
             v += beta * vec4(c[ci], c[ci + 1], c[ci + 2], c[ci + 3]);
         }
-        c[ci + 0] = v.x;
-        c[ci + 1] = v.y;
-        c[ci + 2] = v.z;
-        c[ci + 3] = v.w;
+        c[ci + 0] = v.x; c[ci + 1] = v.y; c[ci + 2] = v.z; c[ci + 3] = v.w;
     }
 }
 '''
@@ -552,32 +702,36 @@ def main() -> None:
     glslc, out_path = sys.argv[1], Path(sys.argv[2])
 
     specs = []
-    # FP16->FP16 and FP16->FP32 cooperative matrix shared-memory 32x64 (4 subgroups, BK=32)
+    # FP16->FP16 and FP16->FP32 cooperative matrix:
+    # - Direct swizzled + register-prefetched 64x64 (4x2x2sg for Wave32 M5; 4x4x1sg for Wave64 RDNA3.5)
+    # - Shared-memory 32x64 fallback when M % 64 != 0
     for c_f32, ctag in [(0, 'h'), (1, 'hf')]:
         for ta in (0, 1):
             for tb in (0, 1):
-                tag = f"{ctag}_coop_sm_{'t' if ta else 'n'}{'t' if tb else 'n'}"
-                specs.append((tag, H_COOP_SM, 'vulkan1.2',
+                mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
+                specs.append((f"{ctag}_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
+                              dict(SG_M=1, SG_N=2, RM=4, RN=2, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=1)))
+                specs.append((f"{ctag}_coop_dir_4x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
+                              dict(SG_M=1, SG_N=1, RM=4, RN=4, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
+                specs.append((f"{ctag}_coop_sm_{mt}", H_COOP_SM, 'vulkan1.2',
                               dict(SG_M=2, SG_N=2, RM=1, RN=2, BK=32, PAD=8, TA=ta, TB=tb, C_F32=c_f32)))
-        # Direct NN variants: 4x2 with 2 subgroups (64x64, peak at large grids on M5)
-        # and 4x4 with 1 subgroup (64x64, peak at 1024^3 on Wave64 RDNA3.5)
-        specs.append((f"{ctag}_coop_dir_4x2_2sg_nn", H_COOP_DIR, 'vulkan1.2',
-                      dict(SG_M=1, SG_N=2, RM=4, RN=2, C_F32=c_f32)))
-        specs.append((f"{ctag}_coop_dir_4x4_1sg_nn", H_COOP_DIR, 'vulkan1.2',
-                      dict(SG_M=1, SG_N=1, RM=4, RN=4, C_F32=c_f32)))
 
-    # FP32->FP32 8x8x8 cooperative matrix shared-memory 32x32 (2 subgroups, BK=16)
+    # FP32->FP32 8x8x8 cooperative matrix:
+    # - Direct swizzled + register-prefetched 64x32 (4x2x4sg for M5)
+    # - Shared-memory 32x32 fallback when M % 64 != 0
     for ta in (0, 1):
         for tb in (0, 1):
-            tag = f"s_coop_sm_{'t' if ta else 'n'}{'t' if tb else 'n'}"
-            specs.append((tag, S_COOP_SM, 'vulkan1.2',
+            mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
+            specs.append((f"s_coop_dir_4x2_4sg_{mt}", S_COOP_DIR, 'vulkan1.2',
+                          dict(SG_M=2, SG_N=2, RM=4, RN=2, TA=ta, TB=tb)))
+            specs.append((f"s_coop_sm_{mt}", S_COOP_SM, 'vulkan1.2',
                           dict(SG_M=2, SG_N=1, RM=2, RN=4, BK=16, PAD=4, TA=ta, TB=tb)))
 
     # Portable Vulkan 1.1 shared-memory 64x64 SGEMM (16x16 threads, BK=16)
     for ta in (0, 1):
         for tb in (0, 1):
-            tag = f"s_port_sm_{'t' if ta else 'n'}{'t' if tb else 'n'}"
-            specs.append((tag, S_PORT_SM, 'vulkan1.1', dict(TA=ta, TB=tb)))
+            mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
+            specs.append((f"s_port_sm_{mt}", S_PORT_SM, 'vulkan1.1', dict(TA=ta, TB=tb)))
 
     lines = [
         "// Generated by tools/gemm_shaders.py. Do not edit by hand.",

@@ -29,7 +29,209 @@ __global__ void append_kv(const float* k, const float* v, const int* positions,
     }
 }
 
-__global__ void cached_attention(const float* q, const float* keys, const float* values,
+// Fused KV append and zero-barrier subgroup-reduced online softmax attention.
+// Each 32-lane team owns a stripe of KV positions in registers with coalesced
+// 32-wide loads and combines the 8 teams once at the end. For the newly
+// appended slot every head reads rotated k/v from local shared memory while
+// head % groups == 0 writes keys[slot] and values[slot], avoiding a separate
+// append_kv launch and global barrier.
+__global__ void cached_attention(const float* q, const float* k, const float* v,
+    float* keys, float* values, const int* positions, const float* frequencies,
+    float* out, unsigned heads, unsigned groups, unsigned capacity, unsigned width,
+    unsigned pairs, float scale) {
+    __shared__ float query[256];
+    __shared__ float cur_k[256];
+    __shared__ float cur_v[256];
+    __shared__ float red[256];
+    __shared__ float team_peak[8];
+    __shared__ float team_mass[8];
+    unsigned head = blockIdx.x;
+    unsigned lane = threadIdx.x;
+    unsigned base = head * width;
+    unsigned kvHead = head / groups;
+    unsigned kvSrc = kvHead * width;
+    unsigned cache = kvHead * capacity * width;
+    int pos = positions[head / heads];
+    if (pos < 0 || pos == 2147483647) {
+        for (unsigned j = lane; j < width; j += 256u)
+            out[base + j] = 0.0f;
+        return;
+    }
+    unsigned slot = unsigned(pos) % capacity;
+    unsigned dst = (kvHead * capacity + slot) * width;
+    bool writer = (head % groups) == 0u;
+    for (unsigned j = lane; j < width; j += 256u) {
+        float vv = v[kvSrc + j];
+        cur_v[j] = vv;
+        if (writer) values[dst + j] = vv;
+        if (j >= pairs * 2u) {
+            query[j] = q[base + j];
+            float kk = k[kvSrc + j];
+            cur_k[j] = kk;
+            if (writer) keys[dst + j] = kk;
+        } else if ((j & 1u) == 0u) {
+            float s, c;
+            sincosf(float(pos) * frequencies[j / 2u], &s, &c);
+            float qa = q[base + j], qb = q[base + j + 1u];
+            query[j] = qa * c - qb * s;
+            query[j + 1u] = qa * s + qb * c;
+            float ka = k[kvSrc + j], kb = k[kvSrc + j + 1u];
+            float rk0 = ka * c - kb * s;
+            float rk1 = ka * s + kb * c;
+            cur_k[j] = rk0;
+            cur_k[j + 1u] = rk1;
+            if (writer) {
+                keys[dst + j] = rk0;
+                keys[dst + j + 1u] = rk1;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Once full, all physical slots are visible. Their permutation does
+    // not affect the weighted sum. No uninitialized tail is ever read.
+    unsigned end = unsigned(pos) < capacity ? unsigned(pos) + 1u : capacity;
+    unsigned team = lane >> 5u;
+    unsigned sub = lane & 31u;
+    float peak = -3.40282346e38f;
+    float mass = 0.0f;
+    bool first = true;
+
+    if (width == 64u) {
+        float q0 = query[sub];
+        float q1 = query[sub + 32u];
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (unsigned pos_i = team; pos_i < end; pos_i += 8u) {
+            float k0, k1, v0, v1;
+            if (pos_i == slot) {
+                k0 = cur_k[sub];
+                k1 = cur_k[sub + 32u];
+                v0 = cur_v[sub];
+                v1 = cur_v[sub + 32u];
+            } else {
+                unsigned off = cache + pos_i * 64u + sub;
+                k0 = keys[off];
+                k1 = keys[off + 32u];
+                v0 = values[off];
+                v1 = values[off + 32u];
+            }
+            float dot = q0 * k0 + q1 * k1;
+            dot += __shfl_xor(dot, 16u);
+            dot += __shfl_xor(dot, 8u);
+            dot += __shfl_xor(dot, 4u);
+            dot += __shfl_xor(dot, 2u);
+            dot += __shfl_xor(dot, 1u);
+            float score = dot * scale;
+            float next = first ? score : fmaxf(peak, score);
+            float corr = first ? 0.0f : expf(peak - next);
+            float w = expf(__fsub_rn(score, next));
+            mass = mass * corr + w;
+            a0 = a0 * corr + w * v0;
+            a1 = a1 * corr + w * v1;
+            peak = next;
+            first = false;
+        }
+        if (sub == 0u) {
+            team_peak[team] = peak;
+            team_mass[team] = mass;
+        }
+        __syncthreads();
+        float gpeak = team_peak[0];
+        for (unsigned t = 1u; t < 8u; ++t) gpeak = fmaxf(gpeak, team_peak[t]);
+        float total_mass = 0.0f;
+        for (unsigned t = 0u; t < 8u; ++t)
+            if (team_mass[t] > 0.0f) total_mass += team_mass[t] * expf(team_peak[t] - gpeak);
+        float factor = first ? 0.0f : expf(peak - gpeak);
+        red[team * 32u + sub] = a0 * factor;
+        __syncthreads();
+        if (team == 0u) {
+            float sum = red[sub] + red[32u + sub] + red[64u + sub] + red[96u + sub] +
+                        red[128u + sub] + red[160u + sub] + red[192u + sub] + red[224u + sub];
+            out[base + sub] = sum / total_mass;
+        }
+        __syncthreads();
+        red[team * 32u + sub] = a1 * factor;
+        __syncthreads();
+        if (team == 0u) {
+            float sum = red[sub] + red[32u + sub] + red[64u + sub] + red[96u + sub] +
+                        red[128u + sub] + red[160u + sub] + red[192u + sub] + red[224u + sub];
+            out[base + sub + 32u] = sum / total_mass;
+        }
+    } else {
+        float qreg[8];
+        float acc[8];
+        for (unsigned f = 0u; f < 8u; ++f) {
+            unsigned d = f * 32u + sub;
+            qreg[f] = d < width ? query[d] : 0.0f;
+            acc[f] = 0.0f;
+        }
+        for (unsigned pos_i = team; pos_i < end; pos_i += 8u) {
+            float dot = 0.0f;
+            if (pos_i == slot) {
+                for (unsigned f = 0u; f < 8u; ++f) {
+                    unsigned d = f * 32u + sub;
+                    if (d < width) dot += qreg[f] * cur_k[d];
+                }
+            } else {
+                unsigned off = cache + pos_i * width;
+                for (unsigned f = 0u; f < 8u; ++f) {
+                    unsigned d = f * 32u + sub;
+                    if (d < width) dot += qreg[f] * keys[off + d];
+                }
+            }
+            dot += __shfl_xor(dot, 16u);
+            dot += __shfl_xor(dot, 8u);
+            dot += __shfl_xor(dot, 4u);
+            dot += __shfl_xor(dot, 2u);
+            dot += __shfl_xor(dot, 1u);
+            float score = dot * scale;
+            float next = first ? score : fmaxf(peak, score);
+            float corr = first ? 0.0f : expf(peak - next);
+            float w = expf(__fsub_rn(score, next));
+            mass = mass * corr + w;
+            if (pos_i == slot) {
+                for (unsigned f = 0u; f < 8u; ++f) {
+                    unsigned d = f * 32u + sub;
+                    if (d < width) acc[f] = acc[f] * corr + w * cur_v[d];
+                }
+            } else {
+                unsigned off = cache + pos_i * width;
+                for (unsigned f = 0u; f < 8u; ++f) {
+                    unsigned d = f * 32u + sub;
+                    if (d < width) acc[f] = acc[f] * corr + w * values[off + d];
+                }
+            }
+            peak = next;
+            first = false;
+        }
+        if (sub == 0u) {
+            team_peak[team] = peak;
+            team_mass[team] = mass;
+        }
+        __syncthreads();
+        float gpeak = team_peak[0];
+        for (unsigned t = 1u; t < 8u; ++t) gpeak = fmaxf(gpeak, team_peak[t]);
+        float total_mass = 0.0f;
+        for (unsigned t = 0u; t < 8u; ++t)
+            if (team_mass[t] > 0.0f) total_mass += team_mass[t] * expf(team_peak[t] - gpeak);
+        float factor = first ? 0.0f : expf(peak - gpeak);
+        for (unsigned f = 0u; f < 8u; ++f) {
+            unsigned d = f * 32u + sub;
+            red[team * 32u + sub] = d < width ? acc[f] * factor : 0.0f;
+            __syncthreads();
+            if (team == 0u && d < width) {
+                float sum = red[sub] + red[32u + sub] + red[64u + sub] + red[96u + sub] +
+                            red[128u + sub] + red[160u + sub] + red[192u + sub] + red[224u + sub];
+                out[base + d] = sum / total_mass;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Fallback when subgroup shuffle is unavailable.
+__global__ void cached_attention_noshfl(const float* q, const float* keys, const float* values,
     const int* positions, const float* frequencies, float* out, unsigned heads,
     unsigned groups, unsigned capacity, unsigned width, unsigned pairs, float scale) {
     __shared__ float query[256];
@@ -59,8 +261,6 @@ __global__ void cached_attention(const float* q, const float* keys, const float*
         }
     }
     __syncthreads();
-    // Once full, all physical slots are visible. Their permutation does
-    // not affect the weighted sum. No uninitialized tail is ever read.
     unsigned end = unsigned(pos) < capacity ? unsigned(pos) + 1u : capacity;
     unsigned grp = lane >> 3u;
     unsigned sub = lane & 7u;
@@ -273,11 +473,23 @@ extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* 
                 if (spans[j].length && spans[i].overlaps(spans[j])) return hipErrorInvalidValue;
     }
     const float* freq = pairs ? frequencies : q;
-    auto rc = DECODE_LAUNCH(append_kv, batch * kvHeads, 64, 0, stream, k, v, positions,
-                            freq, keys, values, kvHeads, capacity, width, pairs);
-    if (rc != hipSuccess) return rc;
-    rc = DECODE_LAUNCH(cached_attention, batch * heads, 256, 0, stream, q, keys, values,
-                       positions, freq, out, heads, heads / kvHeads, capacity, width, pairs, scale);
+    bool useShuffle = true;
+#if !defined(__HIP_PLATFORM_AMD__)
+    hipDeviceProp_t props{};
+    useShuffle = hipGetDeviceProperties(&props, 0) == hipSuccess &&
+                 props.hasShuffle && props.warpSize >= 32;
+#endif
+    hipError_t rc = hipSuccess;
+    if (useShuffle) {
+        rc = DECODE_LAUNCH(cached_attention, batch * heads, 256, 0, stream, q, k, v, keys, values,
+                           positions, freq, out, heads, heads / kvHeads, capacity, width, pairs, scale);
+    } else {
+        rc = DECODE_LAUNCH(append_kv, batch * kvHeads, 64, 0, stream, k, v, positions,
+                           freq, keys, values, kvHeads, capacity, width, pairs);
+        if (rc != hipSuccess) return rc;
+        rc = DECODE_LAUNCH(cached_attention_noshfl, batch * heads, 256, 0, stream, q, keys, values,
+                           positions, freq, out, heads, heads / kvHeads, capacity, width, pairs, scale);
+    }
     if (rc != hipSuccess) return rc;
     return DECODE_LAUNCH(advance_positions, (batch + 63) / 64, 64, 0, stream, positions, batch);
 }

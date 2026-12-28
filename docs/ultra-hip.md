@@ -21,6 +21,38 @@ Effective throughput from the optimized medians above:
 - **FP16 1024³ GEMM:** 35.51 TFLOPS (Native 8060S), 22.18 TFLOPS (Aurora 8060S), **42.17 TFLOPS** (M5 Ultra, 1.19× native ROCm, 15.67× vs baseline).
 - **Signed Q4 projection (1 × 4096 × 4096):** 28.81 µs (Native 8060S), 19.68 µs (Aurora 8060S), **22.61 µs** (M5 Ultra, 1.27× native ROCm, 13.20× vs baseline).
 
+## M5 Max follow-up (swizzled/prefetched NAX GEMM and fused zero-barrier attention)
+
+Subsequent tuning on **Apple M5 Max (`ewb-m5`, 40-core G17C, 614 GB/s)** with
+maxed fans replaced the 64×64 shared-memory cooperative-matrix path with a direct
+8-wide L2-swizzled, register-pipelined cooperative-matrix path (zero shared
+memory, zero barriers, all four transpose modes) and fused `append_kv` into a
+zero-barrier `__shfl_xor` online-softmax `cached_attention` kernel (with a
+no-shuffle fallback).
+
+### 21-sample `compare` medians (µs/op, 3 processes)
+
+| Operation | Native 8060S (`amd`) | Aurora 8060S (`compare`) | Aurora M5 Max (`ewb-m5`) | M5 Max / Native ROCm |
+|---|---:|---:|---:|---:|
+| 256-thread triad and sync | 7.35 | 14.56 | 139.47 | 0.05× |
+| FP32 triad, 16,777,216 elements | 896.30 | 966.56 | 378.15 | **2.37×** (533 vs 225 GB/s) |
+| FP32 square GEMM, 1024 | 693.31 | 273.49 | 179.29 | **3.87×** (12.0 vs 3.1 TFLOPS) |
+| FP16 square GEMM, 1024 | 60.46 | 98.14 | 62.47 | 0.97× (34.4 vs 35.5 TFLOPS; 52.4 TF GPU) |
+| Signed Q4 projection, 1 × 4096 × 4096 (8.9 MB) | 30.19 | 19.64 | 27.08 | 1.11× *(8.9 MB fits in 8060S 32 MB MALL)* |
+| Cached attention, 512 positions | 22.25 | 20.08 | 32.81 | 0.68× *(~23.8 µs GPU + ~9 µs sync)* |
+
+### Sustained scaling (1024³–4096³ GEMM and 54 MB DRAM-bound Q4)
+
+| Workload | Native 8060S (ROCm 10.2) | Aurora 8060S (RADV) | Aurora M5 Max (Borealis) | M5 Max / Native ROCm |
+|---|---:|---:|---:|---:|
+| SGEMM 1024³ | 3.09 TFLOPS | 8.11 TFLOPS | **12.01 TFLOPS** | 3.89× *(ROCm gfx1151 SGEMM untuned)* |
+| SGEMM 2048³ | 3.26 TFLOPS | 7.69 TFLOPS | **14.09 TFLOPS** | 4.32× |
+| SGEMM 4096³ | 3.12 TFLOPS | 9.01 TFLOPS | **14.31 TFLOPS** | 4.59× |
+| HGEMM 1024³ | 35.40 TFLOPS | 21.78 TFLOPS | **34.37 TFLOPS** *(52.4 GPU)* | 0.97× |
+| HGEMM 2048³ | 38.65 TFLOPS | 22.37 TFLOPS | **52.07 TFLOPS** *(57.6 GPU)* | **1.35×** |
+| HGEMM 4096³ | 30.86 TFLOPS | 17.80 TFLOPS | **58.64 TFLOPS** *(62.8 GPU)* | **1.90×** |
+| Q4 1 × 4096 × 24576 (54 MB) | 306.2 µs (205.8 GB/s) | 314.7 µs (200.3 GB/s) | **129.6 µs (486.4 GB/s)** | **2.36×** *(vs 2.40× BW ratio)* |
+
 ## What changed
 
 1. **Cooperative-matrix and shared-memory tiled GEMM** ([blas_gemm.cpp](../src/blas_gemm.cpp),
