@@ -45,6 +45,39 @@ class Attention(unittest.TestCase):
         # Only output, dQ, dK and dV are copied back for each invocation.
         self.assertEqual(sum(call.args[-1] == 2 for call in self.transfers.call_args_list), 16)
 
+    def test_grouped_query(self):
+        def model(q, k, v, causal, scale):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=causal,
+                                                  scale=scale, enable_gqa=True)
+
+        compiled = torch.compile(model, backend=backend, fullgraph=True)
+        for batch, heads, groups, causal, scale in [
+                ((), 2, 3, False, None), ((2,), 1, 4, True, .25),
+                ((2, 1), 3, 2, True, -.125)]:
+            args = [torch.randn(*batch, h, width, length).transpose(-2, -1).requires_grad_()
+                    for h, width, length in [(heads * groups, 13, 7), (heads, 13, 11),
+                                             (heads, 9, 11)]]
+            self.products.reset_mock()
+            self.compare(args, compiled(*args, causal, scale), model(*args, causal, scale))
+            # Each product runs once per KV head, even for shared-gradient reductions.
+            self.assertEqual(self.products.call_count, 7)
+            for call in self.products.call_args_list:
+                self.assertEqual(call.args[-1], args[1].numel() // (13 * 11))
+        self.assertEqual(self.dnorm.call_count, 3)
+        self.assertEqual(sum(call.args[-1] == 2 for call in self.transfers.call_args_list), 12)
+
+    def test_grouped_second_order(self):
+        q, k, v = [torch.randn(2, h, n, d, requires_grad=True)
+                   for h, n, d in [(6, 5, 4), (2, 7, 4), (2, 7, 3)]]
+        def second(result):
+            first = torch.autograd.grad(result.sum(), (q, k, v), create_graph=True)
+            return torch.autograd.grad(sum(g.square().sum() for g in first), (q, k, v))
+
+        scores = q @ k.repeat_interleave(3, -3).transpose(-1, -2) * .5
+        ref = scores.softmax(-1) @ v.repeat_interleave(3, -3)
+        torch.testing.assert_close(second(attention(q, k, v, False, .5, True)), second(ref),
+                                   atol=3.e-5, rtol=4.e-5)
+
     def test_second_order(self):
         q, k, v = [torch.randn(2, 5, 4, requires_grad=True) for _ in range(3)]
         def second(result):

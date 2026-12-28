@@ -9,24 +9,34 @@ from aurora_conv import _miopen
 from aurora_torch import F, P
 
 
-def compatible(q, k, v):
+def compatible(q, k, v, enable_gqa=False):
     if not all(isinstance(t, torch.Tensor) and t.device.type == 'cpu'
                and t.dtype == torch.float32 and t.layout == torch.strided
                and not t.is_nested and t.ndim >= 2 and 0 < t.numel() <= 2**31 - 1
                for t in (q, k, v)):
         return False
-    return (q.shape[:-2] == k.shape[:-2] == v.shape[:-2]
+    if enable_gqa:
+        if (q.ndim < 3 or q.ndim != k.ndim or q.shape[:-3] != k.shape[:-3]
+                or q.shape[-3] % k.shape[-3]):
+            return False
+    elif q.shape[:-2] != k.shape[:-2]:
+        return False
+    return (k.shape[:-2] == v.shape[:-2]
             and q.shape[-1] == k.shape[-1] and k.shape[-2] == v.shape[-2]
             and math.prod(q.shape[:-1]) * max(k.shape[-2], v.shape[-1]) <= 2**31 - 1)
 
 
-def _run(q, k, v, causal, scale, grad=None):
-    if not compatible(q, k, v):
-        raise ValueError('expected compatible nonempty FP32 CPU tensors with equal batch dimensions')
+def _run(q, k, v, causal, scale, enable_gqa, grad=None):
+    if not compatible(q, k, v, enable_gqa):
+        raise ValueError('expected compatible nonempty FP32 CPU tensors')
     gpu = _miopen()
     rt = gpu.runtime
-    heads = math.prod(q.shape[:-2])
-    rows, width = q.shape[-2:]
+    # Merge adjacent query heads into the row dimension of their KV head.
+    # The contracting row axis of dK and dV then sums every shared contribution.
+    heads = math.prod(k.shape[:-2])
+    groups = q.shape[-3] // k.shape[-3] if enable_gqa else 1
+    length, width = q.shape[-2:]
+    rows = groups * length
     keys, features = v.shape[-2:]
     with ExitStack() as scope:
         def resource(create, destroy):
@@ -70,7 +80,7 @@ def _run(q, k, v, causal, scale, grad=None):
         # PyTorch aligns a rectangular causal mask to the upper left.
         bias = None
         if causal:
-            bias = q.new_full((rows, keys), -math.inf).triu_(1).expand(heads, -1, -1)
+            bias = q.new_full((length, keys), -math.inf).triu_(1).expand(heads * groups, -1, -1)
         scores = matrix(rows, keys, bias)
         if grad is not None:
             upstream = matrix(rows, features, grad)
@@ -97,25 +107,29 @@ def _run(q, k, v, causal, scale, grad=None):
 
 @torch.library.custom_op('aurora_hip::attention', mutates_args=())
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-              causal: bool, scale: float) -> torch.Tensor:
-    return _run(q, k, v, causal, scale)
+              causal: bool, scale: float, enable_gqa: bool = False) -> torch.Tensor:
+    return _run(q, k, v, causal, scale, enable_gqa)
 
 
 @attention.register_fake
-def _fake(q, k, v, causal, scale):
-    if not compatible(q, k, v):
+def _fake(q, k, v, causal, scale, enable_gqa=False):
+    if not compatible(q, k, v, enable_gqa):
         raise ValueError('incompatible attention inputs')
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
 def _save(ctx, inputs, output):
-    q, k, v, ctx.causal, ctx.scale = inputs
+    q, k, v, ctx.causal, ctx.scale, ctx.gqa = inputs
     ctx.save_for_backward(q, k, v)
 
 
 def _backward(ctx, grad):
     q, k, v = ctx.saved_tensors
     if torch.is_grad_enabled():
+        if ctx.gqa:
+            groups = q.shape[-3] // k.shape[-3]
+            k = k.repeat_interleave(groups, dim=-3)
+            v = v.repeat_interleave(groups, dim=-3)
         scores = (q @ k.transpose(-1, -2)) * ctx.scale
         if ctx.causal:
             mask = scores.new_ones(scores.shape[-2:], dtype=torch.bool).triu_(1)
@@ -123,10 +137,14 @@ def _backward(ctx, grad):
         p = scores.softmax(-1)
         dp = grad @ v.transpose(-1, -2)
         ds = p * (dp - (p * dp).sum(-1, keepdim=True)) * ctx.scale
-        grads = ds @ k, ds.transpose(-1, -2) @ q, p.transpose(-1, -2) @ grad
+        dk, dv = ds.transpose(-1, -2) @ q, p.transpose(-1, -2) @ grad
+        if ctx.gqa:
+            dk = dk.unflatten(-3, (-1, groups)).sum(-3)
+            dv = dv.unflatten(-3, (-1, groups)).sum(-3)
+        grads = ds @ k, dk, dv
     else:
-        grads = _run(q, k, v, ctx.causal, ctx.scale, grad)
-    return *grads, None, None
+        grads = _run(q, k, v, ctx.causal, ctx.scale, ctx.gqa, grad)
+    return *grads, None, None, None
 
 
 attention.register_autograd(_backward, setup_context=_save)

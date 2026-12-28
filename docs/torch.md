@@ -194,8 +194,17 @@ The backend lowers `torch.nn.functional.scaled_dot_product_attention`
 for nonempty FP32 CPU tensors with matching leading dimensions. Queries
 and keys share their feature width. Values can have another width. A
 finite scale and upper-left causal masking are supported. Dropout, user
-masks, batch broadcasting, grouped query attention and autocast use the
-original PyTorch operation.
+masks, batch broadcasting and autocast use the original PyTorch operation.
+
+With `enable_gqa=True`, the compiled path also accepts shapes
+`(..., Hq, L, D)`, `(..., Hkv, S, D)` and `(..., Hkv, S, Dv)`.
+Use the same batch dimensions before the head axis and a query head
+count divisible by the key/value head count. This includes multi-query
+attention with a single key/value head. Each key/value head serves
+`Hq / Hkv` consecutive query heads. The GPU treats those query heads as
+extra rows in its batched products, so it stores keys and values once
+and sums their gradients over all sharing heads. A causal mask restarts
+at row zero for each query head.
 
 The [implementation](../python/aurora_attention.py) packs strided inputs
 and submits two batched matrix products around an in-place MIOpen

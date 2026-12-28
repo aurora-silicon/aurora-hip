@@ -242,11 +242,11 @@ def _functional_relu(input, inplace=False):
 
 def _attention(query, key, value, attn_mask=None, dropout_p=0., is_causal=False, *,
                scale=None, enable_gqa=False):
-    if (attn_mask is None and dropout_p == 0 and not enable_gqa
-            and _eligible(query, key, value) and compatible(query, key, value)
+    if (attn_mask is None and dropout_p == 0
+            and _eligible(query, key, value) and compatible(query, key, value, enable_gqa)
             and (scale is None or isinstance(scale, (int, float)) and math.isfinite(scale))):
         factor = query.shape[-1] ** -0.5 if scale is None else float(scale)
-        return attention(query, key, value, is_causal, factor)
+        return attention(query, key, value, is_causal, factor, enable_gqa)
     return F.scaled_dot_product_attention(query, key, value, attn_mask, dropout_p, is_causal,
                                           scale=scale, enable_gqa=enable_gqa)
 
