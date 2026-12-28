@@ -133,3 +133,27 @@ includes all three Triton export, validation and native execution paths.
 With FP16 disabled separately, the half module exported and validated
 and its native execution test skipped as expected. All Python compilation
 took place on Framework.
+
+## 2026-12-28, local revision b1feab6
+
+The M1, M4, M5 Max and M5 Ultra each passed the same 42 ARM64 programs
+on daily41 with Borealis 2084903cff9. The suite adds test_vectors,
+test_scan and test_miopen to the 39-program set above. Vector checks
+include eight- and sixteen-byte subviews and v6 module argument masks.
+Integer prefix sums cover up to 131,077 elements, in-place operation and
+graph replay. The MIOpen client compares direct, grouped and depthwise
+convolution and gradients for input, filter and bias with CPU references.
+
+Framework passed 59 shared tests and 42 static tests with Clang validation.
+The shared suite includes an independent check with AMD HIP 7.17.0
+targeting gfx1151. AMD's compiler built and ran the unmodified vector
+addition, attention and vector component clients on the Radeon 8060S.
+The scan and MIOpen clients passed syntax checks against the AMD SDK.
+Only Aurora's implementation ran their runtime tests.
+
+On Framework the PyTorch convolution classifier completed eight SGD
+steps, using 84 MIOpen calls and 25 SGEMMs. Its initial training loss was
+1.219054 and validation loss was 0.052030 with 30/30 synthetic examples
+correct. The largest absolute difference from eager PyTorch across the
+checked tensors was 1.67 × 10⁻⁶. The Macs ran the native convolution and
+gradient tests, without the Python training loop.
