@@ -96,6 +96,7 @@ int main() {
             ('tests/templates.hip', ['--hip-preprocess']),
             ('tests/helper_refs.hip', ['--hip-preprocess']),
             ('tests/constexpr.hip', []),
+            ('tests/casts.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),

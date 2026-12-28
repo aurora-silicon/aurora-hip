@@ -49,6 +49,7 @@ def main():
             ('tests/helper_template.hip', []),
             ('tests/helper_refs.hip', []),
             ('tests/constexpr.hip', []),
+            ('tests/casts.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),

@@ -38,8 +38,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   ternaries, `if`, `else`, `for`, `while`, `do … while`, `break`, `continue`
   and `return`. Conditions can use comparisons, local `bool` variables,
   `true` and `false`. Compare integer results with zero when using them
-  as conditions. Use unsigned indices and constructor-style conversions
-  such as `float(i)` and `int(threadIdx.x)`.
+  as conditions. Use unsigned indices. Scalar conversions accept both
+  `float(i)` and `(float)i`.
 - Declare static workgroup arrays at kernel scope with positive constant
   dimensions, for example `__shared__ float tile[8][8 + 1];`. One
   additional array may take its length from the launch configuration
@@ -152,6 +152,20 @@ Nested lists, multidimensional local arrays, variable
 lengths and atomic operations on private storage are unsupported. See
 [the local array test](../tests/local_array.hip) for an example with
 loop indexing and ordered side effects.
+
+## Scalar casts
+
+Use `(float)`, `(int)`, `(unsigned)`, `(unsigned int)` or `(uint32_t)`
+to convert a scalar expression in a kernel or device helper. A cast takes
+one unary expression, including calls, subscripts and component accesses.
+For example, `(int)-input[order[i]] + 2` converts the negated element
+before adding two. To convert the sum, use `(int)(-input[order[i]] + 2)`.
+
+Float-to-integer conversion truncates toward zero. Keep inputs finite and
+in range for the destination type. Pointer, reference, qualified, vector
+and half cast targets are unsupported. Continue to use the explicit half
+conversion intrinsics. See [the cast example](../tests/casts.hip) for
+chained casts and nested helper calls.
 
 ## Local integer constants
 
@@ -704,8 +718,8 @@ header guards around a file are accepted. Use `hipcc --hip-preprocess`
 to expand includes and conditionals before translation. The standalone
 translator cannot see definitions from compiler arguments or headers.
 
-Avoid overloaded names, pointer arithmetic, C-style or named
-casts and block-scoped shared names even after preprocessing. Keep
+Avoid overloaded names, pointer arithmetic, named C++ casts and
+block-scoped shared names even after preprocessing. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.
 

@@ -192,9 +192,18 @@ SPECIAL_MATH = {
     } else {
         // Reduce only nonnegative angles. Some devices round a tiny
         // negative input to a full turn, losing the entire sine.
-        float angle = abs(x);
+        precise float reduced = x;
+        if (abs(x) > 3.14159265 && abs(x) <= 262144.0) {
+            // Split 2*pi into two dyadic terms and a small remainder.
+            // Both leading products are exact for this range of turns.
+            float turns = roundEven(x * 0.15915494309189535);
+            reduced = x - turns * 6.28125;
+            reduced = reduced - turns * 0.001953125;
+            reduced = reduced + turns * 0.00001781782041352307;
+        }
+        float angle = abs(reduced);
         float value = angle < 0.000244140625 ? angle : sin(angle);
-        s = uintBitsToFloat(floatBitsToUint(value) ^ (floatBitsToUint(x) & 0x80000000u));
+        s = uintBitsToFloat(floatBitsToUint(value) ^ (floatBitsToUint(reduced) & 0x80000000u));
         c = cos(angle);
     }
 }""",
@@ -337,8 +346,6 @@ def validate_source(prefix, kernel):
     """Reject code whose meaning depends on a preprocessing step we skip."""
     if '#' in kernel or '\\\n' in kernel:
         raise ValueError('preprocessing inside a kernel is unsupported')
-    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
-        raise ValueError('use constructor conversions such as float(i) instead of C-style casts')
     if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
         raise ValueError('unsupported kernel expression or named cast')
 
@@ -456,7 +463,7 @@ def check_ast(node, array_element=False, constants=None):
     if kind not in {
         None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
         'CUDAGlobalAttr', 'CUDADeviceAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
-        'CXXFunctionalCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
+        'CXXFunctionalCastExpr', 'CStyleCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
         'ExtVectorElementExpr',
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
@@ -918,6 +925,66 @@ def sincos_call(body, start, storage, helpers, masks, references):
     return f'hipvk_sincosf({angle}, {outputs[0]}, {outputs[1]})', end
 
 
+CAST = re.compile(
+    rf'\(\s*((?:(?:const|volatile)\s+)*(?:{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}|'
+    r'bool|double|short|long|char|size_t|int32_t|uint64_t|int64_t|void|signed)'
+    r'(?:\s+(?:short|long|int|char|double|const|volatile)|\s*[*&]\s*(?:const|volatile)?)*)\s*\)')
+CAST_PREFIX = re.compile(r'\s*(?:(?:\+\+|--|[+!~-])\s*)*')
+CAST_POSTFIX = re.compile(r'\s*(\(|\[|\.\s*[xyzw]{1,4}\b|\+\+|--)')
+CAST_PRIMARY = re.compile(
+    rf'{IDENT}|0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?')
+
+
+def cast_group(body, pos, *, call=False):
+    stack = []
+    for i in range(pos, len(body)):
+        ch = body[i]
+        if ch in '([':
+            stack.append(')' if ch == '(' else ']')
+        elif ch in ')]':
+            if stack.pop() != ch:
+                break
+            if not stack:
+                if not call and not body[pos + 1:i].strip():
+                    raise ValueError('empty C-style cast operand')
+                return i + 1
+        elif ch in ';{}' or (ch == ',' and len(stack) == 1 and not call):
+            break
+    raise ValueError('invalid parenthesized expression in C-style cast')
+
+
+def scalar_casts(body):
+    # A C++ cast takes one unary expression, including all postfix calls,
+    # subscripts and components. Rewrite rightmost first so a nested cast
+    # is already a single constructor call when its enclosing cast is read.
+    for match in reversed(list(CAST.finditer(body))):
+        kind = match[1].strip()
+        if not re.fullmatch(TYPE, kind):
+            raise ValueError(f'unsupported C-style cast to {kind}')
+        pos = CAST_PREFIX.match(body, match.end()).end()
+        primary = CAST_PRIMARY.match(body, pos)
+        if primary:
+            pos = primary.end()
+        elif body.startswith('(', pos):
+            pos = cast_group(body, pos)
+        else:
+            raise ValueError('expected scalar operand after C-style cast')
+        while True:
+            postfix = CAST_POSTFIX.match(body, pos)
+            if not postfix:
+                break
+            if postfix[1] in ('(', '['):
+                pos = cast_group(body, postfix.start(1), call=postfix[1] == '(')
+            else:
+                pos = postfix.end()
+        dest = 'unsigned' if shader_type(kind) == 'uint' else kind
+        if match.start() and body[match.start() - 1].isalnum():
+            dest = ' ' + dest
+        operand = body[match.end():pos].strip()
+        body = body[:match.start()] + dest + '(' + operand + ')' + body[pos:]
+    return body
+
+
 def lower_body(body, storage, helpers=(), masks=None, references=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -931,7 +998,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
         rf'|\.\s*[xyzw]{{1,4}}\b'
         rf'|0[xX][0-9a-fA-F]+[uU]?'
         rf'|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?'
-        rf'|{IDENT}|\s+|[+*/%=!<>&|^(){{}}\[\];,?:-]'
+        rf'|{IDENT}|\s+|[+*/%=!<>&|^~(){{}}\[\];,?:-]'
     )
     output = []
     masks = set() if masks is None else masks
@@ -1102,7 +1169,7 @@ def lower_helper(name, result, args, body, helpers):
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
-    body = fold_constants(body, args)
+    body = scalar_casts(fold_constants(body, args))
     refs = {a.name: a.shader_type for a in args if a.reference}
     if refs:
         if result != 'void' or re.search(r'\breturn\b(?!\s*;)', body):
@@ -1122,7 +1189,7 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
-    body = fold_constants(body, args)
+    body = scalar_casts(fold_constants(body, args))
     # Give only float atomic targets a uint view. Every access to a given
     # argument then uses the same descriptor and subview offset.
     add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))

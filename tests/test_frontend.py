@@ -1218,6 +1218,42 @@ class Frontend(unittest.TestCase):
                 hipvk.translate(source)
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_scalar_casts(self, compile_shader):
+        source = (Path(__file__).parent / 'casts.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('float(v_i) * 0.25f', code)
+            self.assertIn('uint(gl_WorkGroupID.x) * gl_WorkGroupSize.x', code)
+            self.assertIn('int(-v_input[hipvk_offset_0 + (uint(v_order[hipvk_offset_1 + (v_i)]))]) + 2', code)
+            self.assertIn('int(hipvk_fn_bias(v_input[hipvk_offset_0 + (v_j)], int((v_i % 5u))))', code)
+            self.assertIn('float(int(v_input[hipvk_offset_0 + (v_j)])) * 0.5f', code)
+
+    def test_cast_precedence(self):
+        for source, expected in [
+            ('(int)-x + y', 'int(-x) + y'),
+            ('(unsigned int)(i + 2) * j', 'unsigned((i + 2)) * j'),
+            ('(float)a[i++].x / 2', 'float(a[i++].x) / 2'),
+            ('(int)++i + (int)i--', 'int(++i) + int(i--)'),
+            ('(int)f(g(x, y), (float)z) < 0', 'int(f(g(x, y), float(z))) < 0'),
+            ('(uint32_t)~b & 3u', 'unsigned(~b) & 3u'),
+            ('return(float)(int)-1.5e-3f;', 'return float(int(-1.5e-3f));'),
+            ('(float)!ok ? 2 : 3', 'float(!ok) ? 2 : 3'),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(hipvk.scalar_casts(source), expected)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_unsupported_casts(self, compile_shader):
+        for expr in ['(float*)a', '(float * const)a', '(const float)x', '(double)x',
+                     '(long long)x', '(long double)x', '(half)x',
+                     '(float2)x', '(int&)x', '(int)&x', '(int)*a', '(int)', '(float)()',
+                     '(float)(x, x)', '(float)a[0', '(float)a', '(int)f(x, y]']:
+            with self.subTest(expr=expr), self.assertRaises(ValueError):
+                hipvk.translate('__global__ void k(float* a, float x) { a[0] = ' + expr + '; }')
+        compile_shader.assert_not_called()
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_preprocessor_and_cast_boundaries(self, compile_shader):
         kernel = '__global__ void f(float* a) { a[0] = float(threadIdx.x); }'
         for guard in ['#ifndef HEADER', '#if !defined(HEADER)']:
@@ -1229,7 +1265,7 @@ class Frontend(unittest.TestCase):
             '#if 0\n' + kernel + '\n#endif',
             '#ifdef FEATURE\n' + kernel + '\n#endif',
             '#ifndef HEADER\n#define HEADER\n#else\n' + kernel + '\n#endif',
-            kernel.replace('float(threadIdx.x)', '(float)threadIdx.x'),
+            kernel.replace('float(threadIdx.x)', '(double)threadIdx.x'),
             kernel.replace('float(threadIdx.x)', 'static_cast<float>(threadIdx.x)'),
             kernel.replace('float(threadIdx.x)', 'sizeof(int)'),
             kernel.replace('a[0]', '\n#if X\na[0]\n#endif\n'),
