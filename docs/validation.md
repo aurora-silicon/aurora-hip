@@ -800,3 +800,36 @@ At 84fa92a, Framework passed all 146 static checks with Clang validation
 and 205 shared checks, excluding the separately run native AMD suite.
 The final driver change only affected host preprocessing and dependency
 scans. The ARM64 suite was repacked successfully after that change.
+
+### December 28, 2026 – compiler guards, fast math and triangular products
+
+At 1090a83, M4 and M5 Max each passed 152 ARM64 programs, four
+capability overrides, live HIPRTC and 78 mapped checks on Linux daily41
+and Vulkan Aurora 2084903cff9. FP32 and Q4 decoders each matched all
+282 tokens. M1 and M5 Ultra were reserved during this round.
+
+The [fast math client](../tests/fast_math.hip) exercised twelve intrinsics
+and checked signed zero, NaN and infinities separately for saturation.
+[Triangular products](../tests/trmm.cpp) covered 48 combinations of side,
+stored triangle, transpose, diagonal and output aliasing. The
+[matrix-normal example](../examples/mapped_correlated.py) applied two
+Cholesky factors to fresh Philox samples on twelve replays. The largest
+absolute difference from FP64 was 1.83e-6 on each Mac. On Framework an
+additional mapped TRMM test with seed 17739 checked 1,928,802 entries
+over 288 replays. Maximum absolute error versus FP64 was below 9.16e-6.
+
+AMD gfx1151 passed 34 syntax checks and 77 native executions in the batch,
+including fast math and TRMM. The rocBLAS device coefficient path ran
+directly on AMD and in a graph on Aurora. The additional
+[guarded kernel](../tests/compiler_guard.hip) selected AMD with the SDK
+and Aurora with the local driver. Its offline module passed spirv-val.
+
+Framework passed all 148 static checks with Clang validation and 208
+shared checks at 1090a83, excluding the separate AMD batch. The downstream
+CMake object test passed with both Ninja and Unix Makefiles. An unchanged
+build reused the object, while changing a nested header changed the
+kernel's last output from 38 to 49. At 092651e, GCC and Clang both built
+and executed a forced device header using -imacros and -include with
+warnings treated as errors. Both headers appeared in the dependency file.
+The driver and downstream package tests passed again on both builds.
+The final forced-include change was checked on Framework only.
