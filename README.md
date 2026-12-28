@@ -79,7 +79,7 @@ throughput claims.
 
 [PyTorch graph lowering](docs/torch.md) supports selected CPU FP16 and FP32 matrix
 operations, FP32 convolution, pooling, activations and attention through `torch.compile`.
-The [convolution classifier](examples/train_conv.py) and [causal attention model](examples/train_attention.py) check training against eager PyTorch. A [Triton adapter](docs/triton.md)
+The [convolution classifier](examples/train_conv.py), [causal attention model](examples/train_attention.py) and [sparse graph classifier](examples/train_graph.py) check training against eager PyTorch. A [Triton adapter](docs/triton.md)
 targets one-dimensional pointwise kernels and row reductions, including
 [softmax](examples/triton_softmax.py). These optional checks can
 use different Python environments.

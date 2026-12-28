@@ -234,3 +234,32 @@ ties, overlapping windows, exported ATen graphs and second derivatives.
 Ceil mode, dilated max pooling, average divisor overrides and unbatched
 inputs stay in PyTorch. Higher-order gradients use native ATen backward
 operators. Each lowered call transfers CPU input and output tensors.
+
+## Sparse graph aggregation
+
+`from aurora_csr import csr_product` exposes a differentiable operation
+on the component tensors of a zero-based CSR matrix. Use PyTorch with
+NumPy and build the shared runtime, hipBLAS and hipSPARSE libraries.
+
+```python
+out = csr_product(a.crow_indices(), a.col_indices(), a.values(), features)
+```
+
+Pass CPU int32 or int64 indices and FP32 values. The dense operand can
+be a vector or a matrix. CPU checks precede narrowing indices to int32.
+Inputs are copied into mapped storage. The result retains its mapping
+through CPU DLPack. The dense gradient uses a second hipSPARSE product
+with a transpose assembled on the CPU. Value gradients use PyTorch
+gathers and products, preserving a gradient per stored entry even when
+columns repeat. This explicit operator works inside `torch.compile`.
+General PyTorch sparse tensor operations have no automatic rewrite.
+
+[The graph training example](../examples/train_graph.py) applies two
+rounds of neighborhood aggregation on an asymmetric graph of 96 vertices.
+It withholds 24 labels during training. Features and connectivity remain
+visible for every vertex. A dense CPU model checks predictions, feature
+and weight gradients and all parameter updates at each step.
+
+```sh
+PYTHONPATH=python python3 -B examples/train_graph.py
+```
