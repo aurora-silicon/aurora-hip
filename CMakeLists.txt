@@ -328,6 +328,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(mapped_solver "${AURORA_NUMPY_PYTHON}" tests/test_mapped_solver.py)
     aurora_python_test(mapped_decode "${AURORA_NUMPY_PYTHON}" tests/test_mapped_decode.py)
     aurora_python_test(mapped_q4 "${AURORA_NUMPY_PYTHON}" tests/test_mapped_q4.py)
+    aurora_python_test(mapped_volume "${AURORA_NUMPY_PYTHON}" tests/test_mapped_volume.py)
     aurora_python_test(mapped_decoder "${AURORA_NUMPY_PYTHON}" examples/mapped_decoder.py)
     aurora_python_test(mapped_stream "${AURORA_NUMPY_PYTHON}" examples/mapped_stream.py)
     aurora_python_test(mapped_tensor "${AURORA_NUMPY_PYTHON}" tests/test_mapped_tensor.py)
