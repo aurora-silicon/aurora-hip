@@ -106,7 +106,7 @@ PACKED_OPS = {
 DEVICE_MARKER = r'(?:(?:inline|static|__forceinline__)\s+)*__device__'
 DEVICE_SIGNATURE = re.compile(
     rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
-    rf'({TYPE})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
+    rf'({TYPE}|void)\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
 )
 SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})'
@@ -212,7 +212,7 @@ MATH = {
     'ceilf': 'ceil', 'fminf': 'min', 'fmaxf': 'max', 'fmaf': 'fma',
 }
 ARGUMENT = re.compile(
-    rf'(?:(const)\s+)?({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\b\s*(\*)?\s*({IDENT})'
+    rf'(?:(const)\s+)?({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\b\s*([*&])?\s*({IDENT})'
 )
 ATOMICS = {
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
@@ -256,6 +256,13 @@ class Argument:
     shader_type: str
     pointer: bool
     readonly: bool
+    reference: bool = False
+
+
+@dataclass(frozen=True)
+class DeviceHelper:
+    args: tuple
+    code: str
 
 
 @dataclass(frozen=True)
@@ -303,7 +310,10 @@ def arguments(params, *, helper=False):
         match = ARGUMENT.fullmatch(declaration)
         if not match:
             raise ValueError(f'unsupported kernel argument {declaration!r}')
-        const, kind, pointer, name = match.groups()
+        const, kind, qualifier, name = match.groups()
+        pointer, reference = qualifier == '*', qualifier == '&'
+        if reference and (not helper or const):
+            raise ValueError('only writable device helper references are supported')
         if kind in BFLOAT and not pointer:
             raise ValueError('bfloat16 parameters must be pointers')
         if kind in HALF and not pointer:
@@ -314,7 +324,7 @@ def arguments(params, *, helper=False):
                 name.startswith('hipvk_') or any(a.name == name for a in result)):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
-                               bool(pointer), bool(const)))
+                               pointer, bool(const), reference))
     if helper and any(a.pointer for a in result):
         raise ValueError('device helpers accept only scalar arguments')
     if not helper and not any(a.pointer for a in result):
@@ -739,24 +749,59 @@ def check_shared_access(body, pos, name, storage):
         raise ValueError(message)
 
 
-def sincos_call(body, start, storage, helpers, masks):
+def writable_locals(prefix, references):
+    # GLSL inout copies through a temporary. Only scalar locals and incoming
+    # references have a unique, stable destination for the whole call.
+    scopes = [dict(references)]
+    declaration = re.compile(
+        rf'[{{}}]|(?:^|(?<=[;{{}}]))\s*(const\s+)?({TYPE})\s+([^;{{}}]+);')
+    for decl in declaration.finditer(prefix):
+        if decl[0] == '{':
+            scopes.append({})
+        elif decl[0] == '}':
+            scopes.pop()
+        else:
+            items, _ = call_arguments('(' + decl[3] + ')', 0, 'local declaration')
+            for item in items:
+                local = re.fullmatch(rf'({IDENT})\s*(?:=.*)?', item, re.S)
+                if local:
+                    scopes[-1][local[1]] = None if decl[1] else shader_type(decl[2])
+    return {name: kind for scope in scopes for name, kind in scope.items()}
+
+
+def validate_reference_calls(body, helpers, references):
+    for name, helper in helpers.items():
+        if not any(arg.reference for arg in helper.args):
+            continue
+        for call in re.finditer(rf'\b{name}\s*(?=\()', body):
+            args, end = call_arguments(body, call.end(), name)
+            prefix = body[:call.start()].rstrip()
+            if (prefix and prefix[-1] not in ';{}') or not body[end:].lstrip().startswith(';'):
+                raise ValueError(f'{name}: reference calls require a standalone statement')
+            if len(args) != len(helper.args) or not all(args):
+                raise ValueError(f'{name}: expected {len(helper.args)} arguments')
+            declared = writable_locals(prefix, references)
+            outputs = set()
+            for formal, value in zip(helper.args, args):
+                if formal.reference:
+                    if declared.get(value) != formal.shader_type:
+                        raise ValueError(f'{name}: expected writable {formal.shader_type} local reference')
+                    if value in outputs:
+                        raise ValueError(f'{name}: reference arguments must be distinct')
+                    outputs.add(value)
+                elif re.search(r'\+\+|--|<<=|>>=|(?<![=!<>])=(?!=)|\batomic\w*\s*\(', value):
+                    raise ValueError(f'{name}: reference calls require side-effect-free inputs')
+
+
+def sincos_call(body, start, storage, helpers, masks, references):
     args, end = call_arguments(body, start, 'sincosf')
     if len(args) != 3 or not args[0]:
         raise ValueError('expected sincosf(angle, &sine, &cosine)')
-    # Accept ordinary local float declarations including "float s, c;".
-    # Global buffers, indexed destinations and other pointer expressions
-    # cannot be passed through GLSL out parameters with this ABI.
-    declared = set()
-    for decl in re.finditer(r'(?:^|(?<=[;{}]))\s*float\s+([^;{}]+);', body[:start]):
-        items, _ = call_arguments('(' + decl[1] + ')', 0, 'local declaration')
-        for item in items:
-            match = re.fullmatch(rf'({IDENT})\s*(?:=.*)?', item, re.S)
-            if match:
-                declared.add(match[1])
+    declared = writable_locals(body[:start], references)
     outputs = []
     for arg in args[1:]:
         address = re.fullmatch(rf'&\s*({IDENT})', arg)
-        if not address or address[1] not in declared or address[1] in storage:
+        if not address or declared.get(address[1]) != 'float' or address[1] in storage:
             raise ValueError('sincosf outputs must be addresses of writable local float variables')
         outputs.append('v_' + address[1])
     if outputs[0] == outputs[1]:
@@ -765,7 +810,7 @@ def sincos_call(body, start, storage, helpers, masks):
     return f'hipvk_sincosf({angle}, {outputs[0]}, {outputs[1]})', end
 
 
-def lower_body(body, storage, helpers=(), masks=None):
+def lower_body(body, storage, helpers=(), masks=None, references=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
@@ -899,7 +944,7 @@ def lower_body(body, storage, helpers=(), masks=None):
             output.append(BIT_OPS[value][2].format(arg))
             continue
         elif value == 'sincosf':
-            expression, pos = sincos_call(body, match.end(), storage, helpers, masks)
+            expression, pos = sincos_call(body, match.end(), storage, helpers, masks, references)
             output.append(expression)
             continue
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
@@ -949,12 +994,19 @@ def lower_helper(name, result, args, body, helpers):
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
-    if not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
-        raise ValueError('device helpers must return a scalar value')
-    parameters = ', '.join(('const ' if arg.readonly else '') +
+    refs = {a.name: a.shader_type for a in args if a.reference}
+    if refs:
+        if result != 'void' or re.search(r'\breturn\b(?!\s*;)', body):
+            raise ValueError('device helpers with references must return void')
+    elif result == 'void' or not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
+        raise ValueError('device helpers without references must return a scalar value')
+    validate_reference_calls(body, helpers, refs)
+    parameters = ', '.join(('inout ' if arg.reference else 'const ' if arg.readonly else '') +
                            f'{arg.shader_type} v_{arg.name}' for arg in args)
-    return (f'{shader_type(result)} hipvk_fn_{name}({parameters}) {{\n'
-            + lower_body(body, {}, helpers) + '\n}')
+    kind = 'void' if refs else shader_type(result)
+    code = (f'{kind} hipvk_fn_{name}({parameters}) {{\n'
+            + lower_body(body, {}, helpers, references=refs) + '\n}')
+    return DeviceHelper(tuple(args), code)
 
 
 def shader(args, body, helpers=None):
@@ -1037,6 +1089,7 @@ def shader(args, body, helpers=None):
         return ''
 
     body = SHARED.sub(declare_shared, body)
+    validate_reference_calls(body, helpers, {})
     main = lower_body(body, storage, helpers)
     # A half-using helper must not require FP16 on unrelated kernels. Calls
     # always point to earlier definitions, so one reverse pass suffices.
@@ -1044,9 +1097,9 @@ def shader(args, body, helpers=None):
     used = set(calls.findall(main))
     for name, definition in reversed(helpers.items()):
         if name in used:
-            used.update(calls.findall(definition))
+            used.update(calls.findall(definition.code))
     # Place helpers before all bindings to prevent accidental capture.
-    lines[2:2] = [code for name, code in helpers.items() if name in used]
+    lines[2:2] = [helper.code for name, helper in helpers.items() if name in used]
     lines.extend(['void main() {', main, '}'])
     if any('hipvk_bf' in line for line in lines):
         # Preserve ordinary float constructors in mixed expressions via overloads.
@@ -1423,7 +1476,7 @@ def specialize_helpers(source, masked):
         if not sig:
             raise ValueError('expected scalar __device__ template definition')
         result, name, params = sig.groups()
-        if not re.fullmatch(TYPE, result) and parameters.get(result) != 'type':
+        if result != 'void' and not re.fullmatch(TYPE, result) and parameters.get(result) != 'type':
             raise ValueError(f'{name}: device helper requires a 32-bit scalar result')
         if (name in parameters or name.startswith(('hipvk_', '__')) or name in MATH
                 or name in ATOMICS or name in BUILTINS or name in BIT_OPS):
@@ -1497,7 +1550,7 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
         signature = pattern.match(masked, marker.start())
         if not signature or marker.start() < start:
             if helper:
-                raise ValueError('expected __device__ scalar name(scalar arguments) { ... }')
+                raise ValueError('expected __device__ result name(scalar arguments) { ... }')
             raise ValueError('expected __global__ void name(arguments) { ... }')
         if helper:
             result, name, params = signature.groups()

@@ -195,6 +195,60 @@ class Frontend(unittest.TestCase):
         self.assertIn('hipvk_fn_weighted(v_values[hipvk_offset_0 + (v_i)]', second)
         self.assertIn('{values}, {aurora::bits(weight), aurora::bits(n), aurora::bits(pivot)}', host)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_helper_references(self, compile_shader):
+        source = (Path(__file__).parent / 'helper_refs.hip').read_text()
+        host = hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        self.assertNotIn('__device__', host)
+        self.assertEqual(host.count('inline hipError_t '), 1)
+        code = compile_shader.call_args.args[0]
+        self.assertIn('void hipvk_fn_sincos_pair(float v_angle, inout float v_s, inout float v_c)', code)
+        self.assertIn('hipvk_sincosf(v_angle, v_s, v_c)', code)
+        self.assertIn('hipvk_fn_sincos_pair(v_angle, v_y, v_x)', code)
+        self.assertIn('void hipvk_fn_adjust(inout int v_index, inout uint v_count)', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_template_reference(self, compile_shader):
+        hipvk.translate("""
+            template<class T> __device__ void twice(T input, T& output) {
+                output = input + input;
+            }
+            __global__ void run(float* a) {
+                float r;
+                twice<float>(a[0], r);
+                a[1] = r;
+            }
+        """)
+        code = compile_shader.call_args.args[0]
+        self.assertIn('void hipvk_fn_aurora_helper_twice_float(float v_input, inout float v_output)', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_invalid_helper_references(self, compile_shader):
+        helper = '__device__ void pair(float x, float& a, float& b) { a = x; b = -x; }'
+        kernel = '__global__ void k(float* data, float p) { float a, b; '
+        for statement, message in [
+            ('pair(p, a, a);', 'distinct'),
+            ('pair(p, data[0], b);', 'writable'),
+            ('pair(p, p, b);', 'writable'),
+            ('pair(p, a + b, b);', 'writable'),
+            ('pair(p, a, 1.0f);', 'writable'),
+            ('int i; pair(p, a, i);', 'writable'),
+            ('{ float t; } pair(p, a, t);', 'writable'),
+            ('{ const float a = 0.0f; pair(p, a, b); }', 'writable'),
+            ('pair(a++, a, b);', 'side-effect-free'),
+            ('pair(p, a);', 'expected 3'),
+            ('data[0] = pair(p, a, b);', 'standalone'),
+        ]:
+            with self.subTest(statement=statement), self.assertRaisesRegex(ValueError, message):
+                hipvk.translate(helper + kernel + statement + '}')
+        with self.assertRaisesRegex(ValueError, 'writable device helper'):
+            hipvk.translate(helper.replace('float& a', 'const float& a') + kernel + '}')
+        with self.assertRaisesRegex(ValueError, 'writable device helper'):
+            hipvk.translate('__global__ void k(float* data, float& val) {}')
+        with self.assertRaisesRegex(ValueError, 'must return void'):
+            hipvk.translate(helper.replace('a = x;', 'return x;') + kernel + '}')
+        compile_shader.assert_not_called()
+
     def test_device_helper_templates(self):
         source = (Path(__file__).parent / 'helper_template.hip').read_text()
         kernels = []

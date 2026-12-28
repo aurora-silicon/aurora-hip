@@ -531,17 +531,44 @@ __global__ void magnitude_squared(const float* x, const float* y, float* out, un
 }
 ```
 
-Functions take zero or more named scalar arguments by value and return
-a scalar. Supported types are `float`, `int`, `unsigned`, `unsigned int`
+Helpers taking only scalar arguments by value return a scalar.
+Supported types are `float`, `int`, `unsigned`, `unsigned int`
 and `uint32_t`. The optional `static`, `inline` and `__forceinline__`
 qualifiers are accepted. The shader compiler controls inlining. Pass
 individual elements to a helper and store the result in the kernel.
-Pointers, references, shared storage, barriers, atomics, recursion,
+Pointers, shared storage, barriers, atomics, recursion,
 forward declarations and overloading are unsupported in helpers.
 
 Helper definitions appear only in shader source, in declaration order.
 They add no launch arguments or entries to HIPRTC bundles. See
 [the two-kernel test](../tests/device.hip) for nested calls and reuse.
+
+### Writable scalar references
+
+A `void` device helper can take one or more writable references to the
+same 32-bit scalar types, alongside ordinary value parameters.
+
+```cpp
+__device__ void sincos_pair(float angle, float& s, float& c) {
+    sincosf(angle, &s, &c);
+}
+
+__global__ void angles(const float* input, float* output) {
+    unsigned i = threadIdx.x;
+    float s, c;
+    sincos_pair(input[i], s, c);
+    output[i] = s + c;
+}
+```
+
+Pass distinct, writable local scalar names of the exact parameter types.
+A helper may forward its own references to another helper. GLSL `inout`
+copies each value in and back out, so initialize a variable before a
+helper reads it. A helper that writes first can accept an uninitialized
+local. Use a standalone call statement with side-effect-free inputs.
+Array elements, kernel parameters, const references and aliased outputs
+are unsupported. See [the reference test](../tests/helper_refs.hip)
+for nested calls and integer updates.
 
 ### Scalar helper templates
 
@@ -674,7 +701,8 @@ Subnormal handling still depends on the Vulkan device.
 ## FP32 special functions
 
 `sincosf(x, &s, &c)` evaluates its angle in radians once and writes
-the sine and cosine to two distinct writable local `float` variables.
+the sine and cosine to two distinct writable local `float` variables
+or forwarded device helper references.
 The helper evaluates the magnitude and restores the sine sign using
 the input sign bit. For |x| < 2⁻¹², the sine is x to FP32 precision. This
 avoids losing tiny negative angles during device argument reduction.
