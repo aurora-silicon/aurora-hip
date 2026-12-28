@@ -220,3 +220,17 @@ Vulkan. Higher derivatives use PyTorch expressions. In-place operations
 and unsupported layouts stay in PyTorch. The convolution training example
 checks both tanh layers in forward and backward in addition to convolution
 and bias calls.
+
+## 2D pooling
+
+The compiler backend lowers max and average pooling on contiguous,
+batched CPU FP32 inputs. It supports rectangular windows and strides,
+symmetric padding per spatial axis, and averages including or excluding
+padded values. Max pooling stores one 32-bit image-plane index per result
+and converts it to PyTorch int64 for `return_indices=True`. Backward
+reuses these saved indices. The [tests](../tests/test_pooling.py) check
+ties, overlapping windows, exported ATen graphs and second derivatives.
+
+Ceil mode, dilated max pooling, average divisor overrides and unbatched
+inputs stay in PyTorch. Higher-order gradients use native ATen backward
+operators. Each lowered call transfers CPU input and output tensors.

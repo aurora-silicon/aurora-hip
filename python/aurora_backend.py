@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from aurora_activation import activation
 from aurora_attention import attention, compatible
 from aurora_conv import conv2d
+from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
 
@@ -104,6 +105,38 @@ def _convolution(input, weight, bias, stride, padding, dilation, transposed, out
                                               transposed, output_padding, groups)
 
 
+def _pair(x):
+    return [x, x] if isinstance(x, int) else list(x)
+
+
+def _poolable(x, ceil_mode):
+    return (_eligible(x) and x.ndim == 4 and x.is_contiguous()
+            and not ceil_mode and 0 < x.numel() <= 2**31 - 1)
+
+
+def _max_pool(input, kernel_size, stride=None, padding=0, dilation=1,
+              ceil_mode=False, return_indices=False):
+    if _poolable(input, ceil_mode) and _pair(dilation) == [1, 1]:
+        step = kernel_size if stride is None or stride == [] else stride
+        y, indices = pool2d(input, _pair(kernel_size), _pair(step), _pair(padding), 0)
+        return (y, indices.long()) if return_indices else y
+    return F.max_pool2d(input, kernel_size, stride, padding, dilation, ceil_mode, return_indices)
+
+
+def _max_indices(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False):
+    return _max_pool(input, kernel_size, stride, padding, dilation, ceil_mode, True)
+
+
+def _avg_pool(input, kernel_size, stride=None, padding=0, ceil_mode=False,
+              count_include_pad=True, divisor_override=None):
+    if _poolable(input, ceil_mode) and divisor_override is None:
+        step = kernel_size if stride is None or stride == [] else stride
+        return pool2d(input, _pair(kernel_size), _pair(step), _pair(padding),
+                      2 if count_include_pad else 1)[0]
+    return F.avg_pool2d(input, kernel_size, stride, padding, ceil_mode,
+                        count_include_pad, divisor_override)
+
+
 def _pointwise(input, mode, native):
     if (_eligible(input) and input.is_contiguous() and 0 < input.numel() <= 2**31 - 1):
         return activation(input, mode)
@@ -176,6 +209,10 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    F.max_pool2d: _max_pool, torch.max_pool2d: _max_pool,
+    torch.ops.aten.max_pool2d.default: _max_pool,
+    torch.ops.aten.max_pool2d_with_indices.default: _max_indices,
+    F.avg_pool2d: _avg_pool, torch.ops.aten.avg_pool2d.default: _avg_pool,
     torch.sigmoid: _sigmoid, torch.ops.aten.sigmoid.default: _sigmoid,
     torch.tanh: _tanh, torch.ops.aten.tanh.default: _tanh,
     torch.relu: _relu, F.relu: _functional_relu, torch.ops.aten.relu.default: _relu,
@@ -197,6 +234,10 @@ _METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _max_pool: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode', 'return_indices'},
+    _max_indices: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode'},
+    _avg_pool: {'input', 'kernel_size', 'stride', 'padding', 'ceil_mode',
+                'count_include_pad', 'divisor_override'},
     _sigmoid: {'input'}, _tanh: {'input'}, _relu: {'input'}, _functional_relu: {'input', 'inplace'},
     _attention: {'query', 'key', 'value', 'attn_mask', 'dropout_p', 'is_causal', 'scale', 'enable_gqa'},
     _softmax: {'input', 'dim', 'dtype'}, _log_softmax: {'input', 'dim', 'dtype'},
