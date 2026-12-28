@@ -987,3 +987,40 @@ Framework passed 163 static and 227 shared tests at f7d8640 and again
 at dea0a3e with the expanded concurrent pool test. The native
 AMD gfx1151 batch passed 34 syntax checks and 91 executions. The shared
 FP32 atomic client also passed separately on AMD.
+
+### December 28, 2026 – driver graph copies, atomics and packed covariance
+
+M4 and M5 Max at 728ce34 and M1 at 8002b45 each passed 171 programs,
+five capability overrides, live HIPRTC and 95 mapped tests on Linux
+daily41 with Vulkan Aurora 2084903cff9. The FP32 and Q4 decoders each
+matched all 282 tokens. M5 Ultra was reserved. These are correctness
+results. No performance measurements were taken.
+
+The only change in 8002b45 expanded the [driver copy test](../tests/driver_volume.cpp).
+It passed again on M4, M5 Max and both Framework builds. The 1,000
+seeded regions transfer 472,290 bytes and check 32,768,000 bytes including
+padding. A separate host comparison matched all member offsets, sizes
+and alignments of both driver descriptors with the local AMD HIP SDK.
+The [graph client](../tests/driver_graph.cpp) changed a source offset
+in the executable without altering the original graph. The SDK marks
+the context getter deprecated. Aurora supports one primary context.
+
+The [signed shared atomics](../tests/shared_signed.hip) and
+[FP32 exchange](../tests/float_exchange.hip) also compiled through HIPRTC.
+All three emitted shaders passed Vulkan 1.1 validation. Exchange checked
+every prior value and the final value for a 1,088-thread global counter
+and two shared counters per block, plus signed zero and a NaN payload.
+
+Each Mac computed projected variance 2.83303 against 2.83304 in FP64
+for the [packed covariance example](../examples/packed_covariance.py).
+An additional Framework sweep with seed 52082 checked 25,259,360 entries
+over 168 graph replays, both triangles and orders through 2,049. Maximum
+absolute error was below 4.42e-8 for rank-one updates and 1.76e-6 for
+matrix-vector products.
+
+Framework passed 168 static tests with Clang validation and 233 shared
+tests at 728ce34, excluding the separately executed AMD suite.
+The gfx1151 AMD HIP run passed 34 syntax checks and 97 client executions,
+including the expanded copy test. The BLAS client uses direct calls on
+AMD and captured operations on Aurora. The driver graph client exercises
+graph editing on both.
