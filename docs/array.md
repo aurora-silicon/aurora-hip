@@ -324,3 +324,62 @@ be FP32. Only the first n entries of each reduced output are defined.
 The [mapped tests](../tests/test_mapped_scan.py) reuse this captured
 graph with different keys and run counts. They check both totals and
 keys against NumPy.
+
+## Reproducible random fills
+
+Build the shared `aurora_hiprand` target alongside `aurora_hipblas` to use
+[aurora_rand](../python/aurora_rand.py). It submits Philox4x32-10 kernels
+directly into existing mapped arrays. No PyTorch dependency is required.
+
+```python
+import aurora_array as ar
+from aurora_rand import Generator
+
+with Generator(seed=1234, offset=8192) as rng, ar.Array((64, 32)) as weights:
+    rng.normal(weights, mean=0, stddev=0.02)
+    ar.synchronize()
+    print(weights.numpy()[0, :4])
+```
+
+Each method queues a fill and returns the supplied array. Use `words(out)`
+for raw int32 or uint32 bit patterns and `uniform(out)` for float32 values
+in (0, 1]. Both `normal(out, mean=0, stddev=1)` and
+`lognormal(out, mean=0, stddev=1)` require an even total number of float32
+elements. For log-normal samples the parameters describe the distribution
+of the natural logarithm. Use finite FP32 parameters and nonnegative
+standard deviation.
+
+Seed and offset default to zero and accept unsigned 64-bit integers.
+`set_offset(i)` moves to absolute word i. `set_seed(seed)` rewinds to the
+configured offset. Each output consumes one word. See [hipRAND sequence
+details](rand.md) for the counter layout and numerical limits.
+
+Inside `ar.capture()` each fill advances the generator once. Replaying
+the graph reproduces the captured samples even after the generator closes.
+For fresh samples on every iteration, fill the input outside capture before
+calling `graph.replay()`. Closing a generator releases its host state.
+Call `ar.synchronize()` before reading results on the CPU.
+
+Run `python3 -B tests/test_mapped_rand.py` with the shared libraries and
+Python path configured as above.
+
+## LayerNorm and RMSNorm
+
+Use `aurora_norm.normalize(x, weight, out, rstd, eps=1.e-5)` to enqueue
+RMSNorm. Supply both `bias=b` and `mean=m` for LayerNorm. All arrays are
+FP32. The weight shape selects a trailing group of dimensions in x.
+Bias has the weight shape and output has the input shape. Each statistic
+uses a flat vector with one element per group. For a 7 × 3 × 103 input,
+weights of shape (3, 103) produce seven statistics and weights of shape
+(103,) produce 21. Use distinct buffers for all outputs. See the
+[graph test](../tests/test_mapped_norm.py) for a chain with both operations.
+
+## Running the mapped suite on another Linux GPU
+
+Build shared libraries for the destination architecture, then run
+`tools/mapped-suite build-shared` on the build host. The resulting
+`build-shared/mapped.tar` includes the libraries and Python tests. Extract
+it in an empty temporary directory on the destination machine and run
+`./run` there. The destination needs a compatible Vulkan driver, Python
+and NumPy. It needs no HIP compiler, PyTorch or system library changes.
+Remove the temporary directory after the checks.

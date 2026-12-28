@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from aurora_activation import activation
 from aurora_attention import attention, compatible
 from aurora_batchnorm import batch_norm
+from aurora_layernorm import layer_norm, rms_norm
 from aurora_conv import conv2d
 import aurora_linalg as la
 from aurora_pool import pool2d
@@ -224,6 +225,17 @@ def _relu(input):
     return _pointwise(input, 3, torch.relu)
 
 
+def _silu(input, inplace=False):
+    return F.silu(input, inplace=True) if inplace else _pointwise(input, 1001, F.silu)
+
+
+def _gelu(input, *, approximate='none'):
+    if approximate not in ('none', 'tanh'):
+        return F.gelu(input, approximate=approximate)
+    return _pointwise(input, 1002 if approximate == 'none' else 1003,
+                      lambda t: F.gelu(t, approximate=approximate))
+
+
 def _functional_relu(input, inplace=False):
     return F.relu(input, inplace=True) if inplace else _relu(input)
 
@@ -286,6 +298,10 @@ _FUNCTIONS = {
     torch.linalg.qr: _qr, torch.ops.aten.linalg_qr.default: _qr,
     torch.sort: sort, torch.argsort: argsort,
     F.batch_norm: batch_norm,
+    F.silu: _silu, torch.ops.aten.silu.default: _silu,
+    F.gelu: _gelu, torch.ops.aten.gelu.default: _gelu,
+    F.layer_norm: layer_norm, torch.layer_norm: layer_norm, torch.ops.aten.layer_norm.default: layer_norm,
+    F.rms_norm: rms_norm, torch.rms_norm: rms_norm, torch.ops.aten.rms_norm.default: rms_norm,
     torch.linalg.solve: _linear_solve, torch.ops.aten.linalg_solve.default: _linear_solve,
     torch.linalg.inv: _inverse, torch.inverse: _inverse, torch.ops.aten.linalg_inv.default: _inverse,
     torch.linalg.cholesky: _cholesky, torch.ops.aten.linalg_cholesky.default: _cholesky,
@@ -324,6 +340,9 @@ _KEYWORDS = {
     sort: {'input', 'dim', 'descending', 'stable'},
     argsort: {'input', 'dim', 'descending', 'stable'},
     batch_norm: {"input", "running_mean", "running_var", "weight", "bias", "training", "momentum", "eps"},
+    _silu: {'input', 'inplace'}, _gelu: {'input', 'approximate'},
+    layer_norm: {"input", "normalized_shape", "weight", "bias", "eps", "cudnn_enable"},
+    rms_norm: {"input", "normalized_shape", "weight", "eps"},
     _linear_solve: {'A', 'B', 'left'}, _inverse: {'A'},
     _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},
     _triangular: {'A', 'B', 'upper', 'left', 'unitriangular'},

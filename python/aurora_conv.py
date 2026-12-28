@@ -46,6 +46,10 @@ class _MIOpen:
         # NCHW descriptors and device pointers are opaque. Momentum and
         # epsilon are doubles even when the tensor elements are FP32.
         bn = (P, I, *([P] * 9))
+        self.rms_forward = _bind(self.lib, "miopenT5LayerNormForward", P, I, *([P] * 4), F, *([P] * 4))
+        self.rms_backward = _bind(self.lib, "miopenT5LayerNormBackward", P, I, P, S, *([P] * 12))
+        self.ln_forward = _bind(self.lib, "miopenLayerNormForward", P, I, *([P] * 6), F, I, *([P] * 6))
+        self.ln_backward = _bind(self.lib, "miopenLayerNormBackward", P, I, P, S, *([P] * 10), I, *([P] * 6))
         self.bn_train = _bind(self.lib, 'miopenBatchNormalizationForwardTraining',
                               *bn, c.c_double, P, P, c.c_double, P, P)
         self.bn_eval = _bind(self.lib, 'miopenBatchNormalizationForwardInference',

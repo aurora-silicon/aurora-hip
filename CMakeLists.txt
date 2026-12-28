@@ -300,6 +300,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(mapped_sort "${AURORA_NUMPY_PYTHON}" tests/test_mapped_sort.py)
     aurora_python_test(mapped_scan "${AURORA_NUMPY_PYTHON}" tests/test_mapped_scan.py)
     aurora_python_test(mapped_solver "${AURORA_NUMPY_PYTHON}" tests/test_mapped_solver.py)
+    aurora_python_test(mapped_norm "${AURORA_NUMPY_PYTHON}" tests/test_mapped_norm.py)
     aurora_python_test(mapped_rand "${AURORA_NUMPY_PYTHON}" tests/test_mapped_rand.py)
     aurora_python_test(mapped_sparse "${AURORA_NUMPY_PYTHON}" tests/test_mapped_sparse.py)
   endif()

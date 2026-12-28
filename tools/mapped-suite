@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Package only the mapped Python bridge, its test inputs and shared libraries.
+set -euo pipefail
+if [[ $# != 1 ]]; then
+    echo "usage: $0 shared-build-directory" >&2
+    exit 2
+fi
+build=$(realpath "$1")
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d "$build/.mapped.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+cat >"$scratch/run" <<'RUN'
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+export LD_LIBRARY_PATH="$PWD" PYTHONPATH="$PWD/python" AURORA_HIP_BUILD_DIR="$PWD"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python3 -B -s - <<'PY'
+import sys
+import unittest
+import numpy as np
+print('Python', sys.version.split()[0], 'NumPy', np.__version__, flush=True)
+suite = unittest.TestSuite(unittest.defaultTestLoader.discover('tests', pattern=pattern)
+                           for pattern in ('test_array.py', 'test_mapped_*.py'))
+if not suite.countTestCases():
+    raise SystemExit('missing tests')
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+sys.exit(not result.wasSuccessful())
+PY
+RUN
+chmod +x "$scratch/run"
+tar -cf "$scratch/mapped.tar" python/aurora_{array,fft,norm,rand,scan,solver,sort,sparse}.py \
+    tests/test_array.py tests/test_mapped_*.py -C "$build" \
+    libaurora_{hip,hipblas,hipfft,hiprand,hipsolver,hipsparse,miopen,rocprim}.so -C "$scratch" run
+mv "$scratch/mapped.tar" "$build/mapped.tar"

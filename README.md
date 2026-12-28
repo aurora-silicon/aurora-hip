@@ -32,6 +32,10 @@ ctest --test-dir build --output-on-failure
 ./build/intervals
 ./build/voxelize
 ./build/normalize
+./build/token_norm
+./build/noise
+./build/restore
+./build/recommend
 ./build/ridge
 ./build/least_squares
 ./build/trajectories
@@ -96,7 +100,7 @@ It checks every circular shift against a direct spatial calculation.
   matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.
-- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, batch normalization, pooling, activations, softmax and their gradients.
+- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, batch normalization, LayerNorm, RMSNorm, pooling, activations, softmax and their gradients.
 - [rocPRIM](docs/scan.md) for stable radix sorts, segmented scans and reductions, selection,
   consecutive duplicate removal and run-length encoding.
 - [hipCUB](docs/hipcub.md) for fourteen device algorithms backed by rocPRIM.
@@ -106,7 +110,7 @@ It checks every circular shift against a direct spatial calculation.
 - [rocFFT](docs/rocfft.md) for default-layout FP32 plans and
   [rocBLAS](docs/rocblas.md) for selected FP32 vector and matrix routines.
   These source adapters use Aurora's FFT and BLAS libraries.
-- [hipRAND](docs/rand.md) for reproducible numerical initialization.
+- [hipRAND and rocRAND](docs/rand.md) for reproducible Philox initialization, including log-normal samples.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR products with dense vectors and matrices.
 - [rocSPARSE](docs/rocsparse.md) for staged CSR products and v2 SpMV, and
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
@@ -129,6 +133,8 @@ complex64 products, FFTs, FP32 dense solves, convolution, pooling, activations a
 attention through `torch.compile` on CPU tensors. The training examples
 compare a [convolution classifier](examples/train_conv.py),
 [causal attention model](examples/train_attention.py),
+[transformer decoder](examples/train_transformer.py),
+[recommendation model](examples/train_recommend.py),
 [Gaussian process](examples/train_gp.py),
 [PageRank parameter fit](examples/train_pagerank.py),
 [quantile fit](examples/train_quantiles.py),

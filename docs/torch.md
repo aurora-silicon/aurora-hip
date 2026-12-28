@@ -472,3 +472,25 @@ fits two factor matrices to 2,330 synthetic ratings. It starts from a
 perturbed version of the generating factors and compares every prediction,
 gradient and update against a dense reference. Its error measures training
 fit on the observed entries only.
+
+## Transformer normalization and activations
+
+The backend recognizes LayerNorm and RMSNorm through modules,
+functional calls and the corresponding default ATen operators. FP32 CPU
+inputs are packed into rows spanning the normalized suffix. LayerNorm
+subtracts the row mean. RMSNorm uses uncentered squares and defaults to
+the FP32 machine epsilon. Both use MIOpen for forward and first backward
+passes. Higher derivatives recompute statistics with PyTorch operations.
+Empty, autocast and unsupported dtype inputs stay in PyTorch.
+
+Contiguous FP32 inputs to functional SiLU and GELU use Aurora activation
+extensions. Both standard GELU and the tanh approximation are supported.
+In-place SiLU stays in PyTorch.
+
+[The decoder example](../examples/train_transformer.py) learns to predict
+the next member of a cycle that can run in either direction. It excludes
+the ambiguous first prediction. Each update compares logits, loss,
+parameter gradients and updated weights against an eager CPU copy. The
+script checks GPU call counts for both kinds of normalization, SiLU,
+matrix products and causal attention. Embedding lookup, residual additions,
+the gating product, loss and SGD remain PyTorch operations on the CPU.

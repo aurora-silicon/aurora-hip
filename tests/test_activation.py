@@ -40,6 +40,24 @@ class Activation(unittest.TestCase):
         torch.testing.assert_close(second(compiled(x)), second(model(x)), atol=2.e-6, rtol=5.e-6)
         self.assertEqual(self.ops[0].call_count, 3)
 
+    def test_gates(self):
+        def model(x):
+            return F.silu(x), F.gelu(x), F.gelu(x, approximate='tanh')
+        run = torch.compile(model, backend=backend, fullgraph=True)
+        x = torch.linspace(-15, 15, 7013, requires_grad=True)
+        for got, ref in zip(run(x), model(x)):
+            torch.testing.assert_close(got, ref, atol=3.e-6, rtol=2.e-6)
+            grad = torch.cos(x.detach())
+            torch.testing.assert_close(torch.autograd.grad(got, x, grad),
+                                       torch.autograd.grad(ref, x, grad),
+                                       atol=3.e-6, rtol=3.e-6)
+        self.assertEqual([op.call_count for op in self.ops], [3, 3])
+        def second(y):
+            dx, = torch.autograd.grad(y.sin().sum(), x, create_graph=True)
+            return torch.autograd.grad(dx.sum(), x)
+        for got, ref in zip(run(x), model(x)):
+            torch.testing.assert_close(second(got), second(ref), atol=6.e-6, rtol=5.e-6)
+
     def test_fallback(self):
         def model(x):
             return F.relu(x, inplace=True), torch.tanh(x)
