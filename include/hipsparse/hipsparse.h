@@ -3,12 +3,33 @@
 #include <hip/hip_runtime.h>
 #include <hip/library_types.h>
 
-// Generic CSR and dense vector descriptors reference caller-owned storage.
+// Generic CSR and dense descriptors reference caller-owned storage.
 using hipsparseHandle_t = void*;
 using hipsparseSpMatDescr_t = struct hipsparseSpMatDescr_st*;
 using hipsparseConstSpMatDescr_t = const hipsparseSpMatDescr_st*;
 using hipsparseDnVecDescr_t = void*;
 using hipsparseConstDnVecDescr_t = const void*;
+
+using hipsparseDnMatDescr_t = void*;
+using hipsparseConstDnMatDescr_t = const void*;
+
+enum hipsparseOrder_t {
+    HIPSPARSE_ORDER_COLUMN = 1,
+    HIPSPARSE_ORDER_COL = 1,
+    HIPSPARSE_ORDER_ROW = 2
+};
+enum hipsparseSpMMAlg_t {
+    HIPSPARSE_SPMM_ALG_DEFAULT = 0,
+    HIPSPARSE_SPMM_COO_ALG1 = 1,
+    HIPSPARSE_SPMM_COO_ALG2 = 2,
+    HIPSPARSE_SPMM_COO_ALG3 = 3,
+    HIPSPARSE_SPMM_CSR_ALG1 = 4,
+    HIPSPARSE_SPMM_COO_ALG4 = 5,
+    HIPSPARSE_SPMM_CSR_ALG2 = 6,
+    HIPSPARSE_SPMM_CSR_ALG3 = 12,
+    HIPSPARSE_SPMM_BLOCKED_ELL_ALG1 = 13,
+    HIPSPARSE_SPMM_BSR_ALG1 = 14
+};
 
 enum hipsparseStatus_t {
     HIPSPARSE_STATUS_SUCCESS = 0,
@@ -78,4 +99,30 @@ hipsparseStatus_t hipsparseSpMV(
     hipsparseHandle_t handle, hipsparseOperation_t op, const void* alpha,
     hipsparseConstSpMatDescr_t mat, hipsparseConstDnVecDescr_t x, const void* beta,
     hipsparseDnVecDescr_t y, hipDataType compute, hipsparseSpMVAlg_t alg, void* workspace);
+
+hipsparseStatus_t hipsparseCreateDnMat(hipsparseDnMatDescr_t* mat, int64_t rows, int64_t cols,
+                                       int64_t ld, void* values, hipDataType type, hipsparseOrder_t order);
+hipsparseStatus_t hipsparseCreateConstDnMat(hipsparseConstDnMatDescr_t* mat, int64_t rows, int64_t cols,
+                                            int64_t ld, const void* values, hipDataType type, hipsparseOrder_t order);
+hipsparseStatus_t hipsparseDestroyDnMat(hipsparseConstDnMatDescr_t mat);
+hipsparseStatus_t hipsparseDnMatGet(hipsparseDnMatDescr_t mat, int64_t* rows, int64_t* cols,
+                                    int64_t* ld, void** values, hipDataType* type, hipsparseOrder_t* order);
+hipsparseStatus_t hipsparseConstDnMatGet(hipsparseConstDnMatDescr_t mat, int64_t* rows, int64_t* cols,
+                                         int64_t* ld, const void** values, hipDataType* type, hipsparseOrder_t* order);
+hipsparseStatus_t hipsparseDnMatGetValues(hipsparseDnMatDescr_t mat, void** values);
+hipsparseStatus_t hipsparseConstDnMatGetValues(hipsparseConstDnMatDescr_t mat, const void** values);
+hipsparseStatus_t hipsparseDnMatSetValues(hipsparseDnMatDescr_t mat, void* values);
+
+hipsparseStatus_t hipsparseSpMM_bufferSize(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, size_t* bytes);
+hipsparseStatus_t hipsparseSpMM_preprocess(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, void* workspace);
+hipsparseStatus_t hipsparseSpMM(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, void* workspace);
 }

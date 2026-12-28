@@ -14,6 +14,12 @@ struct miopenTensorDescriptor {
     int elements() const { return n * c * h * w; }
 };
 
+struct miopenPoolingDescriptor {
+    miopenPoolingMode_t mode{};
+    int kh{}, kw{}, ph{}, pw{}, sh{}, sw{};
+    miopenPoolingWorkspaceIndexMode_t index{};
+};
+
 struct miopenActivationDescriptor {
     miopenActivationMode_t mode{};
     double a{}, b{}, gamma{};
@@ -356,6 +362,84 @@ __global__ void activation_backward(const float* y, const float* dy, const float
         if (mode == 9 && v <= 0.0f) slope = a * expf(v);
         if (mode == 10) slope = v > a && v < b ? 1.0f : 0.0f;
         float value = alpha != 0.0f ? alpha * slope * dy[i] : 0.0f;
+        if (beta != 0.0f) value += beta * dx[i];
+        dx[i] = value;
+    }
+}
+
+// Each window writes its result and, for max training, a single argmax.
+// A strict comparison preserves the first maximum in row-major order.
+__global__ void pool_forward(const float* x, float* y, unsigned* mask, unsigned count,
+                             int ih, int iw, int oh, int ow, int kh, int kw, int ph, int pw,
+                             int sh, int sw, int mode, int save, int image, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        int plane = int(i) / (oh * ow);
+        int top = (int(i) / ow) % oh * sh - ph;
+        int left = int(i) % ow * sw - pw;
+        int bottom = top + kh < ih ? top + kh : ih;
+        int right = left + kw < iw ? left + kw : iw;
+        int firstRow = top > 0 ? top : 0;
+        int firstCol = left > 0 ? left : 0;
+        float result = 0.0f;
+        int winner = -1;
+        for (int row = firstRow; row < bottom; ++row) {
+            for (int col = firstCol; col < right; ++col) {
+                float v = x[(plane * ih + row) * iw + col];
+                if (mode == 0) {
+                    if (winner < 0 || v > result || v != v) {
+                        result = v;
+                        winner = image != 0 ? row * iw + col : (row - top) * kw + (col - left);
+                    }
+                } else {
+                    result += v;
+                }
+            }
+        }
+        if (mode != 0) {
+            int divisor = mode == 1 ? (bottom - firstRow) * (right - firstCol) : kh * kw;
+            result /= float(divisor);
+        }
+        if (save != 0) mask[i] = unsigned(winner);
+        float value = alpha != 0.0f ? alpha * result : 0.0f;
+        if (beta != 0.0f) value += beta * y[i];
+        y[i] = value;
+    }
+}
+
+// Invert window membership so each input gradient has one writer even
+// when the stride is smaller than the pooling window.
+__global__ void pool_backward(const float* dy, const unsigned* mask, float* dx, unsigned count,
+                              int ih, int iw, int oh, int ow, int kh, int kw, int ph, int pw,
+                              int sh, int sw, int mode, int image, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        int plane = int(i) / (ih * iw);
+        int row = (int(i) / iw) % ih + ph;
+        int col = int(i) % iw + pw;
+        int startY = row < kh ? 0 : (row - kh) / sh + 1;
+        int startX = col < kw ? 0 : (col - kw) / sw + 1;
+        int lastY = row / sh < oh ? row / sh : oh - 1;
+        int lastX = col / sw < ow ? col / sw : ow - 1;
+        float sum = 0.0f;
+        for (int oy = startY; oy <= lastY; ++oy) {
+            for (int ox = startX; ox <= lastX; ++ox) {
+                int j = (plane * oh + oy) * ow + ox;
+                if (mode == 0) {
+                    int index = image != 0 ? int(i) % (ih * iw) : (row - oy * sh) * kw + (col - ox * sw);
+                    if (mask[j] == unsigned(index)) sum += dy[j];
+                } else {
+                    int divisor = kh * kw;
+                    if (mode == 1) {
+                        int top = oy * sh - ph;
+                        int left = ox * sw - pw;
+                        int endY = top + kh < ih ? top + kh : ih;
+                        int endX = left + kw < iw ? left + kw : iw;
+                        divisor = (endY - (top > 0 ? top : 0)) * (endX - (left > 0 ? left : 0));
+                    }
+                    sum += dy[j] / float(divisor);
+                }
+            }
+        }
+        float value = alpha != 0.0f ? alpha * sum : 0.0f;
         if (beta != 0.0f) value += beta * dx[i];
         dx[i] = value;
     }
@@ -769,5 +853,144 @@ miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationD
     return status(hipLaunchKernelGGL(activation_backward, blocks(dxDesc->elements()), 128, 0, handle->stream,
         static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<const float*>(x),
         static_cast<float*>(dx), dxDesc->elements(), int(desc->mode), float(desc->a), float(desc->b),
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenCreatePoolingDescriptor(miopenPoolingDescriptor_t* desc) {
+    return create(desc);
+}
+miopenStatus_t miopenDestroyPoolingDescriptor(miopenPoolingDescriptor_t desc) {
+    if (!desc) return miopenStatusBadParm;
+    delete desc;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenSetPoolingIndexType(miopenPoolingDescriptor_t desc, miopenIndexType_t type) {
+    if (!desc) return miopenStatusBadParm;
+    return type == miopenIndexUint32 ? miopenStatusSuccess : miopenStatusNotImplemented;
+}
+miopenStatus_t miopenGetPoolingIndexType(miopenPoolingDescriptor_t desc, miopenIndexType_t* type) {
+    if (!desc || !type) return miopenStatusBadParm;
+    *type = miopenIndexUint32;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSetPoolingWorkSpaceIndexMode(miopenPoolingDescriptor_t desc,
+    miopenPoolingWorkspaceIndexMode_t mode) {
+    if (!desc || (mode != miopenPoolingWorkspaceIndexMask && mode != miopenPoolingWorkspaceIndexImage))
+        return miopenStatusBadParm;
+    desc->index = mode;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetPoolingWorkSpaceIndexMode(miopenPoolingDescriptor_t desc,
+    miopenPoolingWorkspaceIndexMode_t* mode) {
+    if (!desc || !mode) return miopenStatusBadParm;
+    *mode = desc->index;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenSet2dPoolingDescriptor(miopenPoolingDescriptor_t desc, miopenPoolingMode_t mode,
+    int kh, int kw, int ph, int pw, int sh, int sw) {
+    if (!desc || (mode != miopenPoolingMax && mode != miopenPoolingAverage &&
+        mode != miopenPoolingAverageInclusive) || !packed(1, 1, kh, kw) ||
+        ph < 0 || ph >= kh || pw < 0 || pw >= kw || sh <= 0 || sw <= 0) return miopenStatusBadParm;
+    *desc = {mode, kh, kw, ph, pw, sh, sw, desc->index};
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGet2dPoolingDescriptor(miopenPoolingDescriptor_t desc, miopenPoolingMode_t* mode,
+    int* kh, int* kw, int* ph, int* pw, int* sh, int* sw) {
+    if (!desc || !mode || !kh || !kw || !ph || !pw || !sh || !sw) return miopenStatusBadParm;
+    if (!desc->kh) return miopenStatusNotInitialized;
+    *mode = desc->mode;
+    *kh = desc->kh;
+    *kw = desc->kw;
+    *ph = desc->ph;
+    *pw = desc->pw;
+    *sh = desc->sh;
+    *sw = desc->sw;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetPoolingForwardOutputDim(miopenPoolingDescriptor_t desc,
+    miopenTensorDescriptor_t x, int* n, int* c, int* h, int* w) {
+    if (!desc || !x || !n || !c || !h || !w) return miopenStatusBadParm;
+    if (!desc->kh || !x->n) return miopenStatusNotInitialized;
+    int oh = spatial(x->h, desc->kh, desc->ph, desc->sh, 1);
+    int ow = spatial(x->w, desc->kw, desc->pw, desc->sw, 1);
+    if (!packed(x->n, x->c, oh, ow)) return miopenStatusBadParm;
+    *n = x->n;
+    *c = x->c;
+    *h = oh;
+    *w = ow;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenPoolingGetWorkSpaceSize(miopenTensorDescriptor_t y, size_t* bytes) {
+    if (!y || !bytes) return miopenStatusBadParm;
+    if (!y->n) return miopenStatusNotInitialized;
+    *bytes = y->elements() * sizeof(unsigned);
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenPoolingGetWorkSpaceSizeV2(miopenPoolingDescriptor_t desc,
+    miopenTensorDescriptor_t y, size_t* bytes) {
+    if (!desc) return miopenStatusBadParm;
+    if (!desc->kh) return miopenStatusNotInitialized;
+    auto result = miopenPoolingGetWorkSpaceSize(y, bytes);
+    if (result == miopenStatusSuccess && desc->mode != miopenPoolingMax) *bytes = 0;
+    return result;
+}
+
+namespace {
+miopenStatus_t pool_shape(miopenHandle_t handle, miopenPoolingDescriptor_t desc,
+    miopenTensorDescriptor_t x, miopenTensorDescriptor_t y, const void* alpha, const void* beta) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!alpha || !beta) return miopenStatusBadParm;
+    miopenTensorDescriptor expected;
+    auto result = miopenGetPoolingForwardOutputDim(desc, x, &expected.n, &expected.c, &expected.h, &expected.w);
+    if (result != miopenStatusSuccess) return result;
+    return matching(y, &expected) ? miopenStatusSuccess : miopenStatusBadParm;
+}
+} // namespace
+
+miopenStatus_t miopenPoolingForward(miopenHandle_t handle, miopenPoolingDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, bool do_backward, void* workspace, size_t bytes) {
+    auto result = pool_shape(handle, desc, xDesc, yDesc, alpha, beta);
+    if (result != miopenStatusSuccess) return result;
+    Span in{x, xDesc->elements() * sizeof(float)}, out{y, yDesc->elements() * sizeof(float)};
+    if (!in.valid() || !out.valid() || out.overlaps(in)) return miopenStatusBadParm;
+    bool save = do_backward && desc->mode == miopenPoolingMax;
+    if (save) {
+        Span mask{workspace, yDesc->elements() * sizeof(unsigned)};
+        if (bytes < mask.bytes || !mask.valid() || mask.overlaps(in) || mask.overlaps(out))
+            return miopenStatusBadParm;
+    }
+    // All kernel pointers must be bound. With mask writes disabled the
+    // existing output allocation supplies a valid, unused descriptor.
+    return status(hipLaunchKernelGGL(pool_forward, blocks(yDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<float*>(y), static_cast<unsigned*>(save ? workspace : y),
+        yDesc->elements(), xDesc->h, xDesc->w, yDesc->h, yDesc->w, desc->kh, desc->kw,
+        desc->ph, desc->pw, desc->sh, desc->sw, int(desc->mode), int(save), int(desc->index),
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenPoolingBackward(miopenHandle_t handle, miopenPoolingDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, void* workspace) {
+    auto result = pool_shape(handle, desc, xDesc, yDesc, alpha, beta);
+    if (result != miopenStatusSuccess) return result;
+    if (!matching(yDesc, dyDesc) || !matching(xDesc, dxDesc)) return miopenStatusBadParm;
+    Span in{x, xDesc->elements() * sizeof(float)}, out{y, yDesc->elements() * sizeof(float)};
+    Span src{dy, out.bytes}, dst{dx, in.bytes};
+    if (!in.valid() || !out.valid() || !src.valid() || !dst.valid() ||
+        dst.overlaps(in) || dst.overlaps(out) || dst.overlaps(src)) return miopenStatusBadParm;
+    bool maxPool = desc->mode == miopenPoolingMax;
+    if (maxPool) {
+        Span mask{workspace, yDesc->elements() * sizeof(unsigned)};
+        if (!mask.valid() || mask.overlaps(in) || mask.overlaps(out) || mask.overlaps(src) ||
+            mask.overlaps(dst)) return miopenStatusBadParm;
+    }
+    return status(hipLaunchKernelGGL(pool_backward, blocks(dxDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<const unsigned*>(maxPool ? workspace : dy),
+        static_cast<float*>(dx), dxDesc->elements(), xDesc->h, xDesc->w, yDesc->h, yDesc->w,
+        desc->kh, desc->kw, desc->ph, desc->pw, desc->sh, desc->sw, int(desc->mode), int(desc->index),
         *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }

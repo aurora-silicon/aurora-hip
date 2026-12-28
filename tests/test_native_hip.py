@@ -16,7 +16,8 @@ def main():
     # cover Aurora-specific invalid arguments that must not be executed on
     # other implementations, so only compile-check their SDK signatures.
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
-                   'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp'):
+                   'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
+                   'tests/pooling.cpp', 'tests/spmm.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
         # Keep native runtime caches and artifacts private to this run.

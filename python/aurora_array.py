@@ -39,6 +39,7 @@ class _Context:
     def __init__(self):
         default = Path(__file__).resolve().parents[1] / 'build-shared'
         directory = Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve()
+        self.directory = directory
         runtime = c.CDLL(str(directory / 'libaurora_hip.so'))
         blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
         ref = c.POINTER(_P)
@@ -72,6 +73,7 @@ class _Context:
 
         self.sgemm = product('hipblasSgemm', _F)
         self.hgemm = product('hipblasHgemm', _H)
+
         def batched(name, scalar):
             ref = c.POINTER(scalar)
             matrix = (_P, _I, c.c_longlong)

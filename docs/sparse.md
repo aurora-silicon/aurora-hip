@@ -1,4 +1,4 @@
-# CSR sparse matrix–vector multiplication
+# CSR sparse matrix multiplication
 
 Include `<hipsparse/hipsparse.h>` and link `aurora_hipsparse` for the
 generic hipSPARSE subset. `hipsparseSpMV` computes
@@ -6,7 +6,7 @@ generic hipSPARSE subset. `hipsparseSpMV` computes
 Empty rows contribute zero, repeated columns contribute each stored
 entry, and a zero β ignores the previous contents of y.
 
-## Supported inputs
+## Matrix–vector inputs
 
 - Use `HIPSPARSE_OPERATION_NON_TRANSPOSE`, `HIPSPARSE_SPMV_ALG_DEFAULT`
   and `HIP_R_32F` for values, dense vectors and computation. Transposed
@@ -24,7 +24,7 @@ entry, and a zero β ignores the previous contents of y.
   must be disjoint from the inputs. For K = 0, column indices and values
   may be null. Zero-length vectors may also have null storage.
 
-## Calling sequence
+## Matrix–vector calling sequence
 
 Create a handle with `hipsparseCreate` and optionally select a stream
 with `hipsparseSetStream`. Create a CSR matrix with `hipsparseCreateCsr`
@@ -70,15 +70,70 @@ See [the sparse tests](../tests/sparse.cpp) for a complete checked example
 with padded buffers, both index bases and an independent dense reference.
 Run `ctest --test-dir build -R '^sparse$' --output-on-failure`.
 
+## Matrix–matrix products
+
+`hipsparseSpMM` computes **C = α A op(B) + β C**. The sparse matrix A
+uses the same FP32 CSR format and index bases as SpMV. A is M × K,
+op(B) is K × N and C is M × N. Choose
+`HIPSPARSE_OPERATION_NON_TRANSPOSE` for A. For B, choose that operation
+or `HIPSPARSE_OPERATION_TRANSPOSE` with an N × K storage descriptor.
+The implementation changes the indexing of B without copying its data.
+
+B and C can independently use `HIPSPARSE_ORDER_ROW` or
+`HIPSPARSE_ORDER_COL`. The leading dimension counts elements between
+successive rows or columns. For nonempty row-major storage it must be
+at least the number of stored columns. For column-major storage it must
+be at least the number of stored rows. The dimensions, leading dimension
+and span through the last element, including intermediate padding, must
+each fit a signed 32-bit integer. The device storage-buffer range may
+impose a smaller limit. C must be disjoint from A and B. Padding is left
+untouched.
+
+For example, with a validated CSR descriptor `a`, a dense row-major input
+at `rhs` and a column-major result at `dst`, use the following calls.
+Check each return value in application code.
+
+```cpp
+hipsparseConstDnMatDescr_t b{};
+hipsparseDnMatDescr_t c{};
+hipsparseCreateConstDnMat(&b, k, n, n, rhs, HIP_R_32F, HIPSPARSE_ORDER_ROW);
+hipsparseCreateDnMat(&c, m, n, m, dst, HIP_R_32F, HIPSPARSE_ORDER_COL);
+constexpr auto op = HIPSPARSE_OPERATION_NON_TRANSPOSE;
+constexpr auto alg = HIPSPARSE_SPMM_ALG_DEFAULT;
+const float alpha = 1, beta = 0;
+hipsparseSpMM(handle, op, op, &alpha, a, b, &beta, c, HIP_R_32F, alg, nullptr);
+hipStreamSynchronize(stream);
+hipsparseDestroyDnMat(c);
+hipsparseDestroyDnMat(b);
+```
+
+Use `hipsparseSpMM_bufferSize` and `hipsparseSpMM_preprocess` with the
+same arguments and a final size pointer or workspace to check CSR data.
+Preprocessing requires four bytes for nonempty output and waits for
+the validation result. The multiply uses only the default algorithm,
+accepts a null workspace and skips reading C when β is zero. A zero α
+or empty CSR scales C by β. A zero-sized result submits no work.
+
+For graph capture, validate before capture and use host coefficients.
+The graph retains the coefficient values and device addresses from
+capture. Changing values in those buffers affects later replays.
+Rebinding a descriptor with `hipsparseDnMatSetValues` affects future
+calls only. Keep all referenced storage live through the last replay.
+Device coefficients are supported outside capture, with the same wait
+as SpMV. [The SpMM test](../tests/spmm.cpp) checks padded mixed layouts,
+a transposed right operand and graph replay against dense CPU products.
+
 ## CUDA source adapter
 
 Include `<cusparse.h>` and link with the driver's `-lcusparse` alias.
-The adapter exposes the same CSR and dense vector descriptors, pointer
+The adapter exposes the same CSR, dense vector and dense matrix descriptors, pointer
 modes, stream selection, buffer query, preprocessing and multiplication
 under their `cusparse` names. Use `CUDA_R_32F`, `CUSPARSE_INDEX_32I`,
 `CUSPARSE_OPERATION_NON_TRANSPOSE` and `CUSPARSE_SPMV_ALG_DEFAULT`.
 `cusparseGetErrorName` and `cusparseGetErrorString` describe returned
-statuses. The same operation and storage limits apply.
+statuses. For matrix products, use `cusparseCreateDnMat`,
+`CUSPARSE_ORDER_ROW` or `CUSPARSE_ORDER_COL`, `cusparseSpMM` and
+`CUSPARSE_SPMM_ALG_DEFAULT`. The same operation and storage limits apply.
 
 [The CUDA example](../tests/cusparse.cu) creates a one-based matrix with
 an empty row. A CUDA kernel fills the input vector on the same stream

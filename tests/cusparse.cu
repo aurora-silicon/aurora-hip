@@ -74,6 +74,18 @@ int main() {
     auto err = cusparseSpMV(h, op, &alpha, mat, vx, &beta, vy, CUDA_R_64F, alg, scratch);
     CHECK(err == CUSPARSE_STATUS_NOT_SUPPORTED);
     CHECK(std::strcmp(cusparseGetErrorName(err), "CUSPARSE_STATUS_NOT_SUPPORTED") == 0);
+    // The CUDA aliases should accept a zero-width result without storage.
+    cusparseDnMatDescr_t emptyB{}, emptyC{};
+    SPARSE(cusparseCreateDnMat(&emptyB, cols, 0, 0, nullptr, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+    SPARSE(cusparseCreateDnMat(&emptyC, rows, 0, rows, nullptr, CUDA_R_32F, CUSPARSE_ORDER_COL));
+    bytes = 42;
+    SPARSE(cusparseSpMM_bufferSize(h, op, op, &alpha, mat, emptyB, &beta, emptyC, CUDA_R_32F,
+                               CUSPARSE_SPMM_ALG_DEFAULT, &bytes));
+    CHECK(bytes == 0);
+    SPARSE(cusparseSpMM(h, op, op, &alpha, mat, emptyB, &beta, emptyC, CUDA_R_32F,
+                    CUSPARSE_SPMM_ALG_DEFAULT, nullptr));
+    SPARSE(cusparseDestroyDnMat(emptyB));
+    SPARSE(cusparseDestroyDnMat(emptyC));
     SPARSE(cusparseDestroySpMat(mat));
     SPARSE(cusparseDestroyDnVec(vx));
     SPARSE(cusparseDestroyDnVec(vy));

@@ -116,3 +116,29 @@ before capture, avoid nested captures and keep host reads, scalar
 reductions and waits outside the block. Replay uses the default stream.
 The executable retains captured storage even if an intermediate array's
 wrapper closes. Closing the graph releases those references.
+
+## Sparse products
+
+Build the shared `aurora_hipsparse` target as well as hipBLAS.
+`from aurora_sparse import csr` provides a mapped CSR operation.
+
+```python
+with ar.capture() as graph:
+    csr(offsets, columns, values, features, aggregated)
+    ar.gemm(aggregated, weights, result)
+graph.replay()
+ar.synchronize()
+graph.close()
+```
+
+`csr(offsets, columns, values, x, out, *, alpha=1, beta=0, base=0,
+transpose_x=False)` queues `out = alpha * A @ op(x) + beta * out`.
+Use rank-one int32 offsets and columns, flat FP32 values and either two
+FP32 vectors or two row-major FP32 matrices for x and out. The dense
+input matrix can be transposed. Set base to 1 for one-based indices.
+For an entirely empty matrix, use None for both columns and values.
+
+Supply valid [CSR indices](sparse.md) for every replay. Shape and dtype
+checks happen on submission. Index contents are not read back for
+validation. The graph retains mapped storage so changes to values are
+visible on the next replay even after closing the temporary array.

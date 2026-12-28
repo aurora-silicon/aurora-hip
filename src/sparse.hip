@@ -62,6 +62,25 @@ struct Span {
     }
 };
 
+// The dense storage spans include leading-dimension padding between lines.
+hipsparseStatus_t checkStorage(const Context& ctx, hipsparseConstSpMatDescr_t a, Span dense,
+                               Span out, const void* alpha, const void* beta, Span scratch) {
+    if (!out.valid() || !scratch.valid() || out.overlaps(scratch))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (ctx.mode == HIPSPARSE_POINTER_MODE_DEVICE) {
+        for (const void* coeff : {alpha, beta}) {
+            Span scalar{const_cast<void*>(coeff), 1};
+            if (!scalar.valid() || scratch.overlaps(scalar)) return HIPSPARSE_STATUS_INVALID_VALUE;
+        }
+    }
+    for (auto input : {Span{a->offsets, size_t(a->rows) + 1}, Span{a->columns, a->nnz},
+                       Span{a->values, a->nnz}, dense}) {
+        if (!input.valid() || out.overlaps(input) || scratch.overlaps(input))
+            return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
 hipsparseStatus_t check(hipsparseHandle_t h, hipsparseOperation_t op, const void* alpha,
                          hipsparseConstSpMatDescr_t a, const Vector* x, const void* beta,
                          Vector* y, hipDataType compute, hipsparseSpMVAlg_t alg, Span scratch = {}) {
@@ -71,21 +90,39 @@ hipsparseStatus_t check(hipsparseHandle_t h, hipsparseOperation_t op, const void
     if (!a || !x || !y || !alpha || !beta || x->size != a->cols || y->size != a->rows)
         return HIPSPARSE_STATUS_INVALID_VALUE;
     if (!a->rows) return HIPSPARSE_STATUS_SUCCESS;
-    Span out{y->values, y->size};
-    if (!out.valid() || !scratch.valid() || out.overlaps(scratch))
+    return checkStorage(*static_cast<Context*>(h), a, {x->values, x->size}, {y->values, y->size},
+                        alpha, beta, scratch);
+}
+
+struct Matrix {
+    unsigned rows, cols, ld;
+    float* values;
+    hipsparseOrder_t order;
+    unsigned rowStride() const { return order == HIPSPARSE_ORDER_ROW ? ld : 1; }
+    unsigned colStride() const { return order == HIPSPARSE_ORDER_ROW ? 1 : ld; }
+    unsigned elements() const { return rows * cols; }
+    Span span() const {
+        size_t count = rows && cols ? size_t(rows - 1) * rowStride() +
+                                     size_t(cols - 1) * colStride() + 1 : 0;
+        return {values, count};
+    }
+};
+
+hipsparseStatus_t checkMM(hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB,
+                           const void* alpha, hipsparseConstSpMatDescr_t a, const Matrix* b,
+                           const void* beta, Matrix* c, hipDataType compute, hipsparseSpMMAlg_t alg,
+                           Span scratch = {}) {
+    if (!h) return HIPSPARSE_STATUS_NOT_INITIALIZED;
+    if (opA != HIPSPARSE_OPERATION_NON_TRANSPOSE ||
+        (opB != HIPSPARSE_OPERATION_NON_TRANSPOSE && opB != HIPSPARSE_OPERATION_TRANSPOSE) ||
+        compute != HIP_R_32F || alg != HIPSPARSE_SPMM_ALG_DEFAULT)
+        return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    const bool trans = opB == HIPSPARSE_OPERATION_TRANSPOSE;
+    if (!a || !b || !c || !alpha || !beta || c->rows != a->rows ||
+        a->cols != (trans ? b->cols : b->rows) || c->cols != (trans ? b->rows : b->cols))
         return HIPSPARSE_STATUS_INVALID_VALUE;
-    if (static_cast<Context*>(h)->mode == HIPSPARSE_POINTER_MODE_DEVICE) {
-        for (const void* coeff : {alpha, beta}) {
-            Span scalar{const_cast<void*>(coeff), 1};
-            if (!scalar.valid() || scratch.overlaps(scalar)) return HIPSPARSE_STATUS_INVALID_VALUE;
-        }
-    }
-    for (auto input : {Span{a->offsets, size_t(a->rows) + 1}, Span{a->columns, a->nnz},
-                       Span{a->values, a->nnz}, Span{x->values, x->size}}) {
-        if (!input.valid() || out.overlaps(input) || scratch.overlaps(input))
-            return HIPSPARSE_STATUS_INVALID_VALUE;
-    }
-    return HIPSPARSE_STATUS_SUCCESS;
+    if (!c->elements()) return HIPSPARSE_STATUS_SUCCESS;
+    return checkStorage(*static_cast<Context*>(h), a, b->span(), c->span(), alpha, beta, scratch);
 }
 
 // Preprocessing is optional. Validate the structure in parallel and return
@@ -132,6 +169,40 @@ __global__ void csr_spmv(const int* offsets, const int* columns, const float* va
     }
 }
 
+// Traverse each CSR row in storage order for one output column. Effective
+// strides fold a transpose of B into addressing without a staging copy.
+__global__ void csr_spmm(const int* offsets, const int* columns, const float* values,
+                         const float* rhs, float* dst, unsigned total, unsigned width,
+                         unsigned inner, unsigned nnz, int base, unsigned br, unsigned bc,
+                         unsigned cr, unsigned cc, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned row = i / width;
+        unsigned col = i % width;
+        int first = offsets[row];
+        int last = offsets[row + 1u];
+        if (first >= base && first <= last && last <= int(nnz) + base) {
+            float sum = 0.0f;
+            for (int p = first - base; p < last - base; ++p) {
+                int k = columns[p];
+                if (k >= base && unsigned(k) < inner + unsigned(base))
+                    sum += values[p] * rhs[unsigned(k - base) * br + col * bc];
+            }
+            unsigned pos = row * cr + col * cc;
+            float result = alpha * sum;
+            if (beta != 0.0f) result += beta * dst[pos];
+            dst[pos] = result;
+        }
+    }
+}
+
+__global__ void scale_matrix(float* dst, unsigned total, unsigned width, unsigned cr, unsigned cc,
+                             float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned pos = (i / width) * cr + (i % width) * cc;
+        dst[pos] = beta == 0.0f ? 0.0f : beta * dst[pos];
+    }
+}
+
 // Returning a validation result or reading a device coefficient requires a
 // host wait. Reject those paths before enqueuing work into a captured graph.
 hipsparseStatus_t require_uncaptured(hipStream_t stream) {
@@ -150,6 +221,37 @@ hipsparseStatus_t read_scalar(const Context& ctx, const void* ptr, float& out) {
     auto err = hipMemcpyAsync(&out, ptr, sizeof(out), hipMemcpyDeviceToHost, ctx.stream);
     return status(err == hipSuccess ? hipStreamSynchronize(ctx.stream) : err);
 }
+
+hipsparseStatus_t coefficients(const Context& ctx, const void* alpha, const void* beta,
+                               float& a, float& b) {
+    hipsparseStatus_t result;
+    if (ctx.mode == HIPSPARSE_POINTER_MODE_DEVICE) {
+        result = require_uncaptured(ctx.stream);
+        if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    }
+    result = read_scalar(ctx, alpha, a);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    return read_scalar(ctx, beta, b);
+}
+
+hipsparseStatus_t preprocess(hipStream_t stream, hipsparseConstSpMatDescr_t mat, void* workspace) {
+    auto result = require_uncaptured(stream);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    auto errors = static_cast<unsigned*>(workspace);
+    auto err = hipMemsetAsync(errors, 0, sizeof(unsigned), stream);
+    if (err != hipSuccess) return status(err);
+    unsigned grid = groups(std::max(mat->rows, mat->nnz));
+    err = hipLaunchKernelGGL(validate_csr, grid, 128, 0, stream, mat->offsets,
+                             mat->nnz ? mat->columns : mat->offsets, errors,
+                             mat->rows, mat->cols, mat->nnz, mat->base);
+    if (err != hipSuccess) return status(err);
+    unsigned count = 0;
+    err = hipMemcpyAsync(&count, errors, sizeof(count), hipMemcpyDeviceToHost, stream);
+    if (err == hipSuccess) err = hipStreamSynchronize(stream);
+    if (err != hipSuccess) return status(err);
+    return count ? HIPSPARSE_STATUS_INVALID_VALUE : HIPSPARSE_STATUS_SUCCESS;
+}
+
 } // namespace
 
 hipsparseStatus_t hipsparseCreate(hipsparseHandle_t* h) {
@@ -277,22 +379,7 @@ hipsparseStatus_t hipsparseSpMV_preprocess(
     auto result = check(handle, op, alpha, mat, static_cast<const Vector*>(x), beta,
                         static_cast<Vector*>(y), compute, alg, {workspace, 1});
     if (result != HIPSPARSE_STATUS_SUCCESS || !mat->rows) return result;
-    auto stream = static_cast<Context*>(handle)->stream;
-    result = require_uncaptured(stream);
-    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
-    auto errors = static_cast<unsigned*>(workspace);
-    auto err = hipMemsetAsync(errors, 0, sizeof(unsigned), stream);
-    if (err != hipSuccess) return status(err);
-    unsigned grid = groups(std::max(mat->rows, mat->nnz));
-    err = hipLaunchKernelGGL(validate_csr, grid, 128, 0, stream, mat->offsets,
-                             mat->nnz ? mat->columns : mat->offsets, errors,
-                             mat->rows, mat->cols, mat->nnz, mat->base);
-    if (err != hipSuccess) return status(err);
-    unsigned count = 0;
-    err = hipMemcpyAsync(&count, errors, sizeof(count), hipMemcpyDeviceToHost, stream);
-    if (err == hipSuccess) err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) return status(err);
-    return count ? HIPSPARSE_STATUS_INVALID_VALUE : HIPSPARSE_STATUS_SUCCESS;
+    return preprocess(static_cast<Context*>(handle)->stream, mat, workspace);
 }
 
 hipsparseStatus_t hipsparseSpMV(
@@ -304,14 +391,8 @@ hipsparseStatus_t hipsparseSpMV(
     auto result = check(handle, op, alpha, mat, input, beta, output, compute, alg);
     if (result != HIPSPARSE_STATUS_SUCCESS || !mat->rows) return result;
     auto& ctx = *static_cast<Context*>(handle);
-    if (ctx.mode == HIPSPARSE_POINTER_MODE_DEVICE) {
-        result = require_uncaptured(ctx.stream);
-        if (result != HIPSPARSE_STATUS_SUCCESS) return result;
-    }
     float a, b;
-    result = read_scalar(ctx, alpha, a);
-    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
-    result = read_scalar(ctx, beta, b);
+    result = coefficients(ctx, alpha, beta, a, b);
     if (result != HIPSPARSE_STATUS_SUCCESS) return result;
     unsigned grid = groups(mat->rows);
     if (!mat->nnz || a == 0.0f)
@@ -320,4 +401,127 @@ hipsparseStatus_t hipsparseSpMV(
     return status(hipLaunchKernelGGL(csr_spmv, grid, 128, 0, ctx.stream,
                                      mat->offsets, mat->columns, mat->values, input->values,
                                      output->values, mat->rows, mat->cols, mat->nnz, mat->base, a, b));
+}
+
+hipsparseStatus_t hipsparseCreateDnMat(hipsparseDnMatDescr_t* mat, int64_t rows, int64_t cols,
+                                       int64_t ld, void* values, hipDataType type,
+                                       hipsparseOrder_t order) {
+    if (!mat || rows < 0 || cols < 0 || ld < 0 || (rows && cols && !values) ||
+        (order != HIPSPARSE_ORDER_ROW && order != HIPSPARSE_ORDER_COL) ||
+        (rows && cols && ld < (order == HIPSPARSE_ORDER_ROW ? cols : rows)))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (type != HIP_R_32F || rows > INT32_MAX || cols > INT32_MAX || ld > INT32_MAX)
+        return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    Matrix desc{unsigned(rows), unsigned(cols), unsigned(ld), static_cast<float*>(values), order};
+    if (desc.span().count > INT32_MAX) return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    *mat = new (std::nothrow) Matrix(desc);
+    return *mat ? HIPSPARSE_STATUS_SUCCESS : HIPSPARSE_STATUS_ALLOC_FAILED;
+}
+
+hipsparseStatus_t hipsparseCreateConstDnMat(hipsparseConstDnMatDescr_t* mat, int64_t rows,
+                                            int64_t cols, int64_t ld, const void* values,
+                                            hipDataType type, hipsparseOrder_t order) {
+    if (!mat) return HIPSPARSE_STATUS_INVALID_VALUE;
+    hipsparseDnMatDescr_t desc{};
+    auto result = hipsparseCreateDnMat(&desc, rows, cols, ld, const_cast<void*>(values), type, order);
+    if (result == HIPSPARSE_STATUS_SUCCESS) *mat = desc;
+    return result;
+}
+
+hipsparseStatus_t hipsparseDestroyDnMat(hipsparseConstDnMatDescr_t mat) {
+    if (!mat) return HIPSPARSE_STATUS_INVALID_VALUE;
+    delete static_cast<const Matrix*>(mat);
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+hipsparseStatus_t hipsparseConstDnMatGet(hipsparseConstDnMatDescr_t mat, int64_t* rows, int64_t* cols,
+                                         int64_t* ld, const void** values, hipDataType* type,
+                                         hipsparseOrder_t* order) {
+    if (!mat || !rows || !cols || !ld || !values || !type || !order)
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    auto desc = static_cast<const Matrix*>(mat);
+    *rows = desc->rows;
+    *cols = desc->cols;
+    *ld = desc->ld;
+    *values = desc->values;
+    *type = HIP_R_32F;
+    *order = desc->order;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+hipsparseStatus_t hipsparseDnMatGet(hipsparseDnMatDescr_t mat, int64_t* rows, int64_t* cols,
+                                    int64_t* ld, void** values, hipDataType* type,
+                                    hipsparseOrder_t* order) {
+    if (!values) return HIPSPARSE_STATUS_INVALID_VALUE;
+    const void* ptr{};
+    auto result = hipsparseConstDnMatGet(mat, rows, cols, ld, &ptr, type, order);
+    if (result == HIPSPARSE_STATUS_SUCCESS) *values = const_cast<void*>(ptr);
+    return result;
+}
+
+hipsparseStatus_t hipsparseDnMatGetValues(hipsparseDnMatDescr_t mat, void** values) {
+    if (!mat || !values) return HIPSPARSE_STATUS_INVALID_VALUE;
+    *values = static_cast<Matrix*>(mat)->values;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+hipsparseStatus_t hipsparseConstDnMatGetValues(hipsparseConstDnMatDescr_t mat, const void** values) {
+    if (!mat || !values) return HIPSPARSE_STATUS_INVALID_VALUE;
+    *values = static_cast<const Matrix*>(mat)->values;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+hipsparseStatus_t hipsparseDnMatSetValues(hipsparseDnMatDescr_t mat, void* values) {
+    auto desc = static_cast<Matrix*>(mat);
+    if (!desc || (desc->elements() && !values)) return HIPSPARSE_STATUS_INVALID_VALUE;
+    desc->values = static_cast<float*>(values);
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+hipsparseStatus_t hipsparseSpMM_bufferSize(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, size_t* bytes) {
+    if (!bytes) return HIPSPARSE_STATUS_INVALID_VALUE;
+    auto c = static_cast<Matrix*>(matC);
+    auto result = checkMM(handle, opA, opB, alpha, matA, static_cast<const Matrix*>(matB),
+                          beta, c, compute, alg);
+    if (result == HIPSPARSE_STATUS_SUCCESS) *bytes = c->elements() ? sizeof(unsigned) : 0;
+    return result;
+}
+
+hipsparseStatus_t hipsparseSpMM_preprocess(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, void* workspace) {
+    auto c = static_cast<Matrix*>(matC);
+    auto result = checkMM(handle, opA, opB, alpha, matA, static_cast<const Matrix*>(matB),
+                          beta, c, compute, alg, {workspace, 1});
+    if (result != HIPSPARSE_STATUS_SUCCESS || !c->elements()) return result;
+    return preprocess(static_cast<Context*>(handle)->stream, matA, workspace);
+}
+
+hipsparseStatus_t hipsparseSpMM(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, void*) {
+    auto b = static_cast<const Matrix*>(matB);
+    auto c = static_cast<Matrix*>(matC);
+    auto result = checkMM(handle, opA, opB, alpha, matA, b, beta, c, compute, alg);
+    if (result != HIPSPARSE_STATUS_SUCCESS || !c->elements()) return result;
+    auto& ctx = *static_cast<Context*>(handle);
+    float scaleA, scaleC;
+    result = coefficients(ctx, alpha, beta, scaleA, scaleC);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    const unsigned grid = groups(c->elements());
+    if (!matA->nnz || scaleA == 0.0f)
+        return status(hipLaunchKernelGGL(scale_matrix, grid, 128, 0, ctx.stream, c->values,
+                                         c->elements(), c->cols, c->rowStride(), c->colStride(), scaleC));
+    const bool trans = opB == HIPSPARSE_OPERATION_TRANSPOSE;
+    return status(hipLaunchKernelGGL(csr_spmm, grid, 128, 0, ctx.stream,
+                                     matA->offsets, matA->columns, matA->values, b->values, c->values,
+                                     c->elements(), c->cols, matA->cols, matA->nnz, matA->base,
+                                     trans ? b->colStride() : b->rowStride(),
+                                     trans ? b->rowStride() : b->colStride(),
+                                     c->rowStride(), c->colStride(), scaleA, scaleC));
 }

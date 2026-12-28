@@ -1,8 +1,8 @@
-# MIOpen convolution, softmax and activations
+# MIOpen convolution, pooling, softmax and activations
 
 Include `<miopen/miopen.h>` and link the installed CMake target
 `AuroraHIP::miopen` or pass `-lMIOpen` or `-lmiopen` to Aurora's `hipcc`.
-FP32 convolution, softmax, activations and their gradients run on the HIP stream
+FP32 convolution, pooling, softmax, activations and their gradients run on the HIP stream
 associated with the MIOpen handle.
 
 ## Convolution setup
@@ -160,3 +160,61 @@ the descriptor with `miopenDestroyActivationDescriptor` when finished.
 [The activation test](../tests/activation.cpp) compares forward results
 against double-precision functions and checks gradients by finite differences
 away from the thresholds.
+
+## Two-dimensional pooling
+
+Use packed NCHW FP32 tensors. Create a descriptor with
+`miopenCreatePoolingDescriptor`, then call
+`miopenSet2dPoolingDescriptor(pool, mode, kh, kw, ph, pw, sh, sw)`.
+Windows and strides must be positive. Each padding value must be
+nonnegative and smaller than its window dimension. Padding is symmetric
+on each axis and dilation is one. Query the output shape with
+`miopenGetPoolingForwardOutputDim`. Batch and channel counts are unchanged.
+Each spatial extent is `floor((input + 2*pad - window) / stride) + 1`.
+
+| Mode | Forward calculation |
+| --- | --- |
+| `miopenPoolingMax` | Largest input in the window, ignoring padding. Ties select the first value in row-major order. |
+| `miopenPoolingAverage` | Sum divided by the number of valid input elements. |
+| `miopenPoolingAverageInclusive` | Sum divided by the full window area, counting padding as zero. |
+
+For inference use `false, nullptr, 0` for the last three arguments of
+`miopenPoolingForward`. For training, query
+`miopenPoolingGetWorkSpaceSizeV2(pool, yDesc, &bytes)`. Both average modes
+need zero bytes. Max pooling uses one unsigned 32-bit index per output
+element. Allocate that workspace on the device and keep the saved indices
+intact until backward finishes.
+
+**Index compatibility.** Aurora uses `miopenIndexUint32` by default and
+supports only that width. ROCm defaults to 8-bit indices. Set the type
+explicitly and use the V2 size query for portable source. Aurora's legacy
+`miopenPoolingGetWorkSpaceSize` returns the 32-bit max workspace size.
+The default `miopenPoolingWorkspaceIndexMask` stores the winner's offset
+within the window, including its padded positions. To obtain flattened
+offsets within each input H × W plane, set
+`miopenSetPoolingWorkSpaceIndexMode(pool, miopenPoolingWorkspaceIndexImage)`.
+
+A max-pooling training pair can use the following sequence after creating
+the descriptors and allocating input, output and gradient tensors.
+Check the return values at each step in production code.
+
+```cpp
+const float one = 1, zero = 0;
+miopenSetPoolingIndexType(pool, miopenIndexUint32);
+size_t bytes = 0;
+miopenPoolingGetWorkSpaceSizeV2(pool, yDesc, &bytes);
+void* workspace = nullptr;
+hipMalloc(&workspace, bytes);
+miopenPoolingForward(handle, pool, &one, xDesc, x, &zero, yDesc, y, true, workspace, bytes);
+miopenPoolingBackward(handle, pool, &one, yDesc, y, yDesc, dy, xDesc, x,
+                      &zero, xDesc, dx, workspace);
+```
+
+Forward and backward support HIP graph capture. Allocate the workspace
+before capture and keep it alive for every replay. Use disjoint inputs,
+outputs and workspace. Each call applies its own host FP32 alpha and beta.
+Overlapping windows accumulate all contributions to each input gradient.
+Once work completes, free the workspace and destroy the descriptor with
+`miopenDestroyPoolingDescriptor`. [The pooling test](../tests/pooling.cpp)
+compares GPU gradients with a CPU scatter and checks both index formats
+across graph replays.

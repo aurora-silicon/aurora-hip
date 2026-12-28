@@ -1,6 +1,6 @@
 #pragma once
 
-// CUDA source adapter for the generic CSR SpMV operations in Aurora hipSPARSE.
+// CUDA source adapter for the generic CSR operations in Aurora hipSPARSE.
 #include <cuda_runtime.h>
 #include <library_types.h>
 #include <hipsparse/hipsparse.h>
@@ -15,6 +15,10 @@ using cusparsePointerMode_t = hipsparsePointerMode_t;
 using cusparseIndexBase_t = hipsparseIndexBase_t;
 using cusparseIndexType_t = hipsparseIndexType_t;
 using cusparseOperation_t = hipsparseOperation_t;
+using cusparseDnMatDescr_t = hipsparseDnMatDescr_t;
+using cusparseConstDnMatDescr_t = hipsparseConstDnMatDescr_t;
+using cusparseOrder_t = hipsparseOrder_t;
+using cusparseSpMMAlg_t = hipsparseSpMMAlg_t;
 using cusparseSpMVAlg_t = hipsparseSpMVAlg_t;
 
 inline constexpr auto CUSPARSE_STATUS_SUCCESS = HIPSPARSE_STATUS_SUCCESS;
@@ -40,6 +44,18 @@ inline constexpr auto CUSPARSE_INDEX_64I = HIPSPARSE_INDEX_64I;
 inline constexpr auto CUSPARSE_OPERATION_NON_TRANSPOSE = HIPSPARSE_OPERATION_NON_TRANSPOSE;
 inline constexpr auto CUSPARSE_OPERATION_TRANSPOSE = HIPSPARSE_OPERATION_TRANSPOSE;
 inline constexpr auto CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE = HIPSPARSE_OPERATION_CONJUGATE_TRANSPOSE;
+inline constexpr auto CUSPARSE_ORDER_COL = HIPSPARSE_ORDER_COL;
+inline constexpr auto CUSPARSE_ORDER_ROW = HIPSPARSE_ORDER_ROW;
+inline constexpr auto CUSPARSE_SPMM_ALG_DEFAULT = HIPSPARSE_SPMM_ALG_DEFAULT;
+inline constexpr auto CUSPARSE_SPMM_CSR_ALG1 = HIPSPARSE_SPMM_CSR_ALG1;
+inline constexpr auto CUSPARSE_SPMM_CSR_ALG2 = HIPSPARSE_SPMM_CSR_ALG2;
+inline constexpr auto CUSPARSE_SPMM_CSR_ALG3 = HIPSPARSE_SPMM_CSR_ALG3;
+inline constexpr auto CUSPARSE_SPMM_COO_ALG1 = HIPSPARSE_SPMM_COO_ALG1;
+inline constexpr auto CUSPARSE_SPMM_COO_ALG2 = HIPSPARSE_SPMM_COO_ALG2;
+inline constexpr auto CUSPARSE_SPMM_COO_ALG3 = HIPSPARSE_SPMM_COO_ALG3;
+inline constexpr auto CUSPARSE_SPMM_COO_ALG4 = HIPSPARSE_SPMM_COO_ALG4;
+inline constexpr auto CUSPARSE_SPMM_BLOCKED_ELL_ALG1 = HIPSPARSE_SPMM_BLOCKED_ELL_ALG1;
+inline constexpr auto CUSPARSE_SPMM_BSR_ALG1 = HIPSPARSE_SPMM_BSR_ALG1;
 inline constexpr auto CUSPARSE_SPMV_ALG_DEFAULT = HIPSPARSE_SPMV_ALG_DEFAULT;
 inline constexpr auto CUSPARSE_MV_ALG_DEFAULT = HIPSPARSE_SPMV_ALG_DEFAULT;
 inline constexpr auto CUSPARSE_SPMV_COO_ALG1 = HIPSPARSE_SPMV_COO_ALG1;
@@ -63,6 +79,17 @@ inline constexpr auto CUSPARSE_SPMV_COO_ALG2 = HIPSPARSE_SPMV_COO_ALG2;
 #define cusparseDestroyDnVec hipsparseDestroyDnVec
 #define cusparseDnVecSetValues hipsparseDnVecSetValues
 #define cusparseDnVecGetValues hipsparseDnVecGetValues
+#define cusparseCreateDnMat hipsparseCreateDnMat
+#define cusparseCreateConstDnMat hipsparseCreateConstDnMat
+#define cusparseDestroyDnMat hipsparseDestroyDnMat
+#define cusparseDnMatGet hipsparseDnMatGet
+#define cusparseConstDnMatGet hipsparseConstDnMatGet
+#define cusparseDnMatGetValues hipsparseDnMatGetValues
+#define cusparseConstDnMatGetValues hipsparseConstDnMatGetValues
+#define cusparseDnMatSetValues hipsparseDnMatSetValues
+#define cusparseSpMM_bufferSize hipsparseSpMM_bufferSize
+#define cusparseSpMM_preprocess hipsparseSpMM_preprocess
+#define cusparseSpMM hipsparseSpMM
 #define cusparseSpMV_bufferSize hipsparseSpMV_bufferSize
 #define cusparseSpMV_preprocess hipsparseSpMV_preprocess
 #define cusparseSpMV hipsparseSpMV

@@ -2,11 +2,12 @@
 
 #include <hip/hip_runtime.h>
 
-// Source API for FP32 convolution, softmax and activation.
+// Source API for FP32 convolution, pooling, softmax and activation.
 using miopenHandle_t = struct miopenHandle*;
 using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
 using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;
 using miopenActivationDescriptor_t = struct miopenActivationDescriptor*;
+using miopenPoolingDescriptor_t = struct miopenPoolingDescriptor*;
 using miopenAcceleratorQueue_t = hipStream_t;
 
 enum miopenStatus_t {
@@ -25,6 +26,15 @@ enum miopenStatus_t {
 enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
+};
+enum miopenPoolingMode_t {
+    miopenPoolingMax = 0, miopenPoolingAverage = 1, miopenPoolingAverageInclusive = 2
+};
+enum miopenIndexType_t {
+    miopenIndexUint8 = 0, miopenIndexUint16 = 1, miopenIndexUint32 = 2, miopenIndexUint64 = 3
+};
+enum miopenPoolingWorkspaceIndexMode_t {
+    miopenPoolingWorkspaceIndexMask = 0, miopenPoolingWorkspaceIndexImage = 1
 };
 enum miopenActivationMode_t {
     miopenActivationPASTHRU = 0, miopenActivationLOGISTIC = 1, miopenActivationTANH = 2,
@@ -163,4 +173,29 @@ miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationD
     const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
     miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
     const void* beta, miopenTensorDescriptor_t dxDesc, void* dx);
+
+miopenStatus_t miopenCreatePoolingDescriptor(miopenPoolingDescriptor_t* desc);
+miopenStatus_t miopenDestroyPoolingDescriptor(miopenPoolingDescriptor_t desc);
+miopenStatus_t miopenSetPoolingIndexType(miopenPoolingDescriptor_t desc, miopenIndexType_t type);
+miopenStatus_t miopenGetPoolingIndexType(miopenPoolingDescriptor_t desc, miopenIndexType_t* type);
+miopenStatus_t miopenSetPoolingWorkSpaceIndexMode(miopenPoolingDescriptor_t desc,
+    miopenPoolingWorkspaceIndexMode_t mode);
+miopenStatus_t miopenGetPoolingWorkSpaceIndexMode(miopenPoolingDescriptor_t desc,
+    miopenPoolingWorkspaceIndexMode_t* mode);
+miopenStatus_t miopenSet2dPoolingDescriptor(miopenPoolingDescriptor_t desc, miopenPoolingMode_t mode,
+    int kh, int kw, int ph, int pw, int sh, int sw);
+miopenStatus_t miopenGet2dPoolingDescriptor(miopenPoolingDescriptor_t desc, miopenPoolingMode_t* mode,
+    int* kh, int* kw, int* ph, int* pw, int* sh, int* sw);
+miopenStatus_t miopenGetPoolingForwardOutputDim(miopenPoolingDescriptor_t desc,
+    miopenTensorDescriptor_t x, int* n, int* c, int* h, int* w);
+miopenStatus_t miopenPoolingGetWorkSpaceSize(miopenTensorDescriptor_t y, size_t* bytes);
+miopenStatus_t miopenPoolingGetWorkSpaceSizeV2(miopenPoolingDescriptor_t desc,
+    miopenTensorDescriptor_t y, size_t* bytes);
+miopenStatus_t miopenPoolingForward(miopenHandle_t handle, miopenPoolingDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, bool do_backward, void* workspace, size_t bytes);
+miopenStatus_t miopenPoolingBackward(miopenHandle_t handle, miopenPoolingDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, void* workspace);
 }
