@@ -89,6 +89,18 @@ int main() {
         run(driver, ROOT / 'tests' / 'reduce.hip', '-O2', '-o', 'test reduce')
         run(cwd / 'test reduce')
 
+        # Exercise the same clients as the independent AMD SDK check.
+        # Both the build-tree and staged drivers must translate templates
+        # after preprocessing and resolve the public library spellings.
+        for source, flags in [
+            ('tests/templates.hip', ['--hip-preprocess']),
+            ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),
+            ('examples/diffusion.cpp', ['-lhipsparse']),
+            ('examples/attention_graph.cpp', ['-lhipblas', '-lMIOpen']),
+        ]:
+            run(driver, ROOT / source, *flags, '-o', 'client')
+            run(cwd / 'client')
+
         # The selected C++ preprocessor resolves device headers, branches
         # and function-like macros before Clang validation and shader lowering.
         headers = cwd / 'kernel headers'

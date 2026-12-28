@@ -197,3 +197,14 @@ gradients. The CPU constructs the right hand side from a known smooth
 solution and independently recomputes the final residual in double
 precision. The code queries SpMV workspace size and passes a null pointer
 when zero bytes are required. This matters on AMD ROCm.
+
+The driver tests compile the kernel template client with
+`--hip-preprocess` and run the solver, diffusion and attention graph
+through the build-tree and temporary package drivers. To run those
+examples directly from a configured build, use the public library names.
+
+```sh
+tools/hipcc examples/poisson.cpp -lhipsparse -lhipblas -o build/cg
+tools/hipcc examples/diffusion.cpp -lhipsparse -o build/ring
+tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
+```
