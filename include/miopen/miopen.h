@@ -1,0 +1,131 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+// Source API for the direct FP32 convolution path.
+using miopenHandle_t = struct miopenHandle*;
+using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
+using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;
+using miopenAcceleratorQueue_t = hipStream_t;
+
+enum miopenStatus_t {
+    miopenStatusSuccess = 0,
+    miopenStatusNotInitialized = 1,
+    miopenStatusInvalidValue = 2,
+    miopenStatusBadParm = 3,
+    miopenStatusAllocFailed = 4,
+    miopenStatusInternalError = 5,
+    miopenStatusNotImplemented = 6,
+    miopenStatusUnknownError = 7,
+    miopenStatusUnsupportedOp = 8,
+    miopenStatusGpuOperationsSkipped = 9,
+    miopenStatusVersionMismatch = 10
+};
+enum miopenDataType_t {
+    miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
+    miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
+};
+enum miopenConvolutionMode_t {
+    miopenConvolution = 0, miopenTranspose = 1, miopenGroupConv = 2, miopenDepthwise = 3
+};
+enum miopenConvFwdAlgorithm_t {
+    miopenConvolutionFwdAlgoGEMM = 0,
+    miopenConvolutionFwdAlgoDirect = 1,
+    miopenConvolutionFwdAlgoFFT = 2,
+    miopenConvolutionFwdAlgoWinograd = 3,
+    miopenConvolutionFwdAlgoImplicitGEMM = 5
+};
+enum miopenConvBwdDataAlgorithm_t {
+    miopenConvolutionBwdDataAlgoGEMM = 0,
+    miopenConvolutionBwdDataAlgoDirect = 1,
+    miopenConvolutionBwdDataAlgoFFT = 2,
+    miopenConvolutionBwdDataAlgoWinograd = 3,
+    miopenConvolutionBwdDataAlgoImplicitGEMM = 5
+};
+enum miopenConvBwdWeightsAlgorithm_t {
+    miopenConvolutionBwdWeightsAlgoGEMM = 0,
+    miopenConvolutionBwdWeightsAlgoDirect = 1,
+    miopenConvolutionBwdWeightsAlgoWinograd = 3,
+    miopenConvolutionBwdWeightsAlgoImplicitGEMM = 5
+};
+struct miopenConvAlgoPerf_t {
+    union {
+        miopenConvFwdAlgorithm_t fwd_algo;
+        miopenConvBwdDataAlgorithm_t bwd_data_algo;
+        miopenConvBwdWeightsAlgorithm_t bwd_weights_algo;
+    };
+    float time;
+    size_t memory;
+};
+
+extern "C" {
+const char* miopenGetErrorString(miopenStatus_t error);
+miopenStatus_t miopenCreate(miopenHandle_t* handle);
+miopenStatus_t miopenCreateWithStream(miopenHandle_t* handle, miopenAcceleratorQueue_t stream);
+miopenStatus_t miopenDestroy(miopenHandle_t handle);
+miopenStatus_t miopenSetStream(miopenHandle_t handle, miopenAcceleratorQueue_t stream);
+miopenStatus_t miopenGetStream(miopenHandle_t handle, miopenAcceleratorQueue_t* stream);
+
+miopenStatus_t miopenCreateTensorDescriptor(miopenTensorDescriptor_t* desc);
+miopenStatus_t miopenDestroyTensorDescriptor(miopenTensorDescriptor_t desc);
+miopenStatus_t miopenSet4dTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                           int n, int c, int h, int w);
+miopenStatus_t miopenSet4dTensorDescriptorEx(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                             int n, int c, int h, int w, int ns, int cs, int hs, int ws);
+miopenStatus_t miopenGet4dTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
+                                           int* n, int* c, int* h, int* w,
+                                           int* ns, int* cs, int* hs, int* ws);
+miopenStatus_t miopenSetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                         int rank, const int* dims, const int* strides);
+miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
+                                         int* dims, int* strides);
+miopenStatus_t miopenGetTensorDescriptorSize(miopenTensorDescriptor_t desc, int* rank);
+miopenStatus_t miopenGetTensorNumBytes(miopenTensorDescriptor_t desc, size_t* bytes);
+
+miopenStatus_t miopenCreateConvolutionDescriptor(miopenConvolutionDescriptor_t* desc);
+miopenStatus_t miopenDestroyConvolutionDescriptor(miopenConvolutionDescriptor_t desc);
+miopenStatus_t miopenInitConvolutionDescriptor(miopenConvolutionDescriptor_t desc,
+                                              miopenConvolutionMode_t mode, int ph, int pw,
+                                              int sh, int sw, int dh, int dw);
+miopenStatus_t miopenGetConvolutionDescriptor(miopenConvolutionDescriptor_t desc,
+                                             miopenConvolutionMode_t* mode, int* ph, int* pw,
+                                             int* sh, int* sw, int* dh, int* dw);
+miopenStatus_t miopenSetConvolutionGroupCount(miopenConvolutionDescriptor_t desc, int groups);
+miopenStatus_t miopenGetConvolutionGroupCount(miopenConvolutionDescriptor_t desc, int* groups);
+miopenStatus_t miopenGetConvolutionForwardOutputDim(miopenConvolutionDescriptor_t conv,
+                                                   miopenTensorDescriptor_t xDesc,
+                                                   miopenTensorDescriptor_t wDesc,
+                                                   int* n, int* c, int* h, int* w);
+miopenStatus_t miopenConvolutionForwardGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t wDesc, miopenTensorDescriptor_t xDesc,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t yDesc, size_t* bytes);
+miopenStatus_t miopenFindConvolutionForwardAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t yDesc, void* y,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool exhaustive);
+miopenStatus_t miopenConvolutionForward(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenConvFwdAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, void* workspace, size_t bytes);
+miopenStatus_t miopenConvolutionForwardBias(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t bDesc, const void* b, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y);
+miopenStatus_t miopenConvolutionBackwardDataGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t wDesc,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dxDesc, size_t* bytes);
+miopenStatus_t miopenConvolutionBackwardWeightsGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dwDesc, size_t* bytes);
+miopenStatus_t miopenConvolutionBackwardData(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenConvBwdDataAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t dxDesc, void* dx, void* workspace, size_t bytes);
+miopenStatus_t miopenConvolutionBackwardWeights(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenConvolutionDescriptor_t conv, miopenConvBwdWeightsAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t dwDesc, void* dw, void* workspace, size_t bytes);
+miopenStatus_t miopenConvolutionBackwardBias(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, const void* beta,
+    miopenTensorDescriptor_t dbDesc, void* db);
+}

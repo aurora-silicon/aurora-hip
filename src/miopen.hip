@@ -1,0 +1,503 @@
+#include <miopen/miopen.h>
+
+#include <algorithm>
+#include <chrono>
+#include <new>
+
+struct miopenHandle {
+    hipStream_t stream{};
+};
+
+struct miopenTensorDescriptor {
+    int n{}, c{}, h{}, w{};
+    int elements() const { return n * c * h * w; }
+};
+
+struct miopenConvolutionDescriptor {
+    miopenConvolutionMode_t mode{};
+    int ph{}, pw{}, sh{}, sw{}, dh{}, dw{}, groups{};
+};
+
+namespace {
+template<class T> miopenStatus_t create(T** output) {
+    if (!output) return miopenStatusBadParm;
+    *output = new (std::nothrow) T;
+    return *output ? miopenStatusSuccess : miopenStatusAllocFailed;
+}
+
+miopenStatus_t status(hipError_t error) {
+    switch (error) {
+    case hipSuccess: return miopenStatusSuccess;
+    case hipErrorOutOfMemory: return miopenStatusAllocFailed;
+    case hipErrorInvalidValue:
+    case hipErrorInvalidDevicePointer:
+    case hipErrorInvalidResourceHandle: return miopenStatusBadParm;
+    case hipErrorNotSupported:
+    case hipErrorStreamCaptureUnsupported: return miopenStatusNotImplemented;
+    default: return miopenStatusInternalError;
+    }
+}
+
+// Keep both shape products and intermediate shader coordinates in signed
+// 32-bit range. Test before multiplying so invalid host shapes cannot wrap.
+bool packed(int n, int c, int h, int w) {
+    return n > 0 && c > 0 && h > 0 && w > 0 && n <= INT32_MAX / c / h / w;
+}
+
+int spatial(int input, int kernel, int pad, int stride, int dilation) {
+    int64_t padded = int64_t(input) + 2LL * pad;
+    int64_t effective = 1 + int64_t(kernel - 1) * dilation;
+    if (padded > INT32_MAX || padded < effective) return 0;
+    return int((padded - effective) / stride + 1);
+}
+
+miopenStatus_t shape(miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t x,
+                     miopenTensorDescriptor_t w, miopenTensorDescriptor& out) {
+    if (!conv || !x || !w) return miopenStatusBadParm;
+    if (!conv->groups || !x->n || !w->n) return miopenStatusNotInitialized;
+    int g = conv->groups;
+    if (x->c % g || w->n % g || w->c != x->c / g ||
+        (conv->mode == miopenDepthwise && g != x->c)) return miopenStatusBadParm;
+    int oh = spatial(x->h, w->h, conv->ph, conv->sh, conv->dh);
+    int ow = spatial(x->w, w->w, conv->pw, conv->sw, conv->dw);
+    if (!packed(x->n, w->n, oh, ow)) return miopenStatusBadParm;
+    out = {x->n, w->n, oh, ow};
+    return miopenStatusSuccess;
+}
+
+struct Span {
+    const void* ptr;
+    size_t bytes;
+
+    bool valid() const {
+        void* base;
+        size_t size;
+        auto addr = reinterpret_cast<uintptr_t>(ptr);
+        if (!ptr || addr % sizeof(float) ||
+            hipMemGetAddressRange(&base, &size, const_cast<void*>(ptr)) != hipSuccess) return false;
+        return bytes <= size - (addr - reinterpret_cast<uintptr_t>(base));
+    }
+
+    bool overlaps(Span other) const {
+        auto a = reinterpret_cast<uintptr_t>(ptr);
+        auto b = reinterpret_cast<uintptr_t>(other.ptr);
+        return a <= b ? b - a < bytes : a - b < other.bytes;
+    }
+};
+
+unsigned blocks(unsigned elements) { return std::min(65535u, (elements + 127u) / 128u); }
+
+// A lane owns one output, with contiguous lanes traversing the width first.
+// All filters belonging to the same group read the same input channel range.
+__global__ void convolution(const float* x, const float* weights, float* y, unsigned elements,
+                            int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
+                            int kh, int kw, int inputsPerGroup, int outputsPerGroup,
+                            int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
+        int index = int(i);
+        int ox = index % ow;
+        int oy = (index / ow) % oh;
+        int oc = (index / (ow * oh)) % outputs;
+        int batch = index / (ow * oh * outputs);
+        int first = (oc / outputsPerGroup) * inputsPerGroup;
+        int top = oy * sh - ph;
+        int left = ox * sw - pw;
+        float sum = 0.0f;
+        if (alpha != 0.0f) {
+            for (int c = 0; c < inputsPerGroup; ++c) {
+                int image = (batch * channels + first + c) * ih * iw;
+                int filter = (oc * inputsPerGroup + c) * kh * kw;
+                for (int r = 0; r < kh; ++r) {
+                    int iy = top + r * dh;
+                    if (iy >= 0 && iy < ih) {
+                        for (int s = 0; s < kw; ++s) {
+                            int ix = left + s * dw;
+                            if (ix >= 0 && ix < iw)
+                                sum += x[image + iy * iw + ix] * weights[filter + r * kw + s];
+                        }
+                    }
+                }
+            }
+        }
+        float value = alpha * sum;
+        if (beta != 0.0f) value += beta * y[i];
+        y[i] = value;
+    }
+}
+
+// Invert the stride for each candidate filter tap. Only integral output
+// coordinates contributed to this input, including at padded boundaries.
+__global__ void backward_data(const float* dy, const float* weights, float* dx, unsigned elements,
+                              int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
+                              int kh, int kw, int inputsPerGroup, int outputsPerGroup,
+                              int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
+        int index = int(i);
+        int ix = index % iw;
+        int iy = (index / iw) % ih;
+        int ic = (index / (iw * ih)) % channels;
+        int batch = index / (iw * ih * channels);
+        int first = (ic / inputsPerGroup) * outputsPerGroup;
+        float sum = 0.0f;
+        if (alpha != 0.0f) {
+            for (int r = 0; r < kh; ++r) {
+                int row = iy + ph - r * dh;
+                if (row >= 0 && row % sh == 0 && row / sh < oh) {
+                    for (int s = 0; s < kw; ++s) {
+                        int col = ix + pw - s * dw;
+                        if (col >= 0 && col % sw == 0 && col / sw < ow) {
+                            for (int oc = first; oc < first + outputsPerGroup; ++oc) {
+                                int out = ((batch * outputs + oc) * oh + row / sh) * ow + col / sw;
+                                int tap = ((oc * inputsPerGroup + ic % inputsPerGroup) * kh + r) * kw + s;
+                                sum += dy[out] * weights[tap];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        float value = alpha * sum;
+        if (beta != 0.0f) value += beta * dx[i];
+        dx[i] = value;
+    }
+}
+
+// A filter tap has a unique writer. Accumulate over batches and spatial
+// positions without atomic updates or a separate reduction buffer.
+__global__ void backward_weights(const float* dy, const float* x, float* grad, unsigned elements,
+                                 int batches, int channels, int ih, int iw, int outputs, int oh, int ow,
+                                 int kh, int kw, int inputsPerGroup, int outputsPerGroup,
+                                 int ph, int pw, int sh, int sw, int dh, int dw, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x) {
+        int index = int(i);
+        int s = index % kw;
+        int r = (index / kw) % kh;
+        int oc = index / (kh * kw * inputsPerGroup);
+        int ic = (oc / outputsPerGroup) * inputsPerGroup + (index / (kh * kw)) % inputsPerGroup;
+        float sum = 0.0f;
+        if (alpha != 0.0f) {
+            for (int batch = 0; batch < batches; ++batch) {
+                for (int oy = 0; oy < oh; ++oy) {
+                    int iy = oy * sh - ph + r * dh;
+                    if (iy >= 0 && iy < ih) {
+                        for (int ox = 0; ox < ow; ++ox) {
+                            int ix = ox * sw - pw + s * dw;
+                            if (ix >= 0 && ix < iw) {
+                                int image = ((batch * channels + ic) * ih + iy) * iw + ix;
+                                int out = ((batch * outputs + oc) * oh + oy) * ow + ox;
+                                sum += dy[out] * x[image];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        float value = alpha * sum;
+        if (beta != 0.0f) value += beta * grad[i];
+        grad[i] = value;
+    }
+}
+
+__global__ void backward_bias(const float* dy, float* db, unsigned batches, unsigned plane,
+                              unsigned channels, float alpha, float beta) {
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels; c += gridDim.x * blockDim.x) {
+        float sum = 0.0f;
+        if (alpha != 0.0f) {
+            for (unsigned n = 0u; n < batches; ++n)
+                for (unsigned p = 0u; p < plane; ++p)
+                    sum += dy[(n * channels + c) * plane + p];
+        }
+        float value = alpha * sum;
+        if (beta != 0.0f) value += beta * db[c];
+        db[c] = value;
+    }
+}
+
+__global__ void add_bias(const float* bias, float* y, unsigned count, unsigned plane, unsigned channels) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        y[i] += bias[(i / plane) % channels];
+}
+} // namespace
+
+const char* miopenGetErrorString(miopenStatus_t error) {
+    switch (error) {
+    case miopenStatusSuccess: return "Success";
+    case miopenStatusNotInitialized: return "Handle or descriptor not initialized";
+    case miopenStatusInvalidValue: return "Invalid value";
+    case miopenStatusBadParm: return "Invalid parameter, shape or device range";
+    case miopenStatusAllocFailed: return "Allocation failed";
+    case miopenStatusInternalError: return "GPU execution failed";
+    case miopenStatusNotImplemented: return "Unsupported MIOpen operation";
+    default: return "Unknown MIOpen error";
+    }
+}
+
+miopenStatus_t miopenCreate(miopenHandle_t* handle) { return create(handle); }
+miopenStatus_t miopenCreateWithStream(miopenHandle_t* handle, miopenAcceleratorQueue_t stream) {
+    auto result = create(handle);
+    if (result == miopenStatusSuccess) (*handle)->stream = stream;
+    return result;
+}
+miopenStatus_t miopenDestroy(miopenHandle_t handle) {
+    if (!handle) return miopenStatusNotInitialized;
+    delete handle;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSetStream(miopenHandle_t handle, miopenAcceleratorQueue_t stream) {
+    if (!handle) return miopenStatusNotInitialized;
+    handle->stream = stream;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetStream(miopenHandle_t handle, miopenAcceleratorQueue_t* stream) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!stream) return miopenStatusBadParm;
+    *stream = handle->stream;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenCreateTensorDescriptor(miopenTensorDescriptor_t* desc) { return create(desc); }
+miopenStatus_t miopenDestroyTensorDescriptor(miopenTensorDescriptor_t desc) {
+    if (!desc) return miopenStatusBadParm;
+    delete desc;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSet4dTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                           int n, int c, int h, int w) {
+    if (!desc || !packed(n, c, h, w)) return miopenStatusBadParm;
+    if (type != miopenFloat) return miopenStatusNotImplemented;
+    *desc = {n, c, h, w};
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSet4dTensorDescriptorEx(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                             int n, int c, int h, int w, int ns, int cs, int hs, int ws) {
+    if (!desc || !packed(n, c, h, w)) return miopenStatusBadParm;
+    if (ns != c * h * w || cs != h * w || hs != w || ws != 1) return miopenStatusNotImplemented;
+    return miopenSet4dTensorDescriptor(desc, type, n, c, h, w);
+}
+miopenStatus_t miopenGet4dTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
+                                           int* n, int* c, int* h, int* w,
+                                           int* ns, int* cs, int* hs, int* ws) {
+    if (!desc) return miopenStatusBadParm;
+    if (!desc->n) return miopenStatusNotInitialized;
+    if (type) *type = miopenFloat;
+    if (n) *n = desc->n;
+    if (c) *c = desc->c;
+    if (h) *h = desc->h;
+    if (w) *w = desc->w;
+    if (ns) *ns = desc->c * desc->h * desc->w;
+    if (cs) *cs = desc->h * desc->w;
+    if (hs) *hs = desc->w;
+    if (ws) *ws = 1;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t type,
+                                         int rank, const int* d, const int* s) {
+    if (!d) return miopenStatusBadParm;
+    if (rank != 4) return miopenStatusNotImplemented;
+    if (!s) return miopenSet4dTensorDescriptor(desc, type, d[0], d[1], d[2], d[3]);
+    return miopenSet4dTensorDescriptorEx(desc, type, d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3]);
+}
+miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDataType_t* type,
+                                         int* d, int* s) {
+    if (!d || !s) return miopenStatusBadParm;
+    return miopenGet4dTensorDescriptor(desc, type, d, d + 1, d + 2, d + 3, s, s + 1, s + 2, s + 3);
+}
+miopenStatus_t miopenGetTensorDescriptorSize(miopenTensorDescriptor_t desc, int* rank) {
+    if (!desc || !rank) return miopenStatusBadParm;
+    if (!desc->n) return miopenStatusNotInitialized;
+    *rank = 4;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetTensorNumBytes(miopenTensorDescriptor_t desc, size_t* bytes) {
+    if (!desc || !bytes) return miopenStatusBadParm;
+    if (!desc->n) return miopenStatusNotInitialized;
+    *bytes = desc->elements() * sizeof(float);
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenCreateConvolutionDescriptor(miopenConvolutionDescriptor_t* desc) {
+    return create(desc);
+}
+miopenStatus_t miopenDestroyConvolutionDescriptor(miopenConvolutionDescriptor_t desc) {
+    if (!desc) return miopenStatusBadParm;
+    delete desc;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenInitConvolutionDescriptor(miopenConvolutionDescriptor_t desc,
+                                              miopenConvolutionMode_t mode, int ph, int pw,
+                                              int sh, int sw, int dh, int dw) {
+    if (!desc || ph < 0 || pw < 0 || sh < 1 || sw < 1 || dh < 1 || dw < 1)
+        return miopenStatusBadParm;
+    if (mode != miopenConvolution && mode != miopenGroupConv && mode != miopenDepthwise)
+        return miopenStatusNotImplemented;
+    *desc = {mode, ph, pw, sh, sw, dh, dw, 1};
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetConvolutionDescriptor(miopenConvolutionDescriptor_t desc,
+                                             miopenConvolutionMode_t* mode, int* ph, int* pw,
+                                             int* sh, int* sw, int* dh, int* dw) {
+    if (!desc) return miopenStatusBadParm;
+    if (!desc->groups) return miopenStatusNotInitialized;
+    if (mode) *mode = desc->mode;
+    if (ph) *ph = desc->ph;
+    if (pw) *pw = desc->pw;
+    if (sh) *sh = desc->sh;
+    if (sw) *sw = desc->sw;
+    if (dh) *dh = desc->dh;
+    if (dw) *dw = desc->dw;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenSetConvolutionGroupCount(miopenConvolutionDescriptor_t desc, int groups) {
+    if (!desc || groups < 1) return miopenStatusBadParm;
+    if (!desc->groups) return miopenStatusNotInitialized;
+    desc->groups = groups;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetConvolutionGroupCount(miopenConvolutionDescriptor_t desc, int* groups) {
+    if (!desc || !groups) return miopenStatusBadParm;
+    if (!desc->groups) return miopenStatusNotInitialized;
+    *groups = desc->groups;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenGetConvolutionForwardOutputDim(miopenConvolutionDescriptor_t conv,
+                                                   miopenTensorDescriptor_t x, miopenTensorDescriptor_t w,
+                                                   int* n, int* c, int* h, int* width) {
+    if (!n || !c || !h || !width) return miopenStatusBadParm;
+    miopenTensorDescriptor out;
+    auto result = shape(conv, x, w, out);
+    if (result != miopenStatusSuccess) return result;
+    *n = out.n; *c = out.c; *h = out.h; *width = out.w;
+    return miopenStatusSuccess;
+}
+miopenStatus_t miopenConvolutionForwardGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t w, miopenTensorDescriptor_t x, miopenConvolutionDescriptor_t conv,
+    miopenTensorDescriptor_t y, size_t* bytes) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!y || !bytes) return miopenStatusBadParm;
+    miopenTensorDescriptor out;
+    auto result = shape(conv, x, w, out);
+    if (result != miopenStatusSuccess) return result;
+    if (out.n != y->n || out.c != y->c || out.h != y->h || out.w != y->w)
+        return miopenStatusBadParm;
+    *bytes = 0;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenConvolutionBackwardDataGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t wDesc,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dxDesc, size_t* bytes) {
+    return miopenConvolutionForwardGetWorkSpaceSize(handle, wDesc, dxDesc, conv, dyDesc, bytes);
+}
+miopenStatus_t miopenConvolutionBackwardWeightsGetWorkSpaceSize(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dwDesc, size_t* bytes) {
+    return miopenConvolutionForwardGetWorkSpaceSize(handle, dwDesc, xDesc, conv, dyDesc, bytes);
+}
+
+namespace {
+enum class Pass { Forward, InputGradient, WeightGradient };
+
+// The geometry is always described in forward order. Each pass changes
+// which two tensors are read and which one receives the result.
+template<class Kernel>
+miopenStatus_t launch(Kernel kernel, Pass pass, miopenHandle_t handle, const void* alpha,
+    const void* beta, miopenTensorDescriptor_t xDesc, miopenTensorDescriptor_t wDesc,
+    miopenTensorDescriptor_t yDesc, miopenConvolutionDescriptor_t conv,
+    const void* a, const void* b, void* dst) {
+    if (!alpha || !beta) return miopenStatusBadParm;
+    size_t workspace;
+    auto result = miopenConvolutionForwardGetWorkSpaceSize(handle, wDesc, xDesc, conv, yDesc, &workspace);
+    if (result != miopenStatusSuccess) return result;
+    auto first = pass == Pass::Forward ? xDesc : yDesc;
+    auto second = pass == Pass::WeightGradient ? xDesc : wDesc;
+    auto output = pass == Pass::Forward ? yDesc : (pass == Pass::InputGradient ? xDesc : wDesc);
+    Span in{a, first->elements() * sizeof(float)}, filter{b, second->elements() * sizeof(float)};
+    Span out{dst, output->elements() * sizeof(float)};
+    if (!in.valid() || !filter.valid() || !out.valid() || out.overlaps(in) || out.overlaps(filter))
+        return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(kernel, blocks(output->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(dst),
+        output->elements(), xDesc->n, xDesc->c, xDesc->h, xDesc->w, yDesc->c, yDesc->h, yDesc->w,
+        wDesc->h, wDesc->w, wDesc->c, yDesc->c / conv->groups, conv->ph, conv->pw,
+        conv->sh, conv->sw, conv->dh, conv->dw,
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+} // namespace
+
+miopenStatus_t miopenConvolutionForward(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenConvFwdAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y, void*, size_t) {
+    if (algo != miopenConvolutionFwdAlgoDirect) return miopenStatusNotImplemented;
+    return launch(convolution, Pass::Forward, handle, alpha, beta, xDesc, wDesc, yDesc, conv, x, w, y);
+}
+
+miopenStatus_t miopenConvolutionBackwardData(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenConvBwdDataAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t dxDesc, void* dx, void*, size_t) {
+    if (algo != miopenConvolutionBwdDataAlgoDirect) return miopenStatusNotImplemented;
+    return launch(backward_data, Pass::InputGradient, handle, alpha, beta, dxDesc, wDesc, dyDesc,
+                  conv, dy, w, dx);
+}
+
+miopenStatus_t miopenConvolutionBackwardWeights(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenConvolutionDescriptor_t conv, miopenConvBwdWeightsAlgorithm_t algo, const void* beta,
+    miopenTensorDescriptor_t dwDesc, void* dw, void*, size_t) {
+    if (algo != miopenConvolutionBwdWeightsAlgoDirect) return miopenStatusNotImplemented;
+    return launch(backward_weights, Pass::WeightGradient, handle, alpha, beta, xDesc, dwDesc, dyDesc,
+                  conv, dy, x, dw);
+}
+
+miopenStatus_t miopenConvolutionBackwardBias(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t dyDesc, const void* dy, const void* beta,
+    miopenTensorDescriptor_t dbDesc, void* db) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !dbDesc || !dyDesc || !dyDesc->n || dbDesc->n != 1 ||
+        dbDesc->c != dyDesc->c || dbDesc->h != 1 || dbDesc->w != 1) return miopenStatusBadParm;
+    Span in{dy, dyDesc->elements() * sizeof(float)}, out{db, dbDesc->elements() * sizeof(float)};
+    if (!in.valid() || !out.valid() || out.overlaps(in)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(backward_bias, blocks(dyDesc->c), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<float*>(db), dyDesc->n, dyDesc->h * dyDesc->w,
+        dyDesc->c, *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenFindConvolutionForwardAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t yDesc, void* y,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace, size_t bytes, bool) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (requested < 1 || !returned || !results) return miopenStatusBadParm;
+    *returned = 0;
+    // There is one solver. Report wall time for a complete synchronized run,
+    // including submission, so callers get a real observation on any driver.
+    auto err = hipStreamSynchronize(handle->stream);
+    if (err != hipSuccess) return status(err);
+    const float one = 1, zero = 0;
+    auto start = std::chrono::steady_clock::now();
+    auto result = miopenConvolutionForward(handle, &one, xDesc, x, wDesc, w, conv,
+                                          miopenConvolutionFwdAlgoDirect, &zero, yDesc, y, workspace, bytes);
+    if (result != miopenStatusSuccess) return result;
+    err = hipStreamSynchronize(handle->stream);
+    if (err != hipSuccess) return status(err);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    results[0] = {miopenConvolutionFwdAlgoDirect, std::chrono::duration<float, std::milli>(elapsed).count(), 0};
+    *returned = 1;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenConvolutionForwardBias(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t bDesc, const void* b, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !bDesc || !yDesc || !yDesc->n || bDesc->n != 1 ||
+        bDesc->c != yDesc->c || bDesc->h != 1 || bDesc->w != 1) return miopenStatusBadParm;
+    if (*static_cast<const float*>(alpha) != 1 || *static_cast<const float*>(beta) != 0)
+        return miopenStatusNotImplemented;
+    Span bias{b, bDesc->elements() * sizeof(float)}, out{y, yDesc->elements() * sizeof(float)};
+    if (!bias.valid() || !out.valid() || out.overlaps(bias)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(add_bias, blocks(yDesc->elements()), 128, 0, handle->stream,
+                                     static_cast<const float*>(b), static_cast<float*>(y),
+                                     yDesc->elements(), yDesc->h * yDesc->w, yDesc->c));
+}
