@@ -217,3 +217,36 @@ absolute difference from eager PyTorch was 4.77e-7. This included 98
 SGEMMs, 114 batched products, 33 softmax forwards and 16 backwards.
 The convolution classifier passed with 118 MIOpen calls including
 tanh and its derivative. Python training ran on Framework only.
+
+## 2026-12-28, native programs at f21b778
+
+The M1, M4 and M5 Max passed 53 ARM64 programs and four capability
+overrides on daily41 with Borealis 2084903cff9. The new programs cover
+pooling, sparse matrix products, a Poisson solver and repeated diffusion.
+The template client also exercises inferred types. The pooling client
+checks both saved max index formats, two average divisors and overlapping
+backward windows. Aurora currently supports 32-bit pooling indices only.
+
+The Poisson solve converged in 77 conjugate gradient steps for 667
+unknowns. On each of these Macs, the maximum error against the known
+solution was 6.27e-7 and the independently recomputed relative residual
+was 1.87e-5. AMD HIP on the Radeon converged in 77 steps with maximum
+error 9.39e-7 and relative residual 1.93e-5. The workspace query returned
+zero bytes on AMD. Supplying a null workspace in that case resolved an
+invalid-value error. The 15-step diffusion example had a maximum absolute
+error of 1.61e-7 on each tested implementation.
+
+On Framework, the PyTorch graph classifier made 50 hipSPARSE matrix
+products and 74 hipBLAS SGEMMs. After 12 SGD steps the held-out loss
+went from 1.149651 to 0.098173 and all 24 withheld labels were correct.
+The largest difference from the dense eager CPU implementation was
+4.77e-7. This synthetic test includes all vertex features and graph
+edges during training. It checks numerical agreement on the Radeon.
+The Apple GPU runs used native clients only.
+
+Framework passed all 78 shared tests and 53 static tests with the
+driver coverage at 96ecd13. Clang HIP validation was enabled for the
+static build. The AMD toolchain independently ran nine unmodified
+clients and syntax-checked eight library clients. The M5 Ultra was
+reserved during the expanded hardware run. Its latest complete result
+remains the 49-program suite described above.
