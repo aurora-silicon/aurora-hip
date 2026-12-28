@@ -1,21 +1,22 @@
-// A launch owns its Vulkan objects until the queue finishes. The runtime
-// serializes access to the queue and keeps the mapped allocations alive.
+// Batched Vulkan command recording and pooled submission resources. The runtime
+// holds its device mutex around all queue operations and keeps mapped buffers alive.
 #include "internal.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstring>
 #include <future>
-#include <mutex>
-#include <thread>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <utility>
 
 namespace aurora {
 
 // Each recording has its own query slot. Re-recording or destroying the event
-// cannot invalidate a previous recording still owned by an in-flight launch.
+// cannot invalidate a previous recording still owned by an in-flight batch.
 struct Timestamp {
     explicit Timestamp(VkDevice device) : device(device) {}
     Timestamp(const Timestamp&) = delete;
@@ -61,32 +62,69 @@ struct Pipeline {
     }
 };
 
-struct Launch {
-    explicit Launch(VkDevice device) : device(device) {}
-    Launch(const Launch&) = delete;
-    Launch& operator=(const Launch&) = delete;
+constexpr size_t max_pipelines = 64;
+constexpr size_t max_outstanding = 32;
+constexpr size_t max_idle_batches = 8;
+constexpr uint32_t max_batch_ops = 64;
+constexpr uint32_t default_pool_sets = 64;
+constexpr uint32_t default_pool_buffers = 512;
+
+// One Vulkan submission (or host callback barrier). Completed GPU batches are
+// recycled so steady-state launches reuse their command pool, primary command
+// buffer, descriptor pool and fence without per-launch Vulkan object churn.
+struct Batch {
+    explicit Batch(VkDevice device) : device(device) {}
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
 
     VkDevice device;
-    // A cache eviction must leave the pipeline alive until the fence signals.
-    std::shared_ptr<Pipeline> pipeline;
-    std::shared_ptr<Timestamp> timestamp;
-    uint64_t serial{};
-    // Valid for a host operation or a submission queued behind one.
-    std::future<VkResult> deferred;
+    uint32_t family{};
+    VkCommandPool commands{};
+    VkCommandBuffer cmd{};
     VkFence fence{};
     VkDescriptorPool descriptors{};
-    VkCommandPool commands{};
+    uint32_t descriptorSetsCap{};
+    uint32_t descriptorBuffersCap{};
+    uint32_t descriptorSetsUsed{};
+    uint32_t descriptorBuffersUsed{};
 
-    ~Launch() {
+    uint64_t firstSerial{};
+    uint64_t lastSerial{};
+    uint32_t ops{};
+    VkPipeline boundPipeline{};
+    bool needsHostBarrier{};
+    bool lastWasCompute{};
+    bool lastWasTransfer{};
+    bool lastWasTimestamp{};
+    // A cache eviction must leave pipelines alive until the batch fence signals.
+    std::vector<std::shared_ptr<Pipeline>> pipelines;
+    std::vector<std::shared_ptr<Timestamp>> timestamps;
+    // Valid for a host operation or a submission queued behind one.
+    std::future<VkResult> deferred;
+
+    void resetMetadata() {
+        firstSerial = 0;
+        lastSerial = 0;
+        ops = 0;
+        boundPipeline = VK_NULL_HANDLE;
+        needsHostBarrier = false;
+        lastWasCompute = false;
+        lastWasTransfer = false;
+        lastWasTimestamp = false;
+        descriptorSetsUsed = 0;
+        descriptorBuffersUsed = 0;
+        pipelines.clear();
+        timestamps.clear();
+        deferred = {};
+    }
+
+    ~Batch() {
         vkDestroyFence(device, fence, nullptr);
         vkDestroyCommandPool(device, commands, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
     }
 };
 
-// Tie lifetime to the runtime device rather than static destructor ordering.
-constexpr size_t max_pipelines = 16;
-constexpr size_t max_outstanding = 32;
 // A callback is a boundary on Aurora's single physical queue. While one
 // is pending the worker owns queue submission, so later kernels can be
 // recorded immediately without racing host writes or blocking the caller.
@@ -122,7 +160,7 @@ public:
         worker.join();
     }
     ~HostQueue() { stop(); }
-    template<class F> hipError_t push(Launch& launch, F fn) {
+    template<class F> hipError_t push(Batch& batch, F fn) {
         if (!worker.joinable()) {
             try {
                 worker = std::thread(&HostQueue::run, this);
@@ -131,7 +169,7 @@ public:
             }
         }
         Task task(fn);
-        launch.deferred = task.get_future();
+        batch.deferred = task.get_future();
         {
             std::lock_guard lock(mutex);
             tasks.push_back(std::move(task));
@@ -142,13 +180,19 @@ public:
 };
 
 struct QueueState {
+    VkQueue queue{};
     uint64_t submitted{};
+    uint64_t flushed{};
+    uint64_t completed{};
     std::list<std::shared_ptr<Pipeline>> cache;
-    std::list<Launch> outstanding;
+    std::list<Batch> open;
+    std::list<Batch> outstanding;
+    std::list<Batch> idle;
     HostQueue host;
     bool deferring() const {
         return !outstanding.empty() && outstanding.back().deferred.valid() &&
-               outstanding.back().deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+               outstanding.back().deferred.wait_for(std::chrono::seconds(0)) !=
+                   std::future_status::ready;
     }
 };
 QueueState* state = nullptr;
@@ -264,10 +308,18 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     return hipSuccess;
 }
 
+hipError_t flushOpen(VkDevice device);
+
 // Retire in submission order, releasing descriptors and pipelines only
-// after Vulkan has finished using every object owned by that launch.
+// after Vulkan has finished using every object owned by that batch.
 hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
-    while (state && !state->outstanding.empty() && state->outstanding.front().serial <= through) {
+    if (!state)
+        return hipSuccess;
+    if (through > state->flushed && !state->open.empty()) {
+        if (auto rc = flushOpen(device))
+            return rc;
+    }
+    while (!state->outstanding.empty() && state->outstanding.front().firstSerial <= through) {
         auto& front = state->outstanding.front();
         if (front.deferred.valid()) {
             if (state->outstanding.size() <= allowed_pending &&
@@ -275,8 +327,11 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
                 return hipErrorNotReady;
             const auto rc = front.deferred.get();
             if (rc != VK_SUCCESS || !front.fence) {
+                if (rc == VK_SUCCESS)
+                    state->completed = front.lastSerial;
                 state->outstanding.pop_front();
-                if (rc != VK_SUCCESS) return result(rc);
+                if (rc != VK_SUCCESS)
+                    return result(rc);
                 continue;
             }
         }
@@ -286,95 +341,58 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
                                 : vkGetFenceStatus(device, fence);
         if (status != VK_SUCCESS)
             return result(status);
-        state->outstanding.pop_front();
+        state->completed = front.lastSerial;
+        if (front.commands && front.fence && state->idle.size() < max_idle_batches) {
+            front.resetMetadata();
+            state->idle.splice(state->idle.end(), state->outstanding, state->outstanding.begin());
+        } else {
+            state->outstanding.pop_front();
+        }
     }
     return hipSuccess;
 }
 
-// Both copies and kernels enter the same queue. Keep command recording,
-// submission, fence ownership and marker assignment on one common path.
-template <class Record>
-hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record record) try {
-    if (!state)
-        state = new QueueState;
-    // Reap finished launches without stalling. At capacity only the oldest
-    // fence must complete before there is room to submit another command.
-    const auto progress = retire(device, max_outstanding - 1, state->submitted);
+hipError_t flushOpen(VkDevice device) {
+    if (!state || state->open.empty())
+        return hipSuccess;
+    // Reap finished batches before submitting another; through == state->flushed
+    // never recurses back into flushOpen.
+    const auto progress = retire(device, max_outstanding - 1, state->flushed);
     if (progress != hipSuccess && progress != hipErrorNotReady)
         return progress;
 
-    // Allocate the list node before submitting. Once submitted, ownership
-    // moves to the queue by splice, which cannot throw or allocate.
-    std::list<Launch> pending;
-    auto& launch = pending.emplace_back(device);
-    VkResult status;
-    VkCommandPoolCreateInfo pool{};
-    pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-    pool.queueFamilyIndex = family;
-    status = vkCreateCommandPool(device, &pool, nullptr, &launch.commands);
-    if (status != VK_SUCCESS) {
-        launch.commands = VK_NULL_HANDLE;
-        return result(status);
-    }
+    std::list<Batch> pending;
+    pending.splice(pending.end(), state->open);
+    auto& batch = pending.front();
 
-    VkCommandBufferAllocateInfo allocate{};
-    allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocate.commandPool = launch.commands;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    VkCommandBuffer cmd{};
-    status = vkAllocateCommandBuffers(device, &allocate, &cmd);
-    if (status != VK_SUCCESS)
-        return result(status);
-
-    VkCommandBufferBeginInfo begin{};
-    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    status = vkBeginCommandBuffer(cmd, &begin);
-    if (status != VK_SUCCESS)
-        return result(status);
-
-    const auto error = record(launch, cmd);
-    if (error != hipSuccess)
-        return error;
-
-    if (launch.timestamp) {
-        // The bottom-of-pipe timestamp includes all earlier work. Keep
-        // subsequent kernels and copies from starting before that sample.
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 0, nullptr);
-    } else {
-        // The next operation may be a kernel, transfer or mapped host read.
-        // Include the producing stage in the execution dependency even for
-        // read-only inputs that the next operation might overwrite.
-        const auto producer =
-            launch.pipeline ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    // Ensure host-visible coherent reads and subsequent submissions see all
+    // writes produced inside this batch.
+    if (batch.needsHostBarrier) {
         VkMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask =
-            launch.pipeline ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
                                 VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
                                 VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, producer,
+        vkCmdPipelineBarrier(batch.cmd,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 1, &barrier, 0, nullptr, 0, nullptr);
     }
-    status = vkEndCommandBuffer(cmd);
-    if (status != VK_SUCCESS)
-        return result(status);
+    if (batch.lastWasTimestamp) {
+        vkCmdPipelineBarrier(batch.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 0, nullptr);
+    }
 
-    VkFenceCreateInfo fence_info{};
-    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    status = vkCreateFence(device, &fence_info, nullptr, &launch.fence);
+    auto status = vkEndCommandBuffer(batch.cmd);
     if (status != VK_SUCCESS) {
-        launch.fence = VK_NULL_HANDLE;
+        state->flushed = batch.lastSerial;
         return result(status);
     }
-    auto submit = [queue, cmd, fence = launch.fence] {
+
+    auto submit = [queue = state->queue, cmd = batch.cmd, fence = batch.fence] {
         VkSubmitInfo info{};
         info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         info.commandBufferCount = 1;
@@ -382,15 +400,186 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
         return vkQueueSubmit(queue, 1, &info, fence);
     };
     if (state->deferring()) {
-        if (auto rc = state->host.push(launch, submit)) return rc;
+        if (auto rc = state->host.push(batch, submit)) {
+            state->flushed = batch.lastSerial;
+            return rc;
+        }
     } else if (auto rc = result(submit())) {
+        state->flushed = batch.lastSerial;
         return rc;
     }
-    launch.serial = ++state->submitted;
+
+    state->flushed = batch.lastSerial;
     state->outstanding.splice(state->outstanding.end(), pending);
+    return hipSuccess;
+}
+
+hipError_t ensureDescriptorPool(VkDevice device, Batch& batch, uint32_t needSets,
+                                uint32_t needBuffers) {
+    if (batch.descriptors && batch.descriptorSetsUsed + needSets <= batch.descriptorSetsCap &&
+        batch.descriptorBuffersUsed + needBuffers <= batch.descriptorBuffersCap)
+        return hipSuccess;
+
+    // Only create or grow the pool when the batch has not yet handed out sets.
+    if (batch.descriptors) {
+        vkDestroyDescriptorPool(device, batch.descriptors, nullptr);
+        batch.descriptors = VK_NULL_HANDLE;
+        batch.descriptorSetsCap = 0;
+        batch.descriptorBuffersCap = 0;
+    }
+    const uint32_t sets = std::max(default_pool_sets, needSets);
+    const uint32_t bufs = std::max(default_pool_buffers, needBuffers);
+    const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bufs};
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = sets;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    auto status = vkCreateDescriptorPool(device, &pool_info, nullptr, &batch.descriptors);
+    if (status != VK_SUCCESS) {
+        batch.descriptors = VK_NULL_HANDLE;
+        return result(status);
+    }
+    batch.descriptorSetsCap = sets;
+    batch.descriptorBuffersCap = bufs;
+    batch.descriptorSetsUsed = 0;
+    batch.descriptorBuffersUsed = 0;
+    return hipSuccess;
+}
+
+// Acquire or reuse an open recording batch with capacity for one operation
+// needing `needBuffers` storage buffer descriptors (0 if none).
+hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t needBuffers) try {
+    if (!state)
+        state = new QueueState;
+    state->queue = queue;
+
+    const uint32_t needSets = needBuffers ? 1u : 0u;
+    if (!state->open.empty()) {
+        auto& cur = state->open.front();
+        const bool poolFull =
+            needSets && cur.descriptors &&
+            (cur.descriptorSetsUsed + needSets > cur.descriptorSetsCap ||
+             cur.descriptorBuffersUsed + needBuffers > cur.descriptorBuffersCap);
+        const bool needsNewPool = needSets && !cur.descriptors;
+        if (cur.family != family || cur.ops >= max_batch_ops || poolFull) {
+            if (auto rc = flushOpen(device))
+                return rc;
+        } else if (needsNewPool) {
+            if (auto rc = ensureDescriptorPool(device, cur, needSets, needBuffers))
+                return rc;
+        }
+    }
+
+    if (!state->open.empty())
+        return hipSuccess;
+
+    std::list<Batch> pending;
+    for (auto it = state->idle.begin(); it != state->idle.end(); ++it) {
+        if (it->family == family) {
+            pending.splice(pending.end(), state->idle, it);
+            break;
+        }
+    }
+    if (pending.empty()) {
+        auto& b = pending.emplace_back(device);
+        b.family = family;
+        VkCommandPoolCreateInfo pool{};
+        pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pool.queueFamilyIndex = family;
+        auto status = vkCreateCommandPool(device, &pool, nullptr, &b.commands);
+        if (status != VK_SUCCESS) {
+            b.commands = VK_NULL_HANDLE;
+            return result(status);
+        }
+        VkCommandBufferAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocate.commandPool = b.commands;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        status = vkAllocateCommandBuffers(device, &allocate, &b.cmd);
+        if (status != VK_SUCCESS)
+            return result(status);
+        VkFenceCreateInfo fence_info{};
+        fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        status = vkCreateFence(device, &fence_info, nullptr, &b.fence);
+        if (status != VK_SUCCESS) {
+            b.fence = VK_NULL_HANDLE;
+            return result(status);
+        }
+    } else {
+        auto& b = pending.front();
+        auto status = vkResetCommandPool(device, b.commands, 0);
+        if (status != VK_SUCCESS)
+            return result(status);
+        status = vkResetFences(device, 1, &b.fence);
+        if (status != VK_SUCCESS)
+            return result(status);
+        if (b.descriptors) {
+            status = vkResetDescriptorPool(device, b.descriptors, 0);
+            if (status != VK_SUCCESS)
+                return result(status);
+            b.descriptorSetsUsed = 0;
+            b.descriptorBuffersUsed = 0;
+        }
+    }
+
+    auto& batch = pending.front();
+    if (needSets) {
+        if (auto rc = ensureDescriptorPool(device, batch, needSets, needBuffers))
+            return rc;
+    }
+
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    auto status = vkBeginCommandBuffer(batch.cmd, &begin);
+    if (status != VK_SUCCESS)
+        return result(status);
+
+    state->open.splice(state->open.end(), pending);
     return hipSuccess;
 } catch (const std::bad_alloc&) {
     return hipErrorOutOfMemory;
+}
+
+// Emit an intra-batch device dependency barrier before appending a new command
+// after an earlier command in the same command buffer.
+void emitIntraBarrier(Batch& batch) {
+    if (!batch.ops)
+        return;
+    if (batch.lastWasTimestamp) {
+        // Keep subsequent kernels and copies from starting before the timestamp.
+        vkCmdPipelineBarrier(batch.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 0, nullptr);
+    } else if (batch.lastWasCompute || batch.lastWasTransfer) {
+        const VkPipelineStageFlags srcStage =
+            batch.lastWasCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                 : VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask =
+            batch.lastWasCompute ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(batch.cmd, srcStage,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
+}
+
+void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
+    const uint64_t serial = ++state->submitted;
+    if (!batch.ops)
+        batch.firstSerial = serial;
+    batch.lastSerial = serial;
+    ++batch.ops;
+    batch.needsHostBarrier |= (isCompute || isTransfer);
+    batch.lastWasCompute = isCompute;
+    batch.lastWasTransfer = isTransfer;
+    batch.lastWasTimestamp = isTimestamp;
 }
 
 } // namespace
@@ -398,13 +587,18 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
 thread_local bool inHostCallback = false;
 
 hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
-                       hipStreamCallback_t callback, hipStream_t stream) {
-    if (!state) state = new QueueState;
-    auto rc = retire(device, max_outstanding - 1, state->submitted);
-    if (rc != hipSuccess && rc != hipErrorNotReady) return rc;
-    std::list<Launch> pending;
-    auto& launch = pending.emplace_back(device);
-    rc = state->host.push(launch, [queue, params, callback, stream] {
+                       hipStreamCallback_t callback, hipStream_t stream) try {
+    if (!state)
+        state = new QueueState;
+    state->queue = queue;
+    if (auto rc = flushOpen(device))
+        return rc;
+    auto rc = retire(device, max_outstanding - 1, state->flushed);
+    if (rc != hipSuccess && rc != hipErrorNotReady)
+        return rc;
+    std::list<Batch> pending;
+    auto& batch = pending.emplace_back(device);
+    rc = state->host.push(batch, [queue, params, callback, stream] {
         // No later submission can enter the queue until the callback returns.
         auto status = vkQueueWaitIdle(queue);
         inHostCallback = true;
@@ -418,23 +612,29 @@ hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
         return status;
     });
     if (rc) return rc;
-    launch.serial = ++state->submitted;
+    const uint64_t serial = ++state->submitted;
+    batch.firstSerial = serial;
+    batch.lastSerial = serial;
+    state->flushed = serial;
     state->outstanding.splice(state->outstanding.end(), pending);
     return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
 }
 
-uint64_t completed() {
-    // Outstanding work is always a contiguous suffix of submitted work.
-    return state ? state->submitted - state->outstanding.size() : 0;
-}
+uint64_t completed() { return state ? state->completed : 0; }
 
 uint64_t submitted() { return state ? state->submitted : 0; }
 
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial) {
+    if (!state || serial <= state->completed)
+        return hipSuccess;
     return retire(device, 0, serial);
 }
 
 hipError_t queryThrough(VkDevice device, uint64_t serial) {
+    if (!state || serial <= state->completed)
+        return hipSuccess;
     return retire(device, max_outstanding, serial);
 }
 
@@ -451,29 +651,31 @@ void clearPipelines(VkDevice device) {
 }
 
 hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
-                           std::shared_ptr<Timestamp>& out) {
-    std::shared_ptr<Timestamp> sample;
-    const auto error = enqueue(device, queue, family, [&](Launch& launch, VkCommandBuffer cmd) {
-        sample = std::make_shared<Timestamp>(device);
-        VkQueryPoolCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        info.queryCount = 1;
-        const auto status = vkCreateQueryPool(device, &info, nullptr, &sample->pool);
-        if (status != VK_SUCCESS) {
-            sample->pool = VK_NULL_HANDLE;
-            return result(status);
-        }
-        launch.timestamp = sample;
-        vkCmdResetQueryPool(cmd, sample->pool, 0, 1);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sample->pool, 0);
-        return hipSuccess;
-    });
-    if (error == hipSuccess) {
-        sample->serial = submitted();
-        out = std::move(sample);
+                           std::shared_ptr<Timestamp>& out) try {
+    auto sample = std::make_shared<Timestamp>(device);
+    VkQueryPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = 1;
+    const auto status = vkCreateQueryPool(device, &info, nullptr, &sample->pool);
+    if (status != VK_SUCCESS) {
+        sample->pool = VK_NULL_HANDLE;
+        return result(status);
     }
-    return error;
+
+    if (auto rc = acquireOpen(device, queue, family, 0))
+        return rc;
+    auto& batch = state->open.front();
+    batch.timestamps.push_back(sample);
+    emitIntraBarrier(batch);
+    vkCmdResetQueryPool(batch.cmd, sample->pool, 0, 1);
+    vkCmdWriteTimestamp(batch.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sample->pool, 0);
+    commitOp(batch, false, false, true);
+    sample->serial = batch.lastSerial;
+    out = std::move(sample);
+    return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
 }
 
 hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
@@ -513,41 +715,44 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 // A fixed staging array bounds CPU scratch even for deep pitched volumes.
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
                      const CopyRegion* regions, size_t count) {
-    return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
-        VkBufferCopy group[64];
-        VkBuffer src{}, dst{};
-        uint32_t used = 0;
-        auto flush = [&] {
-            if (used) vkCmdCopyBuffer(cmd, src, dst, used, group);
-            used = 0;
-        };
-        for (size_t i = 0; i < count; ++i) {
-            auto p = regions[i];
-            if (src != p.src || dst != p.dst) {
-                flush();
-                src = p.src;
-                dst = p.dst;
-            }
-            if (p.depth > 1 && p.srcSlice == p.height * p.srcPitch &&
-                p.dstSlice == p.height * p.dstPitch) {
-                p.height *= p.depth;
-                p.depth = 1;
-            }
-            if (p.srcPitch == p.width && p.dstPitch == p.width) {
-                p.width *= p.height;
-                p.height = 1;
-            }
-            for (size_t z = 0; z < p.depth; ++z) {
-                for (size_t y = 0; y < p.height; ++y) {
-                    group[used++] = {p.srcOffset + z * p.srcSlice + y * p.srcPitch,
-                                     p.dstOffset + z * p.dstSlice + y * p.dstPitch, p.width};
-                    if (used == 64) flush();
-                }
+    if (auto rc = acquireOpen(device, queue, family, 0))
+        return rc;
+    auto& batch = state->open.front();
+    emitIntraBarrier(batch);
+    VkBufferCopy group[64];
+    VkBuffer src{}, dst{};
+    uint32_t used = 0;
+    auto flushCopies = [&] {
+        if (used) vkCmdCopyBuffer(batch.cmd, src, dst, used, group);
+        used = 0;
+    };
+    for (size_t i = 0; i < count; ++i) {
+        auto p = regions[i];
+        if (src != p.src || dst != p.dst) {
+            flushCopies();
+            src = p.src;
+            dst = p.dst;
+        }
+        if (p.depth > 1 && p.srcSlice == p.height * p.srcPitch &&
+            p.dstSlice == p.height * p.dstPitch) {
+            p.height *= p.depth;
+            p.depth = 1;
+        }
+        if (p.srcPitch == p.width && p.dstPitch == p.width) {
+            p.width *= p.height;
+            p.height = 1;
+        }
+        for (size_t z = 0; z < p.depth; ++z) {
+            for (size_t y = 0; y < p.height; ++y) {
+                group[used++] = {p.srcOffset + z * p.srcSlice + y * p.srcPitch,
+                                 p.dstOffset + z * p.dstSlice + y * p.dstPitch, p.width};
+                if (used == 64) flushCopies();
             }
         }
-        flush();
-        return hipSuccess;
-    });
+    }
+    flushCopies();
+    commitOp(batch, false, true, false);
+    return hipSuccess;
 }
 
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
@@ -567,12 +772,15 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
         bytes *= rows;
         rows = 1;
     }
-    return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
-        for (size_t z = 0; z < depth; ++z)
-            for (size_t row = 0; row < rows; ++row)
-                vkCmdFillBuffer(cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
-        return hipSuccess;
-    });
+    if (auto rc = acquireOpen(device, queue, family, 0))
+        return rc;
+    auto& batch = state->open.front();
+    emitIntraBarrier(batch);
+    for (size_t z = 0; z < depth; ++z)
+        for (size_t row = 0; row < rows; ++row)
+            vkCmdFillBuffer(batch.cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
+    commitOp(batch, false, true, false);
+    return hipSuccess;
 }
 
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
@@ -600,65 +808,74 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) {
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) try {
     if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
         return e;
-    return enqueue(device, queue, family, [&](Launch& launch, VkCommandBuffer cmd) {
-        const auto count = static_cast<uint32_t>(buffers.size());
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                       static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
-        const auto error = preparePipeline(device, block, count, push, code, bytes, dynamicWords);
-        if (error != hipSuccess)
-            return error;
+    if (!state)
+        state = new QueueState;
+    state->queue = queue;
 
-        launch.pipeline = state->cache.front();
-        const auto& entry = *launch.pipeline;
-        VkResult status;
-        VkDescriptorSet set{};
-        if (count) {
-            const VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count};
-            VkDescriptorPoolCreateInfo pool_info{};
-            pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            pool_info.maxSets = 1;
-            pool_info.poolSizeCount = 1;
-            pool_info.pPoolSizes = &pool_size;
-            status = vkCreateDescriptorPool(device, &pool_info, nullptr, &launch.descriptors);
-            if (status != VK_SUCCESS) {
-                launch.descriptors = VK_NULL_HANDLE;
-                return result(status);
-            }
+    const auto count = static_cast<uint32_t>(buffers.size());
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
+    if (auto rc = preparePipeline(device, block, count, push, code, bytes, dynamicWords))
+        return rc;
+    auto pipeline = state->cache.front();
+    const auto& entry = *pipeline;
 
-            VkDescriptorSetAllocateInfo allocate{};
-            allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            allocate.descriptorPool = launch.descriptors;
-            allocate.descriptorSetCount = 1;
-            allocate.pSetLayouts = &entry.set_layout;
-            status = vkAllocateDescriptorSets(device, &allocate, &set);
-            if (status != VK_SUCCESS)
-                return result(status);
+    if (auto rc = acquireOpen(device, queue, family, count))
+        return rc;
+    auto& batch = state->open.front();
 
-            std::vector<VkWriteDescriptorSet> writes(count);
-            for (uint32_t i = 0; i < count; ++i) {
-                auto& write = writes[i];
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = set;
-                write.dstBinding = i;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                write.pBufferInfo = &buffers[i];
-            }
-            vkUpdateDescriptorSets(device, count, writes.data(), 0, nullptr);
+    VkDescriptorSet set{};
+    if (count) {
+        VkDescriptorSetAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocate.descriptorPool = batch.descriptors;
+        allocate.descriptorSetCount = 1;
+        allocate.pSetLayouts = &entry.set_layout;
+        auto status = vkAllocateDescriptorSets(device, &allocate, &set);
+        if (status != VK_SUCCESS)
+            return result(status);
+        ++batch.descriptorSetsUsed;
+        batch.descriptorBuffersUsed += count;
+
+        VkWriteDescriptorSet stackWrites[32];
+        std::vector<VkWriteDescriptorSet> heapWrites;
+        VkWriteDescriptorSet* writes = stackWrites;
+        if (count > 32) {
+            heapWrites.resize(count);
+            writes = heapWrites.data();
         }
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& write = writes[i];
+            write = {};
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = set;
+            write.dstBinding = i;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &buffers[i];
+        }
+        vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
+    }
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
-        if (count)
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout, 0, 1, &set,
-                                    0, nullptr);
-        if (push.size)
-            vkCmdPushConstants(cmd, entry.layout, push.stageFlags, 0, push.size, scalars.data());
-        vkCmdDispatch(cmd, grid.x, grid.y, grid.z);
-        return hipSuccess;
-    });
+    emitIntraBarrier(batch);
+    if (batch.boundPipeline != entry.pipeline) {
+        batch.pipelines.push_back(std::move(pipeline));
+        vkCmdBindPipeline(batch.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
+        batch.boundPipeline = entry.pipeline;
+    }
+    if (count)
+        vkCmdBindDescriptorSets(batch.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout, 0, 1, &set,
+                                0, nullptr);
+    if (push.size)
+        vkCmdPushConstants(batch.cmd, entry.layout, push.stageFlags, 0, push.size, scalars.data());
+    vkCmdDispatch(batch.cmd, grid.x, grid.y, grid.z);
+    commitOp(batch, true, false, false);
+    return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
 }
 
 } // namespace aurora

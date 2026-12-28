@@ -33,19 +33,21 @@ __global__ void cached_attention(const float* q, const float* keys, const float*
     const int* positions, const float* frequencies, float* out, unsigned heads,
     unsigned groups, unsigned capacity, unsigned width, unsigned pairs, float scale) {
     __shared__ float query[256];
-    __shared__ float maxima[64];
-    __shared__ float weights[64];
+    __shared__ float red[256];
+    __shared__ float scores[32];
+    __shared__ float weights[32];
+    __shared__ float tile_peak[1];
     unsigned head = blockIdx.x;
     unsigned lane = threadIdx.x;
     unsigned base = head * width;
     unsigned cache = (head / groups) * capacity * width;
     int pos = positions[head / heads];
     if (pos < 0 || pos == 2147483647) {
-        for (unsigned j = lane; j < width; j += 64u)
+        for (unsigned j = lane; j < width; j += 256u)
             out[base + j] = 0.0f;
         return;
     }
-    for (unsigned j = lane; j < width; j += 64u) {
+    for (unsigned j = lane; j < width; j += 256u) {
         if (j >= pairs * 2u) {
             query[j] = q[base + j];
         } else if ((j & 1u) == 0u) {
@@ -60,41 +62,65 @@ __global__ void cached_attention(const float* q, const float* keys, const float*
     // Once full, all physical slots are visible. Their permutation does
     // not affect the weighted sum. No uninitialized tail is ever read.
     unsigned end = unsigned(pos) < capacity ? unsigned(pos) + 1u : capacity;
+    unsigned grp = lane >> 3u;
+    unsigned sub = lane & 7u;
+    unsigned vgrp = lane >> 6u;
+    unsigned vlane = lane & 63u;
     float numerator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mass = 0.0f;
     float peak = 0.0f;
-    for (unsigned tile = 0u; tile < end; tile += 64u) {
-        unsigned count = end - tile < 64u ? end - tile : 64u;
-        float score = 0.0f;
-        if (lane < count) {
-            unsigned start = cache + (tile + lane) * width;
-            for (unsigned j = 0u; j < width; ++j)
-                score += query[j] * keys[start + j];
-            score *= scale;
+    for (unsigned tile = 0u; tile < end; tile += 32u) {
+        unsigned count = end - tile < 32u ? end - tile : 32u;
+        float dot = 0.0f;
+        if (grp < count) {
+            unsigned start = cache + (tile + grp) * width;
+            for (unsigned d = sub; d < width; d += 8u)
+                dot += query[d] * keys[start + d];
         }
-        maxima[lane] = lane < count ? score : -3.40282346e38f;
+        red[lane] = dot;
         __syncthreads();
-        for (unsigned step = 32u; step > 0u; step >>= 1u) {
-            if (lane < step) maxima[lane] = fmaxf(maxima[lane], maxima[lane + step]);
-            __syncthreads();
+        if (sub < 4u) red[lane] += red[lane + 4u];
+        __syncthreads();
+        if (sub < 2u) red[lane] += red[lane + 2u];
+        __syncthreads();
+        if (sub == 0u) scores[grp] = (red[lane] + red[lane + 1u]) * scale;
+        __syncthreads();
+        if (lane == 0u) {
+            float m = scores[0];
+            for (unsigned j = 1u; j < count; ++j) m = fmaxf(m, scores[j]);
+            tile_peak[0] = m;
         }
-        float next = tile == 0u ? maxima[0] : fmaxf(peak, maxima[0]);
+        __syncthreads();
+        float next = tile == 0u ? tile_peak[0] : fmaxf(peak, tile_peak[0]);
         float correction = tile == 0u ? 0.0f : expf(peak - next);
-        weights[lane] = lane < count ? expf(__fsub_rn(score, next)) : 0.0f;
+        if (lane < 32u)
+            weights[lane] = lane < count ? expf(__fsub_rn(scores[lane], next)) : 0.0f;
         __syncthreads();
         mass *= correction;
         for (unsigned f = 0u; f < 4u; ++f) numerator[f] *= correction;
-        for (unsigned j = 0u; j < count; ++j) {
+        for (unsigned j = vgrp; j < count; j += 4u) {
             float w = weights[j];
             mass += w;
-            for (unsigned d = lane; d < width; d += 64u)
-                numerator[d / 64u] += w * values[cache + (tile + j) * width + d];
+            unsigned voff = cache + (tile + j) * width;
+            for (unsigned d = vlane; d < width; d += 64u)
+                numerator[d / 64u] += w * values[voff + d];
         }
         peak = next;
         __syncthreads();
     }
-    for (unsigned d = lane; d < width; d += 64u)
-        out[base + d] = numerator[d / 64u] / mass;
+    if (vlane == 0u) scores[vgrp] = mass;
+    __syncthreads();
+    float total_mass = scores[0] + scores[1] + scores[2] + scores[3];
+    for (unsigned f = 0u; f < 4u; ++f) {
+        unsigned d = f * 64u + vlane;
+        red[vgrp * 64u + vlane] = d < width ? numerator[f] : 0.0f;
+        __syncthreads();
+        if (vgrp == 0u && d < width) {
+            float sum = red[vlane] + red[64u + vlane] + red[128u + vlane] + red[192u + vlane];
+            out[base + d] = sum / total_mass;
+        }
+        __syncthreads();
+    }
 }
 
 // A separate dispatch makes position changes visible only after every
@@ -146,29 +172,58 @@ __global__ void greedy_kernel(const float* logits, const float* embeddings,
         next[b * width + j] = embeddings[token * width + j];
 }
 
-// Adjacent lanes read adjacent packed words for distinct output columns.
-// A partial last word contributes only the remaining input channels.
+// Adjacent lanes read adjacent packed words for distinct output columns while
+// threadIdx.y splits the inner reduction across 8 stripes per workgroup.
 __global__ void linear_q4(const float* x, const unsigned* packed, const float* scales,
     float* out, unsigned inner, unsigned cols, float beta) {
-    unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float partials[256];
+    unsigned tx = threadIdx.x;
+    unsigned ty = threadIdx.y;
+    unsigned col = blockIdx.x * 32u + tx;
     unsigned row = blockIdx.y;
-    if (col >= cols) return;
-    float sum = 0.0f;
-    for (unsigned start = 0u; start < inner; start += 32u) {
-        float partial = 0.0f;
-        for (unsigned off = start; off < start + 32u && off < inner; off += 8u) {
-            unsigned word = packed[(off / 8u) * cols + col];
-            for (unsigned j = 0u; j < 8u && off + j < inner; ++j) {
-                int q = int((word & 15u) ^ 8u) - 8;
-                partial += x[row * inner + off + j] * float(q);
-                word >>= 4u;
+    for (; col < cols + 32u - 1u && blockIdx.x * 32u < cols; ) {
+        float sum = 0.0f;
+        if (col < cols) {
+            unsigned xrow = row * inner;
+            for (unsigned start = ty * 32u; start < inner; start += 256u) {
+                float partial = 0.0f;
+                if (start + 32u <= inner) {
+                    for (unsigned g = 0u; g < 4u; ++g) {
+                        unsigned off = start + g * 8u;
+                        unsigned word = packed[(off >> 3u) * cols + col];
+                        for (unsigned j = 0u; j < 8u; ++j) {
+                            int q = int((word & 15u) ^ 8u) - 8;
+                            partial += x[xrow + off + j] * float(q);
+                            word >>= 4u;
+                        }
+                    }
+                } else {
+                    for (unsigned off = start; off < start + 32u && off < inner; off += 8u) {
+                        unsigned word = packed[(off >> 3u) * cols + col];
+                        for (unsigned j = 0u; j < 8u && off + j < inner; ++j) {
+                            int q = int((word & 15u) ^ 8u) - 8;
+                            partial += x[xrow + off + j] * float(q);
+                            word >>= 4u;
+                        }
+                    }
+                }
+                sum += partial * scales[(start >> 5u) * cols + col];
             }
         }
-        sum += partial * scales[(start / 32u) * cols + col];
+        partials[ty * 32u + tx] = sum;
+        __syncthreads();
+        if (ty == 0u && col < cols) {
+            float total = partials[tx] + partials[32u + tx] + partials[64u + tx] + partials[96u + tx] +
+                          partials[128u + tx] + partials[160u + tx] + partials[192u + tx] + partials[224u + tx];
+            unsigned i = row * cols + col;
+            if (beta != 0.0f) total += beta * out[i];
+            out[i] = total;
+        }
+        __syncthreads();
+        if (gridDim.x * 32u >= cols) break;
+        col += gridDim.x * 32u;
+        if (col - tx >= cols) break;
     }
-    unsigned i = row * cols + col;
-    if (beta != 0.0f) sum += beta * out[i];
-    out[i] = sum;
 }
 
 struct Range {
@@ -221,7 +276,7 @@ extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* 
     auto rc = DECODE_LAUNCH(append_kv, batch * kvHeads, 64, 0, stream, k, v, positions,
                             freq, keys, values, kvHeads, capacity, width, pairs);
     if (rc != hipSuccess) return rc;
-    rc = DECODE_LAUNCH(cached_attention, batch * heads, 64, 0, stream, q, keys, values,
+    rc = DECODE_LAUNCH(cached_attention, batch * heads, 256, 0, stream, q, keys, values,
                        positions, freq, out, heads, heads / kvHeads, capacity, width, pairs, scale);
     if (rc != hipSuccess) return rc;
     return DECODE_LAUNCH(advance_positions, (batch + 63) / 64, 64, 0, stream, positions, batch);
@@ -266,7 +321,8 @@ extern "C" hipError_t auroraLinearQ4(const float* x, const unsigned* packed,
         if (!input.valid()) return hipErrorInvalidDevicePointer;
         if (dst.overlaps(input)) return hipErrorInvalidValue;
     }
-    return DECODE_LAUNCH(linear_q4, dim3((cols + 63) / 64, rows), 64, 0, stream,
+    unsigned gx = std::min(65535u, unsigned((cols + 31) / 32));
+    return DECODE_LAUNCH(linear_q4, dim3(gx, rows), dim3(32, 8), 0, stream,
                          x, packed, scales, out, inner, cols, beta);
 }
 #undef DECODE_LAUNCH

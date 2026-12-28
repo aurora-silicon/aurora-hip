@@ -5,6 +5,15 @@
 #include <new>
 #include <type_traits>
 
+namespace aurora {
+hipError_t fastGemm(bool isHalfIn, bool isHalfOut, bool ta, bool tb,
+                    int m, int n, int k, float alpha,
+                    const void* baseA, unsigned offA, int lda, long long strideA,
+                    const void* baseB, unsigned offB, int ldb, long long strideB,
+                    float beta, void* baseC, unsigned offC, int ldc, long long strideC,
+                    int batchCount, hipStream_t stream, bool& handled);
+} // namespace aurora
+
 namespace {
 constexpr unsigned max_partials = 512;
 constexpr unsigned result_slot = 2 * max_partials; // NRM2 writes two floats per partial.
@@ -1164,6 +1173,53 @@ __global__ void bf16_gemm_kernel(unsigned m, unsigned n, unsigned k, float alpha
     }
 }
 
+// A 16 x 8 block covers 32 rows and 32 columns. Adjacent lanes read
+// adjacent rows, reusing each A value four times and each B value twice.
+// Keep the same reduction order and FP32 accumulation as the scalar kernels.
+template <typename T>
+__global__ void gemm_tile(unsigned k, float alpha, const T* a, unsigned baseA, unsigned lda,
+                         const T* b, unsigned baseB, unsigned ldb, float beta,
+                         T* out, unsigned c0, unsigned ldc) {
+    unsigned row = blockIdx.x * blockDim.x * 2u + threadIdx.x;
+    unsigned col = blockIdx.y * blockDim.y * 4u + threadIdx.y;
+    unsigned ai = baseA + row;
+    unsigned bi = baseB + col * ldb;
+    unsigned ci = c0 + col * ldc + row;
+    float s00 = 0.0f, s01 = 0.0f;
+    float s10 = 0.0f, s11 = 0.0f;
+    float s20 = 0.0f, s21 = 0.0f;
+    float s30 = 0.0f, s31 = 0.0f;
+    for (unsigned p = 0u; p < k; ++p) {
+        float a0 = float(a[ai]);
+        float a1 = float(a[ai + blockDim.x]);
+        float b0 = float(b[bi]);
+        float b1 = float(b[bi + blockDim.y * ldb]);
+        float b2 = float(b[bi + 2u * blockDim.y * ldb]);
+        float b3 = float(b[bi + 3u * blockDim.y * ldb]);
+        s00 += a0 * b0;
+        s01 += a1 * b0;
+        s10 += a0 * b1;
+        s11 += a1 * b1;
+        s20 += a0 * b2;
+        s21 += a1 * b2;
+        s30 += a0 * b3;
+        s31 += a1 * b3;
+        ai += lda;
+        bi += 1u;
+    }
+    out[ci] = T(alpha * s00 + (beta != 0.0f ? beta * float(out[ci]) : 0.0f));
+    out[ci + blockDim.x] = T(alpha * s01 + (beta != 0.0f ? beta * float(out[ci + blockDim.x]) : 0.0f));
+    ci += blockDim.y * ldc;
+    out[ci] = T(alpha * s10 + (beta != 0.0f ? beta * float(out[ci]) : 0.0f));
+    out[ci + blockDim.x] = T(alpha * s11 + (beta != 0.0f ? beta * float(out[ci + blockDim.x]) : 0.0f));
+    ci += blockDim.y * ldc;
+    out[ci] = T(alpha * s20 + (beta != 0.0f ? beta * float(out[ci]) : 0.0f));
+    out[ci + blockDim.x] = T(alpha * s21 + (beta != 0.0f ? beta * float(out[ci + blockDim.x]) : 0.0f));
+    ci += blockDim.y * ldc;
+    out[ci] = T(alpha * s30 + (beta != 0.0f ? beta * float(out[ci]) : 0.0f));
+    out[ci + blockDim.x] = T(alpha * s31 + (beta != 0.0f ? beta * float(out[ci + blockDim.x]) : 0.0f));
+}
+
 template<class T, class Output, class Scale, class Kernel>
 hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA,
                      hipblasOperation_t transB, int m, int n, int k,
@@ -1212,6 +1268,32 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
             transB == HIPBLAS_OP_C ? -1.f : 1.f, scaleC.x, scaleC.y, vc.base, vc.offset, ldc,
             batchCount, strideA, strideB, strideC));
     } else {
+        if constexpr ((std::is_same_v<T, float> && std::is_same_v<Output, float>) ||
+                      (std::is_same_v<T, __half> &&
+                       (std::is_same_v<Output, __half> || std::is_same_v<Output, float>))) {
+            bool handled = false;
+            auto fast = aurora::fastGemm(std::is_same_v<T, __half>, std::is_same_v<Output, __half>,
+                                         ta, tb, m, n, k, scaleA, va.base, va.offset, lda, strideA,
+                                         vb.base, vb.offset, ldb, strideB, scaleC, vc.base,
+                                         vc.offset, ldc, strideC, batchCount, stream, handled);
+            if (handled) return status(fast);
+        }
+        if constexpr (std::is_same_v<T, Output> &&
+                      (std::is_same_v<T, float> || std::is_same_v<T, __half>)) {
+            // Whole tiles only. Larger grids need the scalar grid-stride loop.
+            if (!ta && !tb && batchCount == 1 && k >= 64 && m % 32 == 0 && n % 32 == 0 &&
+                m / 32 <= 65535 && n / 32 <= 65535) {
+                dim3 tiles(m / 32, n / 32);
+                if constexpr (std::is_same_v<T, float>)
+                    return status(hipLaunchKernelGGL(gemm_tile<float>, tiles, dim3(16, 8), 0, stream,
+                        k, scaleA, va.base, va.offset, lda, vb.base, vb.offset, ldb,
+                        scaleC, vc.base, vc.offset, ldc));
+                else
+                    return status(hipLaunchKernelGGL(gemm_tile<__half>, tiles, dim3(16, 8), 0, stream,
+                        k, scaleA, va.base, va.offset, lda, vb.base, vb.offset, ldb,
+                        scaleC, vc.base, vc.offset, ldc));
+            }
+        }
         return status(hipLaunchKernelGGL(kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
             va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
             vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,

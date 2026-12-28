@@ -239,7 +239,7 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
-    uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{};
+    uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{}, coopMatrixMask{};
     size_t totalGlobalMem{};
     VkPhysicalDevice physical{};
     hipUUID uuid{};
@@ -410,6 +410,8 @@ struct Runtime {
                 const bool core =
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
                 bool advertised = core;
+                bool hasCoopExt = false;
+                bool hasVmmExt = core;
                 uint32_t extensions = 0;
                 if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
                     std::vector<VkExtensionProperties> list(extensions);
@@ -418,12 +420,22 @@ struct Runtime {
                         for (const auto& ext : list) {
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+                            hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+                            hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[2]{};
+                const char* enabled[4]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+                VkBaseOutStructure* nextTail = nullptr;
+                auto appendFeature = [&](void* feat) {
+                    auto* node = static_cast<VkBaseOutStructure*>(feat);
+                    node->pNext = nullptr;
+                    if (!nextTail) dc.pNext = node;
+                    else nextTail->pNext = node;
+                    nextTail = node;
+                };
                 VkPhysicalDeviceShaderFloat16Int8Features arithmetic{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
                 VkPhysicalDevice16BitStorageFeatures storage{
@@ -439,12 +451,81 @@ struct Runtime {
                         storage.uniformAndStorageBuffer16BitAccess = storage.storageInputOutput16 =
                             storage.storagePushConstant16 = VK_FALSE;
                         arithmetic.shaderInt8 = VK_FALSE;
-                        dc.pNext = &storage;
+                        appendFeature(&storage);
+                        appendFeature(&arithmetic);
                         if (!core) enabled[dc.enabledExtensionCount++] = extension;
+                    }
+                }
+                // Query optional VK_KHR_cooperative_matrix shapes for hipBLAS GEMM.
+                VkPhysicalDeviceVulkanMemoryModelFeatures vmm{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+                VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopFeat{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                uint32_t detectedCoopMask = 0;
+                if (hasCoopExt && hasVmmExt && !std::getenv("AURORA_HIP_DISABLE_COOPMAT")) {
+                    auto getCoopProps =
+                        reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                            vkGetInstanceProcAddr(instance,
+                                                  "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+                    VkPhysicalDeviceFeatures2 features{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    features.pNext = &vmm;
+                    vmm.pNext = &coopFeat;
+                    vkGetPhysicalDeviceFeatures2(gpu, &features);
+                    VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopProps{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+                    VkPhysicalDeviceSubgroupProperties sgProps{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                    VkPhysicalDeviceProperties2 prop2{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    prop2.pNext = &coopProps;
+                    coopProps.pNext = &sgProps;
+                    vkGetPhysicalDeviceProperties2(gpu, &prop2);
+                    const bool sgOk = (sgProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                                      sgProps.subgroupSize >= 16 && sgProps.subgroupSize <= 64;
+                    if (getCoopProps && vmm.vulkanMemoryModel && coopFeat.cooperativeMatrix &&
+                        (coopProps.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                        sgOk) {
+                        uint32_t count = 0;
+                        if (!getCoopProps(gpu, &count, nullptr) && count) {
+                            std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count);
+                            for (auto& s : shapes)
+                                s.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                            if (!getCoopProps(gpu, &count, shapes.data())) {
+                                for (const auto& s : shapes) {
+                                    if (s.scope != VK_SCOPE_SUBGROUP_KHR) continue;
+                                    if (hasHalf && s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
+                                        s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatFP16_16x16x16_F32;
+                                    if (s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
+                                        s.AType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatFP32_8x8x8_F32;
+                                }
+                            }
+                        }
+                    }
+                    if (detectedCoopMask) {
+                        vmm.vulkanMemoryModelDeviceScope = VK_FALSE;
+                        vmm.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+                        coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+                        appendFeature(&vmm);
+                        appendFeature(&coopFeat);
+                        enabled[dc.enabledExtensionCount++] =
+                            VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                        if (!core)
+                            enabled[dc.enabledExtensionCount++] =
+                                VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
                     }
                 }
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
                     return hipErrorInitializationError;
+                coopMatrixMask = detectedCoopMask;
                 timestampBits = families[family].timestampValidBits;
                 vkGetDeviceQueue(device, family, 0, &queue);
                 VkPhysicalDeviceSubgroupProperties subgroups{
@@ -2164,6 +2245,17 @@ hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
     });
 }
 hipError_t aurora::recordError(hipError_t error) { return record(error); }
+
+aurora::CoopMatrixCaps aurora::coopMatrixCaps() {
+    aurora::CoopMatrixCaps caps{};
+    locked([&](Runtime& r) {
+        caps.mask = r.coopMatrixMask;
+        caps.subgroupSize = r.subgroupSize;
+        caps.maxInvocations = r.props.limits.maxComputeWorkGroupInvocations;
+        return hipSuccess;
+    });
+    return caps;
+}
 
 // Capture the ordered operations of one stream. The graph retains argument
 // values and shader words, while the application owns allocation lifetimes.

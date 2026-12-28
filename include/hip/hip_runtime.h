@@ -806,6 +806,17 @@ template <class T> uint32_t bits(T value) {
     std::memcpy(&word, &value, sizeof(word));
     return word;
 }
+enum CoopMatrixMask : uint32_t {
+    CoopMatFP16_16x16x16_F32 = 1u << 0,
+    CoopMatFP32_8x8x8_F32 = 1u << 1,
+};
+struct CoopMatrixCaps {
+    uint32_t mask;
+    uint32_t subgroupSize;
+    uint32_t maxInvocations;
+};
+CoopMatrixCaps coopMatrixCaps();
+
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
                   size_t bytes, const std::vector<const void*>& pointers,
                   std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
