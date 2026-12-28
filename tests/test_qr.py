@@ -71,6 +71,28 @@ class QR(unittest.TestCase):
             with self.assertRaises(ValueError):
                 la.lstsq(a, b)
 
+    def test_randomized(self):
+        torch.manual_seed(339)
+        for _ in range(50):
+            m, n = torch.randint(1, 257, (2,)).tolist()
+            # Shift the leading block away from singularity to compare
+            # adjoints without amplifying small changes in the factors.
+            a = torch.randn(m, n) + 22 * torch.eye(m, n)
+            q, r = la.qr(a, 'reduced')
+            self.assertLess((q @ r - a).norm() / a.norm(), 4e-5)
+            self.assertLess((q.T @ q - torch.eye(min(m, n))).abs().max(), 4e-5)
+            if m < n:
+                a = a.T
+            a.requires_grad_()
+            b = torch.randn(max(m, n), 3, requires_grad=True)
+            y = la.lstsq(a, b)
+            ref = torch.linalg.lstsq(a, b, driver='gels').solution
+            seed = torch.randn_like(y)
+            actual = torch.autograd.grad(y, (a, b), seed)
+            expected = torch.autograd.grad(ref, (a, b), seed)
+            for value, target in zip((y.detach(), *actual), (ref.detach(), *expected)):
+                self.assertLess((value - target).norm() / target.norm(), 4e-5)
+
     def test_nondifferentiable(self):
         x = torch.randn(6, 3, requires_grad=True)
         for mode in ('r', 'complete'):

@@ -373,3 +373,30 @@ the Python bridge were checked on Radeon Vulkan only.
 After adding the quantile case and the argsort wrapper, all 111 shared
 tests other than `native_hip` passed again at `ac72a5d`. The unchanged
 native HIP comparison was run in the preceding full suite.
+
+## 2026-12-28, Householder QR and private arrays
+
+At `b61ad90`, M1, M4, M5 Max and M5 Ultra each passed 79 ARM64 programs
+and four capability overrides on daily41 with Borealis 2084903cff9.
+The host validated nine Vulkan shaders across four module images before
+packaging. Native programs covered inferred private array extents,
+ordered initialization, graph replay for symmetric rank-k products
+and QR, and CUDA source wrappers for the new library calls. No NVIDIA
+SDK comparison was run. Each Mac ran the same temporary archive.
+
+The least-squares example fits three signals with a 193 × 13 design
+matrix. Every Mac reported maximum orthogonality error 2.03e-6.
+Maximum absolute residual gradient divided by sample count was 2.40e-7
+on M1 and 1.91e-7 on the other three. The same source reported 2.74e-7
+on Radeon Vulkan and 8.69e-8 on native AMD HIP.
+
+Framework passed all 79 static Clang checks and 118 shared checks,
+including 25 native AMD executions and 17 additional SDK syntax checks.
+The Python examples and mapped graph tests ran on Radeon Vulkan only.
+Sixteen differentiable QR steps reduced projection loss from 1.83014
+to 0.000863614. The frequency example added at `397593f` recovered
+2.45 with mean squared error 8.21e-14. All 11 targeted checks passed
+after adding that example. The subsequent 50-case randomized test
+also passed. Maximum relative solution and gradient errors against
+CPU GELS were 1.06e-6 and 4.85e-6, respectively, on the seeded inputs.
+These checks assume full column rank for the solve.
