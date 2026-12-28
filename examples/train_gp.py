@@ -51,13 +51,14 @@ if __name__ == '__main__':
     solver = _solver()
     with ExitStack() as scope:
         calls = [scope.enter_context(patch.object(solver, name, wraps=getattr(solver, name)))
-                 for name in ('factor', 'trsm', 'solve')]
+                 for name in ('factor', 'trsm', 'trsv', 'solve')]
         actual = run(torch.compile(fit, backend=backend, fullgraph=True),
                      torch.compile(predict, backend=backend, fullgraph=True))
         counts = [f.call_count for f in calls]
     torch.testing.assert_close(actual, reference, rtol=1.e-4, atol=3.e-5)
     history, result, error = actual
-    if counts != [17, 64, 1] or history[-1, 0] >= history[0, 0] or not error < .05:
+    if counts != [17, 32, 32, 1] or history[-1, 0] >= history[0, 0] or not error < .05:
         raise RuntimeError(f'Unexpected dispatch counts {counts}, history {history}, RMSE {error}')
     print(f'GP loss {history[0, 0]:.6f} to {history[-1, 0]:.6f}, RMSE {error:.6f}, '
-          f'{counts[0]} factorizations, {counts[1]} triangular solves and {counts[2]} Cholesky solve')
+          f'{counts[0]} factorizations, {counts[1]} matrix and {counts[2]} vector triangular solves, '
+          f'{counts[3]} Cholesky solve')

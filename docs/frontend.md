@@ -1004,6 +1004,11 @@ Only the integer overload of `__hadd` is supported.
 `__sad(a, b, c)` compares signed `int` inputs and `__usad(a, b, c)`
 compares unsigned inputs. Both add the absolute difference to the
 unsigned accumulator `c` and return an unsigned result modulo 2³².
+Aurora subtracts unsigned representations after comparing the signed
+operands. The tested AMD SDK header performs signed subtraction first.
+For cross-SDK results without `-fwrapv`, keep the absolute signed
+difference at or below INT_MAX. The native comparison uses `-fwrapv`
+only for this client to exercise the entire range.
 
 `__byte_perm(a, b, selector)` takes three unsigned words. Number the
 bytes of `a` from 0 to 3 starting at the least significant byte, then
