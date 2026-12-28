@@ -9,4 +9,9 @@ extern "C" __global__ void twice(float* x) {
     __syncthreads();
     x[threadIdx.x] = 2.0f * tile[63u - threadIdx.x];
 }
+extern "C" __global__ void expand(const __half* src, float* dst, __half* rounded) {
+    unsigned i = threadIdx.x;
+    dst[i] = __half2float(src[i]);
+    rounded[i] = __float2half_rn(dst[i] + 0.5f);
+}
 )"

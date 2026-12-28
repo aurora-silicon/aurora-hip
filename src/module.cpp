@@ -3,6 +3,7 @@
 // for format errors, not for arbitrary SPIR-V execution safety.
 #include "handles.hpp"
 #include "internal.hpp"
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <map>
@@ -13,7 +14,8 @@
 struct ihipFunction_t {
     hipFunction_t handle{};
     std::string layout;
-    uint32_t staticBytes{};
+    uint32_t staticBytes{}, halfMask{};
+    bool needsHalf{};
     bool dynamic{}, subviews{};
     std::vector<uint32_t> words;
 };
@@ -29,11 +31,12 @@ std::map<hipFunction_t, const ihipFunction_t*> functions;
 
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
-    if (!std::getline(in, line) ||
-        (line != "AURORA_HIP_1" && line != "AURORA_HIP_2" && line != "AURORA_HIP_3"))
+    if (!std::getline(in, line) || (line != "AURORA_HIP_1" && line != "AURORA_HIP_2" &&
+                                    line != "AURORA_HIP_3" && line != "AURORA_HIP_4"))
         return false;
     const bool hasSharedInfo = line != "AURORA_HIP_1";
-    const bool subviews = line == "AURORA_HIP_3";
+    const bool typed = line == "AURORA_HIP_4";
+    const bool subviews = typed || line == "AURORA_HIP_3";
     while (std::getline(in, line)) {
         // hiprtcGetCodeSize includes the terminating NUL. Accept a file
         // containing that complete image as well as the compiler's text.
@@ -47,9 +50,10 @@ bool parse(std::istream& in, ihipModule_t& module) {
         std::istringstream fields(line);
         std::string name, layout, hex, extra;
         uint32_t staticBytes = 0;
-        bool dynamic = false;
+        bool dynamic = false, needsHalf = false;
+        uint32_t halfMask = 0;
         if (!(fields >> name >> layout) || (hasSharedInfo && !(fields >> staticBytes >> dynamic)) ||
-            !(fields >> hex) || fields >> extra ||
+            (typed && !(fields >> halfMask >> needsHalf)) || !(fields >> hex) || fields >> extra ||
             layout.find_first_not_of("ps") != std::string::npos ||
             layout.find('p') == std::string::npos || hex.size() % 8 || hex.size() < 40)
             return false;
@@ -57,6 +61,11 @@ bool parse(std::istream& in, ihipModule_t& module) {
         if (!inserted)
             return false;
         auto& fn = it->second;
+        const auto n = std::count(layout.begin(), layout.end(), 'p');
+        if ((halfMask && !needsHalf) || (n < 32 && (halfMask >> n)))
+            return false;
+        fn.halfMask = halfMask;
+        fn.needsHalf = needsHalf;
         fn.layout = std::move(layout);
         fn.staticBytes = staticBytes;
         fn.dynamic = dynamic;
@@ -176,6 +185,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
         }
         return aurora::launch({gx, gy, gz}, {bx, by, bz}, shared, stream, fn->words.data(),
                               fn->words.size() * sizeof(uint32_t), pointers, std::move(scalars),
-                              fn->staticBytes, fn->dynamic, fn->subviews);
+                              fn->staticBytes, fn->dynamic, fn->subviews, fn->halfMask,
+                              fn->needsHalf);
     });
 }

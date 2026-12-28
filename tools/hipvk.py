@@ -21,13 +21,43 @@ NON_CODE = re.compile(
 IDENT = r'[a-zA-Z_]\w*'
 SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
+HALF = ('half', '__half')
+HALF_CONVERSIONS = {
+    '__half2float': 'float', '__float2half': 'hipvk_half_rn', '__float2half_rn': 'hipvk_half_rn',
+}
+# An FP32 -> FP16 -> FP32 pair can fold to the original FP32 value. On
+# RADV, packHalf2x16 also rounded towards zero. Construct the binary16
+# bits for explicit narrowing, keeping ordinary half arithmetic native.
+HALF_RN = '''float16_t hipvk_half_rn(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign_bit = (bits >> 16u) & 0x8000u;
+    uint mag = bits & 0x7fffffffu;
+    uint rounded;
+    if (mag >= 0x47800000u) {
+        // Infinity, overflow or a quiet NaN.
+        rounded = mag > 0x7f800000u ? 0x7e00u : 0x7c00u;
+    } else if (mag >= 0x38800000u) {
+        // Normal numbers drop 13 fraction bits. Exactly halfway cases
+        // round up only if the retained low bit is odd.
+        rounded = (mag - 0x38000000u + 0xfffu + ((mag >> 13u) & 1u)) >> 13u;
+    } else if (mag >= 0x33000000u) {
+        // Subnormal results have a fixed exponent and no hidden bit.
+        uint shift = 126u - (mag >> 23u);
+        uint significand = 0x800000u | (mag & 0x7fffffu);
+        uint bias = (1u << (shift - 1u)) - 1u;
+        rounded = (significand + bias + ((significand >> shift) & 1u)) >> shift;
+    } else {
+        rounded = 0u;
+    }
+    return unpackFloat2x16(sign_bit | rounded).x;
+}'''
 DEVICE_MARKER = r'(?:(?:inline|static|__forceinline__)\s+)*__device__'
 DEVICE_SIGNATURE = re.compile(
     rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
     rf'({TYPE})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
 )
 SHARED = re.compile(
-    rf'\b(extern\s+)?__shared__\s+({TYPE})\s+({IDENT})'
+    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half)\s+({IDENT})'
     rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
 )
 MATH = {
@@ -37,7 +67,7 @@ MATH = {
     'ceilf': 'ceil', 'fminf': 'min', 'fmaxf': 'max', 'fmaf': 'fma',
 }
 ARGUMENT = re.compile(
-    rf'(?:(const)\s+)?({TYPE})\b\s*(\*)?\s*({IDENT})'
+    rf'(?:(const)\s+)?({TYPE}|half|__half)\b\s*(\*)?\s*({IDENT})'
 )
 BUILTINS = {
     'blockIdx': 'gl_WorkGroupID',
@@ -56,7 +86,17 @@ class Argument:
     readonly: bool
 
 
+@dataclass(frozen=True)
+class KernelInfo:
+    static_bytes: int
+    dynamic: bool
+    half_mask: int
+    needs_half: bool
+
+
 def shader_type(kind):
+    if kind in HALF:
+        return 'float16_t'
     return kind if kind in ('float', 'int') else 'uint'
 
 
@@ -70,7 +110,9 @@ def arguments(params, *, helper=False):
         if not match:
             raise ValueError(f'unsupported kernel argument {declaration!r}')
         const, kind, pointer, name = match.groups()
-        if name in BUILTINS or name.startswith('hipvk_') or any(a.name == name for a in result):
+        if kind in HALF and not pointer:
+            raise ValueError('half parameters must be pointers')
+        if name in HALF or name in BUILTINS or name.startswith('hipvk_') or any(a.name == name for a in result):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
                                bool(pointer), bool(const)))
@@ -85,7 +127,7 @@ def validate_source(prefix, kernel):
     """Reject code whose meaning depends on a preprocessing step we skip."""
     if '#' in kernel or '\\\n' in kernel:
         raise ValueError('preprocessing inside a kernel is unsupported')
-    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
+    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|double|short|long|char)\s*\**\s*\)', kernel):
         raise ValueError('use constructor conversions such as float(i) instead of C-style casts')
     if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
         raise ValueError('unsupported kernel expression or named cast')
@@ -130,6 +172,11 @@ def clang_preamble():
         '#define __device__ __attribute__((device))',
         '#define __forceinline__ inline',
         'using uint32_t = unsigned int;',
+        'using __half = _Float16;',
+        'using half = __half;',
+        '__device__ float __half2float(__half);',
+        '__device__ __half __float2half(float);',
+        '__device__ __half __float2half_rn(float);',
         'struct hipvk_dim { unsigned x, y, z; };',
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
         '__device__ void __syncthreads();',
@@ -196,7 +243,7 @@ def lower_body(body, offsets, helpers=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
-    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t)\s+({IDENT})\b', body):
+    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half)\s+({IDENT})\b', body):
         if local in offsets:
             raise ValueError(f'local variable shadows kernel pointer {local}')
     bracket_after = re.compile(r'\s*\[')
@@ -242,6 +289,10 @@ def lower_body(body, offsets, helpers=()):
             value = 'hipvk_fn_' + value
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
+        elif value in HALF:
+            value = 'hipvk_half_rn' if re.match(r'\s*\(', body[match.end():]) else 'float16_t'
+        elif value in HALF_CONVERSIONS and re.match(r'\s*\(', body[match.end():]):
+            value = HALF_CONVERSIONS[value]
         elif value in ('unsigned', 'uint32_t'):
             value = 'uint'
         elif value == 'const':
@@ -274,15 +325,17 @@ def lower_helper(name, result, args, body, helpers):
 def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
-    # Emit helpers before all bindings so they cannot capture a kernel's
-    # buffers, scalars or shared storage through an accidental name match.
     helpers = helpers or {}
-    lines.extend(helpers.values())
+    half_mask = 0
     scalars = []
     offsets = {}
     for arg in args:
         if arg.pointer:
             binding = len(offsets)
+            if arg.shader_type == 'float16_t':
+                if binding >= 32:
+                    raise ValueError('half buffer index exceeds the 32-bit pointer mask')
+                half_mask |= 1 << binding
             offsets[arg.name] = f'hipvk_offset_{binding}'
             access = 'readonly ' if arg.readonly else ''
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
@@ -301,6 +354,8 @@ def shader(args, body, helpers=None):
     def declare_shared(match):
         nonlocal static_bytes, dynamic
         external, kind, name, dimensions = match.groups()
+        if kind in HALF:
+            raise ValueError('half shared arrays are unsupported')
         if name in offsets:
             raise ValueError(f'shared array shadows kernel pointer {name}')
         sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
@@ -320,8 +375,24 @@ def shader(args, body, helpers=None):
         return ''
 
     body = SHARED.sub(declare_shared, body)
-    lines.extend(['void main() {', lower_body(body, offsets, helpers), '}'])
-    return '\n'.join(lines) + '\n', static_bytes, dynamic
+    main = lower_body(body, offsets, helpers)
+    # A half-using helper must not require FP16 on unrelated kernels. Calls
+    # always point to earlier definitions, so one reverse pass suffices.
+    calls = re.compile(rf'\bhipvk_fn_({IDENT})\s*\(')
+    used = set(calls.findall(main))
+    for name, definition in reversed(helpers.items()):
+        if name in used:
+            used.update(calls.findall(definition))
+    # Place helpers before all bindings to prevent accidental capture.
+    lines[2:2] = [code for name, code in helpers.items() if name in used]
+    lines.extend(['void main() {', main, '}'])
+    if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
+        lines.insert(2, HALF_RN)
+    needs_half = any(re.search(r'\bfloat16_t\b', line) for line in lines)
+    if needs_half:
+        lines[1:1] = ['#extension GL_EXT_shader_16bit_storage : require',
+                      '#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require']
+    return '\n'.join(lines) + '\n', KernelInfo(static_bytes, dynamic, half_mask, needs_half)
 
 
 def compile_shader(source):
@@ -334,7 +405,7 @@ def compile_shader(source):
     return [word for word, in struct.iter_unpack('<I', result.stdout)]
 
 
-def wrapper(name, args, words, static_bytes, dynamic):
+def wrapper(name, args, words, info):
     declarations = ', '.join(a.declaration for a in args)
     pointers = ', '.join(a.name for a in args if a.pointer)
     values = ', '.join(f'aurora::bits({a.name})' for a in args if not a.pointer)
@@ -347,7 +418,8 @@ def wrapper(name, args, words, static_bytes, dynamic):
     }};
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
                           hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
-                          {static_bytes}, {str(dynamic).lower()}, true);
+                          {info.static_bytes}, {str(info.dynamic).lower()}, true, {info.half_mask}u,
+                          {str(info.needs_half).lower()});
 }}"""
 
 
@@ -435,14 +507,14 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
                 declarations.append(kernel)
             else:
                 names.add(name)
-                glsl, static_bytes, dynamic = shader(args, body, helpers)
+                glsl, info = shader(args, body, helpers)
                 words = compile_shader(glsl)
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc
         if emit_host:
             emit_host(source[start:marker.start()], masked[start:marker.start()])
         if not helper:
-            emit_kernel(name, args, words, static_bytes, dynamic)
+            emit_kernel(name, args, words, info)
         start = end
     if not names and (helpers or not allow_host_only):
         raise ValueError('no __global__ kernels found')
@@ -456,8 +528,8 @@ def translate(source, *, validate=False, allow_host_only=False):
     def emit_host(text, masked):
         parts.append(host_launches(text, masked))
 
-    def emit_kernel(name, args, words, static_bytes, dynamic):
-        parts.append(wrapper(name, args, words, static_bytes, dynamic))
+    def emit_kernel(name, args, words, info):
+        parts.append(wrapper(name, args, words, info))
 
     compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate,
                     allow_host_only=allow_host_only)

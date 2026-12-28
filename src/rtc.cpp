@@ -64,7 +64,7 @@ hiprtcResult compile(_hiprtcProgram& program) {
         return HIPRTC_ERROR_COMPILATION;
     }
     std::string bundle;
-    if (!readFile(output.get(), bundle) || bundle.find("AURORA_HIP_3\n") != 0)
+    if (!readFile(output.get(), bundle) || bundle.find("AURORA_HIP_4\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;

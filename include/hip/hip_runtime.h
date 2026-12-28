@@ -72,6 +72,7 @@ struct hipPointerAttribute_t {
 };
 struct hipDeviceProp_t {
     int canMapHostMemory;
+    int hasHalf;
     int managedMemory, unifiedAddressing;
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
@@ -96,6 +97,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t func, unsigned gx, unsigned gy, u
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra);
 hipError_t hipInit(unsigned flags);
+int auroraHasHalf();
 hipError_t hipGetDeviceCount(int* count);
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
@@ -166,6 +168,6 @@ template <class T> uint32_t bits(T value) {
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
                   size_t bytes, const std::vector<const void*>& pointers,
                   std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
-                  bool subviews = false);
+                  bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

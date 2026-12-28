@@ -29,12 +29,19 @@ class Frontend(unittest.TestCase):
         result = compile_source(first + '\n' + second)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        self.assertRegex(result.stdout, r'^AURORA_HIP_3\nscale sp 0 0 07230203(?:[0-9a-f]{8})+\n'
-                                        r'copy pps 24 1 07230203(?:[0-9a-f]{8})+\n\Z')
+        self.assertRegex(result.stdout, r'^AURORA_HIP_4\nscale sp 0 0 0 0 07230203(?:[0-9a-f]{8})+\n'
+                                        r'copy pps 24 1 0 0 07230203(?:[0-9a-f]{8})+\n\Z')
         result = compile_source((Path(__file__).parent / 'device.hip').read_text())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[:2] for line in result.stdout.splitlines()[1:]],
                          [['fill', 'pss'], ['update', 'psss']])
+        result = compile_source((Path(__file__).parent / 'half.hip').read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[:6] for line in result.stdout.splitlines()[1:]], [
+            ['combine_half', 'pspps', '0', '0', '5', '1'],
+            ['round_store', 'pps', '0', '0', '2', '1'],
+            ['round_values', 'ps', '0', '0', '0', '1'],
+        ])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -58,7 +65,7 @@ class Frontend(unittest.TestCase):
             glsl = compile_shader.call_args.args[0]
             self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
             self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
-            self.assertIn('56, true, true);', host)
+            self.assertRegex(host, r'56, true, true, 0u,\s*false\);')
         for declaration in [
             'extern __shared__ float a[1];',
             'extern __shared__ float a[][2];',
@@ -109,9 +116,56 @@ class Frontend(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'defined before use'):
             hipvk.translate(kernel + '\n' + helper)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_half_storage_and_arithmetic(self, compile_shader):
+        host = hipvk.translate("""
+            __device__ float narrow(float f) { return __half2float(__float2half(f)); }
+            __global__ void mixed(half* a, float f, const int* i, const __half* b) {
+                __half v = __float2half_rn(f);
+                a[0] = b[i[0]] * v + half(1.0f);
+            }
+            __global__ void local(float* a) { a[0] = narrow(a[0]); }
+            __global__ void plain(float* a) { a[0] = 1.0f; }
+        """)
+        mixed, local, plain = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertIn('GL_EXT_shader_16bit_storage : require', mixed)
+        self.assertIn('GL_EXT_shader_explicit_arithmetic_types_float16 : require', local)
+        self.assertIn('binding=2) readonly buffer B2 { float16_t v_b[];', mixed)
+        self.assertIn('float16_t v_v = hipvk_half_rn(v_f);', mixed)
+        self.assertIn('float(hipvk_half_rn(v_f))', local)
+        self.assertIn('unpackFloat2x16(sign_bit | rounded).x', local)
+        self.assertNotIn('hipvk_half_rn', plain)
+        self.assertNotIn('float16_t', plain)
+        self.assertNotIn('#extension', plain)
+        self.assertRegex(host, r'0, false, true, 5u,\s*true\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*true\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*false\);')
+
+    def test_half_native_arithmetic(self):
+        args = hipvk.arguments('half* a, const __half* b')
+        code, info = hipvk.shader(args, 'a[0] = a[0] + b[0];')
+        self.assertEqual(info.half_mask, 3)
+        self.assertTrue(info.needs_half)
+        self.assertNotIn('hipvk_half_rn', code)
+        code, _ = hipvk.shader(args, 'a[0] = __float2half_rn (1.0f);')
+        self.assertIn('float16_t hipvk_half_rn(float x)', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_half_limits(self, compile_shader):
+        pointers = ', '.join(f'float* p{i}' for i in range(32))
+        for source in [
+            '__global__ void f(float* p, __half x) {}',
+            '__global__ void f(half* p) { __shared__ half x[8]; }',
+            '__global__ void f(half* p) { extern __shared__ __half x[]; }',
+            f'__global__ void f({pointers}, half* extra) {{}}',
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+        compile_shader.assert_not_called()
+
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
-        source, _, _ = hipvk.shader(args, '''
+        source, _ = hipvk.shader(args, '''
             __shared__ int tmp[16];
             unsigned i = threadIdx.x;
             out[i < n ? idx[tmp[i]] : 0] += 1;
@@ -129,7 +183,7 @@ class Frontend(unittest.TestCase):
 
     def test_argument_order_and_builtins(self):
         args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
-        source, static_bytes, dynamic = hipvk.shader(args, """
+        source, info = hipvk.shader(args, """
             const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < n) out[i] = scale * a[i];
         """)
@@ -139,11 +193,11 @@ class Frontend(unittest.TestCase):
                       '    uint hipvk_offset_1;', source)
         self.assertIn('uint v_i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;', source)
         self.assertIn('v_out[hipvk_offset_1 + (v_i)] = v_scale * v_a[hipvk_offset_0 + (v_i)];', source)
-        self.assertEqual((static_bytes, dynamic), (0, False))
-        host = hipvk.wrapper('scale_copy', args, [0x07230203], static_bytes, dynamic)
+        self.assertEqual((info.static_bytes, info.dynamic), (0, False))
+        host = hipvk.wrapper('scale_copy', args, [0x07230203], info)
         self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
         self.assertIn('0x07230203', host)
-        self.assertIn('0, false, true);', host)
+        self.assertRegex(host, r'0, false, true, 0u,\s*false\);')
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_host_preserved_and_nested_braces(self, compile_shader):
@@ -160,14 +214,14 @@ class Frontend(unittest.TestCase):
 
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
-        source, static_bytes, dynamic = hipvk.shader(args, '''
+        source, info = hipvk.shader(args, '''
             __shared__ unsigned int tile[8][8];
             tile[threadIdx.y][threadIdx.x] = unsigned(in[threadIdx.x]);
             __syncthreads();
             atomicAdd(&out[0], tile[0][0]);
             float x = sqrtf(fabsf(float(in[0])));
         ''')
-        self.assertEqual((static_bytes, dynamic), (256, False))
+        self.assertEqual((info.static_bytes, info.dynamic), (256, False))
         self.assertIn('readonly buffer B0 { int v_in[];', source)
         self.assertIn('buffer B1 { uint v_out[];', source)
         self.assertLess(source.index('shared uint v_tile[8][8];'), source.index('void main()'))
@@ -216,7 +270,7 @@ class Frontend(unittest.TestCase):
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_clang_validation(self, compile_shader):
         for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip',
-                     'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip']:
+                     'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip', 'tests/half.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
         with self.assertRaisesRegex(ValueError, 'Clang rejected'):
             hipvk.translate('__device__ float fail(float x) { return missing; }'

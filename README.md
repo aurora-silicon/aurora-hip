@@ -48,8 +48,8 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 - [Runtime](docs/runtime.md) for memory, launches, streams, events and
   runtime compilation. The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
-- [hipBLAS](docs/blas.md) for FP32 vector and matrix operations.
-- [PyTorch bridge](docs/torch.md) for explicit FP32 matrix multiplication and gradients.
+- [hipBLAS](docs/blas.md) for FP32 vector operations and FP16/FP32 matrix products.
+- [PyTorch bridge](docs/torch.md) for explicit FP16/FP32 matrix multiplication and gradients.
 - [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 
@@ -64,7 +64,7 @@ throughput claims.
 
 ## Optional compiler integrations
 
-[PyTorch graph lowering](docs/torch.md) supports selected CPU FP32 matrix
+[PyTorch graph lowering](docs/torch.md) supports selected CPU FP16 and FP32 matrix
 operations through `torch.compile`. A [Triton adapter](docs/triton.md)
 targets one-dimensional pointwise kernels. These optional checks can
 use different Python environments.

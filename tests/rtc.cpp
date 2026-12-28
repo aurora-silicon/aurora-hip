@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hip/hiprtc.h>
 #include <string>
@@ -69,6 +70,36 @@ int main(int argc, char** argv) {
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidConfiguration);
     CHECK(!hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 256, nullptr, args2, nullptr));
+    hipFunction_t expand;
+    CHECK(!hipModuleGetFunction(&expand, module, "expand"));
+    __half *a, *b;
+    float* c;
+    CHECK(!hipMallocManaged(&a, 9 * sizeof(__half)));
+    CHECK(!hipMallocManaged(&b, 11 * sizeof(__half)));
+    CHECK(!hipMallocManaged(&c, 9 * sizeof(float)));
+    for (int i = 0; i < 9; ++i)
+        a[i] = __float2half(i * 0.25f);
+    auto* in = a + 1;
+    auto* out = b + 3;
+    auto* wide = c + 1;
+    b[2] = __float2half(-1.0f);
+    c[0] = -1.0f;
+    void* mixed[] = {&in, &wide, &out};
+    auto result = hipModuleLaunchKernel(expand, 1, 1, 1, 8, 1, 1, 0, nullptr, mixed, nullptr);
+    if (auroraHasHalf()) {
+        CHECK(!result);
+        CHECK(!hipDeviceSynchronize());
+        for (int i = 0; i < 8; ++i) {
+            CHECK(wide[i] == (i + 1) * 0.25f);
+            CHECK(__half2float(out[i]) == wide[i] + 0.5f);
+        }
+        CHECK(b[2] == -1 && c[0] == -1);
+        std::puts("Mixed FP16/FP32 module subviews passed");
+    } else {
+        CHECK(result == hipErrorNotSupported);
+        std::puts("Unsupported FP16 module rejected, FP32 remains available");
+    }
+    CHECK(!hipFree(a) && !hipFree(b) && !hipFree(c));
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);

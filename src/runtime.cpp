@@ -1,6 +1,7 @@
 #include "handles.hpp"
 #include "internal.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -57,6 +58,7 @@ struct Runtime {
     VkDevice device{};
     VkQueue queue{};
     uint32_t family{}, timestampBits{};
+    bool hasHalf{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::map<uintptr_t, std::unique_ptr<Allocation>> allocations;
@@ -112,7 +114,10 @@ struct Runtime {
     hipError_t init() {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Aurora HIP";
-        app.apiVersion = VK_API_VERSION_1_1;
+        uint32_t version = VK_API_VERSION_1_1;
+        if (vkEnumerateInstanceVersion(&version) != VK_SUCCESS || version < VK_API_VERSION_1_1)
+            return hipErrorInitializationError;
+        app.apiVersion = std::min(version, VK_API_VERSION_1_2);
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
         if (vkCreateInstance(&ci, nullptr, &instance))
@@ -141,6 +146,44 @@ struct Runtime {
                 VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
                 dc.queueCreateInfoCount = 1;
                 dc.pQueueCreateInfos = &qc;
+                // Storage is core in Vulkan 1.1. FP16 arithmetic is core
+                // in 1.2 and can be advertised as a 1.1 extension.
+                constexpr const char* extension = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+                const bool core =
+                    app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
+                bool advertised = core;
+                uint32_t extensions = 0;
+                if (!core &&
+                    !vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
+                    std::vector<VkExtensionProperties> list(extensions);
+                    if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions,
+                                                              list.data()))
+                        advertised = std::any_of(list.begin(), list.end(), [&](const auto& ext) {
+                            return std::strcmp(ext.extensionName, extension) == 0;
+                        });
+                }
+                VkPhysicalDeviceShaderFloat16Int8Features arithmetic{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+                VkPhysicalDevice16BitStorageFeatures storage{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+                if (advertised && !std::getenv("AURORA_HIP_DISABLE_FP16")) {
+                    VkPhysicalDeviceFeatures2 features{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    features.pNext = &storage;
+                    storage.pNext = &arithmetic;
+                    vkGetPhysicalDeviceFeatures2(gpu, &features);
+                    hasHalf = storage.storageBuffer16BitAccess && arithmetic.shaderFloat16;
+                    if (hasHalf) {
+                        storage.uniformAndStorageBuffer16BitAccess = storage.storageInputOutput16 =
+                            storage.storagePushConstant16 = VK_FALSE;
+                        arithmetic.shaderInt8 = VK_FALSE;
+                        dc.pNext = &storage;
+                        if (!core) {
+                            dc.enabledExtensionCount = 1;
+                            dc.ppEnabledExtensionNames = &extension;
+                        }
+                    }
+                }
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
                     return hipErrorInitializationError;
                 timestampBits = families[family].timestampValidBits;
@@ -231,6 +274,7 @@ template <class F> hipError_t locked(F fn) {
 }
 } // namespace
 
+int auroraHasHalf() { return runtime().status == hipSuccess && runtime().hasHalf; }
 hipError_t hipInit(unsigned flags) {
     return record(flags ? hipErrorInvalidValue : runtime().status);
 }
@@ -255,6 +299,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     const auto& props = runtime().props;
     *p = {};
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
+    p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
     p->sharedMemPerBlock = props.limits.maxComputeSharedMemorySize;
@@ -474,8 +519,11 @@ const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
-                          size_t staticBytes, bool dynamic, bool subviews) {
+                          size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
+                          bool needsHalf) {
     return locked([&](Runtime& r) {
+        if ((needsHalf || halfMask) && !r.hasHalf)
+            return hipErrorNotSupported;
         if (shared && !dynamic)
             return hipErrorNotSupported;
         if (!r.valid(stream))
@@ -498,9 +546,11 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             // closest aligned prefix and let the shader skip that prefix.
             const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
             if (subviews) {
-                if (s.offset % 4)
+                const size_t binding = buffers.size();
+                const size_t width = binding < 32 && (halfMask & (1u << binding)) ? 2 : 4;
+                if (s.offset % width || s.remaining < width)
                     return hipErrorInvalidValue;
-                scalars.push_back(static_cast<uint32_t>(prefix / 4));
+                scalars.push_back(static_cast<uint32_t>(prefix / width));
             } else if (prefix) {
                 return hipErrorNotSupported;
             }

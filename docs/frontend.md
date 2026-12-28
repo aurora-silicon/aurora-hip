@@ -27,8 +27,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 ```
 
 - Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
-  `uint32_t`, by value or as pointers. Use leading `const` for read-only
-  buffers. Each pointer is a separate storage buffer in set zero, in
+  `uint32_t`, by value or as pointers. Half precision parameters must
+  be pointers. Use leading `const` for read-only buffers. Each pointer is a separate storage buffer in set zero, in
   pointer order. Push constants use four bytes per scalar in scalar order,
   followed by four bytes per pointer in pointer order. Observe the
   device's range, descriptor and push constant limits.
@@ -58,6 +58,37 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   submission order. Parenthesize launch fields containing top-level
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
+
+## Half precision
+
+Include `<hip/hip_fp16.h>` in HIP source to use `half` or `__half`.
+Check `hipDeviceProp_t::hasHalf` before launch. Half kernels require
+Vulkan 16-bit storage buffer access and shader FP16 arithmetic. Other
+kernels in the same source file can run independently of this capability.
+
+```cpp
+__global__ void scale(const half* input, float gain, __half* output) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    half scaled = input[i] * half(gain);
+    output[i] = scaled;
+}
+```
+
+The frontend emits native GLSL `float16_t` buffers and arithmetic.
+Use `__half2float` for FP32 accumulation and `__float2half`,
+`__float2half_rn`, `half(x)` or `__half(x)` for narrowing. These lower
+to a shader helper that rounds FP32 to the nearest binary16 value with
+ties to even. It preserves signed zero and computes subnormal bits before
+reinterpreting the result. Half arithmetic still follows the device's
+native precision and denormal behavior. Kernel scalar arguments, shared arrays and device
+helper parameters and return types remain 32-bit. Helpers may use local
+half expressions.
+
+Version 4 HIPRTC bundles record a 32-bit mask of half buffers and a
+separate half capability flag. Bit zero corresponds to the first
+pointer, counting only pointer arguments. Half buffers must be among
+the first 32 pointers. A kernel using only FP16 temporaries still sets
+the capability flag. See [the half test](../tests/half.hip).
 
 ## Scalar device functions
 
@@ -89,7 +120,9 @@ They add no launch arguments or entries to HIPRTC bundles. See
 
 ## Passing a view of a device allocation
 
-Pass a four-byte-aligned pointer inside an allocation, such as
+Pass a pointer aligned to the element size inside an allocation. Use
+two-byte alignment for half buffers and four-byte alignment for 32-bit
+buffers. For example, launch
 `roots<<<blocks, threads>>>(input + 1, output + 3, n);`. Inside the
 kernel, `input[0]` now denotes the second element of the original input.
 Keep indices nonnegative and within the remaining allocation. Only direct
@@ -102,7 +135,7 @@ subscript, including nested indices and atomic operations. Multiple
 arguments may refer to the same allocation. Ensure overlapping accesses
 from different threads are race-free. See [the subview test](../tests/subview.hip).
 
-`AURORA_HIP_3` runtime bundles use this same offset convention. The
+Version 3 and newer runtime bundles use this same offset convention. The
 offsets are supplied by the runtime, so callers pass only the original
 arguments. Regenerate older bundles to enable four-byte subviews. They
 retain their original Vulkan descriptor alignment requirement.

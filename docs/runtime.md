@@ -6,9 +6,10 @@ The runtime owns one Vulkan device. Each allocation owns one storage
 buffer backed by a persistent, host-visible, host-coherent mapping. Its
 host address is the handle passed to kernel wrappers. The launch code
 looks up the requested range, binds a descriptor for each buffer and
-packs 32-bit scalars into push constants. Interior kernel pointers can start at any four-byte aligned address.
-Version 3 modules bind an aligned descriptor and pass the residual word
-offset in push constants, one word per pointer after the scalar arguments.
+packs 32-bit scalars into push constants. Interior kernel pointers must
+align to their element type, two bytes for half and four for float and int.
+Version 3 and later modules bind an aligned descriptor and pass the residual
+element offset in push constants, one word per pointer after the scalar arguments.
 Earlier modules require the descriptor alignment of the device. A binding cannot
 exceed the device's maximum storage buffer range. The BLAS wrappers
 represent subviews using scalar offsets.
@@ -104,3 +105,21 @@ recording, pageable copies, replay inside capture and work on a second
 stream are unsupported during capture. After invalidation, call
 `hipStreamEndCapture` to clear the state. It returns
 `hipErrorStreamCaptureInvalidated` and no graph.
+
+
+## Optional binary16 support
+
+The runtime enables 16-bit storage in storage buffers and native half
+arithmetic only when the selected device exposes both Vulkan features.
+It accepts core Vulkan 1.2 arithmetic or the corresponding extension on
+Vulkan 1.1. Inspect `hipDeviceProp_t::hasHalf` or call `auroraHasHalf()`
+before choosing a half kernel. The environment variable
+`AURORA_HIP_DISABLE_FP16` forces the capability off at initialization for
+testing. Unsupported kernels return `hipErrorNotSupported` at launch.
+Other kernels from the same module can run normally.
+
+Version 4 module rows add a bit mask and a feature requirement flag.
+Bit zero describes the first pointer parameter, skipping scalar arguments.
+A set bit means the descriptor prefix is counted in binary16 elements.
+The requirement flag also covers kernels that use half arithmetic only in
+local temporaries. The module loader continues to accept versions 1–3.
