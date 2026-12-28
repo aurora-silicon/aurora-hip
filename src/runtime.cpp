@@ -569,7 +569,8 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
                           size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
-                          bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize) {
+                          bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
+                          uint32_t vec2Mask, uint32_t vec4Mask) {
     return locked([&](Runtime& r) {
         if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
             return hipErrorNotSupported;
@@ -598,7 +599,9 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
             if (subviews) {
                 const size_t binding = buffers.size();
-                const size_t width = binding < 32 && (halfMask & (1u << binding)) ? 2 : 4;
+                const uint32_t bit = binding < 32 ? 1u << binding : 0;
+                const size_t width = (halfMask & bit) ? 2 : (vec2Mask & bit) ? 8 :
+                                     (vec4Mask & bit) ? 16 : 4;
                 if (s.offset % width || s.remaining < width)
                     return hipErrorInvalidValue;
                 scalars.push_back(static_cast<uint32_t>(prefix / width));

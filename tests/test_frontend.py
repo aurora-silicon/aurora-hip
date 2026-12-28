@@ -29,8 +29,8 @@ class Frontend(unittest.TestCase):
         result = compile_source(first + '\n' + second)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        self.assertRegex(result.stdout, r'^AURORA_HIP_5\nscale sp 0 0 0 0 0 0 07230203(?:[0-9a-f]{8})+\n'
-                                        r'copy pps 24 1 0 0 0 0 07230203(?:[0-9a-f]{8})+\n\Z')
+        self.assertRegex(result.stdout, r'^AURORA_HIP_6\nscale sp 0 0 0 0 0 0 0 0 07230203(?:[0-9a-f]{8})+\n'
+                                        r'copy pps 24 1 0 0 0 0 0 0 07230203(?:[0-9a-f]{8})+\n\Z')
         result = compile_source((Path(__file__).parent / 'device.hip').read_text())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[:2] for line in result.stdout.splitlines()[1:]],
@@ -50,6 +50,10 @@ class Frontend(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[6:8] for line in result.stdout.splitlines()[1:]],
                          [['3', '0'], ['9', '0']])
+        result = compile_source((Path(__file__).parent / 'vectors.hip').read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[8:10] for line in result.stdout.splitlines()[1:]],
+                         [['1', '2'], ['9', '6']])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -73,7 +77,7 @@ class Frontend(unittest.TestCase):
             glsl = compile_shader.call_args.args[0]
             self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
             self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
-            self.assertRegex(host, r'56, true, true, 0u,\s*false, 0u, 0u\);')
+            self.assertRegex(host, r'56, true, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
         for declaration in [
             'extern __shared__ float a[1];',
             'extern __shared__ float a[][2];',
@@ -145,9 +149,9 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('hipvk_half_rn', plain)
         self.assertNotIn('float16_t', plain)
         self.assertNotIn('#extension', plain)
-        self.assertRegex(host, r'0, false, true, 5u,\s*true, 0u, 0u\);')
-        self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u\);')
-        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 5u,\s*true, 0u, 0u,\s*0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u,\s*0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
 
     def test_half_native_arithmetic(self):
         args = hipvk.arguments('half* a, const __half* b')
@@ -192,9 +196,9 @@ class Frontend(unittest.TestCase):
         self.assertIn('hipvk_lane_down_16', combine)
         self.assertIn('hipvk_lane_index_4', combine)
         self.assertEqual(combine.count('subgroupShuffle('), 3)
-        self.assertIn('false, 1u, 0u);', host)
-        self.assertIn('false, 0u, 0u);', host)
-        self.assertIn('false, 17u, 16u);', host)
+        self.assertRegex(host, r'false, 1u, 0u,\s*0u, 0u\);')
+        self.assertRegex(host, r'false, 0u, 0u,\s*0u, 0u\);')
+        self.assertRegex(host, r'false, 17u, 16u,\s*0u, 0u\);')
 
     @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
     def test_vote_lowering(self, compile_shader):
@@ -217,7 +221,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('uvec2 v_bits = subgroupBallot(bool(hipvk_fn_some(v_i) != 0)).xy', code)
         self.assertIn('uint(v_bits.x) ^ uint(v_bits.y)', code)
         self.assertIn('subgroupAll(bool(uint(v_bits.y) == 0u))', code)
-        self.assertIn('false, 11u, 0u);', host)
+        self.assertRegex(host, r'false, 11u, 0u,\s*0u, 0u\);')
 
     def test_vote_rejections(self):
         args = hipvk.arguments('int* out')
@@ -238,6 +242,40 @@ class Frontend(unittest.TestCase):
         ]:
             with self.subTest(call=call), self.assertRaises(ValueError):
                 hipvk.shader(args, f'a[0] = {call};')
+
+    def test_vector_layout_and_swizzles(self):
+        args = hipvk.arguments('const float2* a, unsigned n, int4* b, uint2* c, half* h, float4* d')
+        source, info = hipvk.shader(args, """
+            float2 t = a[0].yx;
+            float4 v = make_float4(t.x, t.y, t.y, t.x);
+            v.xy = v.yx;
+            d[0] = v.wzyx;
+        """)
+        self.assertEqual((info.half_mask, info.vec2_mask, info.vec4_mask), (8, 5, 18))
+        self.assertIn('readonly buffer B0 { vec2 v_a[];', source)
+        self.assertIn('buffer B1 { ivec4 v_b[];', source)
+        self.assertIn('buffer B2 { uvec2 v_c[];', source)
+        self.assertIn('vec2 v_t = v_a[hipvk_offset_0 + (0)].yx;', source)
+        self.assertIn('vec4 v_v = vec4(v_t.x, v_t.y, v_t.y, v_t.x);', source)
+        self.assertIn('v_v.xy = v_v.yx;', source)
+        self.assertIn('v_d[hipvk_offset_4 + (0)] = v_v.wzyx;', source)
+        self.assertIn('5u, 18u);', hipvk.wrapper('test', args, [1], info))
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_vector_rejections(self, compile_shader):
+        pointers = ', '.join(f'float* p{i}' for i in range(32))
+        for source in [
+            '__global__ void f(float2* a, int4 b) {}',
+            '__global__ void f(float2* a) { __shared__ uint2 tmp[8]; }',
+            '__global__ void f(float3* a) {}',
+            '__global__ void f(uint4* a) { a[0] = make_uint4(1u, 2u); }',
+            '__global__ void f(int2* a) { a[0] = make_int2(1, 2, 3); }',
+            '__global__ void f(int2* a) { atomicAdd(&a[0], 2); }',
+            f'__global__ void f({pointers}, float4* extra) {{}}',
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+        compile_shader.assert_not_called()
 
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
@@ -273,7 +311,7 @@ class Frontend(unittest.TestCase):
         host = hipvk.wrapper('scale_copy', args, [0x07230203], info)
         self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
         self.assertIn('0x07230203', host)
-        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u\);')
+        self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_host_preserved_and_nested_braces(self, compile_shader):
@@ -376,7 +414,7 @@ class Frontend(unittest.TestCase):
     def test_clang_validation(self, compile_shader):
         for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip',
                      'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip', 'tests/half.hip',
-                     'tests/atomics.hip']:
+                     'tests/atomics.hip', 'tests/vectors.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
         with self.assertRaisesRegex(ValueError, 'Clang rejected'):
             hipvk.translate('__device__ float fail(float x) { return missing; }'

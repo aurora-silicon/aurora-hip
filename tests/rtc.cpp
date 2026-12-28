@@ -17,6 +17,15 @@ int main(int argc, char** argv) {
     std::vector<char> code;
     CHECK(hipModuleLoadData(&module, "bad image") == hipErrorInvalidValue);
     CHECK(hipModuleLoadData(&module, "AURORA_HIP_1\ninvalid p deadbeef\n") == hipErrorInvalidValue);
+    // Reject overlapping width masks and bits beyond the final pointer.
+    CHECK(hipModuleLoadData(
+              &module,
+              "AURORA_HIP_6\nk p 0 0 0 0 0 0 1 1 0723020300000000000000000000000000000000\n") ==
+          hipErrorInvalidValue);
+    CHECK(hipModuleLoadData(
+              &module,
+              "AURORA_HIP_6\nk p 0 0 0 0 0 0 0 2 0723020300000000000000000000000000000000\n") ==
+          hipErrorInvalidValue);
     if (argc == 2) {
         CHECK(hipModuleLoad(&module, argv[1]) == hipSuccess);
     } else {
@@ -56,9 +65,10 @@ int main(int argc, char** argv) {
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
     unsigned count = 0;
-    CHECK(!hipModuleGetFunctionCount(&count, module) && count == 4);
+    CHECK(!hipModuleGetFunctionCount(&count, module) && count == 5);
     int limit = -1;
-    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) && limit >= 64);
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) &&
+          limit >= 64);
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) &&
           limit == 0);
     CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) == hipErrorNotSupported);
@@ -140,6 +150,33 @@ int main(int argc, char** argv) {
         std::puts("Unsupported FP16 module rejected, FP32 remains available");
     }
     CHECK(!hipFree(a) && !hipFree(b) && !hipFree(c));
+    hipFunction_t pack;
+    CHECK(!hipModuleGetFunction(&pack, module, "pack"));
+    float2* pairs;
+    float4* vectors;
+    CHECK(!hipMallocManaged(&pairs, 9 * sizeof(float2)));
+    CHECK(!hipMallocManaged(&vectors, 9 * sizeof(float4)));
+    for (int i = 0; i < 9; ++i)
+        pairs[i] = make_float2(float(i), float(2 * i));
+    vectors[0] = make_float4(-1, -2, -3, -4);
+    auto* first = pairs + 1;
+    auto* dest = vectors + 1;
+    unsigned n = 8;
+    void* vArgs[] = {&first, &n, &dest};
+    auto runPack = [&] {
+        return hipModuleLaunchKernel(pack, 1, 1, 1, 8, 1, 1, 0, nullptr, vArgs, nullptr);
+    };
+    CHECK(!runPack() && !hipDeviceSynchronize());
+    CHECK(vectors[0].w == -4);
+    for (int i = 1; i < 9; ++i)
+        CHECK(vectors[i].x == i && vectors[i].y == 2 * i && vectors[i].z == 3 * i &&
+              vectors[i].w == -i);
+    dest = reinterpret_cast<float4*>(reinterpret_cast<char*>(vectors) + 8);
+    CHECK(runPack() == hipErrorInvalidValue);
+    dest = vectors;
+    first = reinterpret_cast<float2*>(reinterpret_cast<char*>(pairs) + 4);
+    CHECK(runPack() == hipErrorInvalidValue);
+    CHECK(!hipFree(pairs) && !hipFree(vectors));
     hipFunction_t broadcast;
     CHECK(!hipModuleGetFunction(&broadcast, module, "broadcast"));
     hipDeviceProp_t props{};

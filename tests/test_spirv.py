@@ -39,10 +39,10 @@ def check(path):
 
     if path.suffix == '.bundle':
         version, *kernels = path.read_text().splitlines()
-        if version != 'AURORA_HIP_5' or not kernels:
+        if version != 'AURORA_HIP_6' or not kernels:
             raise ValueError(f'unexpected image format in {path}')
         for kernel in kernels:
-            name, layout, shared, dynamic, half_mask, half, ops, width, code = kernel.split()
+            name, layout, shared, dynamic, half_mask, half, ops, width, vec2, vec4, code = kernel.split()
             if len(code) % 8:
                 raise ValueError(f'incomplete SPIR-V word in {path}')
             words = [int(code[i:i+8], 16) for i in range(0, len(code), 8)]

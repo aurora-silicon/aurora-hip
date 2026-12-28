@@ -7,7 +7,8 @@ buffer backed by a persistent, host-visible, host-coherent mapping. Its
 host address is the handle passed to kernel wrappers. The launch code
 looks up the requested range, binds a descriptor for each buffer and
 packs 32-bit scalars into push constants. Interior kernel pointers must
-align to their element type, two bytes for half and four for float and int.
+align to their element type, two bytes for half, four for float and int,
+eight for two-component vectors and sixteen for four-component vectors.
 Version 3 and later modules bind an aligned descriptor and pass the residual
 element offset in push constants, one word per pointer after the scalar arguments.
 Earlier modules require the descriptor alignment of the device. A binding cannot
@@ -176,6 +177,14 @@ Vote and ballot have independent `hasVote` and `hasBallot` properties
 and `AURORA_HIP_DISABLE_VOTE` and `AURORA_HIP_DISABLE_BALLOT` controls.
 A HIP ballot represents at most 64 lanes. The runtime disables it on
 wider subgroups.
+
+Version 6 stores two more unsigned masks before the shader words, first
+for two-component and then for four-component vector pointers. Each bit
+counts a pointer binding, skipping scalar arguments. A binding cannot
+appear in multiple width masks. A clear bit in all masks denotes four
+bytes per element. The loader still accepts v1 through v5 images.
+The [driver test](../tests/test_driver.py) runs the same scalar kernel
+with both v5 and v6 metadata.
 
 ## Stream flags
 

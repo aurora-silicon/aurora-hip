@@ -18,4 +18,11 @@ extern "C" __global__ void broadcast(unsigned* out) {
     unsigned i = threadIdx.x;
     out[i] = __shfl(i, 0);
 }
+extern "C" __global__ void pack(const float2* pairs, unsigned n, float4* out) {
+    unsigned i = threadIdx.x;
+    if (i < n) {
+        float2 a = pairs[i];
+        out[i] = make_float4(a.x, a.y, a.x + a.y, a.x - a.y);
+    }
+}
 )"

@@ -27,7 +27,7 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 ```
 
 - Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
-  `uint32_t`, by value or as pointers. Half precision parameters must
+  `uint32_t`, by value or as pointers. Half and vector parameters must
   be pointers. Use leading `const` for read-only buffers. Each pointer is a separate storage buffer in set zero, in
   pointer order. Push constants use four bytes per scalar in scalar order,
   followed by four bytes per pointer in pointer order. Observe the
@@ -55,6 +55,41 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   submission order. Parenthesize launch fields containing top-level
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
+
+## Vector buffers and local components
+
+Use `float2`, `float4`, `int2`, `int4`, `uint2` or `uint4` for local
+vectors and device buffer elements. The host runtime includes
+[hip_vector_types.h](../include/hip/hip_vector_types.h), which defines
+aligned aggregates and `make_*` constructors. Pass one scalar per
+component. Host code can access individual fields such as `v.x`.
+
+```cpp
+__global__ void expand(const float2* input, float4* output) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float2 v = input[i].yx;
+    float4 q = make_float4(v.x, v.y, 0.0f, 1.0f);
+    q.xy = q.yx;
+    output[i] = q;
+}
+```
+
+Device code also supports GLSL-style `xyzw` swizzles as an Aurora
+extension. For portability to AMD HIP, use individual components and
+`make_*` constructors as in the [vector test](../tests/vectors.hip). Read components
+may repeat. Assignments must select distinct components. Two-component
+arrays use 8-byte alignment and stride. Four-component arrays use
+16-byte alignment and stride. Thus `input + 1` in this example advances
+eight bytes and `output + 1` advances sixteen. Subview offsets are
+measured in whole vector elements.
+
+Version 6 HIPRTC bundles carry one pointer mask for each vector width.
+Like half buffers, vector buffers must be among the first 32 pointers.
+The masks exclude scalar arguments and cannot overlap. Vector arguments
+by value, shared vector arrays and vector atomics are unsupported.
+See [the vector test](../tests/vectors.hip) for host layout checks,
+component selection and integer operations. The [module test](../tests/rtc.cpp)
+checks rejection of misaligned launches.
 
 ## Integer atomics
 
@@ -212,8 +247,9 @@ They add no launch arguments or entries to HIPRTC bundles. See
 ## Passing a view of a device allocation
 
 Pass a pointer aligned to the element size inside an allocation. Use
-two-byte alignment for half buffers and four-byte alignment for 32-bit
-buffers. For example, launch
+two-byte alignment for half buffers, four-byte alignment for 32-bit
+scalars and eight- or sixteen-byte alignment for vectors. For example,
+launch
 `roots<<<blocks, threads>>>(input + 1, output + 3, n);`. Inside the
 kernel, `input[0]` now denotes the second element of the original input.
 Keep indices nonnegative and within the remaining allocation. Only direct

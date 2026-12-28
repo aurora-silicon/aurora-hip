@@ -1,5 +1,6 @@
 #pragma once
 
+#include <hip/hip_vector_types.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -215,6 +216,7 @@ hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, cons
                   size_t bytes, const std::vector<const void*>& pointers,
                   std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
                   bool subviews = false, uint32_t halfMask = 0, bool needsHalf = false,
-                  uint32_t subgroupOps = 0, uint32_t minWarpSize = 0);
+                  uint32_t subgroupOps = 0, uint32_t minWarpSize = 0,
+                  uint32_t vec2Mask = 0, uint32_t vec4Mask = 0);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

@@ -21,6 +21,11 @@ NON_CODE = re.compile(
 IDENT = r'[a-zA-Z_]\w*'
 SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
+VECTORS = {
+    'float2': 'vec2', 'float4': 'vec4', 'int2': 'ivec2',
+    'int4': 'ivec4', 'uint2': 'uvec2', 'uint4': 'uvec4',
+}
+VECTOR_TYPE = '|'.join(VECTORS)
 HALF = ('half', '__half')
 HALF_CONVERSIONS = {
     '__half2float': 'float', '__float2half': 'hipvk_half_rn', '__float2half_rn': 'hipvk_half_rn',
@@ -57,7 +62,7 @@ DEVICE_SIGNATURE = re.compile(
     rf'({TYPE})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
 )
 SHARED = re.compile(
-    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half)\s+({IDENT})'
+    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{VECTOR_TYPE})\s+({IDENT})'
     rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
 )
 MATH = {
@@ -67,7 +72,7 @@ MATH = {
     'ceilf': 'ceil', 'fminf': 'min', 'fmaxf': 'max', 'fmaf': 'fma',
 }
 ARGUMENT = re.compile(
-    rf'(?:(const)\s+)?({TYPE}|half|__half)\b\s*(\*)?\s*({IDENT})'
+    rf'(?:(const)\s+)?({TYPE}|half|__half|{VECTOR_TYPE})\b\s*(\*)?\s*({IDENT})'
 )
 ATOMICS = {
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
@@ -112,9 +117,13 @@ class KernelInfo:
     needs_half: bool
     subgroup_ops: int
     min_warp_size: int
+    vec2_mask: int
+    vec4_mask: int
 
 
 def shader_type(kind):
+    if kind in VECTORS:
+        return VECTORS[kind]
     if kind in HALF:
         return 'float16_t'
     return kind if kind in ('float', 'int') else 'uint'
@@ -132,7 +141,10 @@ def arguments(params, *, helper=False):
         const, kind, pointer, name = match.groups()
         if kind in HALF and not pointer:
             raise ValueError('half parameters must be pointers')
-        if name == 'warpSize' or name in HALF or name in BUILTINS or name.startswith('hipvk_') or any(a.name == name for a in result):
+        if kind in VECTORS and not pointer:
+            raise ValueError('vector parameters must be pointers')
+        if (name == 'warpSize' or name in HALF or name in VECTORS or name in BUILTINS or
+                name.startswith('hipvk_') or any(a.name == name for a in result)):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
                                bool(pointer), bool(const)))
@@ -147,7 +159,7 @@ def validate_source(prefix, kernel):
     """Reject code whose meaning depends on a preprocessing step we skip."""
     if '#' in kernel or '\\\n' in kernel:
         raise ValueError('preprocessing inside a kernel is unsupported')
-    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|double|short|long|char)\s*\**\s*\)', kernel):
+    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|{VECTOR_TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
         raise ValueError('use constructor conversions such as float(i) instead of C-style casts')
     if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
         raise ValueError('unsupported kernel expression or named cast')
@@ -206,6 +218,13 @@ def clang_preamble():
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
     ]
+    # Clang's extended vector type supports the same xyzw component
+    # selections as the GLSL generated for device code.
+    for name in VECTORS:
+        kind = 'unsigned' if name.startswith('uint') else name[:-1]
+        count = int(name[-1])
+        lines.append(f'typedef {kind} {name} __attribute__((ext_vector_type({count})));')
+        lines.append(f'__device__ {name} make_{name}({", ".join([kind] * count)});')
     for name in ATOMICS:
         for kind in ('int', 'unsigned'):
             values = f'{kind}, {kind}' if name == 'atomicCAS' else kind
@@ -227,6 +246,7 @@ def check_ast(node):
         None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
         'CUDAGlobalAttr', 'CUDADeviceAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
         'CXXFunctionalCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
+        'ExtVectorElementExpr',
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
         'IfStmt', 'ForStmt', 'ReturnStmt', 'NullStmt',
@@ -244,7 +264,7 @@ def check_ast(node):
         cast = node['castKind']
         literal = cast == 'IntegralCast' and children[0].get('kind') == 'IntegerLiteral'
         if not literal and cast not in ('LValueToRValue', 'ArrayToPointerDecay',
-                                        'FunctionToPointerDecay', 'NoOp'):
+                                        'FunctionToPointerDecay', 'NoOp', 'VectorSplat'):
             raise ValueError(f'unsupported implicit {cast}, use an explicit constructor conversion')
     for child in children:
         check_ast(child)
@@ -408,12 +428,13 @@ def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
-    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half)\s+({IDENT})\b', body):
+    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half|{VECTOR_TYPE})\s+({IDENT})\b', body):
         if local in storage:
             raise ValueError(f'local variable shadows storage {local}')
     bracket_after = re.compile(r'\s*\[')
     token = re.compile(
         rf'\b({"|".join(BUILTINS)})\s*\.\s*([xyz])\b'
+        rf'|\.\s*[xyzw]{{1,4}}\b'
         rf'|0[xX][0-9a-fA-F]+[uU]?'
         rf'|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?'
         rf'|{IDENT}|\s+|[+*/%=!<>&|^(){{}}\[\];,?:-]'
@@ -490,6 +511,16 @@ def lower_body(body, storage, helpers=(), masks=None):
             value = 'hipvk_fn_' + value
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
+        elif value in VECTORS:
+            value = VECTORS[value]
+        elif value.startswith('make_') and value[5:] in VECTORS:
+            args, pos = call_arguments(body, match.end(), value)
+            count = int(value[-1])
+            if len(args) != count or not all(args):
+                raise ValueError(f'{value} requires {count} components')
+            fields = [lower_body(arg, storage, helpers, masks) for arg in args]
+            output.append(f'{VECTORS[value[5:]]}({", ".join(fields)})')
+            continue
         elif value in HALF:
             value = 'hipvk_half_rn' if re.match(r'\s*\(', body[match.end():]) else 'float16_t'
         elif value in HALF_CONVERSIONS and re.match(r'\s*\(', body[match.end():]):
@@ -528,16 +559,21 @@ def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     helpers = helpers or {}
-    half_mask = 0
+    half_mask = vec2_mask = vec4_mask = 0
     scalars = []
     storage = {}
     for arg in args:
         if arg.pointer:
             binding = len(storage)
-            if arg.shader_type == 'float16_t':
+            if arg.shader_type == 'float16_t' or arg.shader_type in VECTORS.values():
                 if binding >= 32:
-                    raise ValueError('half buffer index exceeds the 32-bit pointer mask')
-                half_mask |= 1 << binding
+                    raise ValueError('typed buffer index exceeds the 32-bit pointer mask')
+                if arg.shader_type == 'float16_t':
+                    half_mask |= 1 << binding
+                elif arg.shader_type.endswith('2'):
+                    vec2_mask |= 1 << binding
+                else:
+                    vec4_mask |= 1 << binding
             storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly)
             access = 'readonly ' if arg.readonly else ''
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
@@ -558,6 +594,8 @@ def shader(args, body, helpers=None):
         external, kind, name, dimensions = match.groups()
         if kind in HALF:
             raise ValueError('half shared arrays are unsupported')
+        if kind in VECTORS:
+            raise ValueError('vector shared arrays are unsupported')
         if name in storage:
             raise ValueError(f'duplicate storage name {name}')
         sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
@@ -616,7 +654,7 @@ def shader(args, body, helpers=None):
         lines[1:1] = ['#extension GL_EXT_shader_16bit_storage : require',
                       '#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require']
     return '\n'.join(lines) + '\n', KernelInfo(
-        static_bytes, dynamic, half_mask, needs_half, subgroup_ops, min_warp)
+        static_bytes, dynamic, half_mask, needs_half, subgroup_ops, min_warp, vec2_mask, vec4_mask)
 
 
 def compile_shader(source):
@@ -643,7 +681,8 @@ def wrapper(name, args, words, info):
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
                           hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
                           {info.static_bytes}, {str(info.dynamic).lower()}, true, {info.half_mask}u,
-                          {str(info.needs_half).lower()}, {info.subgroup_ops}u, {info.min_warp_size}u);
+                          {str(info.needs_half).lower()}, {info.subgroup_ops}u, {info.min_warp_size}u,
+                          {info.vec2_mask}u, {info.vec4_mask}u);
 }}"""
 
 

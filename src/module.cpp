@@ -15,7 +15,7 @@
 struct ihipFunction_t {
     hipFunction_t handle{};
     std::string layout;
-    uint32_t staticBytes{}, halfMask{}, subgroupOps{}, minWarpSize{};
+    uint32_t staticBytes{}, halfMask{}, subgroupOps{}, minWarpSize{}, vec2Mask{}, vec4Mask{};
     bool needsHalf{};
     bool dynamic{}, subviews{};
     std::vector<uint32_t> words;
@@ -34,7 +34,7 @@ bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
     constexpr std::string_view prefix = "AURORA_HIP_";
     if (!std::getline(in, line) || line.size() != prefix.size() + 1 ||
-        line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '5')
+        line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '6')
         return false;
     const unsigned version = line.back() - '0';
     while (std::getline(in, line)) {
@@ -51,10 +51,11 @@ bool parse(std::istream& in, ihipModule_t& module) {
         std::string name, layout, hex, extra;
         uint32_t staticBytes = 0;
         bool dynamic = false, needsHalf = false;
-        uint32_t halfMask = 0, subgroupOps = 0, minWarpSize = 0;
+        uint32_t halfMask = 0, subgroupOps = 0, minWarpSize = 0, vec2Mask = 0, vec4Mask = 0;
         if (!(fields >> name >> layout) || (version >= 2 && !(fields >> staticBytes >> dynamic)) ||
             (version >= 4 && !(fields >> halfMask >> needsHalf)) ||
-            (version >= 5 && !(fields >> subgroupOps >> minWarpSize)) || !(fields >> hex) ||
+            (version >= 5 && !(fields >> subgroupOps >> minWarpSize)) ||
+            (version >= 6 && !(fields >> vec2Mask >> vec4Mask)) || !(fields >> hex) ||
             fields >> extra || layout.find_first_not_of("ps") != std::string::npos ||
             layout.find('p') == std::string::npos || hex.size() % 8 || hex.size() < 40)
             return false;
@@ -63,9 +64,12 @@ bool parse(std::istream& in, ihipModule_t& module) {
             return false;
         auto& fn = it->second;
         const auto n = std::count(layout.begin(), layout.end(), 'p');
-        if ((halfMask && !needsHalf) || (n < 32 && (halfMask >> n)))
+        if ((halfMask && !needsHalf) || (halfMask & (vec2Mask | vec4Mask)) ||
+            (vec2Mask & vec4Mask) || (n < 32 && ((halfMask | vec2Mask | vec4Mask) >> n)))
             return false;
         fn.halfMask = halfMask;
+        fn.vec2Mask = vec2Mask;
+        fn.vec4Mask = vec4Mask;
         fn.needsHalf = needsHalf;
         fn.layout = std::move(layout);
         fn.staticBytes = staticBytes;
@@ -263,6 +267,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
         return aurora::launch({gx, gy, gz}, {bx, by, bz}, shared, stream, fn->words.data(),
                               fn->words.size() * sizeof(uint32_t), pointers, std::move(scalars),
                               fn->staticBytes, fn->dynamic, fn->subviews, fn->halfMask,
-                              fn->needsHalf, fn->subgroupOps, fn->minWarpSize);
+                              fn->needsHalf, fn->subgroupOps, fn->minWarpSize, fn->vec2Mask,
+                              fn->vec4Mask);
     });
 }

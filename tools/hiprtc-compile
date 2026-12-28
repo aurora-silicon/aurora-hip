@@ -45,7 +45,7 @@ def read_source():
 
 
 def main():
-    lines = ['AURORA_HIP_5']
+    lines = ['AURORA_HIP_6']
 
     def emit_kernel(name, args, words, info):
         if not name.isascii():
@@ -53,7 +53,8 @@ def main():
         layout = ''.join('p' if arg.pointer else 's' for arg in args)
         code = ''.join(f'{word:08x}' for word in words)
         lines.append(f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
-                     f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} {code}')
+                     f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} '
+                     f'{info.vec2_mask} {info.vec4_mask} {code}')
 
     try:
         hipvk.compile_kernels(read_source(), emit_kernel)
