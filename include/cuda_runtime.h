@@ -121,6 +121,15 @@ inline constexpr auto cudaStreamCaptureStatusInvalidated = hipStreamCaptureStatu
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
+using cudaGraphDebugDotFlags = hipGraphDebugDotFlags;
+inline constexpr auto cudaErrorOperatingSystem = hipErrorOperatingSystem;
+inline constexpr auto cudaGraphDebugDotFlagsVerbose = hipGraphDebugDotFlagsVerbose;
+inline constexpr auto cudaGraphDebugDotFlagsKernelNodeParams = hipGraphDebugDotFlagsKernelNodeParams;
+inline constexpr auto cudaGraphDebugDotFlagsMemcpyNodeParams = hipGraphDebugDotFlagsMemcpyNodeParams;
+inline constexpr auto cudaGraphDebugDotFlagsMemsetNodeParams = hipGraphDebugDotFlagsMemsetNodeParams;
+inline constexpr auto cudaGraphDebugDotFlagsEventNodeParams = hipGraphDebugDotFlagsEventNodeParams;
+inline constexpr auto cudaGraphDebugDotFlagsHandles = hipGraphDebugDotFlagsHandles;
+#define cudaGraphDebugDotPrint hipGraphDebugDotPrint
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy

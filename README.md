@@ -134,6 +134,8 @@ It checks every circular shift against a direct spatial calculation.
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
   See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
+  [Banded smoothing](examples/banded.py) reuses two packed matrix products
+  to suppress noise while preserving a known jump in the signal.
   The [least-squares sensitivity example](examples/mapped_sensitivity.py)
   checks how changing a sensor matrix affects the gradient.
   [Covariance whitening](examples/mapped_whitening.py) applies a symmetric

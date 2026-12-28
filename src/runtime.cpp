@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <fstream>
+#include <locale>
+#include <string>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -57,12 +60,13 @@ struct Graph;
 // its own packed values and never dereferences these host-facing slots.
 struct KernelParams {
     hipKernelNodeParams params{};
+    std::string name;
     std::vector<const void*> pointers;
     std::vector<uint32_t> scalars;
     std::vector<void*> args;
     KernelParams(const aurora::KernelRegistration& entry, dim3 grid, dim3 block, size_t shared,
                  const std::vector<const void*>& ptrs, const std::vector<uint32_t>& words)
-        : pointers(ptrs), scalars(words) {
+        : name(entry.info.name ? entry.info.name : ""), pointers(ptrs), scalars(words) {
         size_t p = 0, s = 0;
         for (auto c = entry.info.layout; *c; ++c)
             args.push_back(*c == 'p' ? static_cast<void*>(&pointers[p++])
@@ -810,6 +814,7 @@ const char* hipGetErrorName(hipError_t e) {
         CASE(hipErrorLaunchFailure);
         CASE(hipErrorNotFound);
         CASE(hipErrorNotReady);
+        CASE(hipErrorOperatingSystem);
         CASE(hipErrorInvalidResourceHandle);
         CASE(hipErrorNotPermitted);
         CASE(hipErrorNotSupported);
@@ -1800,6 +1805,91 @@ hipError_t hipGraphAddDependencies(hipGraph_t graph, const hipGraphNode_t* from,
 hipError_t hipGraphRemoveDependencies(hipGraph_t graph, const hipGraphNode_t* from,
                                     const hipGraphNode_t* to, size_t count) {
     return editEdges(graph, from, to, count, false);
+}
+hipError_t hipGraphDebugDotPrint(hipGraph_t graph, const char* path, unsigned flags) {
+    // HIP reserves bit 1 between Verbose and KernelNodeParams.
+    constexpr unsigned known = hipGraphDebugDotFlagsVerbose |
+        ((hipGraphDebugDotFlagsHandles << 1) - hipGraphDebugDotFlagsKernelNodeParams);
+    if (!path || !*path || (flags & ~known)) return record(hipErrorInvalidValue);
+    if (flags & hipGraphDebugDotFlagsVerbose) flags = known;
+    // Pin the copy-on-write snapshot while the caller's file may block.
+    // Child graphs retain the commands but have no independent node handles.
+    std::shared_ptr<const Graph> root;
+    std::vector<hipGraphNode_t> nodes;
+    auto status = locked([&](Runtime& r) {
+        auto it = r.graphs.find(graph);
+        if (it == r.graphs.end()) return hipErrorInvalidValue;
+        root = it->second.data;
+        if (flags & hipGraphDebugDotFlagsHandles) nodes = it->second.nodes;
+        return hipSuccess;
+    });
+    if (status != hipSuccess) return status;
+    try {
+        std::ofstream out(path);
+        if (!out) return record(hipErrorOperatingSystem);
+        out.imbue(std::locale::classic());
+        out << "digraph hip {\n";
+        // Reused children form a DAG. Emit each distinct snapshot once.
+        std::vector<const Graph*> graphs{root.get()};
+        std::map<const Graph*, size_t> ids{{root.get(), 0}};
+        for (size_t g = 0; g < graphs.size(); ++g) {
+            const Graph& data = *graphs[g];
+            out << "  subgraph cluster_" << g << " {\n    label=\"graph " << g << "\";\n";
+            for (size_t i = 0; i < data.commands.size(); ++i) {
+                const auto& c = data.commands[i];
+                out << "    n" << g << '_' << i << " [label=\"";
+                switch (c.type) {
+                case hipGraphNodeTypeEmpty: out << "Empty"; break;
+                case hipGraphNodeTypeKernel: out << "Kernel"; break;
+                case hipGraphNodeTypeMemcpy: out << "Memcpy"; break;
+                case hipGraphNodeTypeMemset: out << "Memset"; break;
+                case hipGraphNodeTypeWaitEvent: out << "WaitEvent"; break;
+                case hipGraphNodeTypeEventRecord: out << "EventRecord"; break;
+                case hipGraphNodeTypeGraph: {
+                    auto [it, inserted] = ids.emplace(c.child.get(), graphs.size());
+                    if (inserted) graphs.push_back(c.child.get());
+                    out << "Child graph " << it->second;
+                    break;
+                }
+                }
+                if (!g && !nodes.empty()) out << "\\nhandle=" << nodes[i];
+                if (c.event && (flags & hipGraphDebugDotFlagsEventNodeParams))
+                    out << "\\nevent=" << c.event;
+                if (c.params) {
+                    if (auto k = std::get_if<KernelParams>(c.params.get())) {
+                        const auto& p = k->params;
+                        out << ' ';
+                        for (char ch : k->name) {
+                            if (ch == '"' || ch == '\\') out << '\\';
+                            out << (ch >= ' ' ? ch : '_');
+                        }
+                        if (flags & hipGraphDebugDotFlagsHandles) out << "\\nfunc=" << p.func;
+                        if (flags & hipGraphDebugDotFlagsKernelNodeParams)
+                            out << "\\ngrid=" << p.gridDim.x << 'x' << p.gridDim.y << 'x' << p.gridDim.z
+                                << " block=" << p.blockDim.x << 'x' << p.blockDim.y << 'x' << p.blockDim.z
+                                << " shared=" << p.sharedMemBytes;
+                    } else if (auto p = std::get_if<hipMemcpy3DParms>(c.params.get())) {
+                        if (flags & hipGraphDebugDotFlagsMemcpyNodeParams)
+                            out << "\\nextent=" << p->extent.width << 'x' << p->extent.height << 'x'
+                                << p->extent.depth << " kind=" << p->kind;
+                    } else if (flags & hipGraphDebugDotFlagsMemsetNodeParams) {
+                        const auto& m = std::get<hipMemsetParams>(*c.params);
+                        out << "\\nvalue=" << m.value << " elementSize=" << m.elementSize
+                            << " width=" << m.width << " height=" << m.height;
+                    }
+                }
+                out << "\"];\n";
+            }
+            for (auto [a, b] : data.edges)
+                out << "    n" << g << '_' << a << " -> n" << g << '_' << b << ";\n";
+            out << "  }\n";
+        }
+        out << "}\n";
+        out.close();
+        return record(out ? hipSuccess : hipErrorOperatingSystem);
+    } catch (const std::bad_alloc&) {
+        return record(hipErrorOutOfMemory);
+    }
 }
 hipError_t hipGraphGetNodes(hipGraph_t graph, hipGraphNode_t* nodes, size_t* count) {
     return graphNodes(graph, nodes, count, false);

@@ -266,6 +266,20 @@ inline rocblas_status rocblas_ssyr2(rocblas_handle h, rocblas_fill uplo, rocblas
     return aurora::rocblas::status(
         hipblasSsyr2(aurora::rocblas::native(h), fill, n, alpha, x, ix, y, iy, a, lda));
 }
+inline rocblas_status rocblas_sgbmv(rocblas_handle h, rocblas_operation trans, rocblas_int m,
+                                    rocblas_int n, rocblas_int kl, rocblas_int ku, const float* alpha,
+                                    const float* a, rocblas_int lda, const float* x, rocblas_int incx,
+                                    const float* beta, float* y, rocblas_int incy) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t op;
+    if (!operation(trans, op))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || kl < 0 || ku < 0 || int64_t(kl) + ku + 1 > lda || !incx || !incy)
+        return rocblas_status_invalid_size;
+    return status(hipblasSgbmv(native(h), op, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy));
+}
 inline rocblas_status rocblas_ssymv(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
                                     const float* alpha, const float* a, rocblas_int lda,
                                     const float* x, rocblas_int ix, const float* beta,

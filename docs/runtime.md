@@ -228,6 +228,21 @@ fills and external event nodes. End capture on the same stream and thread. Use
 `hipGraphInstantiate` to create a replayable executable. Destroying the
 graph does not invalidate the executable.
 
+Use `hipGraphDebugDotPrint(graph, "run.dot", 0)` to inspect the graph before
+instantiation. Each DOT cluster represents a distinct snapshot. Reused
+children point to the same numbered cluster by label. This call takes a
+snapshot without launching work and releases the runtime lock before file I/O.
+The [export test](../tests/graph_dot.hip) combines a fill, kernel and nested copy.
+
+The kernel, memcpy and memset parameter flags add launch dimensions and
+dynamic shared bytes, copy extent and direction, or fill geometry and value.
+Kernel names and launch details are available for registered kernels.
+The event flag includes event IDs. The handles flag adds top-level node IDs
+and kernel function pointers. Verbose enables all fields, so keep verbose
+output private. Flags for unavailable node types and attributes have no
+effect. Unknown bits return `hipErrorInvalidValue` and file errors return
+`hipErrorOperatingSystem`.
+
 `hipGraphInstantiateWithParams` reports the instantiation result and accepts
 `hipGraphInstantiateFlagUpload` on a chosen stream. The flags-only form
 uses the default stream. Query the selected flags with

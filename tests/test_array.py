@@ -1,6 +1,8 @@
 """Check persistent mapped arrays against NumPy and verify the native call path."""
 import gc
 import itertools
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import weakref
@@ -332,6 +334,75 @@ class MappedArrays(unittest.TestCase):
             v.close()
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trsm(a, v)
+
+    def test_gbmv_graph(self):
+        rng = np.random.default_rng(743)
+        ctx = ar._context()
+        # Include empty edge rows/columns, a rectangular diagonal, and a
+        # declared bandwidth larger than the logical matrix dimensions.
+        cases = [(139, 17, 3, 1, 4), (11, 137, 0, 5, 0), (5, 7, 0, 0, 0), (3, 2, 4, 3, 2)]
+        for (m, n, lower, upper, pad), trans in itertools.product(cases, (False, True)):
+            opts = dict(rows=m, lower=lower, upper=upper, transpose=trans)
+            inner, length = (m, n) if trans else (n, m)
+            lda = lower + upper + 1 + pad
+            with (self.subTest(**opts, cols=n), ar.Array((n, lda)) as bands,
+                  ar.Array(inner) as x, ar.Array(length) as out):
+                with (patch.object(ctx, 'gbmv', wraps=ctx.gbmv) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.gbmv(bands, x, out, alpha=-.75, beta=.25, **opts), out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for slot, arr in ((7, bands), (9, x), (12, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                i, j = np.indices((m, n))
+                keep = (i - j <= lower) & (j - i <= upper)
+                for _ in range(2):
+                    dense = rng.integers(-6, 7, (m, n)).astype(np.float32)
+                    dense[~keep] = 0
+                    packed = np.full((n, lda), np.nan, np.float32)
+                    packed[j[keep], upper + i[keep] - j[keep]] = dense[keep]
+                    bands.numpy()[:] = packed
+                    x.numpy()[:] = rng.integers(-9, 10, inner)
+                    out.numpy()[:] = rng.integers(-4, 5, length)
+                    product = (dense.T if trans else dense) @ x.numpy()
+                    expected = -.75 * product + .25 * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(bands.numpy(), packed)
+                graph.close()
+                out.numpy().fill(np.nan)
+                ar.gbmv(bands, x, out, **opts)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), product)
+                bands.numpy().fill(np.nan)
+                x.numpy().fill(np.nan)
+                ar.gbmv(bands, x, out, alpha=0, beta=-2, **opts)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), -2 * product)
+
+    def test_gbmv_invalid(self):
+        with (ar.Array((5, 4)) as bands, ar.Array(5) as x, ar.Array(3) as out,
+              ar.Array((5, 1)) as column, ar.Array(5, np.int32) as integer):
+            for m, lo, hi in ((0, 1, 1), (3, -1, 0), (3, 0, -1), (3, 2, 2),
+                              (3, 2**32, 0), (3 + 2**32, 1, 1)):
+                with self.assertRaises(ValueError):
+                    ar.gbmv(bands, x, out, rows=m, lower=lo, upper=hi)
+            opts = dict(rows=3, lower=1, upper=1)
+            for args in ((x, x, out), (bands, column, out), (bands, out, x),
+                         (bands, x, x), (bands, x, bands)):
+                with self.assertRaises(ValueError):
+                    ar.gbmv(*args, **opts)
+            with self.assertRaises(ValueError):
+                ar.gbmv(bands, x, out, transpose=True, **opts)
+            with self.assertRaises(TypeError):
+                ar.gbmv(bands, integer, out, **opts)
+            with self.assertRaises(TypeError):
+                ar.gbmv(bands, x, out, rows=3, lower=1.25, upper=1)
+            bands.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.gbmv(bands, x, out, **opts)
 
     def test_gemv(self):
         rng = np.random.default_rng(276)
@@ -747,6 +818,35 @@ class MappedArrays(unittest.TestCase):
             cloned.replay()
             ar.synchronize()
             np.testing.assert_array_equal(x.numpy(), 14)
+
+    def test_graph_dot(self):
+        with tempfile.TemporaryDirectory() as tmp, ar.Array(8) as x:
+            path = Path(tmp) / 'captured graph.dot'
+            with ar.capture() as child:
+                ar.scal(2, x)
+                ar.scal(3, x)
+            self.addCleanup(child.close)
+            parent = ar.sequence(child, child)
+            self.addCleanup(parent.close)
+            child.close()
+            parent.write_dot(path, parameters=True)
+            text = path.read_text()
+            self.assertEqual(text.count('subgraph cluster_'), 2)
+            self.assertEqual(text.count('Child graph 1'), 2)
+            self.assertEqual(text.count('grid='), 2)
+            self.assertIn('n1_0 -> n1_1', text)
+            self.assertNotIn('func=', text)
+            parent.write_dot(bytes(path), handles=True)
+            text = path.read_text()
+            self.assertNotIn('grid=', text)
+            self.assertIn('func=', text)
+            with self.assertRaises(ValueError):
+                parent.write_dot(str(path) + '\0ignored')
+            with self.assertRaisesRegex(RuntimeError, '304'):
+                parent.write_dot(tmp)
+            parent.close()
+            with self.assertRaises(RuntimeError):
+                parent.write_dot(path)
 
     def test_capture_cleanup(self):
         with ar.Array(4) as a:

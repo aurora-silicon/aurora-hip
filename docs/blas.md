@@ -22,6 +22,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasCdotc` | Complex dot product xᴴy | Signed, nonzero |
 | `hipblasScnrm2` | Real Euclidean norm of a complex vector | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
+| `hipblasSgbmv` | y = α op(A)x + βy for a band matrix | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSdgmm` | Scale each row or column of A by a diagonal vector | Signed, zero broadcasts one value |
 | `hipblasSsymm` | Multiply a general matrix by a symmetric matrix on either side | Column-major matrices |
@@ -69,8 +70,9 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV,
-  CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GBMV, GEAM,
+  TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, CSCAL, CAXPY and SROT
+  can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
@@ -133,6 +135,39 @@ workspace. Keep that handle alive until the last replay completes and
 serialize use of the workspace or use a separate handle per concurrent
 graph. [The extrema test](../tests/extrema.cpp) checks both modes and
 replays graphs with different winning indices.
+
+## FP32 general band matrix–vector products
+
+`hipblasSgbmv` computes **y = α op(A)x + βy** for an M × N matrix
+with `kl` subdiagonals and `ku` superdiagonals. Both bandwidths must be
+nonnegative. Store the matrix in an array of `lda * N` floats, with
+`lda >= kl + ku + 1`. For zero-based indices, place A(i, j) at
+`band[ku + i - j + j * lda]` whenever `-ku <= i - j <= kl`.
+The diagonal occupies row `ku`. Unused corners and padding are ignored.
+
+For example, this multiplies a tridiagonal matrix by a contiguous
+vector. The three stored rows contain the superdiagonal, diagonal
+and subdiagonal in that order.
+
+```cpp
+const float alpha = 1, beta = 0;
+auto status = hipblasSgbmv(handle, HIPBLAS_OP_N, m, n, 1, 1, &alpha,
+                          band, 3, x, 1, &beta, y, 1);
+```
+
+With `HIPBLAS_OP_N`, x has N entries and y has M. With `HIPBLAS_OP_T`
+or `HIPBLAS_OP_C`, x has M entries and y has N. Keep the same stored
+matrix and bandwidth arguments when transposing. Both vectors accept
+signed nonzero increments. For nonempty dimensions, a row with no
+stored entries contributes zero to the product and still receives beta
+scaling. If M or N is zero, the operation returns immediately.
+
+Zero alpha skips A and x. Zero beta skips the initial contents of y.
+Keep y separate from the matrix, x and any device coefficients.
+Graph capture stores host coefficients by value and reads device
+coefficients on replay. Supply both A and x when capturing in device
+pointer mode. The [GBMV test](../tests/gbmv.cpp) checks rectangular
+and diagonal cases against a dense CPU reference.
 
 ## FP32 diagonal matrix multiplication
 

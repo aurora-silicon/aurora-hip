@@ -62,8 +62,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 
 ## Launch bounds
 
-Declare a maximum thread count per block with one positive decimal
-argument to `__launch_bounds__`. An integer template parameter also works
+Declare a maximum thread count per block with a positive integer expression
+as the first argument to `__launch_bounds__`. An integer template parameter also works
 after specialization. The attribute may follow `__global__` or `void`.
 
 ```cpp
@@ -80,8 +80,10 @@ size does not affect it. Direct launches and module launches reject a
 larger block with `hipErrorInvalidConfiguration` before dispatch. The
 device's normal per-axis and total limits still apply. The module query
 `HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` returns the smaller of the
-declared limit and the device maximum. The two-argument occupancy hint
-is unsupported.
+declared limit and the device maximum. An optional second positive integer is accepted
+as an AMD occupancy hint. It has no effect on the Vulkan pipeline. Both
+arguments use the same checked arithmetic as local integer constants,
+with up to four nested levels of parentheses.
 
 HIPRTC emits version 7 when any kernel in an image declares a bound.
 Each row then stores the maximum just before its SPIR-V words. A zero
@@ -979,6 +981,45 @@ and NaNs. Device `nearbyintf` always uses nearest-even rounding, independent
 of changes to the host floating-point environment. The [math test](../tests/math.hip)
 checks both neighbors of 0.5, the transition to integral FP32 values at
 2²³, and nonfinite inputs.
+
+### FP32 to integer conversions
+
+These device intrinsics round the FP32 input before converting it to a
+32-bit integer. The suffix selects the rule independently of the host
+floating-point environment.
+
+| Signed result | Unsigned result | Rounding rule |
+| --- | --- | --- |
+| `__float2int_rn(x)` | `__float2uint_rn(x)` | Nearest, ties to even |
+| `__float2int_rd(x)` | `__float2uint_rd(x)` | Toward negative infinity |
+| `__float2int_ru(x)` | `__float2uint_ru(x)` | Toward positive infinity |
+| `__float2int_rz(x)` | `__float2uint_rz(x)` | Toward zero |
+
+For example, `__float2int_rn(-2.5f)` gives −2 and
+`__float2int_rd(-2.5f)` gives −3. Use finite inputs whose rounded values
+fit the destination. Results outside that domain are unspecified.
+The [conversion test](../tests/conversions.hip) covers both tie parities,
+neighbors of 0.5 and values at the signed and unsigned range limits.
+
+### Integer to FP32 conversions
+
+All 32-bit integer inputs are supported. When an integer falls between
+two FP32 values, the suffix selects which neighbor to return.
+
+| Signed input | Unsigned input | Rounding rule |
+| --- | --- | --- |
+| `__int2float_rn(x)` | `__uint2float_rn(x)` | Nearest, ties to even |
+| `__int2float_rd(x)` | `__uint2float_rd(x)` | Toward negative infinity |
+| `__int2float_ru(x)` | `__uint2float_ru(x)` | Toward positive infinity |
+| `__int2float_rz(x)` | `__uint2float_rz(x)` | Toward zero |
+
+FP32 represents every integer from −2²⁴ through 2²⁴ exactly.
+At 16777217, nearest-even returns 16777216 and rounding up returns
+16777218. At 16777219, nearest-even selects 16777220. Rounding
+`0xffffffffu` up gives 2³², which is representable in FP32.
+The [conversion test](../tests/conversions.hip) checks both signs and
+tie parities at each change in spacing, using FP64 distances between
+adjacent FP32 values for the CPU reference.
 
 ## 32-bit bit operations
 

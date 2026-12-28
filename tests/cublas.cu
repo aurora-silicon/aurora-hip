@@ -64,6 +64,12 @@ int main() {
     CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 14 && out[1] == 32 && out[2] == 128 && out[3] == 308);
 
+    // The first two entries of each packed column represent [[1,0],[2,4]].
+    CHECK(cublasSgbmv(handle, CUBLAS_OP_T, 2, 2, 1, 0, &one, x, 3, gram, 1,
+                      &zero, gram + 2, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 14 && out[1] == 32 && out[2] == 78 && out[3] == 128);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

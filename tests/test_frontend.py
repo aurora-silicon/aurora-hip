@@ -122,7 +122,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('aurora::recordError(hipErrorInvalidConfiguration)', host)
         host = hipvk.translate("""
             template <unsigned Width>
-            __global__ __launch_bounds__(Width) void limited(int* x) { x[0] = 1; }
+            __global__ __launch_bounds__((Width * 2) / 2, 1u << 1) void limited(int* x) { x[0] = 1; }
             limited<64><<<1, 64>>>(x);
         """)
         self.assertIn('aurora::fitsLaunchBounds(hipvk_block, 64u)', host)
@@ -136,7 +136,8 @@ class Frontend(unittest.TestCase):
         self.assertEqual(plain.split()[10], '0')
 
     def test_launch_bounds_limits(self):
-        for bound in ['', '0', '-1', '32, 2', 'size', '2147483648', '4 * 16']:
+        for bound in ['', '0', '-1', '32, 0', '32,', ', 2', '32, 2, 1', 'size',
+                      '2147483648', '32, 1 << 31', '32 / 0', '32, unknown', '32, 3 - 4']:
             with self.subTest(bound=bound), self.assertRaisesRegex(ValueError, 'launch_bounds'):
                 hipvk.translate(f'__global__ void __launch_bounds__({bound}) k(int* a) {{}}')
         with self.assertRaisesRegex(ValueError, 'launch_bounds'):
@@ -715,6 +716,45 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('hipvk_roundf', plain)
         self.assertNotIn('roundEven', plain)
         self.assertNotIn('trunc(', plain)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_fp32_integer_conversions(self, compile_shader):
+        source = (Path(__file__).parent / 'conversions.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = '\n'.join(call.args[0] for call in compile_shader.call_args_list)
+            compile_shader.reset_mock()
+            for op in ('roundEven', 'floor', 'ceil', 'trunc'):
+                self.assertIn(f'= int({op}(v_x));', code)
+                self.assertIn(f'= uint({op}(v_y));', code)
+        args = hipvk.arguments('int* out, float* x')
+        code, _ = hipvk.shader(args, 'int i = 0; out[0] = __float2int_rn(x[i++]);')
+        self.assertEqual(code.count('v_i++'), 1)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_integer_to_float(self, compile_shader):
+        args = hipvk.arguments('float* out, int* x')
+        for source, signed in (('int', 'true'), ('uint', 'false')):
+            for mode, suffix in enumerate(('rn', 'rd', 'ru', 'rz')):
+                name = f'__{source}2float_{suffix}'
+                code, _ = hipvk.shader(args, f'int i = 0; out[0] = {name}(x[i++]);')
+                self.assertEqual(code.count('v_i++'), 1)
+                self.assertIn(f', {signed}, {mode}u)', code)
+                self.assertEqual(code.count('float hipvk_integer_float('), 1)
+                for invalid in ('', '1, 2'):
+                    with self.assertRaisesRegex(ValueError, 'one argument'):
+                        hipvk.shader(args, f'out[0] = {name}({invalid});')
+        code, _ = hipvk.shader(args, 'out[0] = float(x[0]);')
+        self.assertNotIn('hipvk_integer_float', code)
+
+    def test_fp32_integer_conversion_arity(self):
+        args = hipvk.arguments('int* out')
+        for result in ('int', 'uint'):
+            for suffix in ('rn', 'rd', 'ru', 'rz'):
+                name = f'__float2{result}_{suffix}'
+                for params in ('', '1.0f, 2.0f'):
+                    with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'one argument'):
+                        hipvk.shader(args, f'out[0] = int({name}({params}));')
 
     def test_classification_arity(self):
         args = hipvk.arguments('int* out')

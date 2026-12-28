@@ -59,6 +59,7 @@ class _Context:
         self.instantiate = _bind(runtime, 'hipGraphInstantiate', ref, _P, ref, _P, c.c_size_t)
         self.graph_create = _bind(runtime, 'hipGraphCreate', ref, c.c_uint)
         self.add_child = _bind(runtime, 'hipGraphAddChildGraphNode', ref, _P, ref, c.c_size_t, _P)
+        self.graph_dot = _bind(runtime, 'hipGraphDebugDotPrint', _P, c.c_char_p, c.c_uint)
         self.graph_clone = _bind(runtime, 'hipGraphClone', ref, _P)
         self.node_count = _bind(runtime, 'auroraCaptureCount', _P, c.POINTER(c.c_size_t))
         self.nodes = _bind(runtime, 'hipGraphGetNodes', _P, ref, c.POINTER(c.c_size_t))
@@ -105,6 +106,7 @@ class _Context:
 
         mv = (_FP, _P, _I, _P, _I, _FP, _P, _I)
         self.gemv = _bind(blas, 'hipblasSgemv', _P, _I, _I, _I, *mv)
+        self.gbmv = _bind(blas, 'hipblasSgbmv', _P, _I, _I, _I, _I, _I, *mv)
         self.dgmm = _bind(blas, 'hipblasSdgmm', _P, _I, _I, _I, _P, _I, _P, _I, _P, _I)
         self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
                           _P, _I, _P, _I, _FP, _P, _I)
@@ -391,6 +393,26 @@ def gemv(a, x, out, *, transpose=False, alpha=1, beta=0):
     return out
 
 
+def gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0):
+    """Queue a banded matrix-vector product with A[i,j] at bands[j, upper+i-j]."""
+    matrix, src, dst = _matvec(bands, x, out)
+    rows, lower, upper = map(operator.index, (rows, lower, upper))
+    if len(matrix.shape) != 2:
+        raise ValueError('expected band storage of shape (cols, lda)')
+    cols, lda = matrix.shape
+    if rows <= 0 or lower < 0 or upper < 0 or lda < lower + upper + 1:
+        raise ValueError('expected positive rows, nonnegative bands and lda >= lower + upper + 1')
+    inner, length = (rows, cols) if transpose else (cols, rows)
+    if src.shape != (inner,) or dst.shape != (length,):
+        raise ValueError('incompatible gbmv vector shapes')
+    ctx = _context()
+    # Each mapped row is one BLAS band column, so the operation flag and
+    # the lower and upper bandwidths already refer to the logical matrix.
+    ctx.gbmv(ctx.handle, 112 if transpose else 111, rows, cols, lower, upper,
+             c.byref(_F(alpha)), matrix.ptr, lda, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
 def symv(a, x, out, *, upper=False, alpha=1, beta=0):
     """Multiply a symmetric FP32 matrix by x using only its selected triangle."""
     matrix, src, dst = _matvec(a, x, out)
@@ -658,6 +680,20 @@ class Graph:
         ctx = _context()
         for handle in selected:
             ctx.set_enabled(self._exec, handle, bool(enabled))
+
+    def write_dot(self, path, *, parameters=False, handles=False):
+        """Write the original capture topology, independent of replay enablement."""
+        if self._release is None or not self._release.alive:
+            raise RuntimeError('graph is not executable')
+        path = os.fsencode(path)
+        if not path or b'\0' in path:
+            raise ValueError('expected a nonempty path without NUL')
+        # Only request launch, copy and fill metadata by default when
+        # parameters are enabled. Handles can expose process addresses.
+        flags = (4 | 8 | 16) if parameters else 0
+        if handles:
+            flags |= 1 << 10
+        _context().graph_dot(self._raw, path, flags)
 
     def clone(self):
         """Copy the current enable state while sharing all backing arrays."""

@@ -99,6 +99,9 @@ hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int 
 hipblasStatus_t hipblasSsyr2(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                              const float* alpha, const float* x, int incx, const float* y,
                              int incy, float* a, int lda);
+hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
+                             int kl, int ku, const float* alpha, const float* a, int lda,
+                             const float* x, int incx, const float* beta, float* y, int incy);
 hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                              const float* alpha, const float* a, int lda, const float* x,
                              int incx, const float* beta, float* y, int incy);

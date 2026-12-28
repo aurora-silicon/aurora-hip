@@ -91,6 +91,8 @@ def main():
             ('tests/fast_math.hip', []),
             ('tests/compiler_guard.hip', []),
             ('tests/memory_info.cpp', []),
+            ('tests/conversions.hip', []), ('tests/gbmv.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/graph_dot.hip', []),
             # The AMD header subtracts two signed ints in __sad before
             # converting to unsigned. Define that subtraction at the extrema.
             ('tests/integer_math.hip', ['-fwrapv']),

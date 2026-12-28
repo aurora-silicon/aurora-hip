@@ -73,6 +73,13 @@ inline cublasStatus_t triangularVector(cublasHandle_t h, cublasFillMode_t uplo,
 }
 } // namespace aurora::cublas
 
+inline cublasStatus_t cublasSgbmv(cublasHandle_t h, cublasOperation_t op, int m, int n,
+                                  int kl, int ku, const float* alpha, const float* a, int lda,
+                                  const float* x, int incx, const float* beta, float* y, int incy) {
+    return aurora::cublas::status(hipblasSgbmv(h, aurora::cublas::operation(op), m, n, kl, ku,
+                                             alpha, a, lda, x, incx, beta, y, incy));
+}
+
 inline cublasStatus_t cublasStrmv(cublasHandle_t h, cublasFillMode_t uplo, cublasOperation_t op,
                                   cublasDiagType_t diag, int n, const float* a, int lda,
                                   float* x, int incx) {

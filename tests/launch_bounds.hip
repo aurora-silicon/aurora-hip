@@ -2,7 +2,7 @@
 #include <cstdio>
 #include <hip/hip_runtime.h>
 
-__global__ void __launch_bounds__(32) bounded(unsigned* out) {
+__global__ void __launch_bounds__((4 * 4) * 2, 2) bounded(unsigned* out) {
     unsigned rank = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
     out[blockIdx.x * 32u + rank] = rank + 1u;
 }

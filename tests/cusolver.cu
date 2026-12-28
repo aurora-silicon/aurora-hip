@@ -73,6 +73,7 @@ int main() {
         CUDA(cudaGetLastError());
         SOLVER(cusolverDnSgetrs(handle, op, 3, 2, a, 3, pivots, b, 3, info + 1));
         CUDA(cudaStreamEndCapture(stream, &graph));
+        CUDA(cudaGraphDebugDotPrint(graph, "/dev/null", cudaGraphDebugDotFlagsKernelNodeParams));
         CUDA(cudaGraphInstantiate(&exec, graph, 0));
         CUDA(cudaGraphDestroy(graph));
         for (int pass = 1; pass <= 2; ++pass) {

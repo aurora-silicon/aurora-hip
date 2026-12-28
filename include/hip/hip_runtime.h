@@ -23,6 +23,7 @@ enum hipError_t {
     hipErrorInvalidMemcpyDirection = 21,
     hipErrorNoDevice = 100,
     hipErrorInvalidDevice = 101,
+    hipErrorOperatingSystem = 304,
     hipErrorInvalidResourceHandle = 400,
     hipErrorNotFound = 500,
     hipErrorNotReady = 600,
@@ -70,6 +71,18 @@ using hipStream_t = struct ihipStream_t*;
 using hipGraph_t = struct ihipGraph_t*;
 using hipGraphExec_t = struct ihipGraphExec_t*;
 using hipGraphNode_t = struct ihipGraphNode_t*;
+enum hipGraphDebugDotFlags {
+    hipGraphDebugDotFlagsVerbose = 1 << 0,
+    hipGraphDebugDotFlagsKernelNodeParams = 1 << 2,
+    hipGraphDebugDotFlagsMemcpyNodeParams = 1 << 3,
+    hipGraphDebugDotFlagsMemsetNodeParams = 1 << 4,
+    hipGraphDebugDotFlagsHostNodeParams = 1 << 5,
+    hipGraphDebugDotFlagsEventNodeParams = 1 << 6,
+    hipGraphDebugDotFlagsExtSemasSignalNodeParams = 1 << 7,
+    hipGraphDebugDotFlagsExtSemasWaitNodeParams = 1 << 8,
+    hipGraphDebugDotFlagsKernelNodeAttributes = 1 << 9,
+    hipGraphDebugDotFlagsHandles = 1 << 10
+};
 enum hipGraphNodeType {
     hipGraphNodeTypeKernel = 0,
     hipGraphNodeTypeMemcpy = 1,
@@ -335,6 +348,7 @@ hipError_t hipGraphAddDependencies(hipGraph_t graph, const hipGraphNode_t* from,
                                     const hipGraphNode_t* to, size_t count);
 hipError_t hipGraphRemoveDependencies(hipGraph_t graph, const hipGraphNode_t* from,
                                     const hipGraphNode_t* to, size_t count);
+hipError_t hipGraphDebugDotPrint(hipGraph_t graph, const char* path, unsigned flags);
 hipError_t hipGraphGetNodes(hipGraph_t graph, hipGraphNode_t* nodes, size_t* count);
 hipError_t hipGraphGetRootNodes(hipGraph_t graph, hipGraphNode_t* roots, size_t* count);
 hipError_t hipGraphGetEdges(hipGraph_t graph, hipGraphNode_t* from, hipGraphNode_t* to,

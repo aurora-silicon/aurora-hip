@@ -103,6 +103,60 @@ with ar.Array((3, 5)) as a, ar.Array(5) as x, ar.Array(3) as out:
     np.testing.assert_array_equal(out.numpy(), [5, 17.5, 30])
 ```
 
+### Banded matrix-vector products
+
+`ar.gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0)`
+queues `out = alpha * op(A) @ x + beta * out` and returns `out`. Use FP32
+arrays and a separate output vector. Store a logical `(rows, cols)` matrix
+in a row-major array of shape `(cols, lda)`. Each mapped row holds one
+column of A. Set `lower` and `upper` to the number of diagonals below
+and above the main diagonal. Use `lda >= lower + upper + 1`.
+
+Store `A[i, j]` at `bands[j, upper + i - j]` whenever
+`-upper <= i - j <= lower`. The main diagonal occupies `bands[:, upper]`.
+Entries beyond the band are implicitly zero. Slots outside the logical
+matrix and extra padding are ignored.
+
+For example, the following storage represents the three rows
+`[1, 2, 0, 0]`, `[3, 4, 5, 0]` and `[0, 6, 7, 8]`.
+
+```python
+with ar.Array((4, 3)) as bands, ar.Array(4) as x, ar.Array(3) as out:
+    bands.numpy()[:] = [[np.nan, 1, 3], [2, 4, 6], [5, 7, np.nan], [8, np.nan, np.nan]]
+    x.numpy().fill(1)
+    ar.gbmv(bands, x, out, rows=3, lower=1, upper=1)
+    ar.synchronize()
+    np.testing.assert_array_equal(out.numpy(), [3, 12, 21])
+```
+
+Set `transpose=True` to multiply by A.T using the same packed data and
+bandwidths. In that case supply a length-`rows` input and length-`cols`
+output. Graph replay uses the current mapped data and the coefficients
+specified during capture. No dense matrix is allocated.
+
+#### Smoothing a signal with a captured iteration
+
+Run `PYTHONPATH=python python3 -B examples/banded.py` with the shared
+runtime and hipBLAS libraries. The [banded example](../examples/banded.py)
+smooths 257 noisy samples and reuses the same graph on a second trace
+with a known jump. It minimizes
+
+```text
+||x - data||² + 1.5 ||D x||²
+```
+
+Here `D x` contains weighted differences between adjacent samples. A zero
+weight at the jump lets the two sides vary independently. The rectangular
+operator D needs two stored diagonals. Each replay computes one Richardson
+iteration with step size 0.25. Two `gbmv` calls apply D and its transpose,
+then `axpy` adds the data term. The iteration keeps the estimate and
+differences on the GPU and never forms the normal matrix.
+
+After 56 replays per trace, the example compares the estimate against an
+independent FP64 tridiagonal solve, checks the maximum absolute residual
+of the normal equations and verifies that smoothing reduced the root mean
+square error relative to the clean signal.
+
 ### Row and column scaling
 
 `ar.dgmm(a, x, out, *, left=True)` applies a diagonal matrix without
@@ -304,6 +358,12 @@ The caller must preserve all data dependencies when skipping commands.
 The [decoder](../examples/mapped_decoder.py) checks that a forward-only
 clone leaves weights and input gradients untouched before training with
 the original graph.
+
+Export a finished capture with `graph.write_dot("steps.dot", parameters=True)`.
+The DOT file describes the original operations and dependencies, including
+shared child graphs. Disabling a node for replay leaves that file unchanged.
+By default only node kinds, available kernel names and topology are written.
+Set `handles=True` only when the file can contain process addresses.
 
 Use `ar.sequence(first, second, first)` to snapshot fully enabled graphs
 as child nodes, in order, with independent lifetimes. The resulting graph

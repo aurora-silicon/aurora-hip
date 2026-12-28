@@ -20,7 +20,12 @@ NON_CODE = re.compile(
     r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S
 )
 IDENT = r'[a-zA-Z_]\w*'
-BOUNDS = r'__launch_bounds__\s*\([^()]*\)\s*'
+# Keep grouping local to the attribute so matching a malformed declaration
+# cannot consume a following kernel. Arithmetic is checked by integer_constant.
+BOUND_EXPR = r'[^(){};]*'
+for _ in range(4):
+    BOUND_EXPR = rf'(?:[^(){{}};]|\({BOUND_EXPR}\))*'
+BOUNDS = rf'__launch_bounds__\s*\({BOUND_EXPR}\)\s*'
 SIGNATURE = re.compile(rf'__global__\s+(?:{BOUNDS})?void\s+(?:{BOUNDS})?'
                        rf'({IDENT})\s*\(([^()]*)\)\s*\{{')
 FIXED_WIDTH = r'(?:std\s*::\s*)?u?int32_t'
@@ -120,9 +125,34 @@ SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})'
     r'((?:\s*\[[^\[\];{}]*\])+)\s*;'
 )
+# Discard at most eight low bits before converting to binary32. The
+# retained magnitude and its successor are exactly representable, even
+# when rounding UINT_MAX up to 2^32. No FP64 or 64-bit integer needed.
+INTEGER_TO_FLOAT = """
+float hipvk_integer_float(uint bits, bool signedInput, uint mode) {
+    bool negative = signedInput && (bits & 0x80000000u) != 0u;
+    uint mag = negative ? 0u - bits : bits;
+    if (mag < 0x1000000u) return negative ? -float(mag) : float(mag);
+    uint shift = uint(findMSB(mag)) - 23u;
+    uint unit = 1u << shift;
+    uint tail = mag & (unit - 1u);
+    uint high = mag >> shift;
+    bool up = mode == 0u ? (2u * tail > unit || (2u * tail == unit && (high & 1u) != 0u))
+                         : (tail != 0u && mode == (negative ? 1u : 2u));
+    float value = float(high + uint(up)) * float(unit);
+    return negative ? -value : value;
+}
+"""
+
 # HIP's first-set position is one-based. GLSL returns -1 for zero in
 # both bit searches. Always search unsigned bits for the highest set bit.
-BIT_OPS = {
+UNARY_OPS = {
+    **{f'__{source}2float_{mode}': ('float', arg, f'hipvk_integer_float(uint({{}}), {signed}, {index}u)')
+       for source, arg, signed in (('int', 'int', 'true'), ('uint', 'unsigned', 'false'))
+       for index, mode in enumerate(('rn', 'rd', 'ru', 'rz'))},
+    **{f'__float2{target}_{mode}': (result, 'float', f'{target}({op}({{}}))')
+       for target, result in (('int', 'int'), ('uint', 'unsigned'))
+       for mode, op in (('rn', 'roundEven'), ('rd', 'floor'), ('ru', 'ceil'), ('rz', 'trunc'))},
     'isnan': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) > 0x7f800000u)'),
     'isinf': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) == 0x7f800000u)'),
     'isfinite': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) < 0x7f800000u)'),
@@ -466,7 +496,7 @@ def clang_preamble():
     # Keep the validation independent of AMD headers and device libraries.
     lines = [
         '#define __global__ __attribute__((global))',
-        '#define __launch_bounds__(n)',
+        '#define __launch_bounds__(...)',
         '#define __shared__ __attribute__((shared))',
         '#define __device__ __attribute__((device))',
         '#define __forceinline__ inline',
@@ -522,7 +552,7 @@ def clang_preamble():
         for kind in ('float', 'int', 'unsigned'):
             lines.append(f'template<class I> __device__ {kind} {name}({kind}, I);')
             lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
-    for name, (result, arg, _) in BIT_OPS.items():
+    for name, (result, arg, _) in UNARY_OPS.items():
         lines.append(f'__device__ {result} {name}({arg});')
     for name, (result, params, _) in INTEGER_INTRINSICS.items():
         lines.append(f'__device__ {result} {name}({", ".join(params)});')
@@ -1382,12 +1412,12 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                 operands = [f'{shader_type(kind)}({arg})' for kind, arg in zip(params, operands)]
             output.append(f'hipvk_{value[2:]}({", ".join(operands)})')
             continue
-        elif value in BIT_OPS:
+        elif value in UNARY_OPS:
             args, pos = call_arguments(body, match.end(), value)
             if len(args) != 1 or not args[0]:
                 raise ValueError(f'{value} requires one argument')
             arg = lower_body(args[0], storage, helpers, masks)
-            output.append(BIT_OPS[value][2].format(arg))
+            output.append(UNARY_OPS[value][2].format(arg))
             continue
         elif value in FAST_MATH:
             args, _ = call_arguments(body, match.end(), value)
@@ -1563,6 +1593,8 @@ def shader(args, body, helpers=None):
         # Preserve ordinary float constructors in mixed expressions via overloads.
         lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
         lines.insert(2, BFLOAT_GLSL)
+    if any('hipvk_integer_float(' in line for line in lines):
+        lines.insert(2, INTEGER_TO_FLOAT)
     for name, (result, params, expr) in INTEGER_INTRINSICS.items():
         function = 'hipvk_' + name[2:]
         if any(function + '(' in line for line in lines):
@@ -1947,7 +1979,7 @@ def specialize_helpers(source, masked):
         if result != 'void' and not re.fullmatch(TYPE, result) and parameters.get(result) != 'type':
             raise ValueError(f'{name}: device helper requires a 32-bit scalar result')
         if (name in parameters or name.startswith(('hipvk_', '__')) or name in MATH
-                or name in ATOMICS or name in BUILTINS or name in BIT_OPS):
+                or name in ATOMICS or name in BUILTINS or name in UNARY_OPS):
             raise ValueError(f'{name}: reserved device helper template name')
         end = body_end(masked, sig, name)
         validate_source(masked[:header.start()], masked[header.start():end])
@@ -2104,14 +2136,21 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
                 raise ValueError(f'{name}: unsupported device helper qualifier or template')
         else:
             name, params = signature.groups()
-            bounds = re.findall(r'__launch_bounds__\s*\(([^()]*)\)', masked[signature.start():signature.start(1)])
+            bounds = re.findall(BOUNDS, masked[signature.start():signature.start(1)])
             max_threads = 0
             if bounds:
-                bound = re.fullmatch(r'\s*([1-9][0-9]{0,9})[uU]?\s*', bounds[0])
-                if len(bounds) != 1 or not bound or int(bound[1]) > 0x7fffffff:
-                    raise ValueError(f'{name}: __launch_bounds__ requires one positive decimal integer')
-                max_threads = int(bound[1])
-            if re.search(r'__launch_bounds__\s*\([^()]*\)\s*$', masked[:marker.start()]):
+                attribute = bounds[0].strip()
+                fields = attribute[attribute.index('(') + 1:-1].split(',')
+                label = f'{name}: __launch_bounds__'
+                if len(bounds) != 1 or len(fields) > 2:
+                    raise ValueError(f'{label} expects one or two positive integer expressions')
+                values = [integer_constant(field, label) for field in fields]
+                if not all(values):
+                    raise ValueError(f'{label} arguments must be positive')
+                # The second value is an AMD occupancy hint. Vulkan has no
+                # corresponding requirement on resident waves per EU.
+                max_threads = values[0]
+            if re.search(BOUNDS + '$', masked[:marker.start()]):
                 raise ValueError(f'{name}: place __launch_bounds__ after __global__')
         if name in names or name in helpers:
             label = 'device helper' if helper else 'kernel name'
