@@ -2,12 +2,14 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_complex.h>
 #include <hip/library_types.h>
 
 // Source-compatible subset. Handles and device pointers belong to Aurora.
 using hipblasHandle_t = void*;
 using hipblasStride = int64_t;
 using hipblasHalf = __half;
+using hipblasComplex = hipComplex;
 enum hipblasStatus_t {
     HIPBLAS_STATUS_SUCCESS = 0,
     HIPBLAS_STATUS_NOT_INITIALIZED = 1,
@@ -85,6 +87,17 @@ hipblasStatus_t hipblasSgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
     const float* b, int ldb, long long strideB, const float* beta, float* c, int ldc,
+    long long strideC, int batchCount);
+
+// Interleaved complex FP32 storage and coefficients.
+hipblasStatus_t hipblasCgemm(hipblasHandle_t handle, hipblasOperation_t transA,
+                             hipblasOperation_t transB, int m, int n, int k,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* b, int ldb, const hipComplex* beta, hipComplex* c, int ldc);
+hipblasStatus_t hipblasCgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipComplex* alpha, const hipComplex* a, int lda, long long strideA,
+    const hipComplex* b, int ldb, long long strideB, const hipComplex* beta, hipComplex* c, int ldc,
     long long strideC, int batchCount);
 
 // FP16 storage and coefficients, FP32 accumulation.

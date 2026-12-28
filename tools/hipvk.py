@@ -22,10 +22,13 @@ IDENT = r'[a-zA-Z_]\w*'
 SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
 VECTORS = {
+    'half2': 'f16vec2', '__half2': 'f16vec2',
     'float2': 'vec2', 'float4': 'vec4', 'int2': 'ivec2',
     'int4': 'ivec4', 'uint2': 'uvec2', 'uint4': 'uvec4',
 }
 VECTOR_TYPE = '|'.join(VECTORS)
+# Packed half2 has the same four-byte stride as a scalar float.
+MASKED_VECTOR_TYPES = set(VECTORS.values()) - {'f16vec2'}
 HALF = ('half', '__half')
 HALF_CONVERSIONS = {
     '__half2float': 'float', '__float2half': 'hipvk_half_rn', '__float2half_rn': 'hipvk_half_rn',
@@ -56,6 +59,32 @@ HALF_RN = '''float16_t hipvk_half_rn(float x) {
     }
     return unpackFloat2x16(sign_bit | rounded).x;
 }'''
+# Keep operands as function parameters so a conversion or lane shuffle
+# evaluates the source expression only once. Narrowing uses the same
+# nearest-even conversion as scalar half.
+PACKED_OPS = {
+    '__hadd2': ('half2', ('half2', 'half2'), 'a + b'),
+    '__hsub2': ('half2', ('half2', 'half2'), 'a - b'),
+    '__hmul2': ('half2', ('half2', 'half2'), 'a * b'),
+    '__h2div': ('half2', ('half2', 'half2'), 'a / b'),
+    '__hneg2': ('half2', ('half2',), '-a'),
+    '__hfma2': ('half2', ('half2', 'half2', 'half2'), 'fma(a, b, c)'),
+    '__low2half': ('half', ('half2',), 'a.x'),
+    '__high2half': ('half', ('half2',), 'a.y'),
+    '__low2float': ('float', ('half2',), 'float(a.x)'),
+    '__high2float': ('float', ('half2',), 'float(a.y)'),
+    '__low2half2': ('half2', ('half2',), 'a.xx'),
+    '__high2half2': ('half2', ('half2',), 'a.yy'),
+    '__lows2half2': ('half2', ('half2', 'half2'), 'f16vec2(a.x, b.x)'),
+    '__highs2half2': ('half2', ('half2', 'half2'), 'f16vec2(a.y, b.y)'),
+    '__lowhigh2highlow': ('half2', ('half2',), 'a.yx'),
+    '__halves2half2': ('half2', ('half', 'half'), 'f16vec2(a, b)'),
+    '__half2half2': ('half2', ('half',), 'f16vec2(a)'),
+    '__float2half2_rn': ('half2', ('float',), 'f16vec2(hipvk_half_rn(a))'),
+    '__floats2half2_rn': ('half2', ('float', 'float'), 'f16vec2(hipvk_half_rn(a), hipvk_half_rn(b))'),
+    '__float22half2_rn': ('half2', ('float2',), 'f16vec2(hipvk_half_rn(a.x), hipvk_half_rn(a.y))'),
+    '__half22float2': ('float2', ('half2',), 'vec2(a)'),
+}
 DEVICE_MARKER = r'(?:(?:inline|static|__forceinline__)\s+)*__device__'
 DEVICE_SIGNATURE = re.compile(
     rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
@@ -234,10 +263,19 @@ def clang_preamble():
     # Clang's extended vector type supports the same xyzw component
     # selections as the GLSL generated for device code.
     for name in VECTORS:
+        if name == '__half2':
+            continue
         kind = 'unsigned' if name.startswith('uint') else name[:-1]
         count = int(name[-1])
         lines.append(f'typedef {kind} {name} __attribute__((ext_vector_type({count})));')
         lines.append(f'__device__ {name} make_{name}({", ".join([kind] * count)});')
+    # Clang extended vectors have no two-argument C++ constructor. In
+    # expressions the HIP constructor has the signature of make_half2.
+    lines.extend(['using __half2 = half2;',
+                  '#define __half2(...) make_half2(__VA_ARGS__)',
+                  '#define half2(...) make_half2(__VA_ARGS__)'])
+    for name, (result, params, _) in PACKED_OPS.items():
+        lines.append(f'__device__ {result} {name}({", ".join(params)});')
     for name in ATOMICS:
         for kind in ('int', 'unsigned'):
             values = f'{kind}, {kind}' if name == 'atomicCAS' else kind
@@ -534,6 +572,8 @@ def lower_body(body, storage, helpers=(), masks=None):
             continue
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
+        elif value in PACKED_OPS and re.match(r'\s*\(', body[match.end():]):
+            value = 'hipvk_pack_' + value[2:]
         elif value in VECTORS:
             value = VECTORS[value]
         elif value.startswith('make_') and value[5:] in VECTORS:
@@ -588,7 +628,7 @@ def shader(args, body, helpers=None):
     for arg in args:
         if arg.pointer:
             binding = len(storage)
-            if arg.shader_type == 'float16_t' or arg.shader_type in VECTORS.values():
+            if arg.shader_type == 'float16_t' or arg.shader_type in MASKED_VECTOR_TYPES:
                 if binding >= 32:
                     raise ValueError('typed buffer index exceeds the 32-bit pointer mask')
                 if arg.shader_type == 'float16_t':
@@ -650,11 +690,16 @@ def shader(args, body, helpers=None):
     # Place helpers before all bindings to prevent accidental capture.
     lines[2:2] = [code for name, code in helpers.items() if name in used]
     lines.extend(['void main() {', main, '}'])
+    packed = {op for line in lines for op in re.findall(r'\bhipvk_pack_(\w+)\s*\(', line)}
+    for op in sorted(packed):
+        result, params, expr = PACKED_OPS['__' + op]
+        fields = ', '.join(f'{shader_type(kind)} {var}' for kind, var in zip(params, 'abc'))
+        lines.insert(2, f'{shader_type(result)} hipvk_pack_{op}({fields}) {{ return {expr}; }}')
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
     if any('hipvk_fsub_rn(' in line for line in lines):
         lines.insert(2, 'float hipvk_fsub_rn(float a, float b) { precise float d = a - b; return d; }')
-    needs_half = any(re.search(r'\bfloat16_t\b', line) for line in lines)
+    needs_half = any(re.search(r'\b(?:float16_t|f16vec2)\b', line) for line in lines)
     # Only reachable helper definitions contribute feature requirements.
     lanes = {pair for line in lines for pair in
              re.findall(r'\bhipvk_lane_(index|xor|up|down)_(native|\d+)\(', line)}

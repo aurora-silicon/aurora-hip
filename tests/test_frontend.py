@@ -153,6 +153,56 @@ class Frontend(unittest.TestCase):
         self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u,\s*0u, 0u\);')
         self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
 
+    def test_packed_half_runtime_layout(self):
+        source = (Path(__file__).parent / 'packed.hip').read_text()
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((name, info.needs_half, info.half_mask,
+                                              info.vec2_mask, info.vec4_mask)))
+        self.assertEqual(kernels, [('packed_math', True, 0, 4, 0),
+                                   ('round_pairs', True, 0, 1, 0)])
+        args = hipvk.arguments('half2* a, const __half2* b, half* c, float2* d, uint4* e')
+        code, info = hipvk.shader(args, 'a[0] = b[1] + b[2];')
+        self.assertEqual((info.half_mask, info.vec2_mask, info.vec4_mask), (4, 8, 16))
+        self.assertIn('f16vec2 v_a[];', code)
+        self.assertIn('f16vec2 v_b[];', code)
+        self.assertIn('hipvk_offset_1 + (2)', code)
+        self.assertNotIn('hipvk_half_rn', code)
+
+    def test_packed_half_only(self):
+        args = hipvk.arguments('const half2* in, __half2* out')
+        code, info = hipvk.shader(args, 'out[0] = __hmul2(in[0], in[0]);')
+        self.assertTrue(info.needs_half)
+        self.assertEqual((info.half_mask, info.vec2_mask, info.vec4_mask), (0, 0, 0))
+        self.assertIn('GL_EXT_shader_explicit_arithmetic_types_float16 : require', code)
+        self.assertIn('f16vec2 hipvk_pack_hmul2', code)
+        self.assertNotIn('hipvk_pack_hadd2', code)
+        self.assertNotIn('hipvk_half_rn', code)
+
+    def test_packed_half_lanes(self):
+        source = """
+            __global__ void lanes(const half2* input, __half2* output) {
+                half2 a = input[0];
+                __half2 b = make_half2(a.y, a.x);
+                half2 c = __half2(a.x, b.y);
+                half2 lo = __lows2half2(a, b);
+                half2 hi = __highs2half2(b, c);
+                output[0] = __h2div(__low2half2(lo), __high2half2(hi));
+                output[1] = __hneg2(__lowhigh2highlow(c));
+                output[2] = a + b * c;
+            }
+        """
+        self.assertIn('hipError_t lanes', hipvk.translate(source))
+
+    def test_packed_half_limits(self):
+        for source, error in [
+            ('__global__ void f(half2* p, __half2 b) {}', 'vector parameters must be pointers'),
+            ('__global__ void f(half2* p) { __shared__ half2 buf[4]; }', 'vector shared arrays'),
+            ('__global__ void f(half2* p) { atomicAdd(p, p[0]); }', 'atomic'),
+        ]:
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, error):
+                hipvk.translate(source)
+
     def test_centered_exp(self):
         args = hipvk.arguments('float* a, float b')
         code, _ = hipvk.shader(args, 'a[0] = expf(__fsub_rn(a[0], b));')

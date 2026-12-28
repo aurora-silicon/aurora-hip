@@ -2,8 +2,9 @@
 
 Include `<hipfft/hipfft.h>` and link `aurora_hipfft`. With the Aurora `hipcc`
 driver, use `-lhipfft` for HIP or `<cufft.h>` and `-lcufft` for CUDA source
-aliases. Plans support single-precision 1D real and complex transforms
-and 2D complex transforms with positive power-of-two dimensions. One-dimensional plans take a positive batch count.
+aliases. Plans support single-precision real and complex transforms
+in one or two dimensions. Each dimension must be a positive power of two.
+One-dimensional plans take a positive batch count.
 Each batch follows the previous one immediately. Each
 `hipfftComplex` stores the real component in `x` and the imaginary component in
 `y`. Both arrays must reside in Aurora HIP allocations.
@@ -38,7 +39,7 @@ allocation are valid, but partially overlapping arrays are rejected. The
 plan holds only host metadata and defaults to the null stream. Keep the
 buffers alive until the stream finishes.
 
-## Real transforms
+## One-dimensional real transforms
 
 For a length `N` real signal, create an `HIPFFT_R2C` plan for the forward
 transform and an `HIPFFT_C2R` plan for the inverse. The forward transform
@@ -79,13 +80,58 @@ updates. The inverse doubles the reconstructed packed spectrum to preserve
 the unnormalized length-`N` scaling. Length one uses a direct conversion.
 No extra scratch allocation is required.
 
+## Two-dimensional real transforms
+
+Use the original real dimensions for **both** plans. For an R × C input,
+the stored spectrum has R rows and `C / 2 + 1` complex columns. The last
+dimension is contiguous. A forward and inverse pair scales the samples
+by R × C.
+
+```cpp
+hipfftHandle forward{}, inverse{};
+hipfftPlan2d(&forward, 32, 16, HIPFFT_R2C);
+hipfftPlan2d(&inverse, 32, 16, HIPFFT_C2R);
+hipfftSetStream(forward, stream);
+hipfftSetStream(inverse, stream);
+hipfftExecR2C(forward, image, spectrum);
+hipfftExecC2R(inverse, spectrum, image);
+hipStreamSynchronize(stream);
+hipfftDestroy(forward);
+hipfftDestroy(inverse);
+```
+
+For separate buffers, allocate 512 floats for `image` and 288 complex
+values for `spectrum` in this example. Both directions preserve a disjoint
+input. For an in-place transform, use one complex-aligned allocation of
+576 floats and pass the same address with the appropriate pointer types.
+Each real row starts 18 floats after the previous row. Its first 16 floats
+hold samples. The general in-place row stride is `2 * (C / 2 + 1)` floats.
+
+For a real image, the complete spectrum satisfies
+`X[u,v] = conj(X[(-u) mod R, (-v) mod C])`. If constructing an inverse
+input directly, respect this symmetry within the first column and, for
+even C, the Nyquist column. They may contain complex values. Only bins
+that are their own partners must have zero imaginary component.
+
+The forward operation transforms each real row and then each complex
+column of the stored spectrum. An in-place inverse reverses those steps.
+A compact out-of-place inverse instead reconstructs the spectrum of
+paired even and odd samples directly in the output, using the opposite
+frequency row for each missing bin. A single-column inverse uses the
+nonnegative half of that column as a one-dimensional spectrum.
+
+All steps enqueue GPU kernels on the chosen stream without allocating
+scratch. Create the plans before stream capture. Captured kernels retain
+their launch parameters, so plans can be destroyed after capture. Keep
+input and output allocations live through the final replay.
+
 ## Limits and checks
 
 The shader indexes interleaved floats with 32-bit offsets. The plan rejects
 more than 2,147,483,647 complex values across all batches. Device storage
 buffer limits may be lower. The same count limit applies to the real
-samples of a real plan. Other precisions, arbitrary user-specified strides,
-multidimensional real transforms and ranks above two are outside this subset.
+samples of a real plan. Other precisions, arbitrary user-specified strides
+and ranks above two are outside this subset.
 
 The `fft` test checks both directions against an independent double-precision
 CPU DFT at lengths 1, 2, 8, 64 and 512 and on non-square matrices up to
@@ -97,3 +143,16 @@ using two allocations.
 transforms independently against double-precision CPU sums and verifies a
 queued round trip. It covers padded in-place and compact out-of-place batches
 at lengths 1, 2, 4, 8, 32, 256 and 512.
+
+[The 2D real FFT test](../tests/real_fft2.cpp) independently checks the
+forward transform and an inverse with a synthesized Hermitian spectrum
+against direct 2D CPU sums. It exercises both layouts, guard values, input
+preservation and graph replay for shapes from 1 × 1 through 32 × 16.
+
+## Composing transforms with complex BLAS
+
+The [spectral example](../examples/spectral.cpp) uses a batched complex
+FFT and passes the spectrum directly to `hipblasCgemm` on the same stream.
+The two libraries share the `hipComplex` element type. The example compares
+all 121 entries of a normalized Gram matrix with independently calculated
+time-domain inner products using Parseval's identity.

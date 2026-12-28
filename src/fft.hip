@@ -134,6 +134,31 @@ __global__ void real_pairs(const float* input, unsigned src, float* output, unsi
     }
 }
 
+// Out-of-place 2D C2R has room for only N real values per output row.
+// Recover twice the spectrum of z[r,j] = x[r,2j] + i*x[r,2j+1] directly
+// into that space. For m = N/2, the missing X[u,k+m] is the conjugate
+// of X[-u,m-k]. The DC and Nyquist columns can be complex at nonzero u.
+__global__ void pack_inverse_2d(const float* input, unsigned src, float* output, unsigned dst,
+                                unsigned rows, unsigned m, unsigned count) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += blockDim.x * gridDim.x) {
+        unsigned u = i / m;
+        unsigned k = i % m;
+        unsigned opposite = u == 0u ? 0u : rows - u;
+        unsigned a = src + 2u * (u * (m + 1u) + k);
+        unsigned b = src + 2u * (opposite * (m + 1u) + m - k);
+        float ar = input[a];
+        float ai = input[a + 1u];
+        float br = input[b];
+        float bi = input[b + 1u];
+        float angle = 3.141592653589793f * float(k) / float(m);
+        float c = cosf(angle);
+        float s = sinf(angle);
+        output[dst + 2u * i] = ar + br - s * (ar - br) - c * (ai + bi);
+        output[dst + 2u * i + 1u] = ai - bi + c * (ar - br) - s * (ai + bi);
+    }
+}
+
 struct View {
     float* base;
     unsigned offset;
@@ -173,9 +198,8 @@ hipfftResult status(hipError_t error) {
 
 unsigned groups(unsigned n) { return std::min(65535u, (n + 127u) / 128u); }
 
-hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned length, unsigned stride,
-                       int direction, bool padded = false) {
-    const unsigned count = plan->type == HIPFFT_C2C ? plan->count : plan->count / 2;
+hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned count, unsigned length,
+                       unsigned stride, int direction, bool padded = false) {
     auto err = hipLaunchKernelGGL(permute, groups(count), 128, 0, plan->stream, src.base,
                                   src.offset, dst.base, dst.offset, length, count, stride,
                                   src.base == dst.base && src.offset == dst.offset, padded);
@@ -209,8 +233,36 @@ hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* s
         freq.offset < data.offset + plan->count)
         return HIPFFT_INVALID_VALUE;
 
+    if (inverse && plan->rows > 1) {
+        if (!inplace) {
+            if (n == 1) {
+                // A single stored column is a complete 1D spectrum. Its
+                // nonnegative half suffices to produce the compact output.
+                auto column = *plan;
+                column.length = plan->rows;
+                column.rows = 1;
+                return realTransform(&column, real, spectrum, true);
+            }
+            const unsigned count = plan->count / 2;
+            auto err =
+                hipLaunchKernelGGL(pack_inverse_2d, groups(count), 128, 0, plan->stream, freq.base,
+                                   freq.offset, data.base, data.offset, plan->rows, n / 2, count);
+            if (err != hipSuccess)
+                return status(err);
+            auto result = transform(plan, data, data, count, plan->rows, n / 2, HIPFFT_BACKWARD);
+            if (result != HIPFFT_SUCCESS)
+                return result;
+            return transform(plan, data, data, count, n / 2, 1, HIPFFT_BACKWARD);
+        }
+        // In place, the padded rows can hold the inverse column transform.
+        // This restores a Hermitian spectrum within each individual row.
+        auto result = transform(plan, freq, freq, batch * bins, plan->rows, bins, HIPFFT_BACKWARD);
+        if (result != HIPFFT_SUCCESS)
+            return result;
+    }
+
     if (!inverse && n > 1) {
-        auto result = transform(plan, data, freq, n / 2, 1, HIPFFT_FORWARD, true);
+        auto result = transform(plan, data, freq, plan->count / 2, n / 2, 1, HIPFFT_FORWARD, true);
         if (result != HIPFFT_SUCCESS)
             return result;
     }
@@ -226,8 +278,10 @@ hipfftResult realTransform(hipfftHandle plan, hipfftReal* real, hipfftComplex* s
                            inverse ? realStep : packed, inverse, inplace || (!inverse && n > 1));
     if (err != hipSuccess)
         return status(err);
+    if (!inverse && plan->rows > 1)
+        return transform(plan, freq, freq, batch * bins, plan->rows, bins, HIPFFT_FORWARD);
     if (inverse && n > 1)
-        return transform(plan, data, data, n / 2, 1, HIPFFT_BACKWARD, inplace);
+        return transform(plan, data, data, plan->count / 2, n / 2, 1, HIPFFT_BACKWARD, inplace);
     return HIPFFT_SUCCESS;
 }
 } // namespace
@@ -246,8 +300,6 @@ hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch
 hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type) {
     if (nx <= 0 || (nx & (nx - 1)))
         return HIPFFT_INVALID_SIZE;
-    if (type != HIPFFT_C2C)
-        return HIPFFT_INVALID_TYPE;
     auto result = hipfftPlan1d(plan, ny, type, nx);
     if (result == HIPFFT_SUCCESS)
         (*plan)->rows = unsigned(nx);
@@ -275,10 +327,10 @@ hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComple
         std::max(src.offset, dst.offset) - std::min(src.offset, dst.offset) < 2u * count)
         return HIPFFT_INVALID_VALUE;
 
-    auto result = transform(plan, src, dst, plan->length, 1, direction);
+    auto result = transform(plan, src, dst, count, plan->length, 1, direction);
     if (result != HIPFFT_SUCCESS || plan->rows == 1)
         return result;
-    return transform(plan, dst, dst, plan->rows, plan->length, direction);
+    return transform(plan, dst, dst, count, plan->rows, plan->length, direction);
 }
 
 hipfftResult hipfftExecR2C(hipfftHandle plan, hipfftReal* input, hipfftComplex* output) {

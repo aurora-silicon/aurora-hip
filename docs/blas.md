@@ -18,6 +18,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasCgemm` | Complex FP32 matrix multiplication | Column-major matrices |
+| `hipblasCgemmStridedBatched` | One complex GEMM per batch | Strides count complex elements |
 | `hipblasHgemm` | FP16 matrices, FP32 accumulation | Column-major matrices |
 | `hipblasHgemmStridedBatched` | One FP16 GEMM per batch | Strides count FP16 elements |
 
@@ -84,6 +86,38 @@ each vector as a single column and GER uses a reduction length of one.
 with independent CPU references, including signed increments, padded
 storage, subviews, broadcasts, scalar pointer modes and error cases.
 
+## Complex FP32 matrix multiplication
+
+`hipblasCgemm` and `hipblasCgemmStridedBatched` use `hipComplex` for the
+matrices and both coefficients. Each element occupies eight bytes. Its
+`float2` fields hold the real part in `x` and the imaginary part in `y`.
+The aliases `hipFloatComplex` and `hipblasComplex` have the same layout.
+Use `make_hipComplex(real, imag)` to construct a value on the host.
+
+Each operand independently accepts `HIPBLAS_OP_N` for ordinary access,
+`HIPBLAS_OP_T` for transpose, or `HIPBLAS_OP_C` for conjugate transpose.
+For example, this computes the Gram matrix AᴴA of a column-major M × N
+matrix on the selected stream.
+
+```cpp
+const hipComplex one = make_hipComplex(1, 0);
+const hipComplex zero = make_hipComplex(0, 0);
+auto status = hipblasCgemm(handle, HIPBLAS_OP_C, HIPBLAS_OP_N, n, n, m,
+                           &one, a, lda, a, lda, &zero, gram, n);
+```
+
+The example uses host pointer mode. Device mode reads both FP32 components
+of each coefficient. Leading dimensions and batch strides count complex
+values. A zero input stride broadcasts that matrix across the batch.
+The zero-product and zero-β rules above apply when both components of
+the corresponding coefficient are zero.
+
+[The CGEMM test](../tests/cgemm.cpp) compares all nine operation pairs
+against logical matrix products computed using `std::complex<double>`.
+It covers strided batches, guarded subviews, padding, both pointer modes
+and the CUDA aliases. Run
+`ctest --test-dir build -R '^cgemm$' --output-on-failure`.
+
 ## Half-precision matrix multiplication
 
 Check `hipDeviceProp_t::hasHalf` before using HGEMM. The public
@@ -136,8 +170,10 @@ build/train_xor
 
 ## CUDA source adapter
 
-`<cublas_v2.h>` exposes the typed FP32 and FP16 routines with `cublas` prefixes,
-including stream and pointer mode accessors. The header translates
+`<cublas_v2.h>` exposes the typed FP32, complex FP32 and FP16 routines with
+`cublas` prefixes, including stream and pointer mode accessors. Use
+`cuComplex` or `cuFloatComplex` with `cublasCgemm` and
+`cublasCgemmStridedBatched`. The header translates
 operation and status codes and provides `cublasGetStatusName`. Link
 `aurora_hipblas` directly or use the driver's `-lcublas` alias. CUDA
 binary compatibility and the broader cuBLAS API are outside this subset.

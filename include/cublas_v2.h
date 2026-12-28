@@ -5,6 +5,14 @@
 #include <cuda_runtime.h>
 #include <hipblas/hipblas.h>
 
+using cuFloatComplex = hipFloatComplex;
+using cuComplex = cuFloatComplex;
+constexpr cuComplex make_cuComplex(float x, float y) { return {x, y}; }
+constexpr cuFloatComplex make_cuFloatComplex(float x, float y) { return {x, y}; }
+constexpr float cuCrealf(cuComplex z) { return hipCrealf(z); }
+constexpr float cuCimagf(cuComplex z) { return hipCimagf(z); }
+constexpr cuComplex cuConjf(cuComplex z) { return hipConjf(z); }
+
 using cublasHandle_t = hipblasHandle_t;
 using cublasPointerMode_t = hipblasPointerMode_t;
 inline constexpr auto CUBLAS_POINTER_MODE_HOST = HIPBLAS_POINTER_MODE_HOST;
@@ -137,6 +145,21 @@ inline cublasStatus_t cublasSgemmStridedBatched(
     const float* alpha, const float* a, int lda, long long strideA, const float* b, int ldb,
     long long strideB, const float* beta, float* c, int ldc, long long strideC, int count) {
     return aurora::cublas::status(hipblasSgemmStridedBatched(
+        h, aurora::cublas::operation(ta), aurora::cublas::operation(tb), m, n, k, alpha,
+        a, lda, strideA, b, ldb, strideB, beta, c, ldc, strideC, count));
+}
+inline cublasStatus_t cublasCgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                                  int m, int n, int k, const cuComplex* alpha, const cuComplex* a, int lda,
+                                  const cuComplex* b, int ldb, const cuComplex* beta, cuComplex* c, int ldc) {
+    return aurora::cublas::status(hipblasCgemm(h, aurora::cublas::operation(ta),
+                                              aurora::cublas::operation(tb), m, n, k, alpha,
+                                              a, lda, b, ldb, beta, c, ldc));
+}
+inline cublasStatus_t cublasCgemmStridedBatched(
+    cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
+    const cuComplex* alpha, const cuComplex* a, int lda, long long strideA, const cuComplex* b, int ldb,
+    long long strideB, const cuComplex* beta, cuComplex* c, int ldc, long long strideC, int count) {
+    return aurora::cublas::status(hipblasCgemmStridedBatched(
         h, aurora::cublas::operation(ta), aurora::cublas::operation(tb), m, n, k, alpha,
         a, lda, strideA, b, ldb, strideB, beta, c, ldc, strideC, count));
 }

@@ -148,13 +148,13 @@ Device code also supports GLSL-style `xyzw` swizzles as an Aurora
 extension. For portability to AMD HIP, use individual components and
 `make_*` constructors as in the [vector test](../tests/vectors.hip). Read components
 may repeat. Assignments must select distinct components. Two-component
-arrays use 8-byte alignment and stride. Four-component arrays use
+arrays of 32-bit elements use 8-byte alignment and stride. Four-component arrays use
 16-byte alignment and stride. Thus `input + 1` in this example advances
 eight bytes and `output + 1` advances sixteen. Subview offsets are
 measured in whole vector elements.
 
 Version 6 HIPRTC bundles carry one pointer mask for each vector width.
-Like half buffers, vector buffers must be among the first 32 pointers.
+The 8- and 16-byte vector buffers must be among the first 32 pointers.
 The masks exclude scalar arguments and cannot overlap. Vector arguments
 by value, shared vector arrays and vector atomics are unsupported.
 See [the vector test](../tests/vectors.hip) for host layout checks,
@@ -285,6 +285,39 @@ separate half capability flag. Bit zero corresponds to the first
 pointer, counting only pointer arguments. Half buffers must be among
 the first 32 pointers. A kernel using only FP16 temporaries still sets
 the capability flag. See [the half test](../tests/half.hip).
+
+### Packed half pairs
+
+Use `half2` or `__half2` from `<hip/hip_fp16.h>` for local pairs and
+buffer elements. Each pair contains a low lane `x` and a high lane `y`.
+The host layout and Vulkan `f16vec2` arrays have four-byte alignment and
+stride. A subview such as `pairs + 1` advances four bytes. Packed buffers
+use the ordinary four-byte offset calculation and set the kernel's half
+capability flag. They use neither the two-byte half mask nor the
+eight-byte vector mask.
+
+```cpp
+__global__ void affine_pairs(const half2* input, float2* output) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    half2 bias = __floats2half2_rn(0.25f, -0.5f);
+    half2 value = __hfma2(input[i], __float2half2_rn(2.0f), bias);
+    output[i] = __half22float2(value);
+}
+```
+
+| Purpose | Supported operations |
+| --- | --- |
+| Construct from halves | `make_half2`, `half2(x, y)`, `__halves2half2`, `__half2half2` |
+| Narrow two floats, one broadcast float or a float pair | `__floats2half2_rn`, `__float2half2_rn`, `__float22half2_rn` |
+| Widen one or both lanes | `__low2float`, `__high2float`, `__half22float2` |
+| Extract or broadcast a half | `__low2half`, `__high2half`, `__low2half2`, `__high2half2` |
+| Combine or swap lanes | `__lows2half2`, `__highs2half2`, `__lowhigh2highlow` |
+| Lane-wise arithmetic | `+`, `-`, `*`, `/`, `__hadd2`, `__hsub2`, `__hmul2`, `__h2div`, `__hneg2`, device-only `__hfma2` |
+
+Explicit float narrowing rounds each lane to nearest with ties to even.
+Arithmetic uses native FP16 precision. By-value pair arguments, shared
+pair arrays and pair atomics are unsupported. See the
+[packed half test](../tests/packed.hip) for subview and rounding checks.
 
 ## Scalar device functions
 

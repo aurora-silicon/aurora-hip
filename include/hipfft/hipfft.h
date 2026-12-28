@@ -1,11 +1,10 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_complex.h>
 
 // Single-precision complex arrays are packed real, imaginary, real, imaginary.
-struct alignas(8) hipfftComplex {
-    float x, y;
-};
+using hipfftComplex = hipComplex;
 using hipfftReal = float;
 using hipfftHandle = struct AuroraFftPlan*;
 enum hipfftType { HIPFFT_C2C = 0x29, HIPFFT_R2C = 0x2a, HIPFFT_C2R = 0x2c };
@@ -25,7 +24,8 @@ constexpr int HIPFFT_FORWARD = -1, HIPFFT_BACKWARD = 1, HIPFFT_INVERSE = HIPFFT_
 
 extern "C" {
 hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch);
-// Row-major nx by ny matrix. Adjacent elements differ along ny.
+// Row-major nx by ny matrix. Real transforms store nx by (ny / 2 + 1)
+// complex bins. In-place real rows occupy 2 * (ny / 2 + 1) floats.
 hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type);
 hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream);
 hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComplex* output,
