@@ -69,6 +69,9 @@ with `cublasSdgmm`. It then applies a triangular matrix in place using
 The vector forms `cublasStrmv` and `cublasStrsv` apply the same operation
 to a reversed row using a negative increment. The final `cublasSgbmv`
 uses the packed lower band of a matrix to compute a transposed product.
+The client also checks `cublasSsbmv` with the reflected triangle.
+The [CUDA test](../tests/cuda.cu) uses `cudaMallocAsync`, `cudaFreeAsync`
+and `cudaMemPoolTrimTo` on the default device pool.
 CUDA captures can also be inspected with `cudaGraphDebugDotPrint`.
 
 The same kernel subset and execution limits apply to both file types.

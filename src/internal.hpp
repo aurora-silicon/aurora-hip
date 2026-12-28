@@ -19,6 +19,7 @@ hipError_t fillAttributes(hipFuncAttributes* out, unsigned bound, size_t bytes, 
 // Stream and event markers snapshot the last successful queue submission.
 // A marker remains valid after its fence has been retired.
 uint64_t submitted();
+uint64_t completed();
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial);
 hipError_t queryThrough(VkDevice device, uint64_t serial);
 hipError_t synchronize(VkDevice device);

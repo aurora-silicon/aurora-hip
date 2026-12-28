@@ -58,6 +58,44 @@ graph capture for four-byte-aligned addresses, byte widths and pitches.
 They replicate the element across a 32-bit Vulkan fill word. Short or
 unaligned transfers outside capture use the synchronized CPU path.
 
+## Stream-ordered device memory
+
+Use `hipMallocAsync(&p, bytes, stream)` before the first use of `p` and
+`hipFreeAsync(p, stream)` after the last one. On another stream, use events
+to order both the first use and the final free. The [two-stream client](../tests/async_alloc.hip)
+sends a buffer to a consumer and waits for the consumer's copy before
+freeing the source. No CPU wait is required between those operations.
+
+Aurora allocates coherent Vulkan storage on the host and returns the
+pointer immediately. Free removes the pointer from the live allocation
+table and transfers ownership to the stream's queue marker. Storage can
+be reused once the corresponding fence retires. Reusing an exact-size
+block assigns a fresh allocation ID, so a captured graph that used the
+old allocation fails with `hipErrorInvalidDevicePointer`.
+
+Device zero has one default pool. `hipDeviceGetDefaultMemPool` and
+`hipDeviceGetMemPool` return it. `hipDeviceSetMemPool` accepts that same
+handle. `hipMallocFromPoolAsync` and the four-argument `hipMallocAsync`
+select it explicitly. `hipDeviceAttributeMemoryPoolsSupported` and
+`memoryPoolsSupported` report stream-ordered allocator support.
+
+Use `uint64_t` storage for these pool attributes.
+
+| Attribute after `hipMemPoolAttr` | Meaning |
+| --- | --- |
+| `UsedMemCurrent` | Requested bytes, including frees awaiting retirement |
+| `ReservedMemCurrent` | Rounded Vulkan bytes, including idle blocks |
+| `UsedMemHigh`, `ReservedMemHigh` | Peak counters since reset. Write zero to reset to current usage. |
+| `ReleaseThreshold` | Target reserved bytes after stream, event or device synchronization. Defaults to zero. |
+
+`hipMemPoolTrimTo(pool, minimum)` releases idle blocks without crossing
+the specified floor. Synchronization can release a whole block even if
+this drops below the release threshold. Memory pressure can also evict
+idle blocks. Custom pools, reuse-policy switches and IPC are unavailable.
+Allocating or freeing asynchronously during graph capture invalidates
+capture. Allocate before capture and keep the allocation live through
+the final replay.
+
 ## Execution
 
 Kernel launches return after submission. All streams submit to one
@@ -318,8 +356,8 @@ local temporaries. The module loader continues to accept versions 1–3.
 
 `hipDeviceGetUuid` and the `uuid` member of `hipDeviceProp_t` return the
 same 16 bytes from Vulkan's physical device ID. Compare the bytes directly
-when matching APIs. The older property query symbol still writes just the
-original structure prefix, so existing shared clients keep their layout.
+when matching APIs. The two older property query symbols still write
+only their respective prefixes, before the UUID and before pool support.
 The Linux implementation of `hipDeviceGetLuid` returns
 `hipErrorNotSupported` without modifying either output.
 
@@ -336,8 +374,8 @@ memory, and a single allocation or binding can have a smaller limit.
 The total uses the same heaps as `hipDeviceTotalMem`. When the driver
 advertises `VK_EXT_memory_budget`, Aurora queries the current per-heap
 budget and usage. It caps each budget at heap capacity and charges at
-least the rounded Vulkan allocation sizes of live Aurora buffers. Without
-the extension, available capacity subtracts just those live allocations.
+least the rounded Vulkan sizes of live, pending and cached buffers.
+Without the extension, available capacity subtracts just those reservations.
 This estimate can be optimistic under system memory pressure. Set
 `AURORA_HIP_DISABLE_MEMORY_BUDGET=1` before initialization to test the
 fallback. The CUDA adapter exposes the same query as `cudaMemGetInfo`.

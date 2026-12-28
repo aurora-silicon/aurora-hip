@@ -32,7 +32,10 @@ int main() {
     cudaEvent_t ready;
     CHECK(cudaStreamCreate(&stream));
     CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
-    CHECK(cudaMalloc(&device, sizeof(host)));
+    cudaMemPool_t pool;
+    CHECK(cudaDeviceGetDefaultMemPool(&pool, 0));
+    CHECK(cudaMallocAsync(&device, sizeof(host), stream));
+    CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaMemcpy(device, host, sizeof(host), cudaMemcpyHostToDevice));
     affine<<<dim3((n + 63) / 64), 64, 0, stream>>>(device, n, 2.0f, -3.0f);
     CHECK(cudaGetLastError());
@@ -40,8 +43,10 @@ int main() {
     CHECK(cudaEventSynchronize(ready));
     CHECK(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost));
     CHECK(cudaEventDestroy(ready));
+    CHECK(cudaFreeAsync(device, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    CHECK(cudaMemPoolTrimTo(pool, 0));
     CHECK(cudaStreamDestroy(stream));
-    CHECK(cudaFree(device));
     for (unsigned i = 0; i < n; ++i)
         if (host[i] != 2.0f * float(i) - 3.0f)
             return 2;

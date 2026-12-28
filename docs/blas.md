@@ -26,6 +26,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSdgmm` | Scale each row or column of A by a diagonal vector | Signed, zero broadcasts one value |
 | `hipblasSsymm` | Multiply a general matrix by a symmetric matrix on either side | Column-major matrices |
+| `hipblasSsbmv` | y = αAx + βy for a symmetric band matrix | Signed, nonzero |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
 | `hipblasSsyr2` | Update one triangle of A with α(xyᵀ + yxᵀ) | Signed, nonzero |
@@ -71,7 +72,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GBMV, GEAM,
-  TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, CSCAL, CAXPY and SROT
+  TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, SBMV, CSCAL, CAXPY and SROT
   can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -230,6 +231,41 @@ the current coefficients.
 [The SYMM test](../tests/symm.cpp) checks both sides and triangles
 against dense CPU products. It fills the unused triangle with NaNs
 and checks the padding, including for matrices of order one.
+
+## FP32 symmetric band matrix–vector products
+
+`hipblasSsbmv` computes **y = αAx + βy** for an N × N symmetric
+matrix with K off-diagonals on either side of the main diagonal.
+Store only one side of the band in an array of `lda * N` floats.
+Use `K >= 0` and `lda >= K + 1`, following the
+[rocBLAS argument checks](https://github.com/ROCm/rocBLAS/blob/develop/library/src/blas2/rocblas_sbmv.hpp).
+Use zero-based row i and column j in the following formulas.
+
+| Fill | Stored entries | Index in the band array |
+| --- | --- | --- |
+| `HIPBLAS_FILL_MODE_UPPER` | 0 ≤ j − i ≤ K | `K + i - j + j * lda` |
+| `HIPBLAS_FILL_MODE_LOWER` | 0 ≤ i − j ≤ K | `i - j + j * lda` |
+
+The GPU reflects entries across the diagonal and ignores unused
+corners and padding. For example, a symmetric tridiagonal matrix in
+lower storage has the diagonal in row zero and the first subdiagonal
+in row one. The last element of row one is unused.
+
+```cpp
+const float alpha = 1, beta = 0;
+auto status = hipblasSsbmv(handle, HIPBLAS_FILL_MODE_LOWER, n, 1, &alpha,
+                          band, 2, x, 1, &beta, y, 1);
+```
+
+Both length-N vectors accept signed nonzero increments. Keep y
+disjoint from x, the matrix and device coefficients. Zero alpha skips
+the matrix and x. Zero beta skips the old y. Host coefficients retain
+their captured values, while device coefficients are read on every
+graph replay. Provide both input buffers during device-mode capture.
+
+[The SBMV test](../tests/sbmv.cpp) compares both storage layouts
+against a dense CPU reference using reversed vectors, poisoned band
+corners and changed inputs and coefficients across replays.
 
 ## FP32 symmetric matrix–vector products
 

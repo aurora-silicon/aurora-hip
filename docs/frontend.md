@@ -1033,6 +1033,25 @@ The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
 
+### Funnel shifts
+
+Each intrinsic takes three unsigned 32-bit arguments `(lo, hi, shift)`.
+Treat `hi` and `lo` as the high and low halves of a single word. Left
+shifts return the high half of the shifted word and right shifts return
+the low half. The count either wraps modulo 32 or clamps to 32.
+
+| Intrinsic | Count | Result at 0 | Result at 32 |
+| --- | --- | --- | --- |
+| `__funnelshift_l` | Wrapped | `hi` | `hi` |
+| `__funnelshift_lc` | Clamped | `hi` | `lo` |
+| `__funnelshift_r` | Wrapped | `lo` | `lo` |
+| `__funnelshift_rc` | Clamped | `lo` | `hi` |
+
+Passing the same word for both halves implements a rotation with either
+wrapped intrinsic. The shader uses only 32-bit operations and handles
+the endpoints before shifting. The [funnel shift test](../tests/funnel.hip)
+compares all four forms with a 64-bit CPU reference.
+
 ### Integer averages, distances and byte selection
 
 For 32-bit `int` operands, `__hadd(a, b)` rounds the average toward

@@ -5,6 +5,7 @@
 #include <functional>
 #include <fstream>
 #include <locale>
+#include <iterator>
 #include <string>
 #include <map>
 #include <memory>
@@ -16,6 +17,9 @@
 #include <utility>
 #include <variant>
 
+struct ihipMemPoolHandle_t {
+    uint64_t threshold{}, reserved{}, reservedHigh{}, used{}, usedHigh{};
+};
 struct ihipStream_t {
     unsigned flags{};
     uint64_t tail{};
@@ -37,6 +41,7 @@ struct Allocation {
     uint64_t id{};
     hipMemoryType type{};
     unsigned allocationFlags{};
+    bool pooled{};
     VkDevice device;
     VkBuffer buffer{};
     VkDeviceMemory memory{};
@@ -144,6 +149,12 @@ struct Runtime {
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::map<uintptr_t, std::unique_ptr<Allocation>> allocations;
+    // Transfer the map node itself so a valid free and its eventual
+    // retirement cannot fail due to a host allocation. Pending keys are
+    // queue serials. Idle pool blocks are keyed by requested byte count.
+    static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
+    std::multimap<uintptr_t, std::unique_ptr<Allocation>> pending, idle;
+    ihipMemPoolHandle_t pool;
     std::map<hipStream_t, std::unique_ptr<ihipStream_t>> streams;
     std::map<hipEvent_t, std::unique_ptr<ihipEvent_t>> events;
     uint64_t nextAllocation{};
@@ -195,6 +206,8 @@ struct Runtime {
         if (device) {
             aurora::clearPipelines(device);
             events.clear();
+            pending.clear();
+            idle.clear();
             allocations.clear();
             vkDestroyDevice(device, nullptr);
         }
@@ -320,7 +333,16 @@ struct Runtime {
 
     // Coherent mappings double as device pointers. Keep the requested size
     // separate from the driver's rounded allocation to validate subranges.
-    hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned allocationFlags) {
+    hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags) {
+        auto rc = createBuffer(ptr, bytes, type, flags);
+        if (rc == hipErrorOutOfMemory && !idle.empty()) {
+            trim(0);
+            rc = createBuffer(ptr, bytes, type, flags);
+        }
+        return rc;
+    }
+
+    hipError_t createBuffer(void** ptr, size_t bytes, hipMemoryType type, unsigned allocationFlags) {
         auto a = std::make_unique<Allocation>(device);
         a->size = bytes;
         a->id = ++nextAllocation;
@@ -358,6 +380,72 @@ struct Runtime {
         return hipErrorOutOfMemory;
     }
 
+    void retireFrees() {
+        const auto through = aurora::completed();
+        while (!pending.empty() && pending.begin()->first <= through) {
+            auto node = pending.extract(pending.begin());
+            auto& a = *node.mapped();
+            if (!a.pooled) continue;
+            pool.used -= a.size;
+            node.key() = a.size;
+            idle.insert(std::move(node));
+        }
+    }
+
+    void trim(uint64_t minimum) {
+        for (auto it = idle.begin(); it != idle.end() && pool.reserved > minimum;) {
+            if (pool.reserved - it->second->reserved < minimum) break;
+            pool.reserved -= it->second->reserved;
+            it = idle.erase(it);
+        }
+    }
+
+    // A release threshold is a target at synchronization, whereas the
+    // explicit trim call takes a floor that must never be crossed.
+    hipError_t waitThrough(uint64_t serial) {
+        auto rc = aurora::synchronizeThrough(device, serial);
+        if (rc != hipSuccess) return rc;
+        if (!pending.empty()) retireFrees();
+        while (!idle.empty() && pool.reserved > pool.threshold) {
+            auto it = std::prev(idle.end());
+            pool.reserved -= it->second->reserved;
+            idle.erase(it);
+        }
+        return hipSuccess;
+    }
+
+    hipError_t allocateAsync(void** ptr, size_t bytes, hipStream_t stream) {
+        if (!valid(stream)) return hipErrorInvalidResourceHandle;
+        if (capture) return invalidate();
+        if (!bytes) return hipSuccess;
+        if (!pending.empty()) {
+            auto rc = aurora::queryThrough(device, pending.rbegin()->first);
+            if (rc != hipSuccess && rc != hipErrorNotReady) return rc;
+            retireFrees();
+        }
+        auto it = idle.find(bytes);
+        if (it != idle.end()) {
+            auto node = idle.extract(it);
+            *ptr = node.mapped()->data;
+            node.key() = reinterpret_cast<uintptr_t>(*ptr);
+            node.mapped()->id = ++nextAllocation;
+            allocations.insert(std::move(node));
+        } else {
+            auto rc = allocate(ptr, bytes, hipMemoryTypeDevice, 0);
+            if (rc != hipSuccess) return rc;
+            auto& a = *allocations.at(reinterpret_cast<uintptr_t>(*ptr));
+            a.pooled = true;
+            pool.reserved += a.reserved;
+            pool.reservedHigh = std::max(pool.reservedHigh, pool.reserved);
+        }
+        // Even without a new submission the allocation is a stream
+        // operation. Forward inherited default-stream dependencies.
+        depend(stream, tail(stream));
+        pool.used += bytes;
+        pool.usedHigh = std::max(pool.usedHigh, pool.used);
+        return hipSuccess;
+    }
+
     struct Span {
         Allocation* alloc;
         size_t offset;
@@ -388,6 +476,7 @@ template <class F> hipError_t locked(F fn) {
     std::lock_guard guard(r.mutex);
     try {
         auto result = fn(r);
+        if (!r.pending.empty()) r.retireFrees();
         if (r.capture && result != hipSuccess && result != hipErrorNotReady)
             r.invalidated = true;
         return record(result);
@@ -431,6 +520,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->hasBallot = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     p->totalGlobalMem = runtime().totalGlobalMem;
     p->uuid = runtime().uuid;
+    p->memoryPoolsSupported = 1;
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
@@ -460,6 +550,10 @@ hipError_t release(void* ptr, bool host) {
             return r.invalidate();
         if (auto e = aurora::synchronize(r.device))
             return e;
+        if (it->second->pooled) {
+            r.pool.reserved -= it->second->reserved;
+            r.pool.used -= it->second->size;
+        }
         r.allocations.erase(it);
         return hipSuccess;
     });
@@ -467,6 +561,81 @@ hipError_t release(void* ptr, bool host) {
 } // namespace
 hipError_t hipMalloc(void** ptr, size_t bytes) {
     return allocate(ptr, bytes, hipMemoryTypeDevice, 0);
+}
+hipError_t hipDeviceGetDefaultMemPool(hipMemPool_t* pool, int device) {
+    if (!pool) return record(hipErrorInvalidValue);
+    if (auto rc = hipSetDevice(device)) return rc;
+    *pool = &runtime().pool;
+    return hipSuccess;
+}
+hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device) {
+    return hipDeviceGetDefaultMemPool(pool, device);
+}
+hipError_t hipDeviceSetMemPool(int device, hipMemPool_t pool) {
+    if (auto rc = hipSetDevice(device)) return rc;
+    return record(pool == &runtime().pool ? hipSuccess : hipErrorInvalidValue);
+}
+hipError_t hipMemPoolGetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value) {
+    if (!value || pool != &runtime().pool) return record(hipErrorInvalidValue);
+    return locked([&](Runtime&) {
+        uint64_t result;
+        switch (attr) {
+        case hipMemPoolAttrReleaseThreshold: result = pool->threshold; break;
+        case hipMemPoolAttrReservedMemCurrent: result = pool->reserved; break;
+        case hipMemPoolAttrReservedMemHigh: result = pool->reservedHigh; break;
+        case hipMemPoolAttrUsedMemCurrent: result = pool->used; break;
+        case hipMemPoolAttrUsedMemHigh: result = pool->usedHigh; break;
+        default: return hipErrorNotSupported;
+        }
+        std::memcpy(value, &result, sizeof(result));
+        return hipSuccess;
+    });
+}
+hipError_t hipMemPoolSetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value) {
+    if (!value || pool != &runtime().pool) return record(hipErrorInvalidValue);
+    return locked([&](Runtime&) {
+        if (attr != hipMemPoolAttrReleaseThreshold && attr != hipMemPoolAttrReservedMemHigh &&
+            attr != hipMemPoolAttrUsedMemHigh) return hipErrorNotSupported;
+        uint64_t input;
+        std::memcpy(&input, value, sizeof(input));
+        if (attr == hipMemPoolAttrReleaseThreshold) pool->threshold = input;
+        else if (input != 0) return hipErrorInvalidValue;
+        else if (attr == hipMemPoolAttrReservedMemHigh) pool->reservedHigh = pool->reserved;
+        else pool->usedHigh = pool->used;
+        return hipSuccess;
+    });
+}
+hipError_t hipMemPoolTrimTo(hipMemPool_t pool, size_t minimum) {
+    if (pool != &runtime().pool) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        r.trim(minimum);
+        return hipSuccess;
+    });
+}
+hipError_t hipMallocFromPoolAsync(void** ptr, size_t bytes, hipMemPool_t pool, hipStream_t stream) {
+    if (!ptr) return record(hipErrorInvalidValue);
+    *ptr = nullptr;
+    if (pool != &runtime().pool) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) { return r.allocateAsync(ptr, bytes, stream); });
+}
+hipError_t hipMallocAsync(void** ptr, size_t bytes, hipStream_t stream) {
+    return hipMallocFromPoolAsync(ptr, bytes, &runtime().pool, stream);
+}
+hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (r.capture) return r.invalidate();
+        if (!ptr) return hipSuccess;
+        auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
+        if (it == r.allocations.end() || it->second->type != hipMemoryTypeDevice)
+            return hipErrorInvalidValue;
+        auto node = r.allocations.extract(it);
+        const auto serial = r.tail(stream);
+        r.depend(stream, serial);
+        node.key() = serial;
+        r.pending.insert(std::move(node));
+        return hipSuccess;
+    });
 }
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags) {
     if (flags & ~hipHostMallocMapped)
@@ -488,8 +657,13 @@ hipError_t hipMemGetInfo(size_t* available, size_t* total) {
         // Count the driver's rounded sizes, separately for each heap. The
         // budget extension includes these buffers in its usage estimate.
         VkDeviceSize reserved[VK_MAX_MEMORY_HEAPS]{};
-        for (const auto& entry : r.allocations)
-            reserved[entry.second->heap] += entry.second->reserved;
+        auto count = [&](const auto& blocks) {
+            for (const auto& entry : blocks)
+                reserved[entry.second->heap] += entry.second->reserved;
+        };
+        count(r.allocations);
+        count(r.pending);
+        count(r.idle);
         size_t remaining = 0;
         for (uint32_t i = 0; i < r.memory.memoryHeapCount; ++i) {
             if (!(r.coherentHeaps & (1u << i))) continue;
@@ -791,7 +965,7 @@ hipError_t hipDeviceSynchronize() {
     return locked([](Runtime& r) {
         if (r.capture)
             return r.invalidate();
-        return aurora::synchronize(r.device);
+        return r.waitThrough(aurora::submitted());
     });
 }
 hipError_t hipPeekAtLastError() { return last; }
@@ -1194,7 +1368,7 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (r.capture)
             return r.invalidate();
-        return r.valid(stream) ? aurora::synchronizeThrough(r.device, r.tail(stream))
+        return r.valid(stream) ? r.waitThrough(r.tail(stream))
                                : hipErrorInvalidResourceHandle;
     });
 }
@@ -1473,7 +1647,7 @@ hipError_t hipEventSynchronize(hipEvent_t event) {
     return locked([&](Runtime& r) {
         if (!r.events.count(event))
             return hipErrorInvalidResourceHandle;
-        return aurora::synchronizeThrough(r.device, r.events.at(event)->marker);
+        return r.waitThrough(r.events.at(event)->marker);
     });
 }
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags) {
@@ -2412,13 +2586,18 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
     });
 }
 
-// Old clients allocate the shorter version of the structure. Never
-// write the appended UUID through a handle to the original ABI.
+// Older clients provide only the prefix that existed at compile time.
 #undef hipGetDeviceProperties
-extern "C" hipError_t hipGetDeviceProperties(void* out, int device) {
+static hipError_t legacyProperties(void* out, int device, size_t bytes) {
     if (!out) return record(hipErrorInvalidValue);
     hipDeviceProp_t current{};
-    if (auto rc = auroraHipGetDevicePropertiesV2(&current, device)) return rc;
-    std::memcpy(out, &current, offsetof(hipDeviceProp_t, uuid));
+    if (auto rc = auroraHipGetDevicePropertiesV3(&current, device)) return rc;
+    std::memcpy(out, &current, bytes);
     return hipSuccess;
+}
+extern "C" hipError_t hipGetDeviceProperties(void* out, int device) {
+    return legacyProperties(out, device, offsetof(hipDeviceProp_t, uuid));
+}
+extern "C" hipError_t auroraHipGetDevicePropertiesV2(void* out, int device) {
+    return legacyProperties(out, device, offsetof(hipDeviceProp_t, memoryPoolsSupported));
 }

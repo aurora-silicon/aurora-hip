@@ -313,6 +313,11 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
 
 } // namespace
 
+uint64_t completed() {
+    // Outstanding work is always a contiguous suffix of submitted work.
+    return state ? state->submitted - state->outstanding.size() : 0;
+}
+
 uint64_t submitted() { return state ? state->submitted : 0; }
 
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial) {

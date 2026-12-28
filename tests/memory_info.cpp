@@ -75,7 +75,30 @@ int main() {
     OK(hipHostFree(p[2]));
     OK(hipMemGetInfo(&available, &capacity));
 #ifndef __HIP_PLATFORM_AMD__
-    if (std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET")) CHECK(available == initial);
+    if (std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET")) {
+        CHECK(available == initial);
+        // Count each Vulkan reservation exactly once as ownership moves
+        // from the live pointer table to pending frees and the idle cache.
+        hipMemPool_t pool{};
+        OK(hipDeviceGetDefaultMemPool(&pool, 0));
+        uint64_t threshold = 8u << 20, reserved{};
+        OK(hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold, &threshold));
+        OK(hipMallocAsync(&p[0], bytes, nullptr));
+        OK(hipMemPoolGetAttribute(pool, hipMemPoolAttrReservedMemCurrent, &reserved));
+        CHECK(reserved >= bytes);
+        OK(hipMemGetInfo(&available, &capacity));
+        CHECK(initial - available == reserved);
+        OK(hipMemsetAsync(p[0], 11, bytes - 3, nullptr));
+        OK(hipFreeAsync(p[0], nullptr));
+        OK(hipMemGetInfo(&available, &capacity));
+        CHECK(initial - available == reserved);
+        OK(hipDeviceSynchronize());
+        OK(hipMemGetInfo(&available, &capacity));
+        CHECK(initial - available == reserved);
+        OK(hipMemPoolTrimTo(pool, 0));
+        OK(hipMemGetInfo(&available, &capacity));
+        CHECK(available == initial);
+    }
 #endif
     std::puts("Memory budget and driver pointer attributes passed");
 }

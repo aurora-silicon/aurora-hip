@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgbmv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
+| Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -65,6 +65,12 @@ the right with `rocblas_side_right`. Specify `rocblas_fill_upper` or
 `rocblas_fill_lower` to select the stored triangle of A. See the
 [symmetric matrix multiplication example](blas.md#fp32-symmetric-matrix-multiplication)
 for shapes, leading dimensions and graph replay rules.
+
+`rocblas_ssbmv` uses only one stored half of a symmetric band matrix.
+Select `rocblas_fill_upper` for the diagonal in band row K or
+`rocblas_fill_lower` for the diagonal in row zero. Both pointer modes
+support graph capture. See the [symmetric band example](blas.md#fp32-symmetric-band-matrixvector-products)
+for indexing and signed vector increments.
 
 `rocblas_ssymv` applies a symmetric matrix using only the specified
 triangle, either `rocblas_fill_upper` or `rocblas_fill_lower`. Both vectors

@@ -138,6 +138,7 @@ int main() {
 
 #undef hipGetDeviceProperties
 extern "C" hipError_t hipGetDeviceProperties(void*, int);
+extern "C" hipError_t auroraHipGetDevicePropertiesV2(void*, int);
 static int checkLegacyProperties(const hipDeviceProp_t& props) {
     hipDeviceProp_t legacy{};
     std::memset(legacy.uuid.bytes, 91, sizeof(legacy.uuid.bytes));
@@ -145,5 +146,12 @@ static int checkLegacyProperties(const hipDeviceProp_t& props) {
     REQUIRE(!std::strcmp(legacy.name, props.name));
     REQUIRE(legacy.sharedMemPerBlock == props.sharedMemPerBlock);
     for (char value : legacy.uuid.bytes) REQUIRE(value == 91);
+    legacy.memoryPoolsSupported = 79;
+    REQUIRE(!auroraHipGetDevicePropertiesV2(&legacy, 0));
+    REQUIRE(!std::memcmp(legacy.uuid.bytes, props.uuid.bytes, sizeof(legacy.uuid.bytes)));
+    REQUIRE(legacy.memoryPoolsSupported == 79);
+    int pools{};
+    REQUIRE(!hipDeviceGetAttribute(&pools, hipDeviceAttributeMemoryPoolsSupported, 0));
+    REQUIRE(pools == 1 && props.memoryPoolsSupported == pools);
     return 0;
 }

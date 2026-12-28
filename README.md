@@ -114,6 +114,8 @@ It checks every circular shift against a direct spatial calculation.
   through both a kernel handle and a packed parameter buffer.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
   nested graphs and optional launch parameters.
+  [Stream-ordered allocation](tests/async_alloc.hip) shares temporary
+  buffers between streams using events and reuses completed allocations.
   The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
@@ -139,6 +141,8 @@ It checks every circular shift against a direct spatial calculation.
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
   See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
+  [Heat diffusion](examples/banded_heat.py) applies a symmetric band
+  operator to an insulated plate and checks its discrete cosine modes.
   [Banded smoothing](examples/banded.py) reuses two packed matrix products
   to suppress noise while preserving a known jump in the signal.
   The [least-squares sensitivity example](examples/mapped_sensitivity.py)

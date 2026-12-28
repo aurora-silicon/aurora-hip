@@ -1397,9 +1397,30 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('hipvk_hadd', code)
         self.assertNotIn('hipvk_usad', code)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_funnel_shifts(self, compile_shader):
+        source = (Path(__file__).parent / 'funnel.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertNotIn('int64', code)
+            self.assertEqual(code.count('c &= 31u;'), 2)
+            self.assertEqual(code.count('if (c >= 32u) return'), 2)
+            self.assertEqual(code.count('if (c == 0u) return b;'), 2)
+            self.assertEqual(code.count('if (c == 0u) return a;'), 2)
+        args = hipvk.arguments('unsigned* out')
+        code, _ = hipvk.shader(args, """
+            unsigned i = 0u;
+            out[0] = __funnelshift_rc(1u, 2u, i++);
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertIn('if (c >= 32u) return b;', code)
+        self.assertNotIn('hipvk_funnelshift_l', code)
+
     def test_integer_math_arity(self):
         args = hipvk.arguments('unsigned* out')
-        for name in ('__sad', '__usad', '__byte_perm'):
+        for name in ('__sad', '__usad', '__byte_perm', '__funnelshift_l', '__funnelshift_lc',
+                     '__funnelshift_r', '__funnelshift_rc'):
             for params in ('1, 2', '1, 2,', '1, 2, 3, 4'):
                 with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'three arguments'):
                     hipvk.shader(args, f'out[0] = {name}({params});')

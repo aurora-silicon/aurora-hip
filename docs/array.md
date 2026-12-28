@@ -157,6 +157,40 @@ independent FP64 tridiagonal solve, checks the maximum absolute residual
 of the normal equations and verifies that smoothing reduced the root mean
 square error relative to the clean signal.
 
+### Symmetric banded matrix-vector products
+
+`ar.sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0)`
+computes `out = alpha * A @ x + beta * out` for a symmetric FP32 matrix
+and returns `out`. Use separate length-n vectors for `x` and `out`.
+For bandwidth k, supply an FP32 array of shape `(n, lda)` with
+`lda >= k + 1`. Each mapped row stores one BLAS column. Store only one
+triangle and include the main diagonal.
+
+| Triangle | Stored entry | Main diagonal |
+| --- | --- | --- |
+| Lower (default) | `bands[j, i - j] = A[i, j]` for `0 <= i - j <= k` | `bands[:, 0]` |
+| Upper | `bands[j, k + i - j] = A[i, j]` for `0 <= j - i <= k` | `bands[:, k]` |
+
+The kernel reflects the selected entries across the diagonal and ignores
+unused corner and padding slots. Fill zeros for any missing entries
+inside the declared band. Bandwidth zero represents a diagonal matrix.
+
+#### Heat diffusion on an insulated plate
+
+Run `PYTHONPATH=python python3 -B examples/banded_heat.py` with the shared
+runtime and hipBLAS libraries. The [heat example](../examples/banded_heat.py)
+flattens a 23 × 17 grid into 391 temperatures. Horizontal neighbors are
+one position apart and vertical neighbors are 17 positions apart. The
+lower band stores the update coefficients in 18 slots per column.
+Boundary cells exchange heat only with neighbors inside the plate.
+
+The captured graph advances two time steps, alternating between two
+mapped vectors. The example changes the diffusion coefficients and
+reuses the same graph. At 2, 16 and 64 steps it checks the FP32 field
+against an independent FP64 prediction based on discrete cosine modes.
+It also verifies that mean temperature is conserved and temperature
+contrast decreases.
+
 ### Row and column scaling
 
 `ar.dgmm(a, x, out, *, left=True)` applies a diagonal matrix without

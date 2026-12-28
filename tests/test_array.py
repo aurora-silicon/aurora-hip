@@ -339,6 +339,71 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trsm(a, v)
 
+    def test_sbmv_graph(self):
+        rng = np.random.default_rng(871)
+        ctx = ar._context()
+        for (n, width, pad), upper in itertools.product(
+                ((1, 0, 0), (7, 0, 1), (13, 12, 0), (139, 5, 3)), (False, True)):
+            opts = dict(bandwidth=width, upper=upper)
+            with (self.subTest(n=n, **opts), ar.Array((n, width + 1 + pad)) as bands,
+                  ar.Array(n) as x, ar.Array(n) as out):
+                with (patch.object(ctx, 'sbmv', wraps=ctx.sbmv) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.sbmv(bands, x, out, alpha=-.75, beta=.5, **opts), out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for slot, arr in ((5, bands), (7, x), (10, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                for _ in range(2):
+                    packed = np.full(bands.shape, np.nan, dtype=np.float32)
+                    dense = np.zeros((n, n), dtype=np.float32)
+                    for d in range(width + 1):
+                        diagonal = rng.integers(-7, 8, n - d)
+                        idx = np.arange(n - d)
+                        dense[idx, idx + d] = dense[idx + d, idx] = diagonal
+                        if upper:
+                            packed[d:, width - d] = diagonal
+                        else:
+                            packed[:n - d, d] = diagonal
+                    bands.numpy()[:] = packed
+                    x.numpy()[:] = rng.integers(-5, 6, n)
+                    out.numpy()[:] = rng.integers(-3, 4, n)
+                    product = dense @ x.numpy()
+                    expected = -.75 * product + .5 * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(bands.numpy(), packed)
+                graph.close()
+                out.numpy().fill(np.nan)
+                ar.sbmv(bands, x, out, **opts)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), product)
+                x.numpy().fill(np.nan)
+                bands.numpy().fill(np.nan)
+                ar.sbmv(bands, x, out, alpha=0, beta=-2, **opts)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), -2 * product)
+
+    def test_sbmv_invalid(self):
+        with (ar.Array((5, 3)) as bands, ar.Array(5) as x, ar.Array(5) as out,
+              ar.Array(3) as short, ar.Array((5, 1)) as column, ar.Array(5, np.int32) as integer):
+            for width in (-1, 3, 2**32):
+                with self.assertRaises(ValueError):
+                    ar.sbmv(bands, x, out, bandwidth=width)
+            for args in ((x, x, out), (bands, x, x), (bands, x, bands),
+                         (bands, short, out), (bands, x, short), (bands, column, out)):
+                with self.assertRaises(ValueError):
+                    ar.sbmv(*args, bandwidth=1)
+            with self.assertRaises(TypeError):
+                ar.sbmv(bands, x, out, bandwidth=1.5)
+            with self.assertRaises(TypeError):
+                ar.sbmv(bands, integer, out, bandwidth=1)
+            bands.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.sbmv(bands, x, out, bandwidth=1)
+
     def test_gbmv_graph(self):
         rng = np.random.default_rng(743)
         ctx = ar._context()

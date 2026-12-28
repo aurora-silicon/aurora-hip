@@ -56,6 +56,23 @@ inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 #define cudaGetDevice hipGetDevice
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceProperties hipGetDeviceProperties
+using cudaMemPool_t = hipMemPool_t;
+using cudaMemPoolAttr = hipMemPoolAttr;
+inline constexpr auto cudaDevAttrMemoryPoolsSupported = hipDeviceAttributeMemoryPoolsSupported;
+inline constexpr auto cudaMemPoolAttrReleaseThreshold = hipMemPoolAttrReleaseThreshold;
+inline constexpr auto cudaMemPoolAttrReservedMemCurrent = hipMemPoolAttrReservedMemCurrent;
+inline constexpr auto cudaMemPoolAttrReservedMemHigh = hipMemPoolAttrReservedMemHigh;
+inline constexpr auto cudaMemPoolAttrUsedMemCurrent = hipMemPoolAttrUsedMemCurrent;
+inline constexpr auto cudaMemPoolAttrUsedMemHigh = hipMemPoolAttrUsedMemHigh;
+#define cudaMallocAsync hipMallocAsync
+#define cudaFreeAsync hipFreeAsync
+#define cudaMallocFromPoolAsync hipMallocFromPoolAsync
+#define cudaDeviceGetDefaultMemPool hipDeviceGetDefaultMemPool
+#define cudaDeviceGetMemPool hipDeviceGetMemPool
+#define cudaDeviceSetMemPool hipDeviceSetMemPool
+#define cudaMemPoolGetAttribute hipMemPoolGetAttribute
+#define cudaMemPoolSetAttribute hipMemPoolSetAttribute
+#define cudaMemPoolTrimTo hipMemPoolTrimTo
 #define cudaMalloc hipMalloc
 #define cudaMallocManaged hipMallocManaged
 #define cudaMallocPitch hipMallocPitch

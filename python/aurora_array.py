@@ -111,6 +111,7 @@ class _Context:
         self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
                           _P, _I, _P, _I, _FP, _P, _I)
         self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
+        self.sbmv = _bind(blas, 'hipblasSsbmv', _P, _I, _I, _I, *mv)
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
@@ -410,6 +411,25 @@ def gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0)
     # the lower and upper bandwidths already refer to the logical matrix.
     ctx.gbmv(ctx.handle, 112 if transpose else 111, rows, cols, lower, upper,
              c.byref(_F(alpha)), matrix.ptr, lda, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
+def sbmv(bands, x, out, *, bandwidth, upper=False, alpha=1, beta=0):
+    """Queue out = alpha * A @ x + beta * out from one symmetric band triangle."""
+    matrix, src, dst = _matvec(bands, x, out)
+    bandwidth = operator.index(bandwidth)
+    if len(matrix.shape) != 2:
+        raise ValueError('expected symmetric band storage of shape (n, lda)')
+    n, lda = matrix.shape
+    if not 0 <= bandwidth < lda:
+        raise ValueError('expected nonnegative bandwidth and lda >= bandwidth + 1')
+    if src.shape != (n,) or dst.shape != (n,):
+        raise ValueError('incompatible sbmv vector shapes')
+    # Each mapped row already stores one BLAS column. Keep the triangle
+    # flag unchanged, unlike the full row-major storage used by symv.
+    ctx = _context()
+    ctx.sbmv(ctx.handle, 121 if upper else 122, n, bandwidth, c.byref(_F(alpha)),
+             matrix.ptr, lda, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
     return out
 
 

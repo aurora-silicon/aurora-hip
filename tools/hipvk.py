@@ -188,6 +188,18 @@ INTEGER_INTRINSICS = {
               'return (a > b ? uint(a) - uint(b) : uint(b) - uint(a)) + c;'),
     '__usad': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
                'return (a > b ? a - b : b - a) + c;'),
+    # a is the low word and b the high word. Return the endpoints
+    # separately so neither 32-bit shift can have a count of 32.
+    '__funnelshift_l': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
+                        'c &= 31u; if (c == 0u) return b; return (b << c) | (a >> (32u - c));'),
+    '__funnelshift_lc': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
+                         'if (c >= 32u) return a; if (c == 0u) return b; '
+                         'return (b << c) | (a >> (32u - c));'),
+    '__funnelshift_r': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
+                        'c &= 31u; if (c == 0u) return a; return (a >> c) | (b << (32u - c));'),
+    '__funnelshift_rc': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
+                         'if (c >= 32u) return b; if (c == 0u) return a; '
+                         'return (a >> c) | (b << (32u - c));'),
     '__byte_perm': ('unsigned', ('unsigned', 'unsigned', 'unsigned'), """
     uint result = 0u;
     for (uint i = 0u; i < 4u; ++i) {

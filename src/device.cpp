@@ -84,6 +84,9 @@ hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int devi
     case hipDeviceAttributeUnifiedAddressing:
         *value = p.unifiedAddressing;
         break;
+    case hipDeviceAttributeMemoryPoolsSupported:
+        *value = 1;
+        break;
     case hipDeviceAttributeWarpSize:
         *value = p.warpSize;
         break;

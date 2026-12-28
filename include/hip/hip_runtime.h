@@ -67,6 +67,17 @@ inline hipExtent make_hipExtent(size_t width, size_t height, size_t depth) {
 }
 inline hipPos make_hipPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
 
+using hipMemPool_t = struct ihipMemPoolHandle_t*;
+enum hipMemPoolAttr {
+    hipMemPoolReuseFollowEventDependencies = 1,
+    hipMemPoolReuseAllowOpportunistic = 2,
+    hipMemPoolReuseAllowInternalDependencies = 3,
+    hipMemPoolAttrReleaseThreshold = 4,
+    hipMemPoolAttrReservedMemCurrent = 5,
+    hipMemPoolAttrReservedMemHigh = 6,
+    hipMemPoolAttrUsedMemCurrent = 7,
+    hipMemPoolAttrUsedMemHigh = 8
+};
 using hipStream_t = struct ihipStream_t*;
 using hipGraph_t = struct ihipGraph_t*;
 using hipGraphExec_t = struct ihipGraphExec_t*;
@@ -262,7 +273,8 @@ enum hipDeviceAttribute_t {
     hipDeviceAttributeMaxThreadsPerBlock = 56,
     hipDeviceAttributeMaxSharedMemoryPerBlock = 75,
     hipDeviceAttributeUnifiedAddressing = 86,
-    hipDeviceAttributeWarpSize = 88
+    hipDeviceAttributeWarpSize = 88,
+    hipDeviceAttributeMemoryPoolsSupported = 89
 };
 struct hipUUID_t { char bytes[16]; };
 using hipUUID = hipUUID_t;
@@ -276,6 +288,7 @@ struct hipDeviceProp_t {
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
     size_t sharedMemPerBlock;
     hipUUID uuid;
+    int memoryPoolsSupported;
 };
 
 extern "C" {
@@ -412,10 +425,19 @@ hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t device);
 hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device);
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
-// The original exported entry point only writes the pre-UUID prefix.
-#define hipGetDeviceProperties auroraHipGetDevicePropertiesV2
+// Older exported entry points write only their original property prefix.
+#define hipGetDeviceProperties auroraHipGetDevicePropertiesV3
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
 hipError_t hipMalloc(void** ptr, size_t bytes);
+hipError_t hipMallocAsync(void** ptr, size_t bytes, hipStream_t stream);
+hipError_t hipMallocFromPoolAsync(void** ptr, size_t bytes, hipMemPool_t pool, hipStream_t stream);
+hipError_t hipFreeAsync(void* ptr, hipStream_t stream);
+hipError_t hipDeviceGetDefaultMemPool(hipMemPool_t* pool, int device);
+hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device);
+hipError_t hipDeviceSetMemPool(int device, hipMemPool_t pool);
+hipError_t hipMemPoolTrimTo(hipMemPool_t pool, size_t minimum);
+hipError_t hipMemPoolGetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);
+hipError_t hipMemPoolSetAttribute(hipMemPool_t pool, hipMemPoolAttr attr, void* value);
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags = hipHostMallocDefault);
 hipError_t hipHostFree(void* ptr);
 hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned flags);
@@ -497,6 +519,17 @@ hipError_t hipGetLastError();
 hipError_t hipPeekAtLastError();
 const char* hipGetErrorName(hipError_t error);
 const char* hipGetErrorString(hipError_t error);
+}
+template <class T> hipError_t hipMallocAsync(T** ptr, size_t bytes, hipStream_t stream) {
+    return hipMallocAsync(reinterpret_cast<void**>(ptr), bytes, stream);
+}
+template <class T>
+hipError_t hipMallocFromPoolAsync(T** ptr, size_t bytes, hipMemPool_t pool, hipStream_t stream) {
+    return hipMallocFromPoolAsync(reinterpret_cast<void**>(ptr), bytes, pool, stream);
+}
+template <class T>
+hipError_t hipMallocAsync(T** ptr, size_t bytes, hipMemPool_t pool, hipStream_t stream) {
+    return hipMallocFromPoolAsync(reinterpret_cast<void**>(ptr), bytes, pool, stream);
 }
 template <class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
     return hipMalloc(reinterpret_cast<void**>(ptr), bytes);

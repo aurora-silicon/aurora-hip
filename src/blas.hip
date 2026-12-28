@@ -598,7 +598,8 @@ __global__ void sgbmv_kernel(unsigned rows, unsigned inner, unsigned below, unsi
 
 // Reflect the row and column across the diagonal before loading A. The
 // unused triangle may contain arbitrary data, including NaNs.
-__global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigned a0, unsigned lda,
+__global__ void ssymv_kernel(unsigned n, unsigned upper, unsigned bandwidth,
+                             const float* a, unsigned diagonal, unsigned pitch,
                              const float* x, unsigned x0, unsigned incx, float* y, unsigned y0,
                              unsigned incy, float hostAlpha, float hostBeta, const float* alphaPtr,
                              unsigned p0, const float* betaPtr, unsigned q0, unsigned device) {
@@ -609,10 +610,13 @@ __global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigne
         float value = 0.0f;
         if (alpha != 0.0f) {
             float sum = 0.0f;
-            for (unsigned col = 0u; col < n; ++col) {
+            unsigned first = row > bandwidth ? row - bandwidth : 0u;
+            unsigned limit = row + bandwidth + 1u;
+            unsigned end = limit < n ? limit : n;
+            for (unsigned col = first; col < end; ++col) {
                 bool stored = upper != 0u ? row <= col : row >= col;
-                unsigned pos = stored ? row + col * lda : col + row * lda;
-                sum += a[a0 + pos] * x[x0 + col * incx];
+                unsigned pos = stored ? row + col * pitch : col + row * pitch;
+                sum += a[diagonal + pos] * x[x0 + col * incx];
             }
             value = alpha * sum;
         }
@@ -1336,13 +1340,15 @@ hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, i
         q.base, q.offset, unsigned(device)));
 }
 
-hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
-                             const float* alpha, const float* a, int lda, const float* x,
-                             int incx, const float* beta, float* y, int incy) {
+namespace {
+hipblasStatus_t symmetric_mv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n, int k,
+    const float* alpha, const float* a, int lda, const float* x, int incx, const float* beta,
+    float* y, int incy, bool banded) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || lda < std::max(1, n) || !incx || !incy) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || k < 0 || !incx || !incy || (banded ? lda <= k : lda < std::max(1, n)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
@@ -1369,16 +1375,34 @@ hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int
         product = false;
     }
     if (product) {
-        const auto last = last_element(n, n, lda);
+        const auto last = last_element(banded ? k + 1 : n, n, lda);
         if (!view(a, last, va) || !vector_view(x, n, incx, vx) ||
             out.overlaps(VectorRange(vx, n, incx)) ||
             (va.base == vy.base && va.offset <= out.last && out.first <= int64_t(va.offset + last)))
             return HIPBLAS_STATUS_INVALID_VALUE;
     }
+    // For stored (i,j), SBMV addresses diagonal + i - j + j*lda.
+    // Grouping the column terms lets dense and band storage share the
+    // same triangular reflection without scanning outside the band.
+    const bool upper = uplo == HIPBLAS_FILL_MODE_UPPER;
+    const unsigned diagonal = va.offset + (banded && upper && product ? unsigned(k) : 0u);
     return status(hipLaunchKernelGGL(ssymv_kernel, groups(n, 128), 128, 0, ctx->stream,
-        n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), va.base, va.offset, lda, vx.base, vx.offset,
+        n, unsigned(upper), banded ? k : n - 1, va.base, diagonal, banded ? lda - 1 : lda, vx.base, vx.offset,
         incx, vy.base, vy.offset, incy, scaleA, scaleY, p.base, p.offset, q.base, q.offset,
         unsigned(device)));
+}
+} // namespace
+
+hipblasStatus_t hipblasSsbmv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n, int k,
+                             const float* alpha, const float* a, int lda, const float* x,
+                             int incx, const float* beta, float* y, int incy) {
+    return symmetric_mv(handle, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy, true);
+}
+
+hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const float* alpha, const float* a, int lda, const float* x,
+                             int incx, const float* beta, float* y, int incy) {
+    return symmetric_mv(handle, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy, false);
 }
 
 hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
