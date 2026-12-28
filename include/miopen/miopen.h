@@ -2,10 +2,11 @@
 
 #include <hip/hip_runtime.h>
 
-// Source API for FP32 convolution and softmax.
+// Source API for FP32 convolution, softmax and activation.
 using miopenHandle_t = struct miopenHandle*;
 using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
 using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;
+using miopenActivationDescriptor_t = struct miopenActivationDescriptor*;
 using miopenAcceleratorQueue_t = hipStream_t;
 
 enum miopenStatus_t {
@@ -24,6 +25,12 @@ enum miopenStatus_t {
 enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
+};
+enum miopenActivationMode_t {
+    miopenActivationPASTHRU = 0, miopenActivationLOGISTIC = 1, miopenActivationTANH = 2,
+    miopenActivationRELU = 3, miopenActivationSOFTRELU = 4, miopenActivationABS = 5,
+    miopenActivationPOWER = 6, miopenActivationCLIPPEDRELU = 7, miopenActivationLEAKYRELU = 8,
+    miopenActivationELU = 9, miopenActivationCLAMP = 10
 };
 enum miopenSoftmaxAlgorithm_t {
     MIOPEN_SOFTMAX_FAST = 0, MIOPEN_SOFTMAX_ACCURATE = 1, MIOPEN_SOFTMAX_LOG = 2
@@ -142,4 +149,18 @@ miopenStatus_t miopenSoftmaxBackward_V2(miopenHandle_t handle, const void* alpha
     miopenTensorDescriptor_t yDesc, const void* y, miopenTensorDescriptor_t dyDesc, const void* dy,
     const void* beta, miopenTensorDescriptor_t dxDesc, void* dx, miopenSoftmaxAlgorithm_t algorithm,
     miopenSoftmaxMode_t mode);
+
+miopenStatus_t miopenCreateActivationDescriptor(miopenActivationDescriptor_t* desc);
+miopenStatus_t miopenDestroyActivationDescriptor(miopenActivationDescriptor_t desc);
+miopenStatus_t miopenSetActivationDescriptor(miopenActivationDescriptor_t desc,
+    miopenActivationMode_t mode, double activAlpha, double activBeta, double activGamma);
+miopenStatus_t miopenGetActivationDescriptor(miopenActivationDescriptor_t desc,
+    miopenActivationMode_t* mode, double* activAlpha, double* activBeta, double* activGamma);
+miopenStatus_t miopenActivationForward(miopenHandle_t handle, miopenActivationDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y);
+miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx);
 }

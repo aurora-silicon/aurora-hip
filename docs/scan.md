@@ -1,4 +1,4 @@
-# Device-wide prefix sums and reductions
+# Device-wide scans, reductions and selection
 
 For prefix sums, the Aurora rocPRIM subset provides `rocprim::inclusive_scan` and
 `rocprim::exclusive_scan` for addition over 32-bit `int` and `unsigned`
@@ -113,3 +113,43 @@ order, so rounding can differ from a sequential fold. Use finite inputs
 for floating-point comparisons. [The reduction tests](../tests/primitive_reduce.cpp)
 check all three operations against CPU folds and replay captured work
 with new input values.
+
+## Stable selection with flags
+
+`rocprim::select` copies the input elements whose corresponding flags are
+nonzero, preserving their original order. For example, input
+`[3, 1, 4, 1, 5]` and flags `[0, -7, 0, 1, 2]` produce `[1, 1, 5]` and a
+device count of 3. Include `<rocprim/device/device_select.hpp>` or
+`<rocprim/rocprim.hpp>`.
+
+```cpp
+// input, flags and output are device int pointers. selected is a device
+// size_t pointer. Allocate output for count elements if the result size
+// is unknown.
+size_t bytes = 0;
+void* scratch = nullptr;
+hipError_t status = rocprim::select(nullptr, bytes, input, flags, output,
+                                    selected, count);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::select(scratch, bytes, input, flags, output,
+                             selected, count, stream);
+```
+
+Input and output use matching `int`, `unsigned` or `float` elements. Flags
+must be 32-bit `int` or `unsigned`. Byte flags and predicate overloads are
+unsupported. The selected count is a naturally aligned 32-bit or 64-bit
+integer. For a nonempty input, supply a separate output allocation with
+room for at least one element and for every item that will pass the filter.
+The kernel leaves the unused tail untouched. An empty range writes zero
+to the count and accepts null input, flags and output pointers.
+
+The GPU converts each flag to zero or one and scans those values in place.
+A change in the inclusive prefix identifies a selected item, and the
+previous prefix gives its output index. The last prefix is the result
+count. Scratch holds one 32-bit prefix per input plus the scan workspace.
+Keep it disjoint from the data and count. The scan limits and capture
+rules above apply. Replaying a graph reads current flags and values
+from device memory. [The selection tests](../tests/select.cpp) compare
+results and counts against stable CPU filtering.

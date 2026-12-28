@@ -1,8 +1,8 @@
-# MIOpen convolution and softmax
+# MIOpen convolution, softmax and activations
 
 Include `<miopen/miopen.h>` and link the installed CMake target
 `AuroraHIP::miopen` or pass `-lMIOpen` or `-lmiopen` to Aurora's `hipcc`.
-FP32 convolution, softmax and their gradients run on the HIP stream
+FP32 convolution, softmax, activations and their gradients run on the HIP stream
 associated with the MIOpen handle.
 
 ## Convolution setup
@@ -108,3 +108,55 @@ Both calls support HIP stream capture. Replaying a captured graph uses the
 original coefficient values and reads current data at the captured device
 addresses. [The softmax test](../tests/softmax.cpp) compares repeated replays
 with a double-precision CPU reference and an explicit Jacobian.
+
+## Elementwise activations
+
+Create a descriptor with `miopenCreateActivationDescriptor` and configure it
+with `miopenSetActivationDescriptor(desc, mode, a, b, gamma)`. The descriptor
+stores doubles. Kernels use FP32 copies of the parameters. The following
+modes are supported.
+
+| Mode | Forward function |
+| --- | --- |
+| `miopenActivationPASTHRU` | x |
+| `miopenActivationLOGISTIC` | sigmoid(x) |
+| `miopenActivationTANH` | b × tanh(a × x) |
+| `miopenActivationRELU` | max(0, x) |
+| `miopenActivationSOFTRELU` | log(1 + exp(x)) |
+| `miopenActivationABS` | abs(x) |
+| `miopenActivationCLIPPEDRELU` | clamp(x, 0, a) |
+| `miopenActivationLEAKYRELU` | x if positive, otherwise a × x |
+| `miopenActivationELU` | x if positive, otherwise a × (exp(x) − 1) |
+| `miopenActivationCLAMP` | clamp(x, a, b) |
+
+For ordinary tanh, set both a and b to one. Clipped ReLU requires a
+nonnegative ceiling, and clamp requires a ≤ b. Gamma is retained for
+descriptor queries. Setting `miopenActivationPOWER` returns
+`miopenStatusNotImplemented`.
+
+Use matching packed FP32 tensor descriptors. For example, given an
+initialized handle, activation descriptor, tensor descriptor and device
+buffers, enqueue a leaky ReLU and its gradient as follows.
+
+```cpp
+const float one = 1, zero = 0;
+auto status = miopenSetActivationDescriptor(act, miopenActivationLEAKYRELU, 0.1, 0, 0);
+if (status == miopenStatusSuccess)
+    status = miopenActivationForward(handle, act, &one, d, x, &zero, d, y);
+if (status == miopenStatusSuccess)
+    status = miopenActivationBackward(handle, act, &one, d, y, d, dy, d, x, &zero, d, dx);
+```
+
+Each call computes `alpha * result + beta * old_destination` with host FP32
+coefficients. Backward takes the original input and unscaled forward output.
+Keep a copy of x if the forward call overwrites it and you plan to compute
+gradients. Exact in-place operands are accepted. Partial overlap with a
+destination is rejected.
+
+At zero, ReLU and absolute value use slope zero, while leaky ReLU and ELU
+use slope a. Clipped ReLU and clamp use slope zero at either bound.
+Captured graphs retain the descriptor values from capture time. Destroy
+the descriptor with `miopenDestroyActivationDescriptor` when finished.
+[The activation test](../tests/activation.cpp) compares forward results
+against double-precision functions and checks gradients by finite differences
+away from the thresholds.

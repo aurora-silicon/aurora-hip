@@ -15,7 +15,8 @@ def main():
     # cover Aurora-specific invalid arguments that must not be executed on
     # other implementations, so only compile-check their SDK signatures.
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
-                   'tests/primitive_reduce.cpp', 'examples/attention_graph.cpp'):
+                   'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
+                   'examples/attention_graph.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
         for source in ('examples/vector_add.hip', 'examples/attention.hip', 'tests/vectors.hip', 'tests/templates.hip'):

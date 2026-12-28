@@ -14,6 +14,12 @@ struct miopenTensorDescriptor {
     int elements() const { return n * c * h * w; }
 };
 
+struct miopenActivationDescriptor {
+    miopenActivationMode_t mode{};
+    double a{}, b{}, gamma{};
+    bool initialized{};
+};
+
 struct miopenConvolutionDescriptor {
     miopenConvolutionMode_t mode{};
     int ph{}, pw{}, sh{}, sw{}, dh{}, dw{}, groups{};
@@ -288,6 +294,70 @@ __global__ void softmax_backward(const float* y, const float* dy, float* dx, uns
             dx[i] = value;
         }
         __syncthreads();
+    }
+}
+
+// The exponential argument stays non-positive on both branches.
+__device__ float logistic(float v) {
+    float e = expf(-fabsf(v));
+    return v < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e);
+}
+
+// Use the public MIOpen mode numbers in device code. The frontend accepts
+// primitive scalars, so descriptor enums are converted at the call site.
+__global__ void activation_forward(const float* x, float* y, unsigned count, int mode,
+                                   float a, float b, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        float v = x[i];
+        float f = v;
+        if (mode == 1) f = logistic(v);
+        if (mode == 2) {
+            float t = a * v;
+            float e = expf(-2.0f * fabsf(t));
+            float mag = (1.0f - e) / (1.0f + e);
+            f = b * (t < 0.0f ? -mag : mag);
+            if (fabsf(t) < 0.01f) f = b * t * (1.0f - t * t / 3.0f);
+        }
+        if (mode == 3) f = v < 0.0f ? 0.0f : v;
+        if (mode == 4) {
+            float e = expf(-fabsf(v));
+            float tail = e < 0.001f ? e * (1.0f - 0.5f * e) : logf(1.0f + e);
+            f = (v > 0.0f ? v : 0.0f) + tail;
+        }
+        if (mode == 5) f = fabsf(v);
+        if (mode == 7) f = v < 0.0f ? 0.0f : (v > a ? a : v);
+        if (mode == 8 && v <= 0.0f) f = a * v;
+        if (mode == 9 && v <= 0.0f) {
+            f = a * (expf(v) - 1.0f);
+            if (v > -0.001f) f = a * v * (1.0f + 0.5f * v);
+        }
+        if (mode == 10) f = v < a ? a : (v > b ? b : v);
+        float value = alpha != 0.0f ? alpha * f : 0.0f;
+        if (beta != 0.0f) value += beta * y[i];
+        y[i] = value;
+    }
+}
+
+__global__ void activation_backward(const float* y, const float* dy, const float* x, float* dx,
+                                    unsigned count, int mode, float a, float b, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        float v = x[i];
+        float slope = 1.0f;
+        if (mode == 1) slope = y[i] * (1.0f - y[i]);
+        if (mode == 2) {
+            float e = expf(-2.0f * fabsf(a * v));
+            slope = a * b * 4.0f * e / ((1.0f + e) * (1.0f + e));
+        }
+        if (mode == 3) slope = v > 0.0f ? 1.0f : 0.0f;
+        if (mode == 4) slope = logistic(v);
+        if (mode == 5) slope = v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f);
+        if (mode == 7) slope = v > 0.0f && v < a ? 1.0f : 0.0f;
+        if (mode == 8 && v <= 0.0f) slope = a;
+        if (mode == 9 && v <= 0.0f) slope = a * expf(v);
+        if (mode == 10) slope = v > a && v < b ? 1.0f : 0.0f;
+        float value = alpha != 0.0f ? alpha * slope * dy[i] : 0.0f;
+        if (beta != 0.0f) value += beta * dx[i];
+        dx[i] = value;
     }
 }
 
@@ -632,4 +702,72 @@ miopenStatus_t miopenSoftmaxBackward_V2(miopenHandle_t handle, const void* alpha
     return status(hipLaunchKernelGGL(softmax_backward, op.grid(), 128, 0, handle->stream,
         static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<float*>(dx),
         op.rows, op.width, op.stride, op.logarithmic, op.alpha, op.beta));
+}
+
+miopenStatus_t miopenCreateActivationDescriptor(miopenActivationDescriptor_t* desc) {
+    return create(desc);
+}
+
+miopenStatus_t miopenDestroyActivationDescriptor(miopenActivationDescriptor_t desc) {
+    if (!desc) return miopenStatusBadParm;
+    delete desc;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenSetActivationDescriptor(miopenActivationDescriptor_t desc,
+    miopenActivationMode_t mode, double a, double b, double gamma) {
+    if (!desc || mode < miopenActivationPASTHRU || mode > miopenActivationCLAMP ||
+        (mode == miopenActivationCLIPPEDRELU && a < 0) ||
+        (mode == miopenActivationCLAMP && a > b)) return miopenStatusBadParm;
+    if (mode == miopenActivationPOWER) return miopenStatusNotImplemented;
+    *desc = {mode, a, b, gamma, true};
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenGetActivationDescriptor(miopenActivationDescriptor_t desc,
+    miopenActivationMode_t* mode, double* a, double* b, double* gamma) {
+    if (!desc || !mode || !a || !b || !gamma) return miopenStatusBadParm;
+    if (!desc->initialized) return miopenStatusNotInitialized;
+    *mode = desc->mode;
+    *a = desc->a;
+    *b = desc->b;
+    *gamma = desc->gamma;
+    return miopenStatusSuccess;
+}
+
+namespace {
+bool activation_input(miopenTensorDescriptor_t desc, const void* ptr,
+                      miopenTensorDescriptor_t output, Span dst) {
+    if (!matching(desc, output)) return false;
+    Span src{ptr, dst.bytes};
+    return src.valid() && (ptr == dst.ptr || !src.overlaps(dst));
+}
+} // namespace
+
+miopenStatus_t miopenActivationForward(miopenHandle_t handle, miopenActivationDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y) {
+    if (!handle || !desc || !desc->initialized) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !yDesc) return miopenStatusBadParm;
+    Span out{y, yDesc->elements() * sizeof(float)};
+    if (!out.valid() || !activation_input(xDesc, x, yDesc, out)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(activation_forward, blocks(yDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(), int(desc->mode),
+        float(desc->a), float(desc->b), *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationDescriptor_t desc,
+    const void* alpha, miopenTensorDescriptor_t yDesc, const void* y,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    const void* beta, miopenTensorDescriptor_t dxDesc, void* dx) {
+    if (!handle || !desc || !desc->initialized) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !dxDesc) return miopenStatusBadParm;
+    Span out{dx, dxDesc->elements() * sizeof(float)};
+    if (!out.valid() || !activation_input(yDesc, y, dxDesc, out) ||
+        !activation_input(dyDesc, dy, dxDesc, out) || !activation_input(xDesc, x, dxDesc, out))
+        return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(activation_backward, blocks(dxDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<const float*>(x),
+        static_cast<float*>(dx), dxDesc->elements(), int(desc->mode), float(desc->a), float(desc->b),
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
