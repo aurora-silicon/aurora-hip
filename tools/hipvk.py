@@ -3,6 +3,8 @@
 
 import argparse
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -66,6 +68,112 @@ def arguments(params):
     if not any(a.pointer for a in result):
         raise ValueError('a kernel needs at least one buffer')
     return result
+
+
+def validate_source(prefix, kernel):
+    """Reject code whose meaning depends on a preprocessing step we skip."""
+    if '#' in kernel or '\\\n' in kernel:
+        raise ValueError('preprocessing inside a kernel is unsupported')
+    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
+        raise ValueError('use constructor conversions such as float(i) instead of C-style casts')
+    if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
+        raise ValueError('unsupported kernel expression or named cast')
+
+    # Handle the conventional file-wide include guard separately. Other #if
+    # blocks around a kernel could select a different definition on the host.
+    prefix = re.sub(r'\\\r?\n', '', prefix)
+    guard = re.match(
+        rf'\s*(?:#\s*pragma\s+once\s+)?#\s*(?:ifndef\s+|if\s*!\s*defined\s*\(?\s*)'
+        rf'({IDENT})[ \t]*\)?\s*#\s*define\s+\1\b[^\n]*\n', prefix)
+    nesting = 0
+    macros = set()
+    if guard:
+        macros.add(guard[1])
+        prefix = prefix[guard.end():]
+    for directive in re.finditer(rf'^[ \t]*#\s*(\w+)[ \t]*({IDENT})?[^\n]*', prefix, re.M):
+        op, name = directive.groups()
+        if directive.end() == len(prefix):
+            raise ValueError('kernel in a preprocessor directive')
+        if op in ('if', 'ifdef', 'ifndef'):
+            nesting += 1
+        elif op in ('else', 'elif') and not nesting:
+            raise ValueError('kernel inside conditional compilation')
+        elif op == 'endif':
+            nesting = max(0, nesting - 1)
+        elif op == 'define':
+            macros.add(name)
+        elif op == 'undef' and not nesting:
+            macros.discard(name)
+    if nesting:
+        raise ValueError('kernel inside conditional compilation')
+    for token in re.findall(IDENT, kernel):
+        if token in macros:
+            raise ValueError(f'kernel references preprocessor macro {token}')
+
+
+def clang_preamble():
+    # Keep the validation independent of AMD headers and device libraries.
+    lines = [
+        '#define __global__ __attribute__((global))',
+        '#define __shared__ __attribute__((shared))',
+        '#define __device__ __attribute__((device))',
+        'using uint32_t = unsigned int;',
+        'struct hipvk_dim { unsigned x, y, z; };',
+        'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
+        '__device__ void __syncthreads();',
+        '__device__ unsigned atomicAdd(unsigned*, unsigned);',
+        '__device__ int atomicAdd(int*, int);',
+    ]
+    for name in MATH:
+        arity = {'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
+        lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
+    return '\n'.join(lines) + '\n#line 1 "kernel.hip"\n'
+
+
+def check_ast(node):
+    kind = node.get('kind')
+    children = node.get('inner', [])
+    if kind not in {
+        None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
+        'CUDAGlobalAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
+        'CXXFunctionalCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
+        'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
+        'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
+        'IfStmt', 'ForStmt', 'ReturnStmt', 'NullStmt',
+    }:
+        raise ValueError(f'unsupported HIP AST expression {kind}')
+    typ = node.get('type', {}).get('qualType', '')
+    if kind in ('IntegerLiteral', 'FloatingLiteral') and typ not in ('int', 'unsigned int', 'float'):
+        raise ValueError(f'unsupported {typ} literal, use 32-bit values and an f suffix for floats')
+    if kind == 'BinaryOperator' and node.get('opcode') == ',':
+        raise ValueError('comma expressions are unsupported')
+    if kind in ('BinaryOperator', 'UnaryOperator', 'CompoundAssignOperator'):
+        if '*' in typ and node.get('opcode') != '&':
+            raise ValueError('pointer arithmetic is unsupported')
+    if kind == 'ImplicitCastExpr' and not node.get('isPartOfExplicitCast'):
+        cast = node['castKind']
+        literal = cast == 'IntegralCast' and children[0].get('kind') == 'IntegerLiteral'
+        if not literal and cast not in ('LValueToRValue', 'ArrayToPointerDecay',
+                                        'FunctionToPointerDecay', 'NoOp'):
+            raise ValueError(f'unsupported implicit {cast}, use an explicit constructor conversion')
+    for child in children:
+        check_ast(child)
+
+
+def validate_clang(kernel, name):
+    result = subprocess.run(
+        ['clang++', '-std=c++17', '-x', 'hip', '--cuda-host-only', '-nogpuinc',
+         '-nogpulib', '-fsyntax-only', '-Xclang', '-ast-dump=json', '-'],
+        input=clang_preamble() + kernel, capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError('Clang rejected HIP kernel\n' + result.stderr.strip())
+    ast = json.loads(result.stdout)
+    for node in ast['inner']:
+        if node.get('kind') == 'FunctionDecl' and node.get('name') == name and any(
+                item.get('kind') == 'CUDAGlobalAttr' for item in node.get('inner', [])):
+            check_ast(node)
+            return
+    raise ValueError('Clang did not find a HIP kernel definition')
 
 
 def lower_body(body):
@@ -193,15 +301,20 @@ def host_launches(source, masked):
     return ''.join(parts) + source[start:]
 
 
-def translate(source):
+def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False):
+    """Visit compiled kernels in source order, optionally retaining host spans."""
+    validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
     masked = NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
-    parts = ['#include <hip/hip_runtime.h>\n']
+    names = set()
     start = 0
     for marker in re.finditer(r'\b__global__\b', masked):
         signature = SIGNATURE.match(masked, marker.start())
         if not signature or marker.start() < start:
             raise ValueError('expected __global__ void name(arguments) { ... }')
         name, params = signature.groups()
+        if name in names:
+            raise ValueError(f'duplicate kernel name {name}')
+        names.add(name)
         depth = 1
         end = signature.end()
         while end < len(masked) and depth:
@@ -213,27 +326,48 @@ def translate(source):
             for literal in NON_CODE.finditer(source, marker.start(), end):
                 if not literal[0].startswith('/'):
                     raise ValueError('kernel strings and character constants are unsupported')
+            kernel = masked[marker.start():end]
+            validate_source(masked[:marker.start()], kernel)
             args = arguments(params)
+            if validate:
+                validate_clang(kernel, name)
             words = compile_shader(shader(args, masked[signature.end():end-1]))
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc
-        host = host_launches(source[start:marker.start()], masked[start:marker.start()])
-        parts.extend([host, wrapper(name, args, words)])
+        if emit_host:
+            emit_host(source[start:marker.start()], masked[start:marker.start()])
+        emit_kernel(name, args, words)
         start = end
-    if not start:
+    if not names:
         raise ValueError('no __global__ kernels found')
-    return ''.join(parts) + host_launches(source[start:], masked[start:])
+    if emit_host:
+        emit_host(source[start:], masked[start:])
+
+
+def translate(source, *, validate=False):
+    parts = ['#include <hip/hip_runtime.h>\n']
+
+    def emit_host(text, masked):
+        parts.append(host_launches(text, masked))
+
+    def emit_kernel(name, args, words):
+        parts.append(wrapper(name, args, words))
+
+    compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate)
+    return ''.join(parts)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--validate-clang', action='store_true',
+                        help='check the HIP kernel AST with clang++ before translation')
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
     options = parser.parse_args()
     try:
         if options.input.resolve() == options.output.resolve():
             raise ValueError('input and output must be different files')
-        options.output.write_text(translate(options.input.read_text()))
+        options.output.write_text(translate(options.input.read_text(), validate=options.validate_clang))
     except (OSError, ValueError) as exc:
         parser.exit(1, f'hipvk: {options.input}: {exc}\n')
 

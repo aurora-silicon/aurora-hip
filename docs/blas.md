@@ -12,6 +12,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSdot` | result = xᵀy | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
+| `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
 
 Create one handle per concurrent caller with `hipblasCreate`. Select a live
 HIP stream with `hipblasSetStream` or use the default stream. Keep the stream
@@ -30,6 +31,9 @@ with `hipblasDestroy` to release any temporary reduction storage.
   skips the input matrices, and a zero inner dimension in GEMM skips α too.
   Do not overlap output and input views, except for the in-place SCAL
   operation or identical SAXPY vectors.
+- Strided batches use one dispatch with the batch index on the z axis.
+  Strides must be nonnegative. Set a matrix input stride to zero to reuse it
+  across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   dot result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Input scalars in
@@ -45,3 +49,17 @@ binaries or implement mixed precision. [The tests](../tests/blas.cpp)
 exercise non-square shapes, transposed storage, offsets, padding, signed
 increments, zero coefficients, a multi-pass GPU reduction and both pointer
 modes. Run `ctest --test-dir build -R '^blas$' --output-on-failure`.
+
+## Training example
+
+[The MLP example](../examples/mlp.hip) trains an eight-unit hidden layer
+on 32 jittered XOR samples for 32 full-batch gradient steps. GEMMs compute
+the linear layers and weight updates. The activation, sigmoid loss derivative
+and hidden gradient are HIP kernels. The final check requires all 32 training
+examples to classify correctly and a maximum probability difference below
+0.0002 against an independent double-precision CPU trainer.
+
+```sh
+tools/hipcc examples/mlp.hip -lhipblas -o build/train_xor
+build/train_xor
+```

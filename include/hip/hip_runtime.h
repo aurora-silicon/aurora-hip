@@ -36,7 +36,9 @@ enum hipMemcpyKind {
 using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
+constexpr unsigned hipMemAttachGlobal = 1;
 struct hipDeviceProp_t {
+    int managedMemory, unifiedAddressing;
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
     size_t sharedMemPerBlock;
@@ -49,6 +51,11 @@ hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
 hipError_t hipMalloc(void** ptr, size_t bytes);
+hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
+hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);
+hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                       size_t height, hipMemcpyKind kind);
+hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height);
 hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr);
 hipError_t hipFree(void* ptr);
 hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
@@ -58,6 +65,7 @@ hipError_t hipEventCreate(hipEvent_t* event);
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags);
 hipError_t hipEventDestroy(hipEvent_t event);
 hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr);
+hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop);
 hipError_t hipEventQuery(hipEvent_t event);
 hipError_t hipEventSynchronize(hipEvent_t event);
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags);
@@ -75,6 +83,14 @@ const char* hipGetErrorString(hipError_t error);
 }
 template <class T> hipError_t hipMalloc(T** ptr, size_t bytes) {
     return hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+}
+
+template <class T>
+hipError_t hipMallocManaged(T** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal) {
+    return hipMallocManaged(reinterpret_cast<void**>(ptr), bytes, flags);
+}
+template <class T> hipError_t hipMallocPitch(T** ptr, size_t* pitch, size_t width, size_t height) {
+    return hipMallocPitch(reinterpret_cast<void**>(ptr), pitch, width, height);
 }
 
 namespace aurora {

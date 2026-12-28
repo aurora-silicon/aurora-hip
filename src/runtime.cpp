@@ -10,6 +10,8 @@ struct ihipStream_t {
 };
 struct ihipEvent_t {
     uint64_t marker{};
+    bool timed{};
+    std::shared_ptr<aurora::Timestamp> timestamp;
 };
 namespace {
 thread_local hipError_t last;
@@ -39,7 +41,7 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
-    uint32_t family{};
+    uint32_t family{}, timestampBits{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::map<uintptr_t, std::unique_ptr<Allocation>> allocations;
@@ -63,6 +65,7 @@ struct Runtime {
     ~Runtime() {
         if (device) {
             aurora::clearPipelines(device);
+            events.clear();
             allocations.clear();
             vkDestroyDevice(device, nullptr);
         }
@@ -103,6 +106,7 @@ struct Runtime {
                 dc.pQueueCreateInfos = &qc;
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
                     return hipErrorInitializationError;
+                timestampBits = families[family].timestampValidBits;
                 vkGetDeviceQueue(device, family, 0, &queue);
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
                 return hipSuccess;
@@ -206,6 +210,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     const auto& props = runtime().props;
     *p = {};
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
+    p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
     p->sharedMemPerBlock = props.limits.maxComputeSharedMemorySize;
     for (int i = 0; i < 3; ++i) {
@@ -242,36 +247,74 @@ hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
         return hipSuccess;
     });
 }
-hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
-    if (!bytes)
+hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags) {
+    // Mapped coherent allocations already expose identical addresses to the
+    // host and kernel wrappers. Host access still requires completion.
+    if (flags != hipMemAttachGlobal)
+        return record(hipErrorNotSupported);
+    return hipMalloc(ptr, bytes);
+}
+hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height) {
+    if (!ptr || !pitch || width > SIZE_MAX - 127)
+        return record(hipErrorInvalidValue);
+    size_t stride = (width + 127) & ~size_t(127);
+    if (stride && height > SIZE_MAX / stride)
+        return record(hipErrorInvalidValue);
+    *pitch = stride;
+    return hipMalloc(ptr, stride * height);
+}
+
+namespace {
+bool fitsRows(size_t pitch, size_t width, size_t height, Runtime::Span span) {
+    size_t limit = span.alloc ? span.remaining : SIZE_MAX;
+    return width <= pitch && width <= limit && height - 1 <= (limit - width) / pitch;
+}
+hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
+    auto actual = d.alloc ? (s.alloc ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
+                          : (s.alloc ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
+    return kind == hipMemcpyDefault || kind == actual ? hipSuccess : hipErrorInvalidMemcpyDirection;
+}
+} // namespace
+
+hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                       size_t height, hipMemcpyKind kind) {
+    if (!width || !height)
         return hipSuccess;
     if (!dst || !src)
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto d = r.find(dst), s = r.find(src);
-        if ((d.alloc && d.remaining < bytes) || (s.alloc && s.remaining < bytes))
+        if (!fitsRows(dpitch, width, height, d) || !fitsRows(spitch, width, height, s))
             return hipErrorInvalidValue;
-        auto actual = d.alloc ? (s.alloc ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
-                              : (s.alloc ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
-        if (kind != hipMemcpyDefault && kind != actual)
-            return hipErrorInvalidMemcpyDirection;
+        if (auto e = validateCopy(d, s, kind))
+            return e;
         if (auto e = aurora::synchronize(r.device))
             return e;
-        std::memmove(dst, src, bytes);
+        for (size_t row = 0; row < height; ++row)
+            std::memmove(static_cast<char*>(dst) + row * dpitch,
+                         static_cast<const char*>(src) + row * spitch, width);
+        return hipSuccess;
+    });
+}
+hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    return hipMemcpy2D(dst, bytes, src, bytes, bytes, 1, kind);
+}
+hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height) {
+    if (!width || !height)
+        return hipSuccess;
+    return locked([&](Runtime& r) {
+        auto d = r.find(dst);
+        if (!d.alloc || !fitsRows(pitch, width, height, d))
+            return hipErrorInvalidValue;
+        if (auto e = aurora::synchronize(r.device))
+            return e;
+        for (size_t row = 0; row < height; ++row)
+            std::memset(static_cast<char*>(dst) + row * pitch, value, width);
         return hipSuccess;
     });
 }
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
-    if (!bytes)
-        return hipSuccess;
-    return locked([&](Runtime& r) {
-        if (r.find(dst).remaining < bytes)
-            return hipErrorInvalidValue;
-        if (auto e = aurora::synchronize(r.device))
-            return e;
-        std::memset(dst, value, bytes);
-        return hipSuccess;
-    });
+    return hipMemset2D(dst, bytes, value, bytes, 1);
 }
 hipError_t hipDeviceSynchronize() { return hipStreamSynchronize(nullptr); }
 hipError_t hipPeekAtLastError() { return last; }
@@ -374,10 +417,8 @@ hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKin
         auto d = r.find(dst), s = r.find(src);
         if ((d.alloc && d.remaining < bytes) || (s.alloc && s.remaining < bytes))
             return hipErrorInvalidValue;
-        auto actual = d.alloc ? (s.alloc ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
-                              : (s.alloc ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
-        if (kind != hipMemcpyDefault && kind != actual)
-            return hipErrorInvalidMemcpyDirection;
+        if (auto e = validateCopy(d, s, kind))
+            return e;
         if (d.alloc && s.alloc && !((d.offset | s.offset | bytes) & 3) &&
             (d.alloc != s.alloc || d.offset + bytes <= s.offset || s.offset + bytes <= d.offset)) {
             auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
@@ -423,6 +464,7 @@ hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags) {
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto item = std::make_unique<ihipEvent_t>();
+        item->timed = !(flags & hipEventDisableTiming);
         auto handle = item.get();
         r.events.emplace(handle, std::move(item));
         *event = handle;
@@ -438,6 +480,11 @@ hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream) || !r.events.count(event))
             return hipErrorInvalidResourceHandle;
+        if (event->timed && r.timestampBits) {
+            if (auto e = aurora::recordTimestamp(r.device, r.queue, r.family, event->timestamp))
+                return e;
+            r.mark(stream);
+        }
         event->marker = r.tail(stream);
         return hipSuccess;
     });
@@ -467,5 +514,16 @@ hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned fla
         auto& tail = stream ? stream->tail : r.defaultTail;
         tail = std::max(tail, event->marker);
         return hipSuccess;
+    });
+}
+
+hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
+    if (!ms)
+        return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.events.count(start) || !r.events.count(stop) || !start->timed || !stop->timed)
+            return hipErrorInvalidResourceHandle;
+        return aurora::elapsed(ms, start->timestamp, stop->timestamp,
+                               r.props.limits.timestampPeriod, r.timestampBits);
     });
 }

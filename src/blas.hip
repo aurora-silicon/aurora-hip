@@ -122,20 +122,38 @@ uint64_t last_element(int rows, int cols, int ld) {
     return uint64_t(cols - 1) * ld + rows - 1;
 }
 
+// Require disjoint output spans. Input batches may overlap, including a
+// stride of zero for a matrix shared by every batch. Bound the stride before
+// multiplying by a 32-bit batch count so the host calculation cannot wrap.
+bool matrix_view(const float* ptr, int rows, int cols, int ld, int count, long long stride,
+                 bool output, View& result) {
+    uint64_t last = last_element(rows, cols, ld);
+    if (count == 1) return view(ptr, last, result);
+    if (stride < 0 || stride > UINT32_MAX || (output && uint64_t(stride) <= last))
+        return false;
+    return view(ptr, last + uint64_t(stride) * (count - 1), result);
+}
+
 __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
                              const float* a, unsigned a0, unsigned ar, unsigned ac,
                              const float* b, unsigned b0, unsigned br, unsigned bc,
-                             float beta, float* c, unsigned c0, unsigned cr, unsigned ldc) {
-    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
-        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
-            float sum = 0.0f;
-            for (unsigned p = 0u; p < k; ++p)
-                sum += a[a0 + row * ar + p * ac] * b[b0 + p * br + col * bc];
-            unsigned i = c0 + col * ldc + row * cr;
-            // BLAS permits uninitialized C when beta is zero, including NaNs.
-            float result = alpha * sum;
-            if (beta != 0.0f) result += beta * c[i];
-            c[i] = result;
+                             float beta, float* c, unsigned c0, unsigned cr, unsigned ldc,
+                             unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned bi = b0 + batch * sb;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+                float sum = 0.0f;
+                for (unsigned p = 0u; p < k; ++p)
+                    sum += a[ai + row * ar + p * ac] * b[bi + p * br + col * bc];
+                unsigned i = ci + col * ldc + row * cr;
+                // BLAS permits uninitialized C when beta is zero, including NaNs.
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * c[i];
+                c[i] = result;
+            }
         }
     }
 }
@@ -278,20 +296,30 @@ hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
     auto stream = static_cast<Context*>(handle)->stream;
     return status(hipLaunchKernelGGL(sgemm_kernel, dim3(groups(rows, 128)), dim3(128), 0, stream,
                                      rows, 1, k, scaleA, va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
-                                     vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0));
+                                     vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
+                                     1, 0, 0, 0));
 }
 
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,
                              const float* b, int ldb, const float* beta, float* c, int ldc) {
+    return hipblasSgemmStridedBatched(handle, transA, transB, m, n, k, alpha, a, lda, 0,
+                                      b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+hipblasStatus_t hipblasSgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
+    const float* b, int ldb, long long strideB, const float* beta, float* c, int ldc,
+    long long strideC, int batchCount) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
     bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
-    if (m < 0 || n < 0 || k < 0 || lda < std::max(1, ta ? k : m) ||
+    if (m < 0 || n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, ta ? k : m) ||
         ldb < std::max(1, tb ? n : k) || ldc < std::max(1, m))
         return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
     float scaleA = 0, scaleC;
     auto err = scalar(handle, beta, scaleC);
     if (err != HIPBLAS_STATUS_SUCCESS) return err;
@@ -303,16 +331,19 @@ hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
     if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
 
     View vc;
-    if (!view(c, last_element(m, n, ldc), vc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!matrix_view(c, m, n, ldc, batchCount, strideC, true, vc))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     // With no product, A and B need not exist. Supply valid descriptors for
     // the unused shader arguments and let the empty reduction produce zero.
     View va = vc, vb = vc;
-    if (k && (!view(a, last_element(ta ? k : m, ta ? m : k, lda), va) ||
-              !view(b, last_element(tb ? n : k, tb ? k : n, ldb), vb)))
+    if (k && (!matrix_view(a, ta ? k : m, ta ? m : k, lda, batchCount, strideA, false, va) ||
+              !matrix_view(b, tb ? n : k, tb ? k : n, ldb, batchCount, strideB, false, vb)))
         return HIPBLAS_STATUS_INVALID_VALUE;
     auto stream = static_cast<Context*>(handle)->stream;
-    return status(hipLaunchKernelGGL(sgemm_kernel, dim3(groups(m, 16), groups(n, 8)), dim3(16, 8),
-                                     0, stream, m, n, k, scaleA, va.base, va.offset, ta ? lda : 1,
-                                     ta ? 1 : lda, vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
-                                     scaleC, vc.base, vc.offset, 1, ldc));
+    dim3 grid(groups(m, 16), groups(n, 8), groups(batchCount, 1));
+    return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(16, 8), 0, stream, m, n, k, scaleA,
+                                     va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
+                                     vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
+                                     scaleC, vc.base, vc.offset, 1, ldc, batchCount,
+                                     strideA, strideB, strideC));
 }

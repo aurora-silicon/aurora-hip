@@ -1,6 +1,7 @@
 """Check shader and host ABI agreement independently of a Vulkan device."""
 
 from pathlib import Path
+import shutil
 import sys
 import unittest
 from unittest.mock import patch
@@ -69,6 +70,44 @@ class Frontend(unittest.TestCase):
         self.assertIn('f(g,b,0,stream, a);', out)
         self.assertIn('// f<<<g,b>>>(a)', out)
         self.assertIn('"f<<<g,b>>>(a)"', out)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_preprocessor_and_cast_boundaries(self, compile_shader):
+        kernel = '__global__ void f(float* a) { a[0] = float(threadIdx.x); }'
+        for guard in ['#ifndef HEADER', '#if !defined(HEADER)']:
+            hipvk.translate(f'{guard}\n#define HEADER\n{kernel}\n#endif')
+        hipvk.translate('#ifdef HOST\n#include <cstdio>\n#endif\n' + kernel)
+        for source in [
+            '#define a other\n' + kernel,
+            '#define KERNEL ' + kernel,
+            '#if 0\n' + kernel + '\n#endif',
+            '#ifdef FEATURE\n' + kernel + '\n#endif',
+            '#ifndef HEADER\n#define HEADER\n#else\n' + kernel + '\n#endif',
+            kernel.replace('float(threadIdx.x)', '(float)threadIdx.x'),
+            kernel.replace('float(threadIdx.x)', 'static_cast<float>(threadIdx.x)'),
+            kernel.replace('float(threadIdx.x)', 'sizeof(int)'),
+            kernel.replace('a[0]', '\n#if X\na[0]\n#endif\n'),
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+        self.assertEqual(compile_shader.call_count, 3)
+
+    @unittest.skipUnless(shutil.which('clang++'), 'optional Clang HIP validation')
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_clang_validation(self, compile_shader):
+        for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip']:
+            hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
+        for body, message in [
+            ('const int i = 0; i = 1;', 'Clang rejected'),
+            ('a[0] = unknown;', 'Clang rejected'),
+            ('a[0] = threadIdx.x;', 'implicit IntegralToFloating'),
+            ('a[0] = 0.5;', 'implicit FloatingCast'),
+            ('a[0] = (a + 1)[0];', 'pointer arithmetic'),
+            ('a[0] = (a[1], a[2]);', 'comma expressions'),
+            ('while (a[0] > 0.0f) a[0] -= 1.0f;', 'WhileStmt'),
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, message):
+                hipvk.translate('__global__ void f(float* a) {' + body + '}', validate=True)
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_rejects_unsupported_input(self, compile_shader):

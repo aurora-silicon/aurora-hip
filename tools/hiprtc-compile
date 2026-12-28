@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Compile HIP source on stdin into the Aurora runtime's text bundle."""
+
+import sys
+
+sys.dont_write_bytecode = True
+import hipvk
+
+
+def main():
+    lines = ['AURORA_HIP_1']
+
+    def emit_kernel(name, args, words):
+        if not name.isascii():
+            raise ValueError('runtime kernel names must be ASCII')
+        layout = ''.join('p' if arg.pointer else 's' for arg in args)
+        code = ''.join(f'{word:08x}' for word in words)
+        lines.append(f'{name} {layout} {code}')
+
+    try:
+        hipvk.compile_kernels(sys.stdin.read(), emit_kernel)
+        # Publish only complete bundles. A later kernel can still fail.
+        sys.stdout.write('\n'.join(lines) + '\n')
+    except (OSError, ValueError) as exc:
+        print(f'hiprtc-compile: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

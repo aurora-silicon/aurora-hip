@@ -9,7 +9,28 @@
 #include <utility>
 
 namespace aurora {
+
+// Each recording has its own query slot. Re-recording or destroying the event
+// cannot invalidate a previous recording still owned by an in-flight launch.
+struct Timestamp {
+    explicit Timestamp(VkDevice device) : device(device) {}
+    Timestamp(const Timestamp&) = delete;
+    Timestamp& operator=(const Timestamp&) = delete;
+    VkDevice device;
+    VkQueryPool pool{};
+    uint64_t serial{};
+    ~Timestamp() { vkDestroyQueryPool(device, pool, nullptr); }
+};
+
 namespace {
+
+// Subtraction wraps modulo the queue's counter width. Intervals must be
+// shorter than one full counter period. The 64-bit case shifts by zero.
+constexpr uint64_t ticks(uint64_t first, uint64_t last, uint32_t validBits) {
+    return (last - first) & (UINT64_MAX >> (64 - validBits));
+}
+static_assert(ticks(0xfffffffe, 1, 32) == 3);
+static_assert(ticks(UINT64_MAX - 1, 1, 64) == 3);
 
 struct Pipeline {
     Pipeline(VkDevice device, dim3 block, uint32_t count, VkPushConstantRange push,
@@ -43,6 +64,7 @@ struct Launch {
     VkDevice device;
     // A cache eviction must leave the pipeline alive until the fence signals.
     std::shared_ptr<Pipeline> pipeline;
+    std::shared_ptr<Timestamp> timestamp;
     uint64_t serial{};
     VkFence fence{};
     VkDescriptorPool descriptors{};
@@ -85,9 +107,8 @@ bool fits(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block) {
     const uint32_t sizes[] = {block.x, block.y, block.z};
     uint32_t remaining = limits.maxComputeWorkGroupInvocations;
     for (unsigned i = 0; i < 3; ++i) {
-        if (!counts[i] || counts[i] > limits.maxComputeWorkGroupCount[i] ||
-            !sizes[i] || sizes[i] > limits.maxComputeWorkGroupSize[i] ||
-            sizes[i] > remaining)
+        if (!counts[i] || counts[i] > limits.maxComputeWorkGroupCount[i] || !sizes[i] ||
+            sizes[i] > limits.maxComputeWorkGroupSize[i] || sizes[i] > remaining)
             return false;
         remaining /= sizes[i];
     }
@@ -101,8 +122,9 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     auto& cache = state->cache;
     for (auto it = cache.begin(); it != cache.end(); ++it) {
         const auto& candidate = **it;
-        if (candidate.device == device && candidate.count == count && candidate.push.size == push.size &&
-            candidate.block.x == block.x && candidate.block.y == block.y && candidate.block.z == block.z &&
+        if (candidate.device == device && candidate.count == count &&
+            candidate.push.size == push.size && candidate.block.x == block.x &&
+            candidate.block.y == block.y && candidate.block.z == block.z &&
             candidate.code.size() == bytes / sizeof(uint32_t) &&
             std::memcmp(candidate.code.data(), code, bytes) == 0) {
             cache.splice(cache.begin(), cache, it);
@@ -116,7 +138,8 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     auto& entry = *pending;
     std::vector<VkDescriptorSetLayoutBinding> bindings(count);
     for (uint32_t i = 0; i < count; ++i)
-        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                       nullptr};
     VkDescriptorSetLayoutCreateInfo set_info{};
     set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     set_info.bindingCount = count;
@@ -178,8 +201,8 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
     while (state && !state->outstanding.empty() && state->outstanding.front().serial <= through) {
         const auto fence = state->outstanding.front().fence;
         const auto status = state->outstanding.size() > allowed_pending
-            ? vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX)
-            : vkGetFenceStatus(device, fence);
+                                ? vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX)
+                                : vkGetFenceStatus(device, fence);
         if (status != VK_SUCCESS)
             return result(status);
         state->outstanding.pop_front();
@@ -189,7 +212,7 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
 
 // Both copies and kernels enter the same queue. Keep command recording,
 // submission, fence ownership and marker assignment on one common path.
-template<class Record>
+template <class Record>
 hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record record) try {
     if (!state)
         state = new QueueState;
@@ -235,21 +258,30 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
     if (error != hipSuccess)
         return error;
 
-    // The next operation may be a kernel, transfer or mapped host read.
-    // Include the producing stage in the execution dependency even for
-    // read-only inputs that the next operation might overwrite.
-    const auto producer = launch.pipeline ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                          : VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkMemoryBarrier barrier{};
-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    barrier.srcAccessMask = launch.pipeline ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
-                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                            VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, producer,
-                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    if (launch.timestamp) {
+        // The bottom-of-pipe timestamp includes all earlier work. Keep
+        // subsequent kernels and copies from starting before that sample.
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 0, nullptr);
+    } else {
+        // The next operation may be a kernel, transfer or mapped host read.
+        // Include the producing stage in the execution dependency even for
+        // read-only inputs that the next operation might overwrite.
+        const auto producer =
+            launch.pipeline ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask =
+            launch.pipeline ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, producer,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
     status = vkEndCommandBuffer(cmd);
     if (status != VK_SUCCESS)
         return result(status);
@@ -277,9 +309,7 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
 
 } // namespace
 
-uint64_t submitted() {
-    return state ? state->submitted : 0;
-}
+uint64_t submitted() { return state ? state->submitted : 0; }
 
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial) {
     return retire(device, 0, serial);
@@ -289,13 +319,9 @@ hipError_t queryThrough(VkDevice device, uint64_t serial) {
     return retire(device, max_outstanding, serial);
 }
 
-hipError_t synchronize(VkDevice device) {
-    return synchronizeThrough(device, submitted());
-}
+hipError_t synchronize(VkDevice device) { return synchronizeThrough(device, submitted()); }
 
-hipError_t query(VkDevice device) {
-    return queryThrough(device, submitted());
-}
+hipError_t query(VkDevice device) { return queryThrough(device, submitted()); }
 
 void clearPipelines(VkDevice device) {
     if (synchronize(device) != hipSuccess)
@@ -304,9 +330,68 @@ void clearPipelines(VkDevice device) {
     state = nullptr;
 }
 
-hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family,
-                    VkBuffer dst, VkDeviceSize dstOffset, VkBuffer src,
-                    VkDeviceSize srcOffset, VkDeviceSize bytes, uint32_t fillWord) {
+hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
+                           std::shared_ptr<Timestamp>& out) {
+    std::shared_ptr<Timestamp> sample;
+    const auto error = enqueue(device, queue, family, [&](Launch& launch, VkCommandBuffer cmd) {
+        sample = std::make_shared<Timestamp>(device);
+        VkQueryPoolCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = 1;
+        const auto status = vkCreateQueryPool(device, &info, nullptr, &sample->pool);
+        if (status != VK_SUCCESS) {
+            sample->pool = VK_NULL_HANDLE;
+            return result(status);
+        }
+        launch.timestamp = sample;
+        vkCmdResetQueryPool(cmd, sample->pool, 0, 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sample->pool, 0);
+        return hipSuccess;
+    });
+    if (error == hipSuccess) {
+        sample->serial = submitted();
+        out = std::move(sample);
+    }
+    return error;
+}
+
+hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
+                   const std::shared_ptr<Timestamp>& stop, float period, uint32_t validBits) {
+    if (!ms)
+        return hipErrorInvalidValue;
+    if (!validBits || validBits > 64)
+        return hipErrorNotSupported;
+    if (!start || !stop)
+        return hipErrorInvalidResourceHandle;
+
+    // Submission order disambiguates reversed arguments from counter wrap.
+    const bool reversed = start->serial > stop->serial;
+    const auto& first = reversed ? stop : start;
+    const auto& last = reversed ? start : stop;
+    const auto ready = queryThrough(last->device, last->serial);
+    if (ready != hipSuccess)
+        return ready;
+
+    uint64_t a{}, b{};
+    const auto read = [](const Timestamp& sample, uint64_t& value) {
+        return vkGetQueryPoolResults(sample.device, sample.pool, 0, 1, sizeof(value), &value,
+                                     sizeof(value), VK_QUERY_RESULT_64_BIT);
+    };
+    auto status = read(*first, a);
+    if (status != VK_SUCCESS)
+        return result(status);
+    status = read(*last, b);
+    if (status != VK_SUCCESS)
+        return result(status);
+    const double ns = static_cast<double>(ticks(a, b, validBits)) * period;
+    *ms = static_cast<float>(ns * (reversed ? -1e-6 : 1e-6));
+    return hipSuccess;
+}
+
+hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
+                    VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
+                    VkDeviceSize bytes, uint32_t fillWord) {
     return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
         if (src) {
             const VkBufferCopy region{srcOffset, dstOffset, bytes};
@@ -339,8 +424,8 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
 
     return enqueue(device, queue, family, [&](Launch& launch, VkCommandBuffer cmd) {
         const auto count = static_cast<uint32_t>(buffers.size());
-        const VkPushConstantRange push{
-            VK_SHADER_STAGE_COMPUTE_BIT, 0, static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
         const auto error = preparePipeline(device, block, count, push, code, bytes);
         if (error != hipSuccess)
             return error;
@@ -386,8 +471,8 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
         if (count)
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout,
-                                    0, 1, &set, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout, 0, 1, &set,
+                                    0, nullptr);
         if (push.size)
             vkCmdPushConstants(cmd, entry.layout, push.stageFlags, 0, push.size, scalars.data());
         vkCmdDispatch(cmd, grid.x, grid.y, grid.z);

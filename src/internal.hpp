@@ -1,7 +1,8 @@
 #pragma once
 #include <hip/hip_runtime.h>
-#include <vulkan/vulkan.h>
+#include <memory>
 #include <vector>
+#include <vulkan/vulkan.h>
 
 namespace aurora {
 // The runtime holds its device mutex around all queue operations. Synchronize
@@ -14,13 +15,22 @@ hipError_t queryThrough(VkDevice device, uint64_t serial);
 hipError_t synchronize(VkDevice device);
 hipError_t query(VkDevice device);
 void clearPipelines(VkDevice device);
+
+// Only record on queue families with timestampValidBits != 0. Release the
+// event's shared ownership before destroying the runtime device.
+struct Timestamp;
+hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
+                           std::shared_ptr<Timestamp>& out);
+hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
+                   const std::shared_ptr<Timestamp>& stop, float period, uint32_t validBits);
+
 // The caller checks usage, range and alignment. Null source selects fill.
-hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family,
-                    VkBuffer dst, VkDeviceSize dstOffset, VkBuffer src,
-                    VkDeviceSize srcOffset, VkDeviceSize bytes, uint32_t fillWord);
+hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
+                    VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
+                    VkDeviceSize bytes, uint32_t fillWord);
 hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
                     const std::vector<uint32_t>& scalars);
-}
+} // namespace aurora

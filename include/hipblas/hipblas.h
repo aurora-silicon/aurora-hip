@@ -4,6 +4,7 @@
 
 // Source-compatible FP32 subset. Handles and device pointers belong to Aurora.
 using hipblasHandle_t = void*;
+using hipblasStride = int64_t;
 enum hipblasStatus_t {
     HIPBLAS_STATUS_SUCCESS = 0,
     HIPBLAS_STATUS_NOT_INITIALIZED = 1,
@@ -47,4 +48,9 @@ hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,
                              const float* b, int ldb, const float* beta, float* c, int ldc);
+hipblasStatus_t hipblasSgemmStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
+    const float* b, int ldb, long long strideB, const float* beta, float* c, int ldc,
+    long long strideC, int batchCount);
 }

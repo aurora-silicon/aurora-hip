@@ -93,6 +93,25 @@ void gemm(hipblasHandle_t handle, hipblasOperation_t ta, hipblasOperation_t tb, 
     dc.check(c);
 }
 
+void batched(hipblasHandle_t h) {
+    constexpr float alpha = 2, beta = 1;
+    constexpr auto n = HIPBLAS_OP_N;
+    constexpr auto t = HIPBLAS_OP_T;
+    Buffer a({1, 2, 3, 4}), b({1, 0, 0, 1, 99, 2, 1, 3, 4});
+    Buffer c({9, 1, 1, 1, 1, 9, 9, 2, 2, 2, 2, 9});
+    // Broadcast A across two B matrices. Guard elements separate outputs.
+    CHECK(hipblasSgemmStridedBatched(h, n, t, 2, 2, 2, &alpha, a.ptr, 2, 0, b.ptr, 2, 5,
+                                    &beta, c.ptr + 1, 2, 6, 2) == HIPBLAS_STATUS_SUCCESS);
+    c.check({9, 3, 5, 7, 9, 9, 9, 24, 34, 28, 38, 9});
+    CHECK(hipblasSgemmStridedBatched(h, n, t, 2, 2, 2, &alpha, a.ptr, 2, 0, b.ptr, 2, 5,
+                                    &beta, c.ptr + 1, 2, 3, 2) == HIPBLAS_STATUS_INVALID_VALUE);
+    CHECK(hipblasSgemmStridedBatched(h, n, t, 2, 2, 2, &alpha, a.ptr, 2, 0, b.ptr, 2,
+                                    std::numeric_limits<long long>::max(), &beta, c.ptr, 2, 6, 2)
+          == HIPBLAS_STATUS_INVALID_VALUE);
+    CHECK(hipblasSgemmStridedBatched(h, n, n, 2, 2, 2, nullptr, nullptr, 2, 0, nullptr, 2, 0,
+                                    nullptr, nullptr, 2, 0, 0) == HIPBLAS_STATUS_SUCCESS);
+}
+
 void vectors(hipblasHandle_t h) {
     Buffer x({1, 9, 2, 9, 3}), y({8, 0, 8, 0, 8, 0});
     const float alpha = -2;
@@ -200,6 +219,7 @@ int main() {
     CHECK(hipStreamCreate(&stream) == hipSuccess);
     CHECK(hipblasSetStream(handle, stream) == HIPBLAS_STATUS_SUCCESS);
     CHECK(hipblasGetStream(handle, &selected) == HIPBLAS_STATUS_SUCCESS && selected == stream);
+    batched(handle);
     vectors(handle);
     gemv(handle);
     edge_cases(handle);

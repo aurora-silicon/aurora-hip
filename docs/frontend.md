@@ -50,13 +50,46 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   `expf`, `exp2f`, `logf`, `log2f`, `powf`, `floorf`, `ceilf`, `fminf`,
   `fmaxf` and `fmaf`. They inherit GLSL precision and special-value behavior.
 - Host code can use `hipLaunchKernelGGL(name, grid, block, 0, nullptr, ...)`
-  or `name<<<grid, block[, shared[, stream]]>>>(...)`. Only zero dynamic
-  shared bytes and the default stream are supported. Parenthesize launch
-  fields containing top-level commas. Check `hipGetLastError()` after launch.
+  or `name<<<grid, block[, shared[, stream]]>>>(...)`. Dynamic shared
+  bytes must be zero. The default stream and named streams created by
+  `hipStreamCreate` share one Vulkan queue. Cross-stream work runs in
+  submission order. Parenthesize launch fields containing top-level
+  commas. Check `hipGetLastError()` after launch and synchronize before
+  reading results on the host.
+
+## Optional Clang validation
+
+Use Clang's HIP parser to check device code before generating GLSL.
+
+```sh
+python3 tools/hipvk.py --validate-clang tests/reduce.hip build/reduce.cpp
+AURORA_HIP_VALIDATE_CLANG=1 tools/hipcc examples/vector_add.hip -o build/add
+```
+
+Both entry points honor `AURORA_HIP_VALIDATE_CLANG=1`. The check needs
+`clang++` with HIP support on PATH. It runs in host-only syntax mode
+with a small set of declarations for the built-ins listed above. It
+requires no AMD headers, libraries or hardware. Diagnostics use line
+numbers relative to each kernel definition.
+
+Clang catches undeclared variables, invalid calls and writes to constants.
+The frontend then checks Clang's syntax tree for unsupported operations,
+including pointer arithmetic and ambiguous implicit conversions. Use
+`float(threadIdx.x)` for an explicit conversion and `1.0f` for a float
+literal. Validation is opt-in and deliberately conservative. Clang checks
+the kernel in isolation. GLSL and `glslc` still determine its executable
+semantics.
 
 ## Boundaries
 
-The translator has no C++ type checker or preprocessor. Avoid device helper
+The translator skips host preprocessing. It rejects kernel definitions
+inside conditional branches, preprocessing within a kernel, references
+to macros defined earlier in the same file and C-style or named casts.
+Conventional header guards around a file are accepted. Macros from
+headers or command-line definitions remain invisible during translation.
+Use host compiler flags only for host code.
+
+Avoid device helper
 functions, templates, overloaded names, pointer arithmetic, block-scoped
 shared names, macros and conditional compilation of device code. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
