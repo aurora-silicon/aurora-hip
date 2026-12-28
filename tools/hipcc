@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -23,6 +24,7 @@ Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
 Use -x hip, -x cuda, -x c++ or -x none to select the input language.
 Read one source from - with an explicit language. Expand @file response files.
 Use -E to preprocess, or -M and -MM to report dependencies of original sources.
+Use -MD or -MMD with a single device source to write dependencies during compilation.
 Use --hip-preprocess for macros and device headers. -D and -U enable it too.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas, -lrocblas or -lcublas for BLAS, -lhipfft, -lrocfft or
@@ -110,11 +112,25 @@ def preprocessor(args, compiler):
 
 def preprocess_source(path, cuda, preprocess):
     runtime = 'cuda_runtime.h' if cuda else 'hip/hip_runtime.h'
-    proc = subprocess.run(preprocess + ['-E', '-P', '-x', 'c++', '-include', runtime, str(path)],
+    proc = subprocess.run(preprocess + ['-E', '-x', 'c++', '-include', runtime, str(path)],
                           stdout=subprocess.PIPE, text=True)
     if proc.returncode:
         raise ValueError('preprocessing failed')
-    return proc.stdout
+    # -P strips the system-header flag, making Clang reject standard
+    # library constexpr functions in the generated .ii. Preserve transitions
+    # across system boundaries, but omit ordinary line markers that would
+    # split kernel expressions and conditional sections after expansion.
+    system = False
+
+    def transition(match):
+        nonlocal system
+        active = '3' in match[2].split()
+        if active == system:
+            return ''
+        system = active
+        return match[1] + (' 3' if active else '') + '\n'
+
+    return re.sub(r'^(# [0-9]+ "(?:[^"\\]|\\.)*")([ 0-9]*)\n', transition, proc.stdout, flags=re.M)
 
 
 def lower(path, directory, cuda, preprocess):
@@ -127,22 +143,95 @@ def lower(path, directory, cuda, preprocess):
             # Preprocess the entire translation unit once. Feeding the result
             # to the compiler as .ii prevents a second expansion of macros.
             source = preprocess_source(path, cuda, preprocess)
-            target.write_text(hipvk.translate(source, allow_host_only=cuda, preprocessed=True))
+            target.write_text(hipvk.translate(source, allow_host_only=True, preprocessed=True))
             return [str(target)]
         else:
             source = sys.stdin.read() if path == Path('-') else path.read_text()
-            target.write_text(header + hipvk.translate(source, allow_host_only=cuda))
+            target.write_text(header + hipvk.translate(source, allow_host_only=True))
     except (ValueError, OSError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
     return ['-iquote', str(path.resolve().parent), str(target)]
 
 
-def command(args, temp):
+def dependency_job(args, temp):
+    """Send dependency options to the original source's preprocessing pass.
+
+    The host compilation sees only a generated file. Keep the .d file private
+    until the host compiler succeeds, just like the translated source.
+    """
+    if '-MD' not in args and '-MMD' not in args:
+        return args, [], None
+    clean, dep, sources = [], [], []
+    language = 'none'
+    output = depfile = kind = None
+    has_target = compile_only = assembly = False
+    tokens = iter(args)
+    for arg in tokens:
+        value = None
+        if arg in WITH_VALUE or arg == '-x':
+            value = next(tokens, None)
+            if value is None:
+                raise ValueError(f'{arg} requires a value')
+        if arg in ('-M', '-MM', '-E'):
+            return args, [], None
+        if arg in ('-MD', '-MMD'):
+            kind = arg
+            continue
+        if arg == '-MP':
+            dep.append(arg)
+            continue
+        if arg.startswith(('-MF', '-MT', '-MQ')):
+            operand = value if value is not None else arg[3:]
+            if arg.startswith('-MF'):
+                depfile = operand
+            else:
+                has_target = True
+                dep.extend([arg[:3], operand])
+            continue
+        if arg.startswith('-x'):
+            language = value or arg[2:]
+        elif arg.startswith('-o'):
+            output = value or arg[2:]
+        elif arg in ('-c', '-S'):
+            compile_only = True
+            assembly |= arg == '-S'
+        elif arg == '-' or not arg.startswith('-'):
+            path = Path(arg)
+            device = language in ('hip', 'cuda') or (language == 'none' and path.suffix in ('.hip', '.cu'))
+            if device or language == 'c++' or path.suffix not in ('.o', '.a', '.so'):
+                sources.append((path, device))
+        clean.append(arg)
+        if value is not None:
+            clean.append(value)
+    if not kind or not any(device for _, device in sources):
+        return args, [], None
+    if len(sources) != 1:
+        raise ValueError('use one source per HIP dependency generation command')
+    path = sources[0][0]
+    stem = 'stdin' if path == Path('-') else path.stem
+    target = output or (stem + ('.s' if assembly else '.o') if compile_only else 'a.out')
+    if not depfile:
+        depfile = str(Path(target).with_suffix('.d')) if compile_only else f'{target}-{stem}.d'
+    if depfile != '-' and Path(depfile).resolve() in (path.resolve(), Path(target).resolve()):
+        raise ValueError('dependency file would overwrite source or output')
+    if not has_target:
+        dep.extend(['-MQ', target])
+    dep.extend([kind, '-MF', str(temp / 'source.d')])
+    return clean, dep, depfile
+
+
+def command(args, temp, dependency_flags=()):
     compiler = shlex.split(os.environ.get('CXX', 'c++'))
     if not compiler:
         raise ValueError('empty CXX command')
     result = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
-    preprocess = preprocessor(args, compiler)
+    # A generated .ii has already consumed include and macro options.
+    # Clang reports them as unused with -Werror on a second pass.
+    pp_indices = {len(result) - 2, len(result) - 1}
+    translated = 0
+    preprocess = preprocessor([*args, '--hip-preprocess'] if dependency_flags else args, compiler)
+    if dependency_flags:
+        preprocess.extend(dependency_flags)
     # Dependency and preprocessing jobs need original paths and directives.
     # Option values such as "-MT -E" must not select a different phase.
     scan = iter(args)
@@ -181,8 +270,12 @@ def command(args, temp):
                 continue
             if arg == '-o':
                 output = value
+            if arg in ('-I', '-D', '-U', '-isystem', '-iquote', '-idirafter', '-imacros', '-include'):
+                pp_indices.update((len(result), len(result) + 1))
             result.extend([arg, value])
         elif arg.startswith('-') and arg != '-':
+            if arg.startswith(('-I', '-D', '-U', '-isystem', '-iquote')):
+                pp_indices.add(len(result))
             if arg in NO_LINK:
                 link = False
             if arg.startswith('-o') and len(arg) > 2:
@@ -213,6 +306,7 @@ def command(args, temp):
                 reset_language = True
             elif mode in ('hip', 'cuda'):
                 result.extend(lower(path, temp / str(len(sources)), mode == 'cuda', preprocess))
+                translated += 1
             elif mode == 'c++':
                 # Reset after this file so the compiler never parses an
                 # archive or an object from the link step as C++ source.
@@ -224,6 +318,8 @@ def command(args, temp):
         result.extend(['-include', header])
     if not sources:
         raise ValueError('no input files')
+    if preprocess and translated == len(sources):
+        result = [arg for i, arg in enumerate(result) if i not in pp_indices]
     if output and any(Path(output).resolve() == source.resolve() for source in sources):
         raise ValueError('output would overwrite an input file')
     if link:
@@ -286,7 +382,16 @@ def main(args):
         if '--genco' in args:
             return genco(args)
         with tempfile.TemporaryDirectory(prefix='hipcc-') as directory:
-            return subprocess.run(command(args, Path(directory))).returncode
+            temp = Path(directory)
+            args, flags, destination = dependency_job(args, temp)
+            status = subprocess.run(command(args, temp, flags)).returncode
+            if not status and destination is not None:
+                data = (temp / 'source.d').read_bytes()
+                if destination == '-':
+                    sys.stdout.buffer.write(data)
+                else:
+                    Path(destination).write_bytes(data)
+            return status
     except (ValueError, OSError) as exc:
         print(f'hipcc: {exc}', file=sys.stderr)
         return 1

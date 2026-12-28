@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,10 @@ int main() {
         (cwd / 'forced.cpp').write_text((ROOT / 'examples/vector_add.hip').read_text())
         (cwd / 'host.hip').write_text('int helper() { return 4; }')
         run(driver, '-xc++', '-c', 'host.hip', '-o', 'host.o')
+        run(driver, '-c', 'host.hip', '-o', 'hip_host.o')
+        run(driver, '-MMD', '-c', 'host.hip', '-o', 'host only.o')
+        if r'host\ only.o: host.hip' not in (cwd / 'host only.d').read_text():
+            raise RuntimeError('missing host-only HIP dependency rule')
         run(driver, '-x', 'hip', 'forced.cpp', '-xnone', 'host.o', '-o', 'forced')
         run(cwd / 'forced')
         (cwd / 'cuda.txt').write_text('int main() { return cudaDeviceSynchronize(); }')
@@ -219,6 +224,25 @@ int main() {
         deps = run(driver, '-M', 'bad.hip')
         if 'bad.hip' not in deps or 'hip_runtime.h' not in deps:
             raise RuntimeError('dependency scan did not use original source')
+        run(driver, '-c', 'macros.hip', '-I', headers, '-DFACTOR=7', '-MD', '-MP',
+            '-MFdeps.mk', '-MQ', 'build dir/kernel.o', '-MTalias', '-o', 'macros.o')
+        deps = (cwd / 'deps.mk').read_text()
+        for part in (r'build\ dir/kernel.o', 'alias', 'macros.hip', 'compute.h:', 'hip_runtime.h'):
+            if part not in deps or 'hipcc-' in deps:
+                raise RuntimeError(f'bad compile dependency rule: {deps}')
+        run(driver, '-MMD', '-MF', 'deps.mk', '-c', 'bad.hip', error='unsupported kernel argument')
+        if (cwd / 'deps.mk').read_text() != deps:
+            raise RuntimeError('failed translation replaced dependencies')
+        run(driver, '-MMD', '-c', 'host.hip', '-MFhost.hip', error='would overwrite')
+        run(driver, '-MMD', '-c', 'host.hip', 'forced.cpp', error='one source')
+        run(driver, '-MMD', '-c', '-xhip', '-', '-o', 'pipe.o',
+            source='#include "constants.h"\nint read_count(){return count;}', error='COUNT')
+        if (cwd / 'pipe.d').exists():
+            raise RuntimeError('failed host compilation published dependencies')
+        run(driver, '-MMD', '-c', '-xhip', '-', '-DCOUNT=11', '-o', 'pipe.o',
+            source='#include "constants.h"\nint read_count(){return count;}')
+        if 'constants.h' not in (cwd / 'pipe.d').read_text():
+            raise RuntimeError('stdin lost quoted include dependency')
         run(driver, '--genco', '-I', headers, '-DFACTOR=7', 'macros.hip', '-o', 'macros.bundle')
         if b'\napply p ' not in (cwd / 'macros.bundle').read_bytes():
             raise RuntimeError('preprocessed module lacks apply')
@@ -227,6 +251,21 @@ int main() {
         run(cwd / 'preprocessed')
 
         rmsnorm = ROOT / 'examples/rmsnorm.cpp'
+        if shutil.which('clang++'):
+            # Preserve system header semantics in expanded <cmath> and
+            # consume preprocessor-only options before compiling the .ii.
+            old = env.get('CXX')
+            env['CXX'] = 'clang++'
+            try:
+                run(driver, '-xhip', '-DROW_THREADS=64', '-MMD', '-Werror', '-c',
+                    rmsnorm, '-o', 'clang.o')
+            finally:
+                if old is None:
+                    del env['CXX']
+                else:
+                    env['CXX'] = old
+            if 'rmsnorm_kernel.h' not in (cwd / 'clang.d').read_text():
+                raise RuntimeError('Clang dependency rule lost device header')
         for width in (32, 128):
             run(driver, '-xhip', f'-DROW_THREADS={width}', rmsnorm, '-o', 'rmsnorm')
             run(cwd / 'rmsnorm')

@@ -64,7 +64,8 @@ common device queries, memory operations, streams, events, error codes
 and synchronization calls to Aurora HIP. The [CUDA test](../tests/cuda.cu)
 shows a triple-chevron launch on a named stream. The [cuBLAS client](../tests/cublas.cu)
 forms a Gram matrix with `cublasSgemm` and scales its columns in place
-with `cublasSdgmm`.
+with `cublasSdgmm`. It then applies a triangular matrix in place using
+`cublasStrmm` and recovers the scaled matrix with `cublasStrsm`.
 
 The same kernel subset and execution limits apply to both file types.
 Device properties expose the fields implemented by Aurora. Diagnostic
@@ -115,8 +116,19 @@ invocations for HIP and CUDA so that forced includes stay language-specific.
 tools/hipcc -MM -MF build/add.d -MT build/add.o examples/vector_add.hip
 ```
 
-Combined compilation and dependency flags like `-MMD` may refer to temporary
-files. For persistent generated sources, invoke `hipvk.py` directly.
+Use `-MD` or `-MMD` to record dependencies as part of a single-source
+HIP or CUDA compilation. This enables preprocessing. The dependency rule
+refers to the original input and its included headers. Use `-MF` for the
+dependency path, `-MT` for literal targets, `-MQ` for Make-quoted targets
+and `-MP` for phony header targets. A failed compiler invocation preserves
+the last successful dependency file. Host-only `.hip` files also work.
+
+```sh
+tools/hipcc -MMD -MP -MF build/rms.d -c -x hip -DROW_THREADS=64 examples/rmsnorm.cpp -o build/rms.o
+tools/hipcc build/rms.o -o build/rms
+```
+
+For persistent generated sources, invoke `hipvk.py` directly.
 AMD GPU target flags and device linking are unsupported.
 
 Run `python3 tests/test_driver.py build` for the end-to-end driver test.
