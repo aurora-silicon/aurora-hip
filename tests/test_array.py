@@ -11,6 +11,84 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_gemv(self):
+        rng = np.random.default_rng(276)
+        ctx = ar._context()
+        for batch, transpose in itertools.product(((), (3,)), (False, True)):
+            m, n = 13, 137
+            rows, inner = (n, m) if transpose else (m, n)
+            with (ar.Array(batch + (m, n)) as a, ar.Array(batch + (inner,)) as x,
+                  ar.Array(batch + (rows,)) as out):
+                name = 'gemv_batch' if batch else 'gemv'
+                with (patch.object(ctx, name, wraps=getattr(ctx, name)) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    result = ar.gemv(a, x, out, transpose=transpose, alpha=-.25, beta=.5)
+                    self.assertIs(result, out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                indices = (5, 8, 12) if batch else (5, 7, 10)
+                for slot, arr in zip(indices, (a, x, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                for _ in range(2):
+                    for arr in (a, x, out):
+                        arr.numpy()[:] = rng.integers(-5, 6, arr.shape)
+                    mat = a.numpy().swapaxes(-1, -2) if transpose else a.numpy()
+                    product = (mat @ x.numpy()[..., None])[..., 0]
+                    expected = -.25 * product + .5 * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                graph.close()
+                out.numpy().fill(np.nan)
+                ar.gemv(a, x, out, transpose=transpose)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), product)
+
+    def test_symv(self):
+        rng = np.random.default_rng(217)
+        for n, upper in itertools.product((1, 139), (False, True)):
+            with (ar.Array((n, n)) as a, ar.Array(n) as x, ar.Array(n) as out,
+                  ar.Array(n) as tmp):
+                with ar.capture() as graph:
+                    self.assertIs(ar.symv(a, x, tmp, upper=upper), tmp)
+                    ar.symv(a, tmp, out, upper=upper, alpha=.5, beta=-.25)
+                self.addCleanup(graph.close)
+                tmp.numpy().fill(np.nan)
+                tmp.close()
+                for _ in range(2):
+                    raw = rng.integers(-3, 4, a.shape).astype(np.float32)
+                    triangle = np.triu(raw) if upper else np.tril(raw)
+                    symmetric = triangle + triangle.T - np.diag(raw.diagonal())
+                    mask = np.tri(n, dtype=bool)
+                    a.numpy()[:] = np.where(mask.T if upper else mask, raw, np.nan)
+                    x.numpy()[:] = rng.integers(-4, 5, n)
+                    out.numpy()[:] = rng.integers(-2, 3, n)
+                    expected = .5 * (symmetric @ (symmetric @ x.numpy())) - .25 * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                graph.close()
+
+    def test_matvec_invalid(self):
+        with (ar.Array((3, 3)) as a, ar.Array(3) as x, ar.Array(3) as out,
+              ar.Array((3, 2)) as rectangular, ar.Array((1, 3, 3)) as batched,
+              ar.Array(3, np.float16) as half):
+            for fn in (ar.gemv, ar.symv):
+                with self.assertRaisesRegex(ValueError, 'distinct'):
+                    fn(a, x, x)
+                with self.assertRaisesRegex(ValueError, 'distinct'):
+                    fn(a, x, a)
+                with self.assertRaises(TypeError):
+                    fn(a, half, out)
+                for matrix, src, dst in ((rectangular, x, out), (x, x, out),
+                                         (a, a, out), (batched, x, out), (a, x, rectangular)):
+                    with self.assertRaises(ValueError):
+                        fn(matrix, src, dst)
+            x.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.symv(a, x, out)
+
     def test_symmetric_updates(self):
         rng = np.random.default_rng(312)
         for n, upper in itertools.product((1, 37), (True, False)):
@@ -37,6 +115,35 @@ class MappedArrays(unittest.TestCase):
                 ar.syr(out, out)
             with self.assertRaises(ValueError):
                 ar.syr2(x, out, out)
+
+    def test_syr2k(self):
+        rng = np.random.default_rng(675)
+        for batch, upper, trans in itertools.product(((), (3,)), (True, False), (True, False)):
+            n, k = 21, 9
+            shape = batch + ((k, n) if trans else (n, k))
+            with ar.Array(shape) as a, ar.Array(shape) as b, ar.Array(batch + (n, n)) as out:
+                with ar.capture() as graph:
+                    ar.syr2k(a, b, out, upper=upper, transpose=trans, alpha=.5, beta=-2)
+                self.addCleanup(graph.close)
+                out.numpy()[:] = rng.integers(-9, 9, out.shape)
+                for _ in range(2):
+                    x, y = a.numpy(), b.numpy()
+                    x[:] = rng.integers(-4, 4, shape)
+                    y[:] = rng.integers(-4, 4, shape)
+                    product = x.swapaxes(-1, -2) @ y if trans else x @ y.swapaxes(-1, -2)
+                    old = out.numpy().copy()
+                    expected = .5 * (product + product.swapaxes(-1, -2)) - 2 * old
+                    graph.replay()
+                    ar.synchronize()
+                    mask = np.tri(n, dtype=bool)
+                    np.testing.assert_array_equal(out.numpy(), np.where(mask.T if upper else mask,
+                                                                        expected, old))
+                graph.close()
+        with ar.Array((4, 4)) as a, ar.Array((4, 3)) as b:
+            with self.assertRaises(ValueError):
+                ar.syr2k(a, b, a)
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                ar.syr2k(a, a, a)
 
     def test_syrk(self):
         rng = np.random.default_rng(352)

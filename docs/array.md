@@ -71,6 +71,38 @@ FP32 calls use `hipblasSgemm`. FP16 calls use `hipblasHgemm` with binary16
 coefficients, FP32 accumulation and binary16 output. Check `ar.has_half()`
 before requesting HGEMM. An unsupported call raises an error.
 
+### Matrix-vector products
+
+`gemv(a, x, out, *, transpose=False, alpha=1, beta=0)` queues
+`out = alpha * op(a) @ x + beta * out`. For a row-major matrix of shape
+`(m, n)`, supply vectors of shape `(n,)` and `(m,)`. Set `transpose=True`
+to swap the required vector lengths and multiply by `a.T`. For strided
+batches, add a matching leading batch dimension to all three arrays.
+Each matrix uses its own vector.
+
+`symv(a, x, out, *, upper=False, alpha=1, beta=0)` uses the same update
+with one symmetric `(n, n)` matrix and two length-n vectors. By default
+it reads the lower triangle including the diagonal and reflects it across
+the diagonal. Select `upper=True` to read the upper triangle instead.
+The unused half can remain uninitialized.
+
+Both operations require FP32 arrays and return the supplied `out`, which
+must be distinct from the inputs. A zero beta ignores the previous output.
+Capture records the scalar values and the existing mapped addresses.
+These calls use hipBLAS directly without allocating transposed matrices
+or expanding a symmetric matrix.
+
+```python
+with ar.Array((3, 5)) as a, ar.Array(5) as x, ar.Array(3) as out:
+    a.numpy()[:] = np.arange(15, dtype=np.float32).reshape(3, 5)
+    x.numpy().fill(1)
+    ar.gemv(a, x, out, alpha=0.5)
+    ar.synchronize()
+    np.testing.assert_array_equal(out.numpy(), [5, 17.5, 30])
+```
+
+### Vector operations
+
 Level 1 calls flatten real or complex FP32 arrays in row-major order with unit increments.
 Paired arrays must have equal shapes and types. Updates queue on the GPU. Scalar
 reductions wait for their result and return a Python float or complex number.
@@ -293,6 +325,12 @@ a vector with itself. `ar.syr2(x, y, out, upper=False, alpha=1)` adds
 update the selected triangle of a matching square FP32 matrix in place
 and leave the other triangle unchanged. Captures reuse the arrays and
 keep the scalar value from recording time.
+
+`ar.syr2k(a, b, out, upper=False, transpose=False, alpha=1, beta=0)`
+accepts two matching FP32 matrices or batches. For each pair it computes
+`P = op(a) @ op(b).T` and writes `alpha * (P + P.T) + beta * out`
+to the selected triangle. Both inputs follow the same transpose flag.
+The operation queues a single strided batched dispatch.
 
 `ar.syrk(a, out, upper=False, transpose=False, alpha=1, beta=0)` updates
 the selected triangle of a mapped FP32 matrix. The update is

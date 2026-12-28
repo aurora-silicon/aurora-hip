@@ -29,6 +29,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgeam` | C = α op(A) + β op(B) | Independent transpose flags |
 | `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
+| `hipblasSsyr2k` | Update one triangle of C with two symmetric product terms | Column-major matrices |
+| `hipblasSsyr2kStridedBatched` | One symmetric rank-2k update per batch | Strides count floats |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
@@ -61,7 +63,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYMV,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -290,6 +292,47 @@ The CUDA adapter provides `cublasSsyrk`. [The SYRK tests](../tests/syrk.cpp)
 compare the entire output allocation with a CPU reference, including
 the unselected triangle and padding. They also check batched broadcasts,
 transposed storage, both pointer modes and graph replay.
+
+## FP32 symmetric rank-2k updates
+
+`hipblasSsyr2k` takes two matrices with the same logical dimensions.
+For X = op(A) and Y = op(B), each N × K, the selected triangle receives
+**C = α(XYᵀ + YXᵀ) + βC**. This includes both terms on the diagonal.
+The other triangle and the padding of C remain unchanged.
+
+Use column-major storage and `ldc >= max(1, N)`. The same transpose
+flag applies to A and B. Their leading dimensions may differ.
+
+| Flag | Stored A and B | Minimum lda and ldb |
+| --- | --- | --- |
+| `HIPBLAS_OP_N` | N × K | max(1, N) |
+| `HIPBLAS_OP_T` or `HIPBLAS_OP_C` | K × N | max(1, K) |
+
+For example, this computes the symmetric part of ABᵀ in the upper
+triangle, using host coefficients.
+
+```cpp
+const float alpha = 0.5f, beta = 0.0f;
+auto status = hipblasSsyr2k(handle, HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_N,
+                           n, k, &alpha, a, lda, b, ldb, &beta, c, ldc);
+```
+
+Keep C disjoint from A, B and any device coefficients. A zero alpha or
+K skips both input matrices. A zero beta skips the original values of C.
+Graph replay retains host coefficients and reads current device
+coefficients. With device coefficients and K > 0, provide both input
+matrices during capture, even when alpha is currently zero.
+
+`hipblasSsyr2kStridedBatched` adds a stride after each leading
+dimension and a final batch count. Strides count FP32 elements.
+Set either input stride to zero to share that matrix across batches.
+For multiple batches, use nonnegative strides and keep output spans
+disjoint, including the padding between columns. All batches use the
+same alpha and beta. One GPU dispatch processes the entire batch.
+
+[The SYR2K test](../tests/syr2k.cpp) compares both triangles and all
+three transpose flags with a double-precision reference. It also checks
+zero coefficients, K = 0 and graph replay with changed input values.
 
 ## FP32 triangular solves
 

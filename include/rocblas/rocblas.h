@@ -289,6 +289,42 @@ inline rocblas_status rocblas_sgemv(rocblas_handle h, rocblas_operation op, rocb
     return status(
         hipblasSgemv(aurora::rocblas::native(h), t, m, n, alpha, a, lda, x, ix, beta, y, iy));
 }
+inline rocblas_status rocblas_ssyr2k_strided_batched(
+    rocblas_handle h, rocblas_fill uplo, rocblas_operation trans, rocblas_int n, rocblas_int k,
+    const float* alpha, const float* a, rocblas_int lda, rocblas_stride sa,
+    const float* b, rocblas_int ldb, rocblas_stride sb, const float* beta,
+    float* c, rocblas_int ldc, rocblas_stride sc, rocblas_int batches) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t op;
+    if (!operation(trans, op) || (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper))
+        return rocblas_status_invalid_value;
+    const int rows = op == HIPBLAS_OP_N ? n : k;
+    if (n < 0 || k < 0 || batches < 0 || !validLd(lda, rows) || !validLd(ldb, rows) || !validLd(ldc, n))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    if (batches > 1 && n && (sa < 0 || sb < 0 || sc < rocblas_stride(n - 1) * ldc + n))
+        return rocblas_status_invalid_size;
+    return status(hipblasSsyr2kStridedBatched(native(h), fill, op, n, k, alpha, a, lda, sa,
+                                             b, ldb, sb, beta, c, ldc, sc, batches));
+}
+inline rocblas_status rocblas_ssyr2k(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
+                                     rocblas_int n, rocblas_int k, const float* alpha,
+                                     const float* a, rocblas_int lda, const float* b, rocblas_int ldb,
+                                     const float* beta, float* c, rocblas_int ldc) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t op;
+    if (!operation(trans, op) || (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper))
+        return rocblas_status_invalid_value;
+    const int rows = op == HIPBLAS_OP_N ? n : k;
+    if (n < 0 || k < 0 || !validLd(lda, rows) || !validLd(ldb, rows) || !validLd(ldc, n))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return status(hipblasSsyr2k(native(h), fill, op, n, k, alpha, a, lda, b, ldb, beta, c, ldc));
+}
 inline rocblas_status rocblas_sgeam(rocblas_handle h, rocblas_operation opA, rocblas_operation opB,
                                     rocblas_int m, rocblas_int n, const float* alpha,
                                     const float* a, rocblas_int lda, const float* beta,

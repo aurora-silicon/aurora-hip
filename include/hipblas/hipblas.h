@@ -113,6 +113,15 @@ hipblasStatus_t hipblasSgeam(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, const float* alpha,
                              const float* a, int lda, const float* beta, const float* b, int ldb,
                              float* c, int ldc);
+hipblasStatus_t hipblasSsyr2kStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, hipblasOperation_t transA,
+    int n, int k, const float* alpha, const float* a, int lda, hipblasStride strideA,
+    const float* b, int ldb, hipblasStride strideB, const float* beta, float* c,
+    int ldc, hipblasStride strideC, int batchCount);
+hipblasStatus_t hipblasSsyr2k(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                              hipblasOperation_t transA, int n, int k, const float* alpha,
+                              const float* a, int lda, const float* b, int ldb,
+                              const float* beta, float* c, int ldc);
 hipblasStatus_t hipblasSsyrk(hipblasHandle_t handle, hipblasFillMode_t uplo,
                              hipblasOperation_t transA, int n, int k, const float* alpha,
                              const float* a, int lda, const float* beta, float* c, int ldc);

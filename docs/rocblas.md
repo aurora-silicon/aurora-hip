@@ -14,7 +14,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
 | Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
-| Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched` |
+| Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
 New handles select the default stream and `rocblas_pointer_mode_host`.
@@ -50,6 +50,15 @@ increment. Both pointer modes support graph capture. See the
 selected triangle. Their increments can differ in magnitude and sign.
 The [rank-two update example](blas.md#fp32-symmetric-rank-two-updates)
 shows the storage convention. Both scalar pointer modes support replay.
+
+`rocblas_ssyr2k` applies one transpose flag to both inputs and updates
+the selected triangle of C. It accepts `rocblas_fill_upper` and
+`rocblas_fill_lower` with either host or device coefficients. The
+[rank-2k example](blas.md#fp32-symmetric-rank-2k-updates) shows the
+matrix dimensions and graph capture rules.
+`rocblas_ssyr2k_strided_batched` takes a stride in elements after
+each leading dimension and a final batch count. Either input may
+use stride zero. Output matrices must occupy separate spans.
 
 For column-major A of shape M × K, B of shape K × N and C of shape
 M × N, the following call computes C = A B. It assumes positive

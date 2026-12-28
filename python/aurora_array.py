@@ -102,10 +102,19 @@ class _Context:
             matrix = (_P, _I, c.c_longlong)
             return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, *matrix, *matrix, ref, *matrix, _I)
 
+        mv = (_FP, _P, _I, _P, _I, _FP, _P, _I)
+        self.gemv = _bind(blas, 'hipblasSgemv', _P, _I, _I, _I, *mv)
+        self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
+        stride = c.c_longlong
+        self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
+                                _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
         self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
                           _FP, _P, _I, _FP, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr2 = _bind(blas, 'hipblasSsyr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
+        self.syr2k = _bind(blas, 'hipblasSsyr2kStridedBatched', _P, _I, _I, _I, _I,
+                           _FP, _P, _I, c.c_longlong, _P, _I, c.c_longlong,
+                           _FP, _P, _I, c.c_longlong, _I)
         self.syrk = _bind(blas, 'hipblasSsyrkStridedBatched', _P, _I, _I, _I, _I,
                           _FP, _P, _I, c.c_longlong, _FP, _P, _I, c.c_longlong, _I)
         self.sbatch = batched('hipblasSgemmStridedBatched', _F)
@@ -336,6 +345,48 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False,
     return out
 
 
+def _matvec(a, x, out):
+    matrix, src, dst = map(_storage, (a, x, out))
+    if any(buf.dtype != np.float32 for buf in (matrix, src, dst)):
+        raise TypeError('matrix-vector products require float32 arrays')
+    if dst is matrix or dst is src:
+        raise ValueError('matrix-vector output must be distinct from inputs')
+    return matrix, src, dst
+
+
+def gemv(a, x, out, *, transpose=False, alpha=1, beta=0):
+    """Queue out = alpha * op(a) @ x + beta * out, optionally for matching batches."""
+    matrix, src, dst = _matvec(a, x, out)
+    if len(matrix.shape) not in (2, 3):
+        raise ValueError('expected a matrix or a batch of matrices')
+    batch = matrix.shape[:-2]
+    m, n = matrix.shape[-2:]
+    rows, inner = (n, m) if transpose else (m, n)
+    if src.shape != batch + (inner,) or dst.shape != batch + (rows,):
+        raise ValueError('incompatible gemv shapes')
+    ctx = _context()
+    # The same storage describes column-major A.T with leading dimension n.
+    args = (ctx.handle, 111 if transpose else 112, n, m, c.byref(_F(alpha)), matrix.ptr, n)
+    if batch:
+        ctx.gemv_batch(*args, m * n, src.ptr, 1, inner, c.byref(_F(beta)), dst.ptr, 1, rows, batch[0])
+    else:
+        ctx.gemv(*args, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
+def symv(a, x, out, *, upper=False, alpha=1, beta=0):
+    """Multiply a symmetric FP32 matrix by x using only its selected triangle."""
+    matrix, src, dst = _matvec(a, x, out)
+    n = src.size
+    if matrix.shape != (n, n) or src.shape != (n,) or dst.shape != (n,):
+        raise ValueError('expected a square matrix and two matching vectors')
+    ctx = _context()
+    # Row-major upper is column-major lower, and vice versa.
+    ctx.symv(ctx.handle, 122 if upper else 121, n, c.byref(_F(alpha)), matrix.ptr, n,
+             src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+    return out
+
+
 def geam(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1, beta=1):
     """Queue a weighted sum of two optionally transposed FP32 matrices."""
     x, y, z = map(_storage, (a, b, out))
@@ -382,24 +433,36 @@ def syr2(x, y, out, *, upper=False, alpha=1):
     return _symmetric_update((x, y), out, upper, alpha)
 
 
-def syrk(a, out, *, upper=False, transpose=False, alpha=1, beta=0):
-    """Update one triangle of out with alpha * op(a) @ op(a).T + beta * out."""
-    x, z = map(_storage, (a, out))
-    if x.dtype != np.float32 or z.dtype != np.float32:
-        raise TypeError('syrk requires float32 matrices')
-    if x is z:
-        raise ValueError('syrk output must be distinct from input')
+def _rank_k(matrices, out, upper, transpose, alpha, beta):
+    inputs = _vectors(*matrices)
+    x, z = inputs[0], _storage(out)
+    if z.dtype != np.float32:
+        raise TypeError('expected float32 output')
+    if z in inputs:
+        raise ValueError('output must be distinct from inputs')
     if len(x.shape) not in (2, 3):
         raise ValueError('expected a matrix or a batch of matrices')
     n, k = x.shape[-2:][::-1] if transpose else x.shape[-2:]
     if z.shape != x.shape[:-2] + (n, n):
-        raise ValueError('incompatible syrk output shape')
-    # Column-major BLAS sees A.T and writes the opposite triangle of C.T.
+        raise ValueError('incompatible symmetric output shape')
+    # Column-major BLAS sees the transposed inputs and opposite triangle.
     ctx = _context()
-    ctx.syrk(ctx.handle, 122 if upper else 121, 111 if transpose else 112,
-             n, k, c.byref(_F(alpha)), x.ptr, x.shape[-1], n * k,
-             c.byref(_F(beta)), z.ptr, n, n * n, x.shape[0] if len(x.shape) == 3 else 1)
+    fn = ctx.syrk if len(inputs) == 1 else ctx.syr2k
+    operands = [arg for t in inputs for arg in (t.ptr, t.shape[-1], n * k)]
+    fn(ctx.handle, 122 if upper else 121, 111 if transpose else 112,
+       n, k, c.byref(_F(alpha)), *operands, c.byref(_F(beta)),
+       z.ptr, n, n * n, x.shape[0] if len(x.shape) == 3 else 1)
     return out
+
+
+def syrk(a, out, *, upper=False, transpose=False, alpha=1, beta=0):
+    """Update one triangle of out with alpha * op(a) @ op(a).T + beta * out."""
+    return _rank_k((a,), out, upper, transpose, alpha, beta)
+
+
+def syr2k(a, b, out, *, upper=False, transpose=False, alpha=1, beta=0):
+    """Update one triangle with the scaled sum of op(a) @ op(b).T and its transpose."""
+    return _rank_k((a, b), out, upper, transpose, alpha, beta)
 
 
 class Graph:
