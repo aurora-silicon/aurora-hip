@@ -42,6 +42,30 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(result.stdout, '')
                 self.assertIn(message, result.stderr)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_shared_metadata(self, compile_shader):
+        for kind, mapped in [('unsigned int', 'uint'), ('float', 'float'), ('int', 'int')]:
+            source = f"""__global__ void f(float* a) {{
+                __shared__ int x[3][4];
+                __shared__ float y[2];
+                extern __shared__ {kind} scratch[];
+            }}"""
+            host = hipvk.translate(source)
+            glsl = compile_shader.call_args.args[0]
+            self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
+            self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
+            self.assertIn('56, true);', host)
+        for declaration in [
+            'extern __shared__ float a[1];',
+            'extern __shared__ float a[][2];',
+            '__shared__ float a[];',
+            '__shared__ float a[65536][65536];',
+            'extern __shared__ float a[]; extern __shared__ int b[];',
+        ]:
+            with self.subTest(declaration=declaration), self.assertRaises(ValueError):
+                hipvk.translate('__global__ void f(float* out) {' + declaration + '}')
+        self.assertEqual(compile_shader.call_count, 3)
+
     def test_argument_order_and_builtins(self):
         args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
         source, static_bytes, dynamic = hipvk.shader(args, """
@@ -128,7 +152,7 @@ class Frontend(unittest.TestCase):
     @unittest.skipUnless(shutil.which('clang++'), 'optional Clang HIP validation')
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_clang_validation(self, compile_shader):
-        for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip']:
+        for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip', 'tests/dynamic.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
         for body, message in [
             ('const int i = 0; i = 1;', 'Clang rejected'),

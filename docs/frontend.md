@@ -38,11 +38,13 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   ternaries, `if`, `else`, `for` and `return`. Use unsigned indices and
   constructor-style conversions such as `float(i)` and `int(threadIdx.x)`.
 - Declare static workgroup arrays at kernel scope with positive decimal
-  literal dimensions, for example `__shared__ float tile[8][8];`. Keep the
-  combined size within `sharedMemPerBlock`. The frontend does not check the
-  device's memory budget. All threads in the block must reach each
-  `__syncthreads()` together. This maps to GLSL `barrier()` for shared
-  memory. Do not use it to publish global buffer writes.
+  literal dimensions, for example `__shared__ float tile[8][8];`. One
+  additional array may take its length from the launch configuration
+  using `extern __shared__ float scratch[];`. Both forms support the
+  same 32-bit element types as kernel arguments.
+- All threads in the block must reach each `__syncthreads()` together.
+  This maps to GLSL `barrier()` for shared memory. Do not use it to
+  publish global buffer writes.
 - Integer `atomicAdd(&buffer[index], value)` maps to the GLSL atomic
   operation. Match the value's signedness to the destination element.
   See [the reduction test](../tests/reduce.hip) for a multi-block sum.
@@ -50,12 +52,30 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   `expf`, `exp2f`, `logf`, `log2f`, `powf`, `floorf`, `ceilf`, `fminf`,
   `fmaxf` and `fmaf`. They inherit GLSL precision and special-value behavior.
 - Host code can use `hipLaunchKernelGGL(name, grid, block, 0, nullptr, ...)`
-  or `name<<<grid, block[, shared[, stream]]>>>(...)`. Dynamic shared
-  bytes must be zero. The default stream and named streams created by
+  or `name<<<grid, block[, shared[, stream]]>>>(...)`. The default
+  stream and named streams created by
   `hipStreamCreate` share one Vulkan queue. Cross-stream work runs in
   submission order. Parenthesize launch fields containing top-level
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
+
+## Sizing dynamic shared memory
+
+Pass the dynamic byte count per block in the third launch field. For
+example, a kernel using one `float` per thread can launch with
+`kernel<<<blocks, threads, threads * sizeof(float)>>>(data);`.
+A dynamic array requires a positive multiple of four bytes. Kernels
+without one require zero. The runtime checks the sum of static and
+dynamic storage against the device's `sharedMemPerBlock`. Allocate
+enough elements for every index the kernel uses. The runtime cannot infer
+that bound. See [the dynamic array test](../tests/dynamic.hip) for a
+kernel that combines fixed and dynamic storage.
+
+The frontend counts static array bytes from the declared dimensions.
+It emits specialization ID 3 for the dynamic length in 32-bit words.
+Generated wrappers and `AURORA_HIP_2` runtime bundles carry the static
+byte count and a flag indicating whether the kernel declares dynamic
+storage. Regenerate older bundles before loading them.
 
 ## Optional Clang validation
 
