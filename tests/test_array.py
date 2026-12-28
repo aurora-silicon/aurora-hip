@@ -1,7 +1,11 @@
 """Check persistent mapped arrays against NumPy and verify the native call path."""
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import gc
 import itertools
+import os
 from pathlib import Path
+import select
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -847,6 +851,50 @@ class MappedArrays(unittest.TestCase):
             parent.close()
             with self.assertRaises(RuntimeError):
                 parent.write_dot(path)
+
+    def test_graph_dot_repeated_children(self):
+        # A tree expansion would print the leaf 4096 times. Every child
+        # wrapper closes before export, so only graph-owned data survives.
+        with tempfile.TemporaryDirectory() as tmp, ar.Array(8) as x:
+            path = Path(tmp) / 'nested.dot'
+            with ar.capture() as graph:
+                ar.scal(2, x)
+            try:
+                for _ in range(12):
+                    parent = ar.sequence(graph, graph)
+                    graph.close()
+                    graph = parent
+                graph.write_dot(path, parameters=True)
+                text = path.read_text()
+                self.assertEqual(text.count('subgraph cluster_'), 13)
+                self.assertEqual(text.count('Child graph '), 24)
+                self.assertEqual(text.count('grid='), 1)
+            finally:
+                graph.close()
+
+    def test_graph_dot_blocked_writer(self):
+        # Bound the pipe below the DOT file size. Once the first bytes
+        # arrive the export holds a snapshot, but must release the runtime
+        # lock so another thread can destroy the original graph.
+        with ar.Array(8) as x, ThreadPoolExecutor(max_workers=2) as workers:
+            with ar.capture() as graph:
+                for _ in range(1024):
+                    ar.scal(1.25, x)
+            self.addCleanup(graph.close)
+            reader, writer = os.pipe()
+            with os.fdopen(reader, 'rb') as data, os.fdopen(writer, 'wb') as dest:
+                capacity = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+                export = workers.submit(graph.write_dot, f'/proc/self/fd/{writer}', parameters=True)
+                self.assertTrue(select.select([reader], [], [], 5)[0])
+                dest.close()
+                self.assertFalse(export.done())
+                workers.submit(graph.close).result(timeout=5)
+                text = data.read()
+                export.result(timeout=5)
+                self.assertGreater(len(text), capacity)
+                self.assertEqual(text.count(b'grid='), 1024)
+                self.assertEqual(text.count(b' -> '), 1023)
+                self.assertTrue(text.endswith(b'}\n'))
 
     def test_capture_cleanup(self):
         with ar.Array(4) as a:
