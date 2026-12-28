@@ -152,8 +152,8 @@ ctest --test-dir build -R '^native_hip$' --output-on-failure
 ```
 
 This test compiles and runs the vector addition, attention, vector
-component, bit operation and kernel template clients without any Aurora headers or
-libraries. Eight rocPRIM, hipSPARSE and MIOpen clients receive SDK syntax checks only
+component, bit operation, packed half and kernel template clients without
+any Aurora headers or libraries. Nine library clients receive syntax checks only
 because their negative cases exercise Aurora-specific argument checks.
 The Apple GPU runtime has no ROCm SDK dependency.
 
@@ -191,6 +191,8 @@ unsupported features. Its checksums detect accidental file changes.
 It also reruns the vote and module clients with vote, ballot, FP16 and
 shuffle support disabled individually.
 
+The [spectral example](../examples/spectral.cpp) uses AMD hipFFT and
+hipBLAS to check batched 2D real transforms and complex products.
 The native [Poisson solver](../examples/poisson.cpp) requires hipSPARSE
 and hipBLAS. It solves a 29 × 23 finite-difference problem by conjugate
 gradients. The CPU constructs the right hand side from a known smooth

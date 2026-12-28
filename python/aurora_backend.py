@@ -15,6 +15,7 @@ from aurora_conv import conv2d
 from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
+from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
 
 
 def _eligible(*args, dtype=torch.float32):
@@ -29,7 +30,7 @@ def _eligible(*args, dtype=torch.float32):
 
 
 def _product_eligible(a, b):
-    return (_eligible(a, b) or
+    return (_eligible(a, b) or _eligible(a, b, dtype=torch.complex64) or
             (_eligible(a, b, dtype=torch.float16) and has_half()))
 
 
@@ -209,6 +210,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    **FFT_FUNCTIONS,
     F.max_pool2d: _max_pool, torch.max_pool2d: _max_pool,
     torch.ops.aten.max_pool2d.default: _max_pool,
     torch.ops.aten.max_pool2d_with_indices.default: _max_indices,
@@ -234,6 +236,8 @@ _METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    **{fn: {"input", "dim", "norm", "s" if fn.__name__.endswith("2") else "n"}
+       for fn in FFT_FUNCTIONS.values()},
     _max_pool: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode', 'return_indices'},
     _max_indices: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode'},
     _avg_pool: {'input', 'kernel_size', 'stride', 'padding', 'ceil_mode',

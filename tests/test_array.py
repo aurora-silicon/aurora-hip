@@ -133,7 +133,7 @@ class MappedArrays(unittest.TestCase):
                 ar.gemm(a, a, b)
 
     def test_dlpack_owns_mapping(self):
-        for dtype in (np.float32, np.float16, np.int32, np.uint32):
+        for dtype in (np.float32, np.float16, np.int32, np.uint32, np.complex64):
             with ar.Array((7, 5), dtype) as array:
                 array.numpy().fill(3)
                 if dtype == np.float32:

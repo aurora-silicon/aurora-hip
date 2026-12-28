@@ -42,7 +42,7 @@ The second call reads the first result on the GPU. NumPy operations on
 - `Array(shape, dtype=np.float32)` allocates uninitialized row-major storage
   with `hipMallocManaged`. Use positive dimensions, at most 2,147,483,647
   elements and a total allocation within the device's storage buffer limit.
-  Supported types are native float16, float32, int32 and uint32.
+  Supported types are native float16, float32, complex64, int32 and uint32.
 - `array.numpy()` returns a zero-copy CPU view and does not wait. **Call
   `ar.synchronize()` before reading or writing any array used by queued
   GPU work.** Synchronization waits for the whole device. Do not mutate
@@ -59,7 +59,7 @@ The second call reads the first result on the GPU. NumPy operations on
 
 ## Matrix and vector operations
 
-`gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False)`
+`gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False, adjoint_a=False, adjoint_b=False)`
 queues `out = alpha * op(a) @ op(b) + beta * out` and returns `out`.
 Use a common dtype and either three matrices or three rank-three arrays
 with equal batch counts. Batches use strided batched GEMM and transpose
@@ -142,3 +142,30 @@ Supply valid [CSR indices](sparse.md) for every replay. Shape and dtype
 checks happen on submission. Index contents are not read back for
 validation. The graph retains mapped storage so changes to values are
 visible on the next replay even after closing the temporary array.
+
+## Complex products and FFTs
+
+Use `np.complex64` for interleaved FP32 complex data. Complex GEMM accepts
+complex alpha and beta. Set `adjoint_a=True` or `adjoint_b=True` for a
+conjugate transpose. Each operand can have at most one of its transpose
+and adjoint flags set. The adjoint of a real matrix is its transpose.
+
+With the shared hipFFT target built, `from aurora_fft import fft` provides
+`fft(x, out, *, inverse=False, dimensions=1)`. The last one or two axes
+are transformed together, with preceding axes treated as batches. Use
+power-of-two sizes. Inverses are unnormalized. Complex transforms allow
+in-place operation. For real transforms use separate float32 and complex64
+arrays. The complex array has final dimension `N // 2 + 1` for a real
+width of N. See [hipFFT](fft.md) for Hermitian symmetry requirements.
+
+```python
+with ar.capture() as graph:
+    fft(signals, spectra)
+    ar.gemm(spectra, spectra, gram, adjoint_b=True, alpha=1 / signals.shape[-1])
+graph.replay()
+ar.synchronize()
+graph.close()
+```
+
+The [mapped FFT tests](../tests/test_mapped_fft.py) replay complex products
+and inverse real transforms after closing intermediate array wrappers.

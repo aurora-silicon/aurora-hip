@@ -9,9 +9,9 @@ products use the same bridge. The bridge needs PyTorch with
 `torch.library.custom_op`.
 
 - `mm` accepts `(M, K)` and `(K, N)` matrices and calls hipBLAS SGEMM
-  for FP32 or HGEMM for FP16.
+  for FP32, CGEMM for complex64 or HGEMM for FP16.
 - `bmm` accepts `(B, M, K)` and `(B, K, N)` tensors and calls strided
-  batched SGEMM or HGEMM in a single dispatch. Batch sizes must match. Use an
+  batched SGEMM, CGEMM or HGEMM in a single dispatch. Batch sizes must match. Use an
   expanded view to reuse one matrix across batches. The bridge uploads
   a zero-stride batch only once.
 
@@ -262,4 +262,30 @@ and weight gradients and all parameter updates at each step.
 
 ```sh
 PYTHONPATH=python python3 -B examples/train_graph.py
+```
+
+## Spectral models
+
+The compiler backend lowers `torch.fft` calls to `fft`, `ifft`, `rfft`,
+`irfft` and their 2D variants on power-of-two axes. Leading dimensions
+are batched. The bridge moves selected axes to the end before packing
+and restores their order afterwards. Real input uses FP32 and complex
+input uses complex64. Padding, truncation, autocast, other precisions and
+non-power-of-two transforms stay in PyTorch. Build the shared hipFFT and
+hipBLAS libraries and use a PyTorch environment with NumPy.
+
+The [bridge](../python/aurora_torch_fft.py) uses CPU operations for
+normalization and Hermitian projection of the boundary columns of an
+inverse real 2D input. The real forward gradient zero-fills omitted
+frequency bins before an inverse complex transform. The real inverse
+gradient doubles interior columns after a real forward transform.
+Both complex matrix gradients use conjugate transposes.
+
+The [spectral filter](../examples/train_spectral.py) learns periodic
+shifts and channel mixing from time-domain targets. It checks the
+prediction, loss, input gradients, complex weight gradients and updates
+against eager PyTorch, and counts hipFFT and batched CGEMM calls.
+
+```sh
+PYTHONPATH=python python3 -B examples/train_spectral.py
 ```

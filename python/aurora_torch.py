@@ -32,6 +32,10 @@ def _bind(lib, name, *types):
     return checked
 
 
+class _Complex(c.Structure):
+    _fields_ = [('x', F), ('y', F)]
+
+
 class _Backend:
     def __init__(self, directory):
         self.directory = directory
@@ -52,6 +56,7 @@ class _Backend:
             return gemm, batched
 
         self.gemm, self.batched = products('hipblasSgemm', F)
+        self.cgemm, self.cbatched = products('hipblasCgemm', _Complex)
         self.hgemm = self.hbatched = None
         capability = getattr(self.runtime, 'auroraHasHalf', None)
         if capability is not None:
@@ -66,7 +71,10 @@ class _Backend:
         output = a.new_empty((*a.shape[:-1], n))
         if not output.numel() or not k:
             return output.zero_()
-        if a.dtype == torch.float16:
+        if a.dtype == torch.complex64:
+            gemm, batched = self.cgemm, self.cbatched
+            one, zero = _Complex(1, 0), _Complex(0, 0)
+        elif a.dtype == torch.float16:
             if self.hgemm is None:
                 raise RuntimeError('Aurora Vulkan FP16 matrix multiplication is unavailable')
             # ctypes lacks a portable binary16 scalar. Pass the exact bits
@@ -91,7 +99,7 @@ class _Backend:
                 # A view expanded along the batch axis can share one GPU
                 # matrix. Other views are packed into consecutive matrices.
                 shared = tensor.ndim == 3 and tensor.stride(0) == 0
-                packed = (tensor[0] if shared else tensor).resolve_neg().contiguous()
+                packed = (tensor[0] if shared else tensor).resolve_conj().resolve_neg().contiguous()
                 buf = allocate(packed.nbytes)
                 self.copy(buf, packed.data_ptr(), packed.nbytes, 1)
                 return buf, 0 if shared else packed.shape[-2] * packed.shape[-1]
@@ -124,8 +132,8 @@ def has_half():
 def _validate(a, b, rank):
     if a.device.type != 'cpu' or b.device.type != 'cpu':
         raise ValueError('expected CPU tensors')
-    if a.dtype != b.dtype or a.dtype not in (torch.float32, torch.float16):
-        raise TypeError('expected matching float32 or float16 inputs')
+    if a.dtype != b.dtype or a.dtype not in (torch.float32, torch.float16, torch.complex64):
+        raise TypeError('expected matching float32, float16 or complex64 inputs')
     if a.layout != torch.strided or b.layout != torch.strided:
         raise ValueError('expected dense tensors')
     if a.ndim != rank or b.ndim != rank or a.shape[-1] != b.shape[-2]:
@@ -138,7 +146,7 @@ def _validate(a, b, rank):
 
 @torch.library.custom_op('aurora_hip::mm', mutates_args=())
 def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Compute a dense FP32 or FP16 product on Vulkan and return a CPU tensor."""
+    """Compute a dense FP32, complex64 or FP16 product on Vulkan and return a CPU tensor."""
     _validate(a, b, 2)
     return _backend().multiply(a, b)
 
@@ -151,7 +159,7 @@ def _fake(a, b):
 
 @torch.library.custom_op('aurora_hip::bmm', mutates_args=())
 def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Multiply two equal-size batches of dense FP32 or FP16 matrices on Vulkan."""
+    """Multiply two equal-size batches of dense FP32, complex64 or FP16 matrices on Vulkan."""
     _validate(a, b, 3)
     return _backend().multiply(a, b)
 
@@ -169,8 +177,8 @@ def _save(ctx, inputs, output):
 def _backward(ctx, grad):
     a, b = ctx.saved_tensors
     op = mm if a.ndim == 2 else bmm
-    return (op(grad, b.transpose(-2, -1)) if ctx.needs_input_grad[0] else None,
-            op(a.transpose(-2, -1), grad) if ctx.needs_input_grad[1] else None)
+    return (op(grad, b.mH) if ctx.needs_input_grad[0] else None,
+            op(a.mH, grad) if ctx.needs_input_grad[1] else None)
 
 
 mm.register_autograd(_backward, setup_context=_save)

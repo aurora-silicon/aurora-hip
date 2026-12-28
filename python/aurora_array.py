@@ -20,6 +20,14 @@ _FP = c.POINTER(_F)
 _local = threading.local()
 
 
+class _Complex(c.Structure):
+    _fields_ = [('x', _F), ('y', _F)]
+
+    def __init__(self, value):
+        z = complex(value)
+        super().__init__(z.real, z.imag)
+
+
 def _bind(lib, symbol, *types):
     fn = getattr(lib, symbol)
     fn.argtypes = types
@@ -72,6 +80,7 @@ class _Context:
             return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, _P, _I, _P, _I, ref, _P, _I)
 
         self.sgemm = product('hipblasSgemm', _F)
+        self.cgemm = product('hipblasCgemm', _Complex)
         self.hgemm = product('hipblasHgemm', _H)
 
         def batched(name, scalar):
@@ -80,6 +89,7 @@ class _Context:
             return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, *matrix, *matrix, ref, *matrix, _I)
 
         self.sbatch = batched('hipblasSgemmStridedBatched', _F)
+        self.cbatch = batched('hipblasCgemmStridedBatched', _Complex)
         self.hbatch = batched('hipblasHgemmStridedBatched', _H)
         create = _bind(blas, 'hipblasCreate', c.POINTER(_P))
         destroy = _bind(blas, 'hipblasDestroy', _P)
@@ -128,8 +138,8 @@ class Array:
         if not shape or any(d <= 0 for d in shape) or math.prod(shape) > 2**31 - 1:
             raise ValueError('expected positive dimensions and at most 2**31-1 elements')
         dtype = np.dtype(dtype)
-        if dtype not in (np.float32, np.float16, np.int32, np.uint32):
-            raise TypeError('expected float32, float16, int32 or uint32')
+        if dtype not in (np.float32, np.float16, np.int32, np.uint32, np.complex64):
+            raise TypeError('expected float32, float16, int32, uint32 or complex64')
         self._storage = _Storage(shape, dtype)
 
     def _get(self):
@@ -255,11 +265,16 @@ def _half(value):
     return _H(np.float16(value).view(np.uint16).item())
 
 
-def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
+def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False,
+         adjoint_a=False, adjoint_b=False):
     """Queue out = alpha * op(a) @ op(b) + beta * out and return out."""
     x, y, z = map(_storage, (a, b, out))
-    if x.dtype not in (np.float16, np.float32):
-        raise TypeError('matrix products require float16 or float32')
+    if (transpose_a and adjoint_a) or (transpose_b and adjoint_b):
+        raise ValueError('choose either transpose or adjoint per input')
+    op_a = 113 if adjoint_a else 112 if transpose_a else 111
+    op_b = 113 if adjoint_b else 112 if transpose_b else 111
+    if x.dtype not in (np.float16, np.float32, np.complex64):
+        raise TypeError('matrix products require float16, float32 or complex64')
     if not x.dtype == y.dtype == z.dtype:
         raise TypeError('matrix dtypes must match')
     if z is x or z is y:
@@ -267,12 +282,14 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
     if len(x.shape) not in (2, 3) or any(len(buf.shape) != len(x.shape) for buf in (y, z)):
         raise ValueError('expected all rank-two or all rank-three matrices')
     batch = x.shape[:-2]
-    m, k = x.shape[-2:][::-1] if transpose_a else x.shape[-2:]
-    inner, n = y.shape[-2:][::-1] if transpose_b else y.shape[-2:]
+    m, k = x.shape[-2:][::-1] if transpose_a or adjoint_a else x.shape[-2:]
+    inner, n = y.shape[-2:][::-1] if transpose_b or adjoint_b else y.shape[-2:]
     if k != inner or y.shape[:-2] != batch or z.shape != batch + (m, n):
         raise ValueError('incompatible matrix shapes')
     ctx = _context()
-    if x.dtype == np.float16:
+    if x.dtype == np.complex64:
+        product, scalar = (ctx.cbatch if batch else ctx.cgemm), _Complex
+    elif x.dtype == np.float16:
         if not ctx.half:
             raise RuntimeError('Aurora Vulkan FP16 matrix multiplication is unavailable')
         product, scalar = (ctx.hbatch if batch else ctx.hgemm), _half
@@ -283,7 +300,7 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
         rows, cols = buf.shape[-2:]
         return (buf.ptr, cols, rows * cols) if batch else (buf.ptr, cols)
 
-    product(ctx.handle, 112 if transpose_b else 111, 112 if transpose_a else 111,
+    product(ctx.handle, op_b, op_a,
             n, m, k, c.byref(scalar(alpha)), *matrix(y), *matrix(x),
             c.byref(scalar(beta)), *matrix(z), *batch)
     return out

@@ -24,6 +24,7 @@ ctest --test-dir build --output-on-failure
 ./build/attention_graph
 ./build/poisson
 ./build/diffusion
+./build/spectral
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```
@@ -57,12 +58,12 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
-  and FP16/FP32 matrix products.
+  and FP16, FP32 and complex FP32 matrix products.
 - [MIOpen](docs/miopen.md) for FP32 grouped convolutions, pooling, activations, softmax and their gradients.
 - [rocPRIM](docs/scan.md) for device-wide scans, reductions and stable selection.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
-- [hipFFT](docs/fft.md) for batched 1D real and complex transforms
-  and 2D complex transforms with power-of-two dimensions.
+- [hipFFT](docs/fft.md) for batched 1D and 2D real and complex transforms
+  with power-of-two dimensions.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR products with dense vectors and matrices.
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
@@ -78,9 +79,14 @@ throughput claims.
 
 ## Optional compiler integrations
 
-[PyTorch graph lowering](docs/torch.md) supports selected CPU FP16 and FP32 matrix
-operations, FP32 convolution, pooling, activations and attention through `torch.compile`.
-The [convolution classifier](examples/train_conv.py), [causal attention model](examples/train_attention.py) and [sparse graph classifier](examples/train_graph.py) check training against eager PyTorch. A [Triton adapter](docs/triton.md)
+[PyTorch graph lowering](docs/torch.md) supports selected FP16, FP32 and
+complex64 products, FFTs, FP32 convolution, pooling, activations and
+attention through `torch.compile` on CPU tensors. The training examples
+compare a [convolution classifier](examples/train_conv.py),
+[causal attention model](examples/train_attention.py),
+[spectral filter](examples/train_spectral.py) and
+[sparse graph classifier](examples/train_graph.py) with eager PyTorch.
+A [Triton adapter](docs/triton.md)
 targets one-dimensional pointwise kernels and row reductions, including
 [softmax](examples/triton_softmax.py). These optional checks can
 use different Python environments.
