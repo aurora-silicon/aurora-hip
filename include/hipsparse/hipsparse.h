@@ -18,6 +18,7 @@ enum hipsparseOrder_t {
     HIPSPARSE_ORDER_COL = 1,
     HIPSPARSE_ORDER_ROW = 2
 };
+enum hipsparseSDDMMAlg_t { HIPSPARSE_SDDMM_ALG_DEFAULT = 0 };
 enum hipsparseSpMMAlg_t {
     HIPSPARSE_SPMM_ALG_DEFAULT = 0,
     HIPSPARSE_SPMM_COO_ALG1 = 1,
@@ -125,4 +126,17 @@ hipsparseStatus_t hipsparseSpMM(
     hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
     hipsparseConstSpMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
     hipsparseDnMatDescr_t matC, hipDataType compute, hipsparseSpMMAlg_t alg, void* workspace);
+
+hipsparseStatus_t hipsparseSDDMM_bufferSize(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, size_t* bytes);
+hipsparseStatus_t hipsparseSDDMM_preprocess(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, void* workspace);
+hipsparseStatus_t hipsparseSDDMM(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, void* workspace);
 }

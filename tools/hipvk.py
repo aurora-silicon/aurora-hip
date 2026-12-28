@@ -1212,7 +1212,7 @@ def template_parameters(text):
     return parameters
 
 
-def template_arguments(name, parameters, text):
+def template_arguments(name, parameters, text, *, target='kernel'):
     items = text.split(',')
     if len(items) != len(parameters):
         raise ValueError(f'{name}: expected {len(parameters)} explicit template argument(s)')
@@ -1222,7 +1222,7 @@ def template_arguments(name, parameters, text):
         if kind == 'type':
             concrete = TEMPLATE_TYPES.get(spelling)
             if concrete is None:
-                raise ValueError(f'{name}: unsupported kernel template type {spelling!r}')
+                raise ValueError(f'{name}: unsupported {target} template type {spelling!r}')
             result.append(concrete)
         else:
             # The declared parameter determines signedness, even for <32u>
@@ -1292,6 +1292,27 @@ def deduction_wrappers(name, param, params, inferred):
     return result
 
 
+def template_clones(source, masked, sig, end, name_group, parameters, instances):
+    # Keep comments and literals intact so normal validation still sees
+    # unsupported literals. Only replace whole tokens in the masked code.
+    # A parameter named x must not replace the component in threadIdx.x.
+    identifier = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
+    tokens = [token for token in identifier.finditer(masked, sig.start(), end)
+              if token[0] in parameters or token.start() == sig.start(name_group)]
+    clones = []
+    for values, instance in instances.items():
+        bindings = dict(zip(parameters, values))
+        bindings[sig[name_group]] = instance
+        clone = []
+        start = sig.start()
+        for token in tokens:
+            clone.extend([source[start:token.start()], bindings[token[0]]])
+            start = token.end()
+        clone.append(source[start:end])
+        clones.append(''.join(clone))
+    return clones
+
+
 def specialize_templates(source, masked, preprocessed, expressions=None):
     """Resolve launch types before the normal kernel and host passes."""
     edits = []
@@ -1348,23 +1369,7 @@ def specialize_templates(source, masked, preprocessed, expressions=None):
             continue
         if not instances:
             raise ValueError(f'{name}: kernel template requires an explicit launch in the same file')
-        # Keep comments and literals intact so normal validation still sees
-        # unsupported literals. Only replace whole tokens in the masked code.
-        # A parameter named x must not replace the component in threadIdx.x.
-        identifier = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
-        tokens = [token for token in identifier.finditer(masked, sig.start(), end)
-                  if token[0] in parameters or token.start() == sig.start(1)]
-        clones = []
-        for values, instance in instances.items():
-            bindings = dict(zip(parameters, values))
-            bindings[name] = instance
-            clone = []
-            start = sig.start()
-            for token in tokens:
-                clone.extend([source[start:token.start()], bindings[token[0]]])
-                start = token.end()
-            clone.append(source[start:end])
-            clones.append(''.join(clone))
+        clones = template_clones(source, masked, sig, end, 1, parameters, instances)
         if inferred:
             clones.extend(deduction_wrappers(dispatcher, next(iter(parameters)), sig[2], inferred))
         edits.append((header.start(), end, '\n'.join(clones)))
@@ -1381,6 +1386,96 @@ def specialize_templates(source, masked, preprocessed, expressions=None):
     return source, mask_source(source)
 
 
+def infer_helper_type(name, parameters, formals, actual, caller, kernel, prefix):
+    """Deduce one scalar type only from direct, typed arguments."""
+    error = f'{name}: use explicit device helper template arguments'
+    if list(parameters.values()) != ['type']:
+        raise ValueError(error)
+    param = next(iter(parameters))
+    candidates = set()
+    bindings = {a.name: a for a in arguments(caller[2 if kernel else 3], helper=not kernel)}
+    for formal, expr in zip(formals, actual):
+        if not re.fullmatch(rf'\s*(?:const\s+)?{param}\s+{IDENT}\s*', formal):
+            continue
+        ref = re.fullmatch(rf'({IDENT})\s*(\[[^\[\]]+\])?', expr)
+        arg = bindings.get(ref[1]) if ref else None
+        if not arg or arg.pointer != bool(ref[2]) or arg.shader_type not in ('int', 'uint', 'float'):
+            raise ValueError(error)
+        if re.search(rf'\b(?:{TYPE}|bool|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+{arg.name}\b', prefix):
+            raise ValueError(error + ' (shadowed parameter)')
+        candidates.add('unsigned' if arg.shader_type == 'uint' else arg.shader_type)
+    if len(candidates) != 1:
+        raise ValueError(error + ' (no unique deduced type)')
+    return (candidates.pop(),)
+
+
+def specialize_helpers(source, masked):
+    # Work backwards. When a caller is itself a template, its concrete
+    # clones supply all the types needed by earlier helper definitions.
+    headers = re.compile(rf'\btemplate\s*<([^;{{}}]*?)>\s*(?={DEVICE_MARKER}\b)')
+    generic = re.compile(
+        rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
+        rf'({TYPE}|{IDENT})\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
+    markers = re.compile(rf'\b(?:__global__|{DEVICE_MARKER})\b')
+    for header in reversed(list(headers.finditer(masked))):
+        parameters = template_parameters(header[1])
+        sig = generic.match(masked, header.end())
+        if not sig:
+            raise ValueError('expected scalar __device__ template definition')
+        result, name, params = sig.groups()
+        if not re.fullmatch(TYPE, result) and parameters.get(result) != 'type':
+            raise ValueError(f'{name}: device helper requires a 32-bit scalar result')
+        if (name in parameters or name.startswith(('hipvk_', '__')) or name in MATH
+                or name in ATOMICS or name in BUILTINS or name in BIT_OPS):
+            raise ValueError(f'{name}: reserved device helper template name')
+        end = body_end(masked, sig, name)
+        validate_source(masked[:header.start()], masked[header.start():end])
+        formals = params.split(',') if params.strip() else []
+        calls = re.compile(rf'\b{name}\b(?:\s*<([^;{{}}<>]*)>)?\s*(?=\()')
+        instances = {}
+        edits = []
+        # Scan device bodies only. A same-named call in host C++ must stay intact.
+        for marker in markers.finditer(masked):
+            kernel = marker[0] == '__global__'
+            caller = (SIGNATURE if kernel else generic).match(masked, marker.start())
+            if not caller:
+                continue
+            if caller[1 if kernel else 2] == name and caller.start() != sig.start():
+                raise ValueError(f'{name}: duplicate device helper template name')
+            stop = body_end(masked, caller, caller[1 if kernel else 2])
+            for call in calls.finditer(masked, caller.end(), stop):
+                if call.start() < end:
+                    raise ValueError(f'device helper {name} must be defined before use')
+                # An inner call such as scale<T, 3>(x) has a comma in
+                # its template argument list, not in the outer call.
+                text = re.sub(rf'\b{IDENT}\s*<[^()<>;{{}}]*>\s*(?=\()',
+                              lambda m: m[0].replace(',', ' '), masked[call.end():stop])
+                actual, _ = call_arguments(text, 0, name)
+                if actual == ['']:
+                    actual = []
+                if len(actual) != len(formals) or not all(actual):
+                    raise ValueError(f'{name}: expected {len(formals)} device helper arguments')
+                if call[1] is None:
+                    values = infer_helper_type(name, parameters, formals, actual, caller, kernel,
+                                               masked[caller.end():call.start()])
+                else:
+                    values = template_arguments(name, parameters, call[1], target='device helper')
+                if '__half' in values:
+                    raise ValueError(f'{name}: device helper templates require 32-bit scalar types')
+                suffix = '_'.join(values)
+                instance = instances.setdefault(values, f'aurora_helper_{name}_{suffix}')
+                edits.append((call.start(), call.end(), instance))
+        clones = template_clones(source, masked, sig, end, 2, parameters, instances)
+        parts = [source[:header.start()], '\n'.join(clones)]
+        start = end
+        for left, right, replacement in edits:
+            parts.extend([source[start:left], replacement])
+            start = right
+        source = ''.join(parts) + source[start:]
+        masked = mask_source(source)
+    return source, masked
+
+
 def mask_source(source):
     return NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
 
@@ -1390,6 +1485,7 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
     """Visit compiled kernels in source order, optionally retaining host spans."""
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
     source, masked = specialize_templates(source, mask_source(source), preprocessed, expressions)
+    source, masked = specialize_helpers(source, masked)
     names = set()
     helpers = {}
     declarations = []

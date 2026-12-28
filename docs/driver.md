@@ -223,12 +223,14 @@ tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
 
 ## ROCm library clients
 
-The driver maps `-lrocblas` and `-lrocfft` to Aurora's BLAS and FFT
+The driver maps `-lrocblas`, `-lrocfft`, `-lrocsparse` and `-lrocsolver` to Aurora’s library
 implementations. Use the same source files with AMD hipcc to compare
 the supported APIs. The optional native test links each program to
 the corresponding AMD library without adding Aurora include paths.
 
 ```sh
+tools/hipcc examples/restore.cpp -lrocsparse -lrocsolver -lrocblas -o build/restore
+tools/hipcc examples/recommend.cpp -lhipsparse -o build/recommend
 tools/hipcc examples/rocblas_covariance.cpp -lrocblas -o build/covariance
 tools/hipcc examples/rocfft_volume.cpp -lrocfft -o build/impulses
 tools/hipcc examples/register_volume.hip -lhipfft -lhipblas -o build/registration

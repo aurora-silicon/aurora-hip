@@ -123,6 +123,42 @@ Device coefficients are supported outside capture, with the same wait
 as SpMV. [The SpMM test](../tests/spmm.cpp) checks padded mixed layouts,
 a transposed right operand and graph replay against dense CPU products.
 
+## Sampled dense products
+
+`hipsparseSDDMM` updates only the entries already stored in a CSR matrix C.
+For each stored slot p at (i, j), it computes
+**C.values[p] = α (op(A) × op(B))[i, j] + β C.values[p]**.
+A and B are dense FP32 matrices. Either can use row-major or column-major
+storage with padding, and either can be independently transposed. The
+effective dimensions must be M × K and K × N for an M × N CSR matrix.
+
+The GPU finds each slot’s row by searching the CSR row offsets. Empty rows
+need no work, and repeated column indices keep their individual β terms.
+The kernel leaves both index arrays unchanged and never materializes the
+full dense product. A zero β skips the old value. A zero α or K scales
+only the stored values by β. Keep the values disjoint from the dense
+matrices, index arrays and device coefficients.
+
+For example, to sample A × Bᵀ with a known valid CSR structure, use
+the following call with host coefficients.
+
+```cpp
+const float alpha = 1, beta = 0;
+auto status = hipsparseSDDMM(handle, HIPSPARSE_OPERATION_NON_TRANSPOSE,
+                            HIPSPARSE_OPERATION_TRANSPOSE, &alpha, A, B,
+                            &beta, C, HIP_R_32F, HIPSPARSE_SDDMM_ALG_DEFAULT, nullptr);
+```
+
+For optional index validation, pass the same operands to
+`hipsparseSDDMM_bufferSize` with a final `size_t*` argument. Allocate
+the returned byte count separately and pass that device pointer last to
+`hipsparseSDDMM_preprocess`. Validation requires four bytes for a nonzero
+row count and synchronizes the selected stream. Execution needs no
+workspace. Host-mode execution supports graph capture with fixed
+coefficients and pointers. Replay reads the current contents of those
+buffers, including the previous result when β is nonzero. Use device
+coefficients and preprocessing outside capture.
+
 ## CUDA source adapter
 
 Include `<cusparse.h>` and link with the driver's `-lcusparse` alias.

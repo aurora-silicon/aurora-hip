@@ -195,6 +195,59 @@ class Frontend(unittest.TestCase):
         self.assertIn('hipvk_fn_weighted(v_values[hipvk_offset_0 + (v_i)]', second)
         self.assertIn('{values}, {aurora::bits(weight), aurora::bits(n), aurora::bits(pivot)}', host)
 
+    def test_device_helper_templates(self):
+        source = (Path(__file__).parent / 'helper_template.hip').read_text()
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((name, len(args), info.static_bytes)))
+        self.assertEqual(kernels, [('hipvk_spec_transform_float', 4, 0),
+                                   ('hipvk_spec_transform_int', 4, 0), ('scale_index', 2, 0)])
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_specialized_helper_reuse(self, compile_shader):
+        source = """
+            template<class T, int K> __device__ T scale(T x) { return x * T(K); }
+            template<typename V> __device__ V twice(V x) { return scale<V, 2>(x); }
+            __global__ void apply(float* data, float base) {
+                data[0] = twice(data[0]) + twice(base) + twice<float>(scale<float, 3>(base));
+            }
+            __global__ void other(int* a) { a[0] = twice(a[1]); }
+            // twice<double>(1.0)
+            float host_call() { return twice<float>(1.0f); }
+        """
+        host = hipvk.translate(source)
+        self.assertIn('return twice<float>(1.0f);', host)
+        self.assertIn('// twice<double>(1.0)', host)
+        self.assertNotIn('__device__', host)
+        first, second = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertEqual(first.count('float hipvk_fn_aurora_helper_twice_float('), 1)
+        self.assertIn('hipvk_fn_aurora_helper_scale_float_3', first)
+        self.assertNotIn('aurora_helper_twice_int', first)
+        self.assertIn('hipvk_fn_aurora_helper_scale_int_2', second)
+        self.assertNotIn('aurora_helper_scale_float', second)
+
+    def test_helper_template_diagnostics(self):
+        definition = 'template<class T> __device__ T pick(T a, T b) { return a + b; }'
+        kernel = '__global__ void k(float* x, int i) { x[0] = CALL; }'
+        for call, error in [
+            ('pick(x[0], i)', 'no unique deduced type'),
+            ('pick(x[0], x[1] + x[2])', 'explicit device helper'),
+            ('pick<float>(x[0])', 'expected 2 device helper arguments'),
+            ('pick<double>(x[0], x[1])', 'unsupported device helper template type'),
+            ('pick<half>(x[0], x[1])', '32-bit scalar'),
+        ]:
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, error):
+                hipvk.translate(definition + kernel.replace('CALL', call))
+        call = kernel.replace('CALL', 'pick<float>(x[0], x[1])')
+        with self.assertRaisesRegex(ValueError, 'defined before use'):
+            hipvk.translate(call + definition)
+        with self.assertRaisesRegex(ValueError, 'defined before use'):
+            hipvk.translate(definition.replace('a + b', 'pick<T>(a, b)') + call)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            hipvk.translate(definition + definition + call)
+        with self.assertRaisesRegex(ValueError, 'shadowed'):
+            hipvk.translate(definition + kernel.replace('x[0] = CALL;', '{float i = 1.0f; x[0] = pick(i, i);}'))
+
     @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
     def test_invalid_helpers(self, compile_shader):
         helper = '__device__ float f(float x) { return x; }'

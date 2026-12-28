@@ -108,6 +108,9 @@ It checks every circular shift against a direct spatial calculation.
   These source adapters use Aurora's FFT and BLAS libraries.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR products with dense vectors and matrices.
+- [rocSPARSE](docs/rocsparse.md) for staged CSR products and v2 SpMV, and
+  [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
+  See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
 
 ## Scope

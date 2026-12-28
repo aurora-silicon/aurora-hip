@@ -99,6 +99,8 @@ int main() {
             ('examples/register_volume.hip', ['-lhipfft', '-lhipblas']),
             ('examples/rocfft_volume.cpp', ['-lrocfft']),
             ('examples/rocblas_covariance.cpp', ['-lrocblas']),
+            ('examples/recommend.cpp', ['-lhipsparse']),
+            ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver']),
             ('examples/assemble.cpp', ['-lrocprim']),
             ('examples/trajectories.cpp', ['-lhipblas', '-lrocprim']),
             ('examples/voxelize.hip', ['-lrocprim']),

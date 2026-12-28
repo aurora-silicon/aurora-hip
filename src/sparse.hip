@@ -1,7 +1,12 @@
 #include <hipsparse/hipsparse.h>
 
 #include <algorithm>
+#include <atomic>
 #include <new>
+
+// A v2 SpMV analysis describes the index structure, independent of values.
+// Never reuse a completed analysis if a later descriptor reuses its address.
+static std::atomic<uint64_t> nextStructure{1};
 
 struct hipsparseSpMatDescr_st {
     unsigned rows, cols, nnz;
@@ -9,6 +14,7 @@ struct hipsparseSpMatDescr_st {
     int* offsets;
     int* columns;
     float* values;
+    uint64_t structure = nextStructure.fetch_add(1, std::memory_order_relaxed);
 };
 
 namespace {
@@ -322,6 +328,8 @@ hipsparseStatus_t hipsparseCsrSetPointers(hipsparseSpMatDescr_t mat, void* offse
                                           void* columns, void* values) {
     if (!mat || (mat->rows && !offsets) || (mat->nnz && (!columns || !values)))
         return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (mat->offsets != offsets || mat->columns != columns)
+        mat->structure = nextStructure.fetch_add(1, std::memory_order_relaxed);
     mat->offsets = static_cast<int*>(offsets);
     mat->columns = static_cast<int*>(columns);
     mat->values = static_cast<float*>(values);
@@ -524,4 +532,121 @@ hipsparseStatus_t hipsparseSpMM(
                                      trans ? b->colStride() : b->rowStride(),
                                      trans ? b->rowStride() : b->colStride(),
                                      c->rowStride(), c->colStride(), scaleA, scaleC));
+}
+
+// Workspace queries have no coefficient arguments. Validate shape without
+// dereferencing device-mode scalars or synchronizing the selected stream.
+extern "C" uint64_t auroraSpmvStructure(hipsparseConstSpMatDescr_t mat,
+                                        hipsparseConstDnVecDescr_t x,
+                                        hipsparseConstDnVecDescr_t y) {
+    if (!mat || !x || !y || static_cast<const Vector*>(x)->size != mat->cols ||
+        static_cast<const Vector*>(y)->size != mat->rows) return 0;
+    return mat->structure;
+}
+
+namespace {
+hipsparseStatus_t checkSDDMM(hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB,
+                              const void* alpha, const Matrix* a, const Matrix* b, const void* beta,
+                              hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSDDMMAlg_t alg,
+                              Span scratch = {}) {
+    if (!h) return HIPSPARSE_STATUS_NOT_INITIALIZED;
+    const bool ta = opA == HIPSPARSE_OPERATION_TRANSPOSE;
+    const bool tb = opB == HIPSPARSE_OPERATION_TRANSPOSE;
+    if ((!ta && opA != HIPSPARSE_OPERATION_NON_TRANSPOSE) ||
+        (!tb && opB != HIPSPARSE_OPERATION_NON_TRANSPOSE) ||
+        compute != HIP_R_32F || alg != HIPSPARSE_SDDMM_ALG_DEFAULT)
+        return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    if (!a || !b || !c || !alpha || !beta || (ta ? a->cols : a->rows) != c->rows ||
+        (tb ? b->rows : b->cols) != c->cols || (ta ? a->rows : a->cols) != (tb ? b->cols : b->rows))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (!c->rows) return HIPSPARSE_STATUS_SUCCESS;
+    Span out{c->values, c->nnz};
+    if (!out.valid() || !scratch.valid() || out.overlaps(scratch))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    const bool device = static_cast<Context*>(h)->mode == HIPSPARSE_POINTER_MODE_DEVICE;
+    for (auto input : {a->span(), b->span(), Span{c->offsets, size_t(c->rows) + 1},
+                       Span{c->columns, c->nnz}, Span{const_cast<void*>(alpha), size_t(device)},
+                       Span{const_cast<void*>(beta), size_t(device)}}) {
+        if (!input.valid() || out.overlaps(input) || scratch.overlaps(input))
+            return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+// Search the row ends for each stored slot. Repeated offsets skip empty rows,
+// and duplicate columns still have distinct writers and independent beta terms.
+__global__ void csr_sddmm(const int* offsets, const int* columns, float* values,
+                          const float* lhs, const float* rhs, unsigned rows, unsigned cols,
+                          unsigned nnz, int base, unsigned inner, unsigned ar, unsigned ac,
+                          unsigned br, unsigned bc, float alpha, float beta) {
+    for (unsigned p = blockIdx.x * blockDim.x + threadIdx.x; p < nnz; p += gridDim.x * blockDim.x) {
+        unsigned lo = 0u;
+        unsigned hi = rows;
+        int slot = int(p) + base;
+        while (lo < hi) {
+            unsigned mid = lo + (hi - lo) / 2u;
+            if (offsets[mid + 1u] <= slot) lo = mid + 1u;
+            else hi = mid;
+        }
+        int index = columns[p];
+        if (lo < rows && offsets[lo] <= slot && index >= base && unsigned(index) < cols + unsigned(base)) {
+            unsigned col = unsigned(index - base);
+            float sum = 0.0f;
+            for (unsigned k = 0u; k < inner; ++k)
+                sum += lhs[lo * ar + k * ac] * rhs[k * br + col * bc];
+            float result = alpha * sum;
+            if (beta != 0.0f) result += beta * values[p];
+            values[p] = result;
+        }
+    }
+}
+} // namespace
+
+hipsparseStatus_t hipsparseSDDMM_bufferSize(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, size_t* bytes) {
+    if (!bytes) return HIPSPARSE_STATUS_INVALID_VALUE;
+    auto result = checkSDDMM(handle, opA, opB, alpha, static_cast<const Matrix*>(matA),
+                             static_cast<const Matrix*>(matB), beta, matC, compute, alg);
+    if (result == HIPSPARSE_STATUS_SUCCESS) *bytes = matC->rows ? sizeof(unsigned) : 0;
+    return result;
+}
+
+hipsparseStatus_t hipsparseSDDMM_preprocess(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, void* workspace) {
+    auto result = checkSDDMM(handle, opA, opB, alpha, static_cast<const Matrix*>(matA),
+                             static_cast<const Matrix*>(matB), beta, matC, compute, alg, {workspace, 1});
+    if (result != HIPSPARSE_STATUS_SUCCESS || !matC->rows) return result;
+    return preprocess(static_cast<Context*>(handle)->stream, matC, workspace);
+}
+
+hipsparseStatus_t hipsparseSDDMM(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstDnMatDescr_t matA, hipsparseConstDnMatDescr_t matB, const void* beta,
+    hipsparseSpMatDescr_t matC, hipDataType compute, hipsparseSDDMMAlg_t alg, void*) {
+    auto a = static_cast<const Matrix*>(matA);
+    auto b = static_cast<const Matrix*>(matB);
+    auto result = checkSDDMM(handle, opA, opB, alpha, a, b, beta, matC, compute, alg);
+    if (result != HIPSPARSE_STATUS_SUCCESS || !matC->nnz) return result;
+    auto& ctx = *static_cast<Context*>(handle);
+    float scale, bias;
+    result = coefficients(ctx, alpha, beta, scale, bias);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    const bool ta = opA == HIPSPARSE_OPERATION_TRANSPOSE;
+    const bool tb = opB == HIPSPARSE_OPERATION_TRANSPOSE;
+    const unsigned inner = ta ? a->rows : a->cols;
+    const unsigned grid = groups(matC->nnz);
+    if (!inner || scale == 0.0f)
+        return status(hipLaunchKernelGGL(scale_output, grid, 128, 0, ctx.stream,
+                                         matC->values, matC->nnz, bias));
+    return status(hipLaunchKernelGGL(csr_sddmm, grid, 128, 0, ctx.stream,
+                                     matC->offsets, matC->columns, matC->values, a->values, b->values,
+                                     matC->rows, matC->cols, matC->nnz, matC->base, inner,
+                                     ta ? a->colStride() : a->rowStride(),
+                                     ta ? a->rowStride() : a->colStride(),
+                                     tb ? b->colStride() : b->rowStride(),
+                                     tb ? b->rowStride() : b->colStride(), scale, bias));
 }

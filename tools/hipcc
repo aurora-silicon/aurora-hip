@@ -25,8 +25,8 @@ Use --hip-preprocess for macros and device headers. -D and -U enable it too.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas, -lrocblas or -lcublas for BLAS, -lhipfft, -lrocfft or
 -lcufft for FFT, -lhiprand or -lcurand for random numbers, and
--lhipsparse or -lcusparse for sparse matrix operations.
-Use -lhipsolver or -lcusolver for dense Cholesky and LU solves.
+-lhipsparse, -lrocsparse or -lcusparse for sparse matrix operations.
+Use -lhipsolver, -lrocsolver or -lcusolver for dense factorizations and solves.
 Use -lMIOpen for neural networks and -lrocprim or -lhipcub for device primitives.
 -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
@@ -43,9 +43,9 @@ WITH_VALUE = {
 }
 LIBRARIES = {
     'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim', 'hipcub': 'rocprim',
-    'hipsolver': 'hipsolver', 'cusolver': 'hipsolver',
+    'rocsolver': 'rocsolver', 'hipsolver': 'hipsolver', 'cusolver': 'hipsolver',
     'hipblas': 'hipblas', 'cublas': 'hipblas', 'rocblas': 'hipblas',
-    'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
+    'rocsparse': 'hipsparse', 'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
     'hiprand': 'hiprand', 'curand': 'hiprand',
     'hipfft': 'hipfft', 'cufft': 'hipfft', 'rocfft': 'hipfft',
     'hiprtc': 'hip', 'amdhip64': 'hip', 'cudart': 'hip',
@@ -59,6 +59,8 @@ def library_dir():
 
 
 def link_libraries(requested):
+    if 'rocsolver' in requested:
+        requested = requested | {'hipsolver', 'hipblas'}
     directory = library_dir()
     result = []
     # Place the runtime last so dependencies from either archive resolve.

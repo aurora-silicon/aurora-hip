@@ -219,10 +219,10 @@ independent of template values, so the caller must match them. See
   optional `u` or `U`. The declared type determines signedness. A value
   can serve as a static shared dimension, as in `tile[Width]` or
   `tile[Width][Width + 1]`, or appear in an expression.
-- Give each template a unique name. Defaults, constant
-  expressions as template arguments, explicit specialization definitions
-  and templated device helpers are unsupported. For source files the translator needs
-  at least one visible launch for each template. HIPRTC callers may
+- Give each template a unique name. Defaults, constant expressions as
+  template arguments and explicit specialization definitions are
+  unsupported. The translator needs at least one visible launch per
+  kernel template in ordinary source files. HIPRTC callers may
   register an explicit specialization using `hiprtcAddNameExpression`
   before compilation. See [runtime compilation](runtime.md).
 
@@ -542,6 +542,43 @@ forward declarations and overloading are unsupported in helpers.
 Helper definitions appear only in shader source, in declaration order.
 They add no launch arguments or entries to HIPRTC bundles. See
 [the two-kernel test](../tests/device.hip) for nested calls and reuse.
+
+### Scalar helper templates
+
+A device helper can have one type parameter and positive integer
+parameters under the same rules as kernel templates. Helper types are
+restricted to 32-bit floats and integers. Define helpers before their
+callers, including calls from other templates.
+
+```cpp
+template <class T>
+__device__ T centered(T value, T bias) { return value - bias; }
+
+template <class T, int Scale>
+__device__ T adjust(T value, T bias) {
+    return T(Scale) * centered(value, bias);
+}
+
+template <class T>
+__global__ void apply(T* values, T bias) {
+    unsigned i = threadIdx.x;
+    values[i] = adjust<T, 3>(values[i], bias);
+}
+```
+
+After the kernel is specialized, the translator resolves the reachable
+helper calls in the same file. With one type parameter and no integer
+parameters, it can deduce the type from the caller's scalar parameters
+and directly indexed pointer parameters such as `values[i]`. All
+arguments that determine the type must agree. Use an explicit type for
+literals, local variables, compound expressions or nested calls, such as
+`centered<float>(x + y, 0.5f)`. Integer template arguments always need
+explicit values.
+
+Each shader includes only the helper specializations it calls. They
+share the kernel's launch interface and do not appear as separate
+module functions. See [the helper template test](../tests/helper_template.hip)
+for float, signed and unsigned examples.
 
 ## Passing a view of a device allocation
 
