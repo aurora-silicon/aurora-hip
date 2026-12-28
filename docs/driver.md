@@ -190,3 +190,10 @@ there and remove the directory afterwards. The runner requires GNU
 unsupported features. Its checksums detect accidental file changes.
 It also reruns the vote and module clients with vote, ballot, FP16 and
 shuffle support disabled individually.
+
+The native [Poisson solver](../examples/poisson.cpp) requires hipSPARSE
+and hipBLAS. It solves a 29 × 23 finite-difference problem by conjugate
+gradients. The CPU constructs the right hand side from a known smooth
+solution and independently recomputes the final residual in double
+precision. The code queries SpMV workspace size and passes a null pointer
+when zero bytes are required. This matters on AMD ROCm.
