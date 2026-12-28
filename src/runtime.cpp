@@ -672,6 +672,7 @@ const char* hipGetErrorName(hipError_t e) {
         CASE(hipErrorOutOfMemory);
         CASE(hipErrorInitializationError);
         CASE(hipErrorInvalidConfiguration);
+        CASE(hipErrorInvalidDeviceFunction);
         CASE(hipErrorInvalidDevicePointer);
         CASE(hipErrorInvalidMemcpyDirection);
         CASE(hipErrorNoDevice);
@@ -691,6 +692,100 @@ const char* hipGetErrorName(hipError_t e) {
 }
 const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
 
+namespace {
+// Registration and lookup are independent of device initialization. The
+// intrusive list avoids allocation and keeps loader callbacks lightweight.
+struct KernelRegistry {
+    std::mutex mutex;
+    aurora::KernelRegistration* head{};
+};
+KernelRegistry& registry() {
+    static KernelRegistry value;
+    return value;
+}
+} // namespace
+
+aurora::KernelRegistration::KernelRegistration(const void* key, KernelInfo metadata)
+    : address(key), info(metadata) {
+    auto& table = registry();
+    std::lock_guard guard(table.mutex);
+    next = table.head;
+    table.head = this;
+}
+aurora::KernelRegistration::~KernelRegistration() {
+    auto& table = registry();
+    std::lock_guard guard(table.mutex);
+    auto** at = &table.head;
+    while (*at && *at != this) at = &(*at)->next;
+    if (*at) *at = next;
+}
+
+static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
+                          const uint32_t* code, size_t bytes,
+                          const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
+                          size_t staticBytes, bool dynamic, bool subviews, uint32_t halfMask,
+                          bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
+                          uint32_t vec2Mask, uint32_t vec4Mask) {
+    if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
+        return hipErrorNotSupported;
+    if ((needsHalf || halfMask) && !r.hasHalf)
+        return hipErrorNotSupported;
+    if (shared && !dynamic)
+        return hipErrorNotSupported;
+    const size_t limit = r.props.limits.maxComputeSharedMemorySize;
+    if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
+        shared > limit - staticBytes)
+        return hipErrorInvalidConfiguration;
+    std::vector<VkDescriptorBufferInfo> buffers;
+    buffers.reserve(pointers.size());
+    if (subviews)
+        scalars.reserve(scalars.size() + pointers.size());
+    for (auto ptr : pointers) {
+        auto s = r.find(ptr);
+        if (!s.alloc)
+            return hipErrorInvalidDevicePointer;
+        // Descriptor alignment can exceed the element size. Bind the
+        // closest aligned prefix and let the shader skip that prefix.
+        const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
+        if (subviews) {
+            const size_t binding = buffers.size();
+            const uint32_t bit = binding < 32 ? 1u << binding : 0;
+            const size_t width = (halfMask & bit) ? 2 : (vec2Mask & bit) ? 8 :
+                                 (vec4Mask & bit) ? 16 : 4;
+            if (s.offset % width || s.remaining < width)
+                return hipErrorInvalidValue;
+            scalars.push_back(static_cast<uint32_t>(prefix / width));
+        } else if (prefix) {
+            return hipErrorNotSupported;
+        }
+        if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
+            return hipErrorNotSupported;
+        if (capture)
+            capture->use(s.alloc);
+        buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
+    }
+    if (capture) {
+        if (auto e =
+                aurora::validateDispatch(r.props.limits, grid, block, code, bytes, buffers, scalars))
+            return e;
+        // Module handles and wrapper arguments need not survive capture.
+        std::vector<uint32_t> words(code, code + bytes / 4);
+        capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared, words = std::move(words),
+                                          buffers = std::move(buffers),
+                                          scalars = std::move(scalars)](Runtime& ctx) {
+            return aurora::dispatch(ctx.device, ctx.queue, ctx.family, ctx.props.limits, grid, block,
+                            words.data(), words.size() * 4, buffers, scalars,
+                            static_cast<uint32_t>(shared / 4));
+        });
+        return hipSuccess;
+    }
+    auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
+                           bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
+    if (!result)
+        r.mark(stream);
+    return result;
+}
+
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
@@ -698,68 +793,53 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
                           uint32_t vec2Mask, uint32_t vec4Mask) {
     return locked([&](Runtime& r) {
-        if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
-            return hipErrorNotSupported;
-        if ((needsHalf || halfMask) && !r.hasHalf)
-            return hipErrorNotSupported;
-        if (shared && !dynamic)
-            return hipErrorNotSupported;
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
         if (auto e = r.checkCapture(stream))
             return e;
-        const size_t limit = r.props.limits.maxComputeSharedMemorySize;
-        if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
-            shared > limit - staticBytes)
-            return hipErrorInvalidConfiguration;
-        std::vector<VkDescriptorBufferInfo> buffers;
-        buffers.reserve(pointers.size());
-        if (subviews)
-            scalars.reserve(scalars.size() + pointers.size());
-        for (auto ptr : pointers) {
-            auto s = r.find(ptr);
-            if (!s.alloc)
-                return hipErrorInvalidDevicePointer;
-            // Descriptor alignment can exceed the element size. Bind the
-            // closest aligned prefix and let the shader skip that prefix.
-            const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
-            if (subviews) {
-                const size_t binding = buffers.size();
-                const uint32_t bit = binding < 32 ? 1u << binding : 0;
-                const size_t width = (halfMask & bit) ? 2 : (vec2Mask & bit) ? 8 :
-                                     (vec4Mask & bit) ? 16 : 4;
-                if (s.offset % width || s.remaining < width)
-                    return hipErrorInvalidValue;
-                scalars.push_back(static_cast<uint32_t>(prefix / width));
-            } else if (prefix) {
-                return hipErrorNotSupported;
-            }
-            if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
-                return hipErrorNotSupported;
-            if (r.capture)
-                r.capture->use(s.alloc);
-            buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
+        return launchLocked(r, r.capture.get(), grid, block, shared, stream, code, bytes,
+                            pointers, std::move(scalars), staticBytes, dynamic, subviews,
+                            halfMask, needsHalf, subgroupOps, minWarpSize, vec2Mask, vec4Mask);
+    });
+}
+
+namespace {
+hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid, dim3 block,
+                         void** args, size_t shared, hipStream_t stream) {
+    auto& table = registry();
+    std::lock_guard guard(table.mutex);
+    auto* entry = table.head;
+    while (entry && entry->address != key) entry = entry->next;
+    if (!entry) return hipErrorInvalidDeviceFunction;
+    const auto& k = entry->info;
+    if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads))
+        return hipErrorInvalidConfiguration;
+    std::vector<const void*> pointers;
+    std::vector<uint32_t> scalars;
+    for (size_t i = 0; k.layout[i]; ++i) {
+        if (!args || !args[i]) return hipErrorInvalidValue;
+        if (k.layout[i] == 'p') {
+            const void* ptr;
+            std::memcpy(&ptr, args[i], sizeof(ptr));
+            pointers.push_back(ptr);
+        } else {
+            uint32_t word;
+            std::memcpy(&word, args[i], sizeof(word));
+            scalars.push_back(word);
         }
-        if (r.capture) {
-            if (auto e =
-                    validateDispatch(r.props.limits, grid, block, code, bytes, buffers, scalars))
-                return e;
-            // Module handles and wrapper arguments need not survive capture.
-            std::vector<uint32_t> words(code, code + bytes / 4);
-            r.capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared, words = std::move(words),
-                                              buffers = std::move(buffers),
-                                              scalars = std::move(scalars)](Runtime& ctx) {
-                return dispatch(ctx.device, ctx.queue, ctx.family, ctx.props.limits, grid, block,
-                                words.data(), words.size() * 4, buffers, scalars,
-                                static_cast<uint32_t>(shared / 4));
-            });
-            return hipSuccess;
-        }
-        auto result = dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
-                               bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
-        if (!result)
-            r.mark(stream);
-        return result;
+    }
+    return launchLocked(r, capture, grid, block, shared, stream, k.code, k.bytes, pointers,
+                        std::move(scalars), k.staticBytes, k.dynamic, true, k.halfMask,
+                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask);
+}
+} // namespace
+
+hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
+                           size_t shared, hipStream_t stream) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        return launchAddress(r, r.capture.get(), address, grid, block, args, shared, stream);
     });
 }
 
@@ -1404,6 +1484,20 @@ hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags) {
         r.graphs.try_emplace(handle, std::make_shared<Graph>());
         *graph = handle;
         return hipSuccess;
+    });
+}
+
+hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
+                                 const hipGraphNode_t* deps, size_t count,
+                                 const hipKernelNodeParams* params) {
+    if (!params) return record(hipErrorInvalidValue);
+    if (params->extra) return record(hipErrorNotSupported);
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeKernel,
+                      [&](Runtime& r, Graph& inputs, Command& command) {
+        auto rc = launchAddress(r, &inputs, params->func, params->gridDim, params->blockDim,
+                                params->kernelParams, params->sharedMemBytes, nullptr);
+        if (rc == hipSuccess) command = std::move(inputs.commands.front());
+        return rc;
     });
 }
 

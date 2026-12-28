@@ -306,3 +306,9 @@ later cannot be used to control an earlier executable. Updating an
 executable also checks dependency edges and the structure of child
 graphs. All allocation generations, including those of child graphs,
 are checked before submitting the first operation.
+
+Direct kernel nodes use [registered wrapper addresses](frontend.md#launching-a-translated-kernel-by-address).
+A [pitched graph client](../tests/graph_volume.cpp) fills a tall 2D
+allocation and interprets the rows as seven planes for a 3D subregion
+copy. It verifies all row padding and reuses the same executable for
+three different inputs.

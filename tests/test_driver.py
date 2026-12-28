@@ -113,6 +113,8 @@ int main() {
             ('tests/lrn.cpp', ['-lMIOpen']),
             ('tests/type_alias.hip', []),
             ('tests/explicit_graph.hip', []),
+            ('tests/kernel_address.hip', []),
+            ('tests/graph_volume.cpp', []),
             ('tests/graph_nodes.hip', []),
             ('tests/graph_update.hip', []),
             ('examples/heat3d.hip', []),

@@ -18,6 +18,7 @@ enum hipError_t {
     hipErrorInitializationError = 3,
     hipErrorInvalidConfiguration = 9,
     hipErrorInvalidDevicePointer = 17,
+    hipErrorInvalidDeviceFunction = 98,
     hipErrorInvalidMemcpyDirection = 21,
     hipErrorNoDevice = 100,
     hipErrorInvalidDevice = 101,
@@ -72,6 +73,14 @@ enum hipGraphNodeType {
     hipGraphNodeTypeMemset = 2,
     hipGraphNodeTypeGraph = 4,
     hipGraphNodeTypeEmpty = 5
+};
+struct hipKernelNodeParams {
+    dim3 blockDim;
+    void** extra;
+    void* func;
+    dim3 gridDim;
+    void** kernelParams;
+    unsigned sharedMemBytes;
 };
 struct hipMemsetParams {
     void* dst;
@@ -175,6 +184,11 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                hipGraphNode_t* errorNode = nullptr, char* log = nullptr,
                                size_t logSize = 0);
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
+hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
+                           size_t shared = 0, hipStream_t stream = nullptr);
+hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
+                                 const hipGraphNode_t* deps, size_t count,
+                                 const hipKernelNodeParams* params);
 hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags);
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                                 const hipGraphNode_t* deps, size_t count);
@@ -316,6 +330,25 @@ template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, un
 
 namespace aurora {
 hipError_t recordError(hipError_t error);
+// Generated wrappers publish their shader layout for HIP's untyped void**
+// interface. Constructing this metadata does not create a Vulkan device.
+struct KernelInfo {
+    const uint32_t* code;
+    size_t bytes;
+    const char* layout;
+    size_t staticBytes;
+    bool dynamic, needsHalf;
+    uint32_t maxThreads, halfMask, subgroupOps, minWarpSize, vec2Mask, vec4Mask;
+};
+struct KernelRegistration {
+    const void* address;
+    KernelInfo info;
+    KernelRegistration* next;
+    KernelRegistration(const void* key, KernelInfo metadata);
+    ~KernelRegistration();
+    KernelRegistration(const KernelRegistration&) = delete;
+    KernelRegistration& operator=(const KernelRegistration&) = delete;
+};
 // Divide the limit instead of multiplying three potentially large dimensions.
 inline bool fitsLaunchBounds(dim3 block, uint32_t limit) {
     return block.x && block.y && block.z && block.x <= limit / block.y / block.z;

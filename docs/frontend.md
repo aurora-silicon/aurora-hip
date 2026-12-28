@@ -929,3 +929,26 @@ For example, the low 24 bits of `0x00ffffff` represent −1 for
 High-word products use GLSL extended multiplication, so the shader
 requires no 64-bit integer feature. The [bit operations test](../tests/bits.hip)
 checks signed and unsigned boundary cases against CPU references.
+
+## Launching a translated kernel by address
+
+The generated host wrapper registers the shader, argument layout and
+launch requirements for `hipLaunchKernel` and `hipGraphAddKernelNode`.
+For a concrete kernel, pass the wrapper address and an array of addresses
+of argument variables in declaration order. Pointer arguments need the
+address of the pointer variable. The [address test](../tests/kernel_address.hip)
+uses this form with a read-only subview and interleaved scalar arguments.
+
+```cpp
+void* args[] = {&src, &factor, &dst, &bias, &count};
+auto fn = reinterpret_cast<void*>(scale_bias);
+hipError_t status = hipLaunchKernel(fn, dim3(3), dim3(64), args, 0, stream);
+```
+
+The address must identify a translated kernel in a loaded translation
+unit. The caller supplies one valid argument slot per parameter. The
+runtime copies 32-bit scalars and pointer values at launch or node creation
+and applies the same bounds and feature checks as ordinary launches.
+Direct graph nodes accept `kernelParams` with null `extra`. Use the
+module API for HIPRTC functions. Taking the address of an arbitrary
+template specialization does not itself trigger specialization.

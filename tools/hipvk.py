@@ -1510,17 +1510,25 @@ def wrapper(name, args, words, info):
     if info.max_threads:
         guard = (f'    if (!aurora::fitsLaunchBounds(hipvk_block, {info.max_threads}u))\n'
                  '        return aurora::recordError(hipErrorInvalidConfiguration);\n')
-    return f"""inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
-    size_t hipvk_shared, hipStream_t hipvk_stream, {declarations}) {{
-{guard}    static constexpr uint32_t hipvk_code[] = {{
+    layout = ''.join('p' if a.pointer else 's' for a in args)
+    return f"""auto {name}(dim3, dim3, size_t, hipStream_t, {declarations}) -> hipError_t;
+static constexpr uint32_t hipvk_code_{name}[] = {{
 {code}
-    }};
-    return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
-                          hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
+}};
+inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
+    size_t hipvk_shared, hipStream_t hipvk_stream, {declarations}) {{
+{guard}    return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
+                          hipvk_code_{name}, sizeof(hipvk_code_{name}), {{{pointers}}}, {{{values}}},
                           {info.static_bytes}, {str(info.dynamic).lower()}, true, {info.half_mask}u,
                           {str(info.needs_half).lower()}, {info.subgroup_ops}u, {info.min_warp_size}u,
                           {info.vec2_mask}u, {info.vec4_mask}u);
-}}"""
+}}
+static aurora::KernelRegistration hipvk_registration_{name}(
+    reinterpret_cast<const void*>(&{name}),
+    {{hipvk_code_{name}, sizeof(hipvk_code_{name}), "{layout}", {info.static_bytes},
+      {str(info.dynamic).lower()}, {str(info.needs_half).lower()}, {info.max_threads}u,
+      {info.half_mask}u, {info.subgroup_ops}u, {info.min_warp_size}u,
+      {info.vec2_mask}u, {info.vec4_mask}u}});"""
 
 
 def host_launches(source, masked):

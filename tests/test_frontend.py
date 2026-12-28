@@ -194,6 +194,8 @@ class Frontend(unittest.TestCase):
             'if (true) using Real = float;', 'using T = float; T = 3.0f;',
         ]:
             with self.subTest(body=body), self.assertRaisesRegex(ValueError, 'alias'):
+                hipvk.resolve_aliases(body, hipvk.arguments("int* out"))
+            with self.subTest(body=body), self.assertRaises(ValueError):
                 hipvk.translate('__global__ void k(int* out) {' + body + '}')
         compile_shader.assert_not_called()
 
@@ -1197,7 +1199,10 @@ class Frontend(unittest.TestCase):
         self.assertIn('hipvk_spec_fill_progression_float(3, 64,0,0, f,', out)
         self.assertIn('hipLaunchKernelGGL(hipvk_spec_fill_progression_int, dim3(3)', out)
         self.assertIn('unsigned* values, unsigned base, unsigned step, unsigned count', out)
-        self.assertEqual(out.count('hipvk_spec_double_values_float'), 3)
+        self.assertEqual(out.count('inline hipError_t hipvk_spec_double_values_float('), 1)
+        self.assertEqual(out.count('hipvk_registration_hipvk_spec_double_values_float('), 1)
+        self.assertIn('return hipvk_spec_double_values_float(hipvk_grid,', out)
+        self.assertIn('hipLaunchKernelGGL(hipvk_spec_double_values_float, dim3(3)', out)
         self.assertIn('hipvk_spec_add_lane_16(9, 16,0,0, s, n)', out)
         self.assertIn('hipvk_spec_reverse_tiles_int_32u(5, 32,0,0, s, n)', out)
         self.assertIn('hipLaunchKernelGGL(hipvk_spec_reverse_tiles_unsigned_64u, dim3(3)', out)
