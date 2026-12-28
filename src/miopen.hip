@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <new>
+#include <type_traits>
 
 struct miopenHandle {
     hipStream_t stream{};
@@ -883,10 +884,12 @@ miopenStatus_t miopenConvolutionBackwardBias(miopenHandle_t handle, const void* 
         dyDesc->c, *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
 
-miopenStatus_t miopenFindConvolutionForwardAlgorithm(miopenHandle_t handle,
-    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
-    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t yDesc, void* y,
-    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace, size_t bytes, bool) {
+namespace {
+template<class Execute, class Algorithm>
+miopenStatus_t find_direct(miopenHandle_t handle, miopenTensorDescriptor_t first, const void* a,
+    miopenTensorDescriptor_t second, const void* b, miopenConvolutionDescriptor_t conv,
+    miopenTensorDescriptor_t out, void* dst, int requested, int* returned, miopenConvAlgoPerf_t* results,
+    void* workspace, size_t bytes, Execute execute, Algorithm algorithm) {
     if (!handle) return miopenStatusNotInitialized;
     if (requested < 1 || !returned || !results) return miopenStatusBadParm;
     *returned = 0;
@@ -896,15 +899,53 @@ miopenStatus_t miopenFindConvolutionForwardAlgorithm(miopenHandle_t handle,
     if (err != hipSuccess) return status(err);
     const float one = 1, zero = 0;
     auto start = std::chrono::steady_clock::now();
-    auto result = miopenConvolutionForward(handle, &one, xDesc, x, wDesc, w, conv,
-                                          miopenConvolutionFwdAlgoDirect, &zero, yDesc, y, workspace, bytes);
+    auto result = execute(handle, &one, first, a, second, b, conv, algorithm, &zero, out, dst,
+                          workspace, bytes);
     if (result != miopenStatusSuccess) return result;
     err = hipStreamSynchronize(handle->stream);
     if (err != hipSuccess) return status(err);
     auto elapsed = std::chrono::steady_clock::now() - start;
-    results[0] = {miopenConvolutionFwdAlgoDirect, std::chrono::duration<float, std::milli>(elapsed).count(), 0};
+    if constexpr (std::is_same_v<Algorithm, miopenConvFwdAlgorithm_t>)
+        results[0].fwd_algo = algorithm;
+    else if constexpr (std::is_same_v<Algorithm, miopenConvBwdDataAlgorithm_t>)
+        results[0].bwd_data_algo = algorithm;
+    else
+        results[0].bwd_weights_algo = algorithm;
+    results[0].time = std::chrono::duration<float, std::milli>(elapsed).count();
+    results[0].memory = 0;
     *returned = 1;
     return miopenStatusSuccess;
+}
+} // namespace
+
+miopenStatus_t miopenFindConvolutionForwardAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t yDesc, void* y,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool) {
+    return find_direct(handle, xDesc, x, wDesc, w, conv, yDesc, y, requested, returned,
+                       results, workspace, bytes, miopenConvolutionForward,
+                       miopenConvolutionFwdAlgoDirect);
+}
+
+miopenStatus_t miopenFindConvolutionBackwardDataAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dxDesc, void* dx,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool) {
+    return find_direct(handle, dyDesc, dy, wDesc, w, conv, dxDesc, dx, requested, returned,
+                       results, workspace, bytes, miopenConvolutionBackwardData,
+                       miopenConvolutionBwdDataAlgoDirect);
+}
+
+miopenStatus_t miopenFindConvolutionBackwardWeightsAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dwDesc, void* dw,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool) {
+    return find_direct(handle, dyDesc, dy, xDesc, x, conv, dwDesc, dw, requested, returned,
+                       results, workspace, bytes, miopenConvolutionBackwardWeights,
+                       miopenConvolutionBwdWeightsAlgoDirect);
 }
 
 miopenStatus_t miopenConvolutionForwardBias(miopenHandle_t handle, const void* alpha,

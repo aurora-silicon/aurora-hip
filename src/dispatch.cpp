@@ -396,29 +396,36 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
-                    size_t spitch) {
+                    size_t spitch, size_t depth, size_t dslice, size_t sslice) {
+    // Flatten contiguous planes first. A tightly packed volume then needs
+    // a single region, while padded planes still share one submission.
+    if (depth > 1 && dslice == rows * dpitch && (!src || sslice == rows * spitch)) {
+        rows *= depth;
+        depth = 1;
+    }
+    if (rows > 1 && dpitch == bytes && (!src || spitch == bytes)) {
+        bytes *= rows;
+        rows = 1;
+    }
     return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
-        if (rows == 1 || (dpitch == bytes && (!src || spitch == bytes))) {
-            if (src) {
-                const VkBufferCopy region{srcOffset, dstOffset, bytes * rows};
-                vkCmdCopyBuffer(cmd, src, dst, 1, &region);
-            } else {
-                vkCmdFillBuffer(cmd, dst, dstOffset, bytes * rows, fillWord);
-            }
-        } else if (src) {
-            // Bound host scratch without submitting or waiting per row.
+        if (src) {
             VkBufferCopy regions[64];
             uint32_t count = 0;
-            for (size_t row = 0; row < rows; ++row) {
-                regions[count++] = {srcOffset + row * spitch, dstOffset + row * dpitch, bytes};
-                if (count == 64 || row + 1 == rows) {
-                    vkCmdCopyBuffer(cmd, src, dst, count, regions);
-                    count = 0;
+            for (size_t z = 0; z < depth; ++z) {
+                for (size_t row = 0; row < rows; ++row) {
+                    regions[count++] = {srcOffset + z * sslice + row * spitch,
+                                        dstOffset + z * dslice + row * dpitch, bytes};
+                    if (count == 64) {
+                        vkCmdCopyBuffer(cmd, src, dst, count, regions);
+                        count = 0;
+                    }
                 }
             }
+            if (count) vkCmdCopyBuffer(cmd, src, dst, count, regions);
         } else {
-            for (size_t row = 0; row < rows; ++row)
-                vkCmdFillBuffer(cmd, dst, dstOffset + row * dpitch, bytes, fillWord);
+            for (size_t z = 0; z < depth; ++z)
+                for (size_t row = 0; row < rows; ++row)
+                    vkCmdFillBuffer(cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
         }
         return hipSuccess;
     });

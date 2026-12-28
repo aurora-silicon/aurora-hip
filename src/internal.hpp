@@ -29,7 +29,7 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
-                    size_t spitch);
+                    size_t spitch, size_t depth = 1, size_t dslice = 0, size_t sslice = 0);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,

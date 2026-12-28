@@ -221,9 +221,17 @@ MATH = {
     'logf': 'log', 'log2f': 'log2', 'powf': 'pow', 'floorf': 'floor',
     'ceilf': 'ceil', 'fminf': 'min', 'fmaxf': 'max', 'fmaf': 'fma',
 }
-ARGUMENT = re.compile(
-    rf'(?:(const)\s+)?({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\b\s*([*&])?\s*({IDENT})'
-)
+RESTRICT = r'__restrict(?:__)?'
+
+
+def argument_pattern(types):
+    # Match template formals with the same grammar as concrete arguments.
+    return re.compile(
+        rf'(?:(const)\s+)?({types})\b\s*(?:(const)\b\s*)?(?P<qualifier>[*&])?\s*'
+        rf'(?:({RESTRICT})\s+)?({IDENT})(?P<array>\s*\[\s*(?:[1-9][0-9]*[uU]?)?\s*\])?')
+
+
+ARGUMENT = argument_pattern(rf'{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}')
 ATOMICS = {
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
     'atomicMin': 'atomicMin', 'atomicMax': 'atomicMax',
@@ -320,7 +328,19 @@ def arguments(params, *, helper=False):
         match = ARGUMENT.fullmatch(declaration)
         if not match:
             raise ValueError(f'unsupported kernel argument {declaration!r}')
-        const, kind, qualifier, name = match.groups()
+        leading, kind, trailing, qualifier, restrict, name, array = match.groups()
+        const = leading or trailing
+        if (leading and trailing) or name == 'const' or re.fullmatch(RESTRICT, name):
+            raise ValueError(f'invalid argument qualifiers in {declaration!r}')
+        if restrict and qualifier != '*':
+            raise ValueError('__restrict__ must follow the pointer star')
+        if array:
+            if qualifier:
+                raise ValueError('arrays of pointers and references are unsupported')
+            # HIP function parameters declared as T a[] or T a[N] decay
+            # to T*. A written bound adds no storage or launch arguments.
+            qualifier = '*'
+            declaration = ('const ' if const else '') + f'{kind}* {name}'
         pointer, reference = qualifier == '*', qualifier == '&'
         if reference and (not helper or const):
             raise ValueError('only writable device helper references are supported')
@@ -1563,17 +1583,18 @@ def infer_launch(masked, call, sig, parameters):
     formals = params.split(',')
     if len(formals) != len(actual):
         raise ValueError(f'{name}: expected {len(formals)} kernel arguments')
-    pointer = re.compile(rf'\s*(?:const\s+)?{param}\s*\*\s*{IDENT}\s*')
+    pattern = argument_pattern(param)
     candidates = set()
     for formal, arg in zip(formals, actual):
-        if not pointer.fullmatch(formal) or not re.fullmatch(IDENT, arg):
+        match = pattern.fullmatch(formal.strip())
+        if not match or not (match['qualifier'] == '*' or match['array']) or not re.fullmatch(IDENT, arg):
             continue
         # Handle direct pointer declarations and simple comma-separated
         # declarators. No attempt to resolve arbitrary C++ expressions here.
         decl = re.compile(
-            rf'\b({TYPE}|half|__half)\b\s*'
+            rf'\b({TYPE}|half|__half)\b\s*(?:const\b\s*)?'
             rf'(?:\*?\s*{IDENT}\s*(?:\[[^;{{}}\]]*\])?\s*(?:=\s*(?:nullptr|0)\s*)?,\s*)*'
-            rf'\*\s*(?:const\s+)?{arg}\b')
+            rf'\*\s*(?:const\s+)?(?:{RESTRICT}\s+)?{arg}\b')
         matches = decl.findall(masked, 0, call.start())
         if matches:
             candidates.add(TEMPLATE_TYPES[' '.join(matches[-1].split())])

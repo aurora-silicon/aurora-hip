@@ -146,11 +146,11 @@ __global__ void rotation_kernel(unsigned n, float* x, unsigned x0, unsigned incx
 
 // Compare actual element addresses, so even and odd views of one allocation
 // can be rotated together. Validated view endpoints fit unsigned 32 bits.
-struct RotationRange {
+struct VectorRange {
     float* base;
     int64_t first, last, step;
 
-    RotationRange(View v, int n, int inc) : base(v.base) {
+    VectorRange(View v, int n, int inc) : base(v.base) {
         int64_t end = v.offset + int64_t(n - 1) * inc;
         first = std::min<int64_t>(v.offset, end);
         last = std::max<int64_t>(v.offset, end);
@@ -161,7 +161,7 @@ struct RotationRange {
         return base == v.base && first <= v.offset && v.offset <= last && (v.offset - first) % step == 0;
     }
 
-    bool overlaps(const RotationRange& b) const {
+    bool overlaps(const VectorRange& b) const {
         if (base != b.base || first > b.last || b.first > last) return false;
         // Solve first + i*step = b.first (mod b.step) by extended Euclid.
         // Find the first solution in the intersecting address interval.
@@ -532,6 +532,32 @@ template<class T>
 bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long stride,
                  bool output, BufferView<T>& result) {
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
+}
+
+// Reflect the row and column across the diagonal before loading A. The
+// unused triangle may contain arbitrary data, including NaNs.
+__global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigned a0, unsigned lda,
+                             const float* x, unsigned x0, unsigned incx, float* y, unsigned y0,
+                             unsigned incy, float hostAlpha, float hostBeta, const float* alphaPtr,
+                             unsigned p0, const float* betaPtr, unsigned q0, unsigned device) {
+    float alpha = device != 0u ? alphaPtr[p0] : hostAlpha;
+    float beta = device != 0u ? betaPtr[q0] : hostBeta;
+    if (alpha == 0.0f && beta == 1.0f) return;
+    for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
+        float value = 0.0f;
+        if (alpha != 0.0f) {
+            float sum = 0.0f;
+            for (unsigned col = 0u; col < n; ++col) {
+                bool stored = upper != 0u ? row <= col : row >= col;
+                unsigned pos = stored ? row + col * lda : col + row * lda;
+                sum += a[a0 + pos] * x[x0 + col * incx];
+            }
+            value = alpha * sum;
+        }
+        unsigned yi = y0 + row * incy;
+        if (beta != 0.0f) value += beta * y[yi];
+        y[yi] = value;
+    }
 }
 
 // One writer per output element. For a legal in-place operand that same
@@ -925,7 +951,7 @@ hipblasStatus_t hipblasSrot(hipblasHandle_t handle, int n, float* x, int incx, f
     View vx, vy;
     if (!c || !s || !vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy))
         return HIPBLAS_STATUS_INVALID_VALUE;
-    RotationRange rx(vx, n, incx), ry(vy, n, incy);
+    VectorRange rx(vx, n, incx), ry(vy, n, incy);
     if (rx.overlaps(ry)) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
     const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
@@ -976,6 +1002,51 @@ hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* a
     return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(16, 8), 0, stream, m, n, 1, scale,
                                      vx.base, vx.offset, incx, 0, vy.base, vy.offset, 0, incy,
                                      1, va.base, va.offset, 1, lda, 1, 0, 0, 0));
+}
+
+hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const float* alpha, const float* a, int lda, const float* x,
+                             int incx, const float* beta, float* y, int incy) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    if (n < 0 || lda < std::max(1, n) || !incx || !incy) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    float scaleA = device ? 0.f : *alpha;
+    float scaleY = device ? 0.f : *beta;
+    if (!device && scaleA == 0 && scaleY == 1) return HIPBLAS_STATUS_SUCCESS;
+    View vy;
+    if (!vector_view(y, n, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    VectorRange out(vy, n, incy);
+    View va = vy, vx = vy, p = vy, q = vy;
+    if (device && (!view(alpha, 0, p) || !view(beta, 0, q) || out.contains(p) || out.contains(q)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    bool product = device || scaleA != 0;
+    if (device && (!a || !x)) {
+        // During replay a previously zero device coefficient could change.
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        auto rc = scalar(handle, alpha, scaleA);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+        if (scaleA != 0) return HIPBLAS_STATUS_INVALID_VALUE;
+        product = false;
+    }
+    if (product) {
+        const auto last = last_element(n, n, lda);
+        if (!view(a, last, va) || !vector_view(x, n, incx, vx) ||
+            out.overlaps(VectorRange(vx, n, incx)) ||
+            (va.base == vy.base && va.offset <= out.last && out.first <= int64_t(va.offset + last)))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    return status(hipLaunchKernelGGL(ssymv_kernel, groups(n, 128), 128, 0, ctx->stream,
+        n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), va.base, va.offset, lda, vx.base, vx.offset,
+        incx, vy.base, vy.offset, incy, scaleA, scaleY, p.base, p.offset, q.base, q.offset,
+        unsigned(device)));
 }
 
 hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,

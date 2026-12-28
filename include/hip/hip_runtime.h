@@ -37,6 +37,31 @@ enum hipMemcpyKind {
     hipMemcpyDeviceToDevice,
     hipMemcpyDefault
 };
+using hipArray_t = struct hipArray*;
+struct hipPitchedPtr {
+    void* ptr;
+    size_t pitch, xsize, ysize;
+};
+struct hipExtent { size_t width, height, depth; };
+struct hipPos { size_t x, y, z; };
+struct hipMemcpy3DParms {
+    hipArray_t srcArray;
+    hipPos srcPos;
+    hipPitchedPtr srcPtr;
+    hipArray_t dstArray;
+    hipPos dstPos;
+    hipPitchedPtr dstPtr;
+    hipExtent extent;
+    hipMemcpyKind kind;
+};
+inline hipPitchedPtr make_hipPitchedPtr(void* p, size_t pitch, size_t width, size_t height) {
+    return {p, pitch, width, height};
+}
+inline hipExtent make_hipExtent(size_t width, size_t height, size_t depth) {
+    return {width, height, depth};
+}
+inline hipPos make_hipPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
+
 using hipGraph_t = struct ihipGraph_t*;
 using hipGraphExec_t = struct ihipGraphExec_t*;
 using hipGraphNode_t = struct ihipGraphNode_t*;
@@ -152,6 +177,12 @@ hipError_t hipHostGetFlags(unsigned* flags, void* ptr);
 hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr);
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);
+hipError_t hipMalloc3D(hipPitchedPtr* dst, hipExtent extent);
+hipError_t hipMemcpy3D(const hipMemcpy3DParms* params);
+hipError_t hipMemcpy3DAsync(const hipMemcpy3DParms* params, hipStream_t stream = nullptr);
+hipError_t hipMemset3D(hipPitchedPtr dst, int value, hipExtent extent);
+hipError_t hipMemset3DAsync(hipPitchedPtr dst, int value, hipExtent extent,
+                           hipStream_t stream = nullptr);
 hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
                        size_t height, hipMemcpyKind kind);
 hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height);

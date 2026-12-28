@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgemv`, `rocblas_sger` |
+| Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger` |
 | Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -34,6 +34,12 @@ length or increment yields zero. Use device pointer mode during graph
 capture and keep the handle alive through replay. See the
 [hipBLAS magnitude extrema notes](blas.md#fp32-magnitude-extrema)
 for tie handling and workspace lifetime.
+
+`rocblas_ssymv` applies a symmetric matrix using only the specified
+triangle, either `rocblas_fill_upper` or `rocblas_fill_lower`. Both vectors
+accept signed nonzero increments. Host and device coefficients support
+graph capture. See the [symmetric product example](blas.md#fp32-symmetric-matrixvector-products)
+for storage and replay details.
 
 For column-major A of shape M × K, B of shape K × N and C of shape
 M × N, the following call computes C = A B. It assumes positive

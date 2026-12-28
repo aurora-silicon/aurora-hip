@@ -165,6 +165,16 @@ miopenStatus_t miopenConvolutionBackwardDataGetWorkSpaceSize(miopenHandle_t hand
 miopenStatus_t miopenConvolutionBackwardWeightsGetWorkSpaceSize(miopenHandle_t handle,
     miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc,
     miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dwDesc, size_t* bytes);
+miopenStatus_t miopenFindConvolutionBackwardDataAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t wDesc, const void* w,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dxDesc, void* dx,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool exhaustive);
+miopenStatus_t miopenFindConvolutionBackwardWeightsAlgorithm(miopenHandle_t handle,
+    miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t xDesc, const void* x,
+    miopenConvolutionDescriptor_t conv, miopenTensorDescriptor_t dwDesc, void* dw,
+    int requested, int* returned, miopenConvAlgoPerf_t* results, void* workspace,
+    size_t bytes, bool exhaustive);
 miopenStatus_t miopenConvolutionBackwardData(miopenHandle_t handle, const void* alpha,
     miopenTensorDescriptor_t dyDesc, const void* dy, miopenTensorDescriptor_t wDesc, const void* w,
     miopenConvolutionDescriptor_t conv, miopenConvBwdDataAlgorithm_t algo, const void* beta,

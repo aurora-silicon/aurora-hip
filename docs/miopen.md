@@ -106,10 +106,28 @@ Both bias and bias gradient use shape `[1,K,1,1]`.
 All three convolution workspace queries return zero bytes for valid
 descriptors. The forward query takes the filter descriptor before the
 input descriptor. Pass `nullptr, 0` as the workspace arguments to each
-direct call. The optional `miopenFindConvolutionForwardAlgorithm` runs
-the direct kernel once with alpha one and beta zero, overwriting y. It
-synchronizes the stream before and after that run and reports elapsed wall
-time in milliseconds, including submission.
+direct call.
+
+### Finding convolution algorithms
+
+Aurora has one direct solver for each direction. Request at least one
+result and provide storage for the returned count and performance record.
+Both settings of `exhaustiveSearch` run that solver once with alpha one
+and beta zero. This writes the destination, so run the search before
+initializing a destination you intend to accumulate into.
+
+| Search call | Overwrites | Field in the returned performance record |
+| --- | --- | --- |
+| `miopenFindConvolutionForwardAlgorithm` | y | `fwd_algo` |
+| `miopenFindConvolutionBackwardDataAlgorithm` | dx | `bwd_data_algo` |
+| `miopenFindConvolutionBackwardWeightsAlgorithm` | dw | `bwd_weights_algo` |
+
+Search synchronizes the stream before and after the run and reports
+elapsed wall time in milliseconds, including submission. Search outside
+graph capture, then pass the returned algorithm to the corresponding
+convolution call inside capture. The [bias and gradient test](../tests/conv_bias.cpp)
+replays both selected backward algorithms, forward bias addition and
+backward bias reduction against a CPU reference with changing inputs.
 
 Ordinary calls enqueue work. Keep buffers alive until the stream finishes
 and synchronize before consuming results on the host. Destroy the tensor

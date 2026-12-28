@@ -484,6 +484,115 @@ hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
 }
 } // namespace
 
+hipError_t hipMalloc3D(hipPitchedPtr* dst, hipExtent e) {
+    if (!dst || (e.height && e.depth > SIZE_MAX / e.height))
+        return record(hipErrorInvalidValue);
+    hipPitchedPtr result{nullptr, 0, e.width, e.height};
+    auto rc = hipMallocPitch(&result.ptr, &result.pitch, e.width, e.height * e.depth);
+    if (rc == hipSuccess) *dst = result;
+    return rc;
+}
+
+namespace {
+struct Volume {
+    Runtime::Span span{};
+    char* data{};
+    size_t pitch{}, slice{}, end{};
+
+    // Validate the last byte before touching any row. Positions are relative
+    // to the supplied subview, while graph descriptors use allocation offsets.
+    bool bind(Runtime& r, hipPitchedPtr p, hipPos pos, hipExtent e) {
+        if (!p.ptr || p.xsize > p.pitch || pos.x > p.xsize || e.width > p.xsize - pos.x ||
+            pos.y > p.ysize || e.height > p.ysize - pos.y || p.ysize > SIZE_MAX / p.pitch)
+            return false;
+        pitch = p.pitch;
+        slice = pitch * p.ysize;
+        span = r.find(p.ptr);
+        size_t limit = span.alloc ? span.remaining : UINTPTR_MAX - uintptr_t(p.ptr);
+        const size_t row = pos.y * pitch + pos.x;
+        const size_t tail = row + (e.height - 1) * pitch + e.width;
+        if (tail > limit || pos.z > (limit - tail) / slice ||
+            e.depth - 1 > (limit - tail) / slice - pos.z)
+            return false;
+        end = span.offset + (pos.z + e.depth - 1) * slice + tail;
+        size_t start = pos.z * slice + row;
+        span.offset += start;
+        data = static_cast<char*>(p.ptr) + start;
+        return true;
+    }
+    bool aligned(hipExtent e) const {
+        return !(span.offset % 4 || (e.height > 1 && pitch % 4) || (e.depth > 1 && slice % 4));
+    }
+};
+
+hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, hipStream_t stream) {
+    return locked([&](Runtime& r) {
+        if (async) {
+            if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+            if (auto rc = r.checkCapture(stream)) return rc;
+        }
+        if (p.srcArray || p.dstArray) return hipErrorNotSupported;
+        auto e = p.extent;
+        if (!e.width || !e.height || !e.depth) return hipSuccess;
+        Volume d, s;
+        if (!d.bind(r, p.dstPtr, p.dstPos, e)) return hipErrorInvalidValue;
+        if (fill) {
+            if (!d.span.alloc) return hipErrorInvalidValue;
+        } else {
+            if (!s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
+            if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
+        }
+        if (async && d.span.alloc && d.aligned(e) && e.width % 4 == 0 &&
+            (fill || (s.span.alloc && s.aligned(e) &&
+                      (s.span.alloc != d.span.alloc || s.end <= d.span.offset || d.end <= s.span.offset)))) {
+            auto submit = [=](Runtime& ctx) {
+                return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
+                    d.span.offset, fill ? VK_NULL_HANDLE : s.span.alloc->buffer, s.span.offset,
+                    e.width, (value & 255u) * 0x01010101u, e.height, d.pitch, s.pitch,
+                    e.depth, d.slice, s.slice);
+            };
+            if (r.capture) {
+                r.capture->use(d.span.alloc);
+                if (!fill) r.capture->use(s.span.alloc);
+                r.capture->commands.emplace_back(submit);
+                return hipSuccess;
+            }
+            auto rc = submit(r);
+            if (!rc) r.mark(stream);
+            return rc;
+        }
+        if (r.capture) return r.invalidate();
+        if (auto rc = aurora::synchronize(r.device)) return rc;
+        for (size_t z = 0; z < e.depth; ++z)
+            for (size_t y = 0; y < e.height; ++y) {
+                char* dst = d.data + z * d.slice + y * d.pitch;
+                if (fill) std::memset(dst, value, e.width);
+                else std::memmove(dst, s.data + z * s.slice + y * s.pitch, e.width);
+            }
+        return hipSuccess;
+    });
+}
+} // namespace
+
+hipError_t hipMemcpy3D(const hipMemcpy3DParms* p) {
+    return p ? volumeTransfer(*p, false, 0, false, nullptr) : record(hipErrorInvalidValue);
+}
+hipError_t hipMemcpy3DAsync(const hipMemcpy3DParms* p, hipStream_t stream) {
+    return p ? volumeTransfer(*p, false, 0, true, stream) : record(hipErrorInvalidValue);
+}
+hipError_t hipMemset3D(hipPitchedPtr dst, int value, hipExtent extent) {
+    hipMemcpy3DParms p{};
+    p.dstPtr = dst;
+    p.extent = extent;
+    return volumeTransfer(p, true, value, false, nullptr);
+}
+hipError_t hipMemset3DAsync(hipPitchedPtr dst, int value, hipExtent extent, hipStream_t stream) {
+    hipMemcpy3DParms p{};
+    p.dstPtr = dst;
+    p.extent = extent;
+    return volumeTransfer(p, true, value, true, stream);
+}
+
 hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
                        size_t height, hipMemcpyKind kind) {
     if (!width || !height)

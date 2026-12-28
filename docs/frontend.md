@@ -28,8 +28,9 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 
 - Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
   `uint32_t`, by value or as pointers. Half and vector parameters must
-  be pointers. Use leading `const` for read-only buffers. Each pointer is a separate storage buffer in set zero, in
-  pointer order. Push constants use four bytes per scalar in scalar order,
+  be pointers or arrays. Use `const float* p` or `float const* p` for a
+  read-only buffer. Each pointer is a separate storage buffer in set
+  zero, in pointer order. Push constants use four bytes per scalar in scalar order,
   followed by four bytes per pointer in pointer order. Observe the
   device's range, descriptor and push constant limits.
 - Use `threadIdx`, `blockIdx`, `blockDim` and `gridDim` with `.x`, `.y` and
@@ -222,7 +223,8 @@ void scale_block(float* values) {
 ```
 
 The translator looks for a simple pointer variable or function parameter
-such as `float* values` passed to a `T*` or `const T*` parameter. It uses
+such as `float* values` passed to a `T*`, `const T*` or `T values[]`
+parameter. Restricted pointers also participate in deduction. It uses
 the nearest matching declaration to select shaders to generate. The C++
 compiler checks the full argument list against these specializations.
 For example, `scale<<<1, 64>>>(values, 2)` fails deduction because `2` is
@@ -675,6 +677,34 @@ Each shader includes only the helper specializations it calls. They
 share the kernel's launch interface and do not appear as separate
 module functions. See [the helper template test](../tests/helper_template.hip)
 for float, signed and unsigned examples.
+
+## Kernel array parameters and restricted pointers
+
+One-dimensional kernel array parameters decay to pointers, as in HIP C++.
+For example, these parameters have the same launch layout as
+`const float* input, float* output, int n`.
+
+```cpp
+__global__ void affine(const float input[], float output[], int n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < unsigned(n))
+        output[i] = input[i] * 2.0f + 1.0f;
+}
+```
+
+You can leave the brackets empty or supply a positive decimal bound,
+including an integer template parameter after specialization. A bound
+such as `float data[64]` adds no storage or runtime length check. Pass
+the length separately when needed. Multidimensional array parameters,
+arrays of pointers and runtime bounds are unsupported.
+
+For restricted pointers, put `__restrict__` or `__restrict` after the
+star, as in `const float* __restrict__ src` and `float* __restrict dst`.
+Honor the source aliasing contract. The host wrapper retains the qualifier
+and the shader uses ordinary storage buffers. Only the element type's
+`const` qualifier makes the buffer read-only. See
+[the array parameter test](../tests/array_params.hip) for both forms and
+a launch with subviews.
 
 ## Passing a view of a device allocation
 

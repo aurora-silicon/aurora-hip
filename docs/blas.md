@@ -23,6 +23,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasScnrm2` | Real Euclidean norm of a complex vector | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
+| `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgeam` | C = α op(A) + β op(B) | Independent transpose flags |
 | `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
@@ -58,7 +59,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYRK,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYRK, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -122,6 +123,31 @@ workspace. Keep that handle alive until the last replay completes and
 serialize use of the workspace or use a separate handle per concurrent
 graph. [The extrema test](../tests/extrema.cpp) checks both modes and
 replays graphs with different winning indices.
+
+## FP32 symmetric matrix–vector products
+
+`hipblasSsymv` computes `y = alpha * A * x + beta * y` from one stored
+triangle of a symmetric matrix. Use an N × N column-major allocation
+with `lda >= max(1, N)`. The unused triangle and the padding between
+columns are never read. Both `HIPBLAS_FILL_MODE_UPPER` and
+`HIPBLAS_FILL_MODE_LOWER` include the diagonal.
+
+```cpp
+const float alpha = 1, beta = 0;
+auto status = hipblasSsymv(handle, HIPBLAS_FILL_MODE_LOWER, n, &alpha,
+                          a, lda, x, 1, &beta, y, 1);
+```
+
+The vector increments may be positive or negative. Keep the output
+separate from the matrix, input vector and device coefficients. Zero
+alpha skips the matrix and vector reads. Zero beta skips the previous
+output read. For graph capture, provide valid device buffers for both
+inputs when using device pointer mode, since alpha can change between
+replays. Host coefficients retain their captured values.
+
+[The symmetric product test](../tests/rank_one.cpp) compares both
+triangles with a dense CPU reference, including NaNs in unused storage,
+negative strides, interior pointers and repeated graph launches.
 
 ## FP32 matrix–vector products and rank-one updates
 

@@ -802,6 +802,57 @@ class Frontend(unittest.TestCase):
                 hipvk.shader(args, '__shared__ int tile[4]; int tmp[4]; unsigned i = 1u; '
                              + 'out[0] = ' + expr + ';')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_array_and_restricted_parameters(self, compile_shader):
+        source = (Path(__file__).parent / 'array_params.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('const float* input, float* output, int n)', host)
+            self.assertIn('float const* __restrict__ x, const float* __restrict y', host)
+            self.assertIn('{input, output}, {aurora::bits(n)}', host)
+            self.assertIn('{x, y, out}, {aurora::bits(n)}', host)
+            affine, combine = [call.args[0] for call in compile_shader.call_args_list]
+            self.assertIn('readonly buffer B0 { float v_input[];', affine)
+            self.assertIn('v_input[hipvk_offset_0 + (v_i)]', affine)
+            self.assertEqual(combine.count('readonly buffer'), 2)
+            self.assertNotIn('restrict', combine)
+            self.assertIn('v_out[hipvk_offset_2 + (v_i)]', combine)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_array_parameter_deduction(self, compile_shader):
+        source = """
+            template<class T> __global__ void copy(T const src[64], T dst[]) {
+                dst[threadIdx.x] = src[threadIdx.x];
+            }
+            template<class T> __global__ void update(T* __restrict__ a) { a[0] += T(1); }
+            void run(const int* x, int* __restrict y) {
+                copy<<<1,64>>>(x, y);
+                update<<<1,64>>>(y);
+            }
+        """
+        host = hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        self.assertIn('hipvk_deduce_copy<int>', host)
+        self.assertIn('hipvk_deduce_update<int>', host)
+        self.assertEqual(compile_shader.call_count, 2)
+
+    def test_array_parameter_abi(self):
+        array = hipvk.arguments('half const in[], unsigned n, int2 x[64u], float out[ 1 ]')
+        pointer = hipvk.arguments('const half* in, unsigned n, int2* x, float* out')
+        self.assertEqual(array, pointer)
+        code, info = hipvk.shader(array, 'out[0] = __half2float(in[0]) + float(x[0].x);')
+        self.assertEqual((info.static_bytes, info.half_mask, info.vec2_mask), (0, 1, 2))
+        self.assertEqual(code.count(' buffer B'), 3)
+
+    def test_array_parameter_limits(self):
+        for bad in ['float* a[]', 'float a[][2]', 'float a[0]', 'float a[n]', 'float a[2 + 2]',
+                    'float __restrict__ a', 'float __restrict a[]', 'float* __restrict__',
+                    'float __restrict__ *a', 'const float const* a', 'float* __restrict __restrict__ a']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hipvk.arguments('int* data, ' + bad)
+        with self.assertRaisesRegex(ValueError, 'scalar arguments'):
+            hipvk.arguments('const float values[]', helper=True)
+
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
         source, _ = hipvk.shader(args, '''

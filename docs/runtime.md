@@ -241,3 +241,23 @@ and `hipMemcpyDtoD` and their `Async` variants share validation and
 ordering with the corresponding explicit `hipMemcpyKind` calls. The
 [driver-memory example](../tests/driver_memory.cpp) reorders rows in
 a captured graph while checking the untouched bytes at each row end.
+
+## Pitched volumes
+
+`hipMalloc3D` allocates a volume with rows padded to 128 bytes.
+Use `make_hipExtent` with a width in bytes, a row count and a plane count.
+`hipMemcpy3D` and `hipMemcpy3DAsync` accept linear pitched pointers and
+independent source and destination positions. X is measured in bytes.
+The distance between planes is `pitch * ysize` even for a short subregion.
+Set the logical row width in bytes when using `make_hipPitchedPtr`.
+Array-backed endpoints return `hipErrorNotSupported`.
+
+`hipMemset3D` and `hipMemset3DAsync` repeat a byte over the requested
+region starting at the supplied pointer. All rows and planes must fit.
+For pageable host memory the caller supplies a valid backing allocation.
+Use disjoint regions for copies. Aligned asynchronous device transfers
+share one submission across planes and support graph capture. Byte widths,
+start addresses and strides in use must be multiples of four for this path.
+The [volume test](../tests/volume_memory.cpp) checks different plane
+strides, partial planes, nonzero offsets and replay after editing the
+original copy parameters.
