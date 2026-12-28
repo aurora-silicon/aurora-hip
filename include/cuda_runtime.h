@@ -7,6 +7,22 @@
 using cudaError_t = hipError_t;
 using cudaMemcpyKind = hipMemcpyKind;
 using cudaDeviceProp = hipDeviceProp_t;
+using cudaDeviceAttr = hipDeviceAttribute_t;
+#define cudaDeviceGetAttribute hipDeviceGetAttribute
+inline constexpr auto cudaDevAttrMaxThreadsPerBlock = hipDeviceAttributeMaxThreadsPerBlock;
+inline constexpr auto cudaDevAttrMaxBlockDimX = hipDeviceAttributeMaxBlockDimX;
+inline constexpr auto cudaDevAttrMaxBlockDimY = hipDeviceAttributeMaxBlockDimY;
+inline constexpr auto cudaDevAttrMaxBlockDimZ = hipDeviceAttributeMaxBlockDimZ;
+inline constexpr auto cudaDevAttrMaxGridDimX = hipDeviceAttributeMaxGridDimX;
+inline constexpr auto cudaDevAttrMaxGridDimY = hipDeviceAttributeMaxGridDimY;
+inline constexpr auto cudaDevAttrMaxGridDimZ = hipDeviceAttributeMaxGridDimZ;
+inline constexpr auto cudaDevAttrMaxSharedMemoryPerBlock =
+    hipDeviceAttributeMaxSharedMemoryPerBlock;
+inline constexpr auto cudaDevAttrWarpSize = hipDeviceAttributeWarpSize;
+inline constexpr auto cudaDevAttrIntegrated = hipDeviceAttributeIntegrated;
+inline constexpr auto cudaDevAttrCanMapHostMemory = hipDeviceAttributeCanMapHostMemory;
+inline constexpr auto cudaDevAttrManagedMemory = hipDeviceAttributeManagedMemory;
+inline constexpr auto cudaDevAttrUnifiedAddressing = hipDeviceAttributeUnifiedAddressing;
 using cudaStream_t = hipStream_t;
 using cudaEvent_t = hipEvent_t;
 

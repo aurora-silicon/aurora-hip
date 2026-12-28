@@ -11,6 +11,25 @@
 int main() {
     int count = 0;
     REQUIRE(hipGetDeviceCount(&count) == hipSuccess && count == 1);
+    hipDevice_t device = -1;
+    REQUIRE(hipDeviceGet(&device, 0) == hipSuccess && device == 0);
+    hipDeviceProp_t props{};
+    REQUIRE(!hipGetDeviceProperties(&props, device));
+    int value;
+    REQUIRE(!hipDeviceGetAttribute(&value, hipDeviceAttributeWarpSize, device));
+    REQUIRE(value == props.warpSize && value > 0);
+    REQUIRE(!hipDeviceGetAttribute(&value, hipDeviceAttributeMaxGridDimY, device));
+    REQUIRE(value == props.maxGridSize[1] && value > 0);
+    REQUIRE(!hipDeviceGetAttribute(&value, hipDeviceAttributeMaxBlockDimZ, device));
+    REQUIRE(value == props.maxThreadsDim[2] && value > 0);
+    REQUIRE(hipDeviceGetAttribute(&value, hipDeviceAttributeIntegrated, 1) ==
+            hipErrorInvalidDevice);
+    char name[3] = {};
+    REQUIRE(!hipDeviceGetName(name, 3, device) && !name[2] && name[0] == props.name[0]);
+    size_t total;
+    REQUIRE(!hipDeviceTotalMem(&total, device) && total == props.totalGlobalMem && total > 0);
+    std::printf("%s: subgroup %d, coherent heap %zu MiB, FP16 %d\n", props.name, props.warpSize,
+                total >> 20, props.hasHalf);
     REQUIRE(hipSetDevice(1) == hipErrorInvalidDevice);
     REQUIRE(hipPeekAtLastError() == hipErrorInvalidDevice);
     hipError_t other = hipErrorUnknown;

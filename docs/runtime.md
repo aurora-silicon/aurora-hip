@@ -123,3 +123,14 @@ Bit zero describes the first pointer parameter, skipping scalar arguments.
 A set bit means the descriptor prefix is counted in binary16 elements.
 The requirement flag also covers kernels that use half arithmetic only in
 local temporaries. The module loader continues to accept versions 1–3.
+
+## Device queries
+
+`hipDeviceGetAttribute` reports workgroup limits, dispatch counts, shared
+memory, subgroup width and the implemented memory capabilities. The warp
+size is the Vulkan device's reported default subgroup size. It does not
+guarantee that a workgroup or partial subgroup contains that many active
+threads. `hipDeviceTotalMem` and `totalGlobalMem` sum the distinct memory
+heaps with a coherent host-visible type, counting each heap once. These
+are heap capacities. The OS, driver and other applications also consume
+memory, and a single allocation or binding can have a smaller limit.

@@ -70,7 +70,25 @@ struct hipPointerAttribute_t {
     int isManaged;
     unsigned allocationFlags;
 };
+using hipDevice_t = int;
+enum hipDeviceAttribute_t {
+    hipDeviceAttributeCanMapHostMemory = 3,
+    hipDeviceAttributeIntegrated = 16,
+    hipDeviceAttributeManagedMemory = 24,
+    hipDeviceAttributeMaxBlockDimX = 26,
+    hipDeviceAttributeMaxBlockDimY,
+    hipDeviceAttributeMaxBlockDimZ,
+    hipDeviceAttributeMaxGridDimX,
+    hipDeviceAttributeMaxGridDimY,
+    hipDeviceAttributeMaxGridDimZ,
+    hipDeviceAttributeMaxThreadsPerBlock = 56,
+    hipDeviceAttributeMaxSharedMemoryPerBlock = 75,
+    hipDeviceAttributeUnifiedAddressing = 86,
+    hipDeviceAttributeWarpSize = 88
+};
 struct hipDeviceProp_t {
+    int integrated, warpSize;
+    size_t totalGlobalMem;
     int canMapHostMemory;
     int hasHalf;
     int managedMemory, unifiedAddressing;
@@ -99,6 +117,10 @@ hipError_t hipModuleLaunchKernel(hipFunction_t func, unsigned gx, unsigned gy, u
 hipError_t hipInit(unsigned flags);
 int auroraHasHalf();
 hipError_t hipGetDeviceCount(int* count);
+hipError_t hipDeviceGet(hipDevice_t* device, int ordinal);
+hipError_t hipDeviceGetName(char* name, int len, hipDevice_t device);
+hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t device);
+hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device);
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);

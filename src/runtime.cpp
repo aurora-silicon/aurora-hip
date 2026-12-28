@@ -57,7 +57,8 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
-    uint32_t family{}, timestampBits{};
+    uint32_t family{}, timestampBits{}, subgroupSize{};
+    size_t totalGlobalMem{};
     bool hasHalf{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -188,7 +189,27 @@ struct Runtime {
                     return hipErrorInitializationError;
                 timestampBits = families[family].timestampValidBits;
                 vkGetDeviceQueue(device, family, 0, &queue);
+                VkPhysicalDeviceSubgroupProperties subgroups{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                VkPhysicalDeviceProperties2 properties{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                properties.pNext = &subgroups;
+                vkGetPhysicalDeviceProperties2(gpu, &properties);
+                subgroupSize = subgroups.subgroupSize;
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+                // Several types often reference the same physical heap.
+                // Count only heaps that can back our coherent allocations.
+                uint32_t seen = 0;
+                constexpr auto host =
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+                    const auto type = memory.memoryTypes[i];
+                    const uint32_t bit = 1u << type.heapIndex;
+                    if ((type.propertyFlags & host) == host && !(seen & bit)) {
+                        seen |= bit;
+                        totalGlobalMem += memory.memoryHeaps[type.heapIndex].size;
+                    }
+                }
                 return hipSuccess;
             }
         }
@@ -299,6 +320,9 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     const auto& props = runtime().props;
     *p = {};
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
+    p->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    p->warpSize = runtime().subgroupSize;
+    p->totalGlobalMem = runtime().totalGlobalMem;
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
