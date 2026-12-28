@@ -202,6 +202,16 @@ __device__ int scale(int x) { return EVAL(x); }
 #error wrong branch
 #endif
 """)
+        # A forced device header can precede every ordinary source include.
+        # Its generated wrapper already needs the runtime declarations.
+        (cwd / 'factor.h').write_text('#define FACTOR 7\n')
+        (cwd / 'forced_kernel.h').write_text(
+            '__global__ void times(int* x) { x[0] = FACTOR * x[0]; }')
+        run(driver, '-Werror', '-MMD', '-imacros', 'factor.h', '-include', 'forced_kernel.h',
+            '-xhip', '-', '-c', '-o', 'forced_kernel.o', source='int value;')
+        rule = (cwd / 'forced_kernel.d').read_text()
+        if 'factor.h' not in rule or 'forced_kernel.h' not in rule:
+            raise RuntimeError('missing forced include dependencies')
         (cwd / 'macros.hip').write_text(r"""
 #include <compute.h>
 #include <compute.h>

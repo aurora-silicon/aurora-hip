@@ -121,15 +121,15 @@ def preprocessor(args, compiler, dependency_flags=()):
             if path == Path('-'):
                 stdin = source
         # Built-in definitions precede explicit user -D and -U options.
-        options = compiler + ([] if cuda else HIP_OPTIONS) + command
-        return preprocess_source(path, cuda, options, stdin), True
+        runtime = 'cuda_runtime.h' if cuda else 'hip/hip_runtime.h'
+        options = compiler + ([] if cuda else HIP_OPTIONS) + ['-include', runtime] + command
+        return preprocess_source(path, options, stdin), True
 
     return read
 
 
-def preprocess_source(path, cuda, command, stdin):
-    runtime = 'cuda_runtime.h' if cuda else 'hip/hip_runtime.h'
-    proc = subprocess.run(command + ['-E', '-x', 'c++', '-include', runtime, str(path)],
+def preprocess_source(path, command, stdin):
+    proc = subprocess.run(command + ['-E', '-x', 'c++', str(path)],
                           input=stdin, stdout=subprocess.PIPE, text=True)
     if proc.returncode:
         raise ValueError('preprocessing failed')
@@ -330,8 +330,8 @@ def command(args, temp, dependency_flags=()):
                 reset_language = True
             else:
                 result.append(arg)
-    for header in headers:
-        result.extend(['-include', header])
+    for header in reversed(headers):
+        result[len(compiler):len(compiler)] = ['-include', header]
     if not sources:
         raise ValueError('no input files')
     if translated == len(sources):
