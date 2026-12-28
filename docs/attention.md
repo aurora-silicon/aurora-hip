@@ -64,3 +64,10 @@ using two strided batched hipBLAS matrix products and an in-place MIOpen
 softmax. Six heads each process 17 queries and 137 keys with 31 features
 and 23 output channels. This variant stores the score matrix. It reuses
 the captured graph for three inputs and checks each result on the CPU.
+
+The same graph records four more batched products and MIOpen softmax
+backward. The test varies the upstream gradient on every replay and
+checks dQ, dK and dV against a double-precision reference. The reference
+differentiates each output component directly using the difference
+between a value and the weighted row mean. The graph reuses the probability
+gradient buffer for the gradient of the unnormalized scores.
