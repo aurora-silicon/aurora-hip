@@ -1203,3 +1203,24 @@ For 131 finite pairs the two flag values preserved results outside
 packed arithmetic, integer intrinsic and INT4 search checks passed
 after updating the expected kernel list for the added dot kernel.
 The complete suites above precede this targeted extension.
+
+### Batched transfers, signed INT8 convolution and Hermitian covariance
+
+On December 28 at 9543862, Framework passed 189 static tests with
+Clang validation and 264 shared tests. Native AMD gfx1151 passed 34
+syntax checks and 118 client runs including the separately compiled
+INT8 convolution. The randomized batch probe checked 2,144 shuffled
+volumes across 37,648 pitched rows, including padding, on both runtimes.
+
+M1, M4 and M5 Max each passed 192 portable programs and 108 mapped
+Python tests on Linux with Borealis. Each also passed the randomized
+batch probe, five capability overrides and both 282-token decoder
+checks. Graph replay produced all 37,145 expected integer convolution
+outputs across five frames. The complex covariance example recovered
+the simulated source at 24 degrees. M5 Ultra was reserved by another
+user and was skipped for this revision.
+
+Batched volumes currently require direct linear storage. The four-byte
+vector types used for mixed dot products are local to device code.
+These checks establish correctness for the cases exercised, with no
+throughput claim.
