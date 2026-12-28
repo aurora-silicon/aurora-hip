@@ -84,6 +84,45 @@ int main() {
         for (unsigned i = 0; i < n; ++i) CHECK(out[i] == (exec == edited ? 61u : 75u + i));
         OK(hipGraphExecDestroy(exec));
     }
+#ifndef __HIP_PLATFORM_AMD__
+    // Same node count and kinds, different topology. A rejected update
+    // preserves the executable. A child allocation freed after instantiation
+    // must invalidate the whole graph before the leading fill is submitted.
+    hipGraph_t parent{}, nested{}, alternate{};
+    OK(hipGraphCreate(&nested, 0));
+    p.dst = x;
+    p.value = 101;
+    hipGraphNode_t inside{};
+    OK(hipGraphAddMemsetNode(&inside, nested, nullptr, 0, &p));
+    OK(hipGraphCreate(&parent, 0));
+    OK(hipGraphCreate(&alternate, 0));
+    p.dst = y;
+    p.value = 99;
+    hipGraphNode_t head{}, tail{};
+    OK(hipGraphAddMemsetNode(&head, parent, nullptr, 0, &p));
+    OK(hipGraphAddChildGraphNode(&tail, parent, &head, 1, nested));
+    OK(hipGraphAddMemsetNode(&head, alternate, nullptr, 0, &p));
+    OK(hipGraphAddChildGraphNode(&tail, alternate, nullptr, 0, nested));
+    OK(hipGraphInstantiateWithFlags(&original, parent, 0));
+    hipGraphExecUpdateResult update{};
+    hipGraphNode_t bad{};
+    CHECK(hipGraphExecUpdate(original, alternate, &bad, &update) == hipErrorGraphExecUpdateFailure);
+    CHECK(update == hipGraphExecUpdateErrorTopologyChanged);
+    OK(hipGraphDestroy(parent));
+    OK(hipGraphDestroy(nested));
+    OK(hipGraphDestroy(alternate));
+    OK(hipGraphLaunch(original, stream));
+    OK(hipStreamSynchronize(stream));
+    OK(hipMemcpy(out.data(), x, bytes, hipMemcpyDeviceToHost));
+    for (auto v : out) CHECK(v == 101);
+    OK(hipMemset(y, 0, bytes));
+    OK(hipFree(x));
+    x = nullptr;
+    CHECK(hipGraphLaunch(original, stream) == hipErrorInvalidDevicePointer);
+    OK(hipMemcpy(out.data(), y, bytes, hipMemcpyDeviceToHost));
+    for (auto v : out) CHECK(v == 0);
+    OK(hipGraphExecDestroy(original));
+#endif
     OK(hipStreamDestroy(stream));
     for (auto ptr : {x, y, mid, dst}) OK(hipFree(ptr));
     std::puts("Explicit fork, join, captured child and independent graph snapshots passed");
