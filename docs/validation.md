@@ -1107,3 +1107,33 @@ At 2495d96 the additional [C API test](../tests/test_module_threads.py)
 passed three times. Each run used eight workers for 512 module load,
 enumeration and unload cycles, checking 1,536 distinct handles and one
 primary context.
+
+### Graph user objects and FP32 complex arithmetic
+
+At 55e8088 the M4 and M5 Max each passed 181 programs, five capability
+overrides and 103 mapped Python tests on daily41 with Borealis 2084903cff9.
+The runs included live HIPRTC, CUDA-source complex arithmetic, HIP device
+helpers, complex GEMV and the [graph lifetime test](../tests/user_objects.cpp).
+Both FP32 and Q4 decoders matched all 282 tokens. The [beamforming
+example](../examples/complex_beam.py) identified all five source angles
+among 121 candidates using 37 sensors on each Mac.
+
+Framework passed 178 static and 247 shared tests at the initial complex
+and user-object milestone (5d33c21). The AMD gfx1151 batch passed 34
+syntax checks and 107 client executions, including the HIP complex and
+host reference-count clients. Aurora-specific over-release, update and
+queued-destruction checks are excluded from the AMD client. The expanded
+lifetime test at cb43492 passed ten times per library configuration with
+eight workers and 1,024 clone and transfer cycles per run.
+
+A Framework sweep with NumPy seed 281226 compared 168 complex graph
+replays against complex128 products, covering normal, transpose and
+adjoint modes through 1,025 by 2,049. The maximum absolute error over
+60,445 values was 1.06e-5. Matching batches at cb88dd4 also passed
+exact checks on integer-valued inputs with complex scaling.
+
+The CUDA helper addition exposed a frontend assertion that expected
+every registered helper in a HIP-only kernel. At 2217a4c the test
+checks each language separately and rejects unused helpers. The frontend,
+SPIR-V, driver, CUDA and package checks passed in both configurations
+after rerunning the corrected test.
