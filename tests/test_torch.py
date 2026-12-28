@@ -1,7 +1,8 @@
 """Optional integration checks. Run with the project's python/ on PYTHONPATH."""
 import unittest
+from unittest.mock import patch
 import torch
-from aurora_torch import bmm, mm
+from aurora_torch import _backend, bmm, has_half, mm
 
 
 class TorchBridge(unittest.TestCase):
@@ -45,6 +46,38 @@ class TorchBridge(unittest.TestCase):
         torch.testing.assert_close(torch.autograd.grad(actual.sum(), a),
                                    torch.autograd.grad(expected.sum(), a))
         torch.testing.assert_close(bmm(b.mT, x.mT), expected.mT)
+
+    def test_half_views_and_gradients(self):
+        if not has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        rng = torch.Generator().manual_seed(191)
+        a = torch.randn(7, 5, generator=rng).half().t()
+        b = torch.randn(7, 18, generator=rng).half()[:, ::2]
+        batch = torch.randn(3, 9, 7, generator=rng).half().mT
+        for op, x, y in [(mm, a, b), (bmm, a.expand(3, -1, -1), batch)]:
+            with self.subTest(shape=x.shape):
+                x.requires_grad_()
+                y.requires_grad_()
+                actual = op(x, y)
+                expected = (x.float() @ y.float()).half()
+                self.assertEqual(actual.device.type, 'cpu')
+                torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+                weight = torch.randn(expected.shape, generator=rng).half()
+                grads = torch.autograd.grad(actual, (x, y), weight)
+                refs = torch.autograd.grad(expected, (x, y), weight)
+                torch.testing.assert_close(grads, refs, atol=2e-3, rtol=1e-3)
+
+    def test_half_unavailable_and_empty(self):
+        with patch.object(_backend(), 'hgemm', None):
+            self.assertFalse(has_half())
+            for op, prefix in [(mm, ()), (bmm, (2,))]:
+                x = torch.ones(*prefix, 3, 5, dtype=torch.float16)
+                with self.assertRaisesRegex(RuntimeError, 'FP16'):
+                    op(x, x.mT)
+                empty = x[..., :0]
+                torch.testing.assert_close(op(empty, empty.mT), x.new_zeros((*prefix, 3, 3)))
+                with self.assertRaises(TypeError):
+                    op(x, x.mT.float())
 
     def test_invalid(self):
         with self.assertRaises(TypeError):

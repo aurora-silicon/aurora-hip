@@ -1,4 +1,4 @@
-"""A torch.compile backend for selected FP32 products in CPU graphs.
+"""A torch.compile backend for selected FP32 and FP16 products in CPU graphs.
 
 Dynamo captures the forward graph. The replacement functions use the Aurora
 custom operators, so autograd applies their registered rules during backward.
@@ -9,34 +9,39 @@ import operator
 import torch
 from torch.nn import functional as F
 
-from aurora_torch import bmm, mm
+from aurora_torch import bmm, has_half, mm
 
 
-def _eligible(*args):
+def _eligible(*args, dtype=torch.float32):
     # Autocast can be entered within the captured graph. Check at the call,
     # when its actual dtype policy and any dynamic shapes are known.
     return not torch.is_autocast_enabled('cpu') and all(
         isinstance(x, torch.Tensor) and x.device.type == 'cpu'
-        and x.dtype == torch.float32 and x.layout == torch.strided
+        and x.dtype == dtype and x.layout == torch.strided
         and not x.is_nested and all(d <= 2**31 - 1 for d in x.shape)
         for x in args if x is not None
     )
 
 
+def _product_eligible(a, b):
+    return (_eligible(a, b) or
+            (_eligible(a, b, dtype=torch.float16) and has_half()))
+
+
 def _mm(input, mat2):
-    if _eligible(input, mat2):
+    if _product_eligible(input, mat2):
         return mm(input, mat2)
     return torch.mm(input, mat2)
 
 
 def _bmm(input, mat2):
-    if _eligible(input, mat2):
+    if _product_eligible(input, mat2):
         return bmm(input, mat2)
     return torch.bmm(input, mat2)
 
 
 def _matmul(input, other):
-    if _eligible(input, other):
+    if _product_eligible(input, other):
         if input.ndim == other.ndim == 2:
             return mm(input, other)
         if input.ndim == other.ndim == 3 and input.shape[0] == other.shape[0]:
@@ -60,7 +65,9 @@ def _addmm(input, mat1, mat2, *, beta=1, alpha=1):
 
 
 def _linear(input, weight, bias=None):
-    if (_eligible(input, weight, bias) and input.ndim >= 1 and weight.ndim == 2
+    # A separate FP16 bias addition would round the product prematurely.
+    eligible = _product_eligible(input, weight) if bias is None else _eligible(input, weight, bias)
+    if (eligible and input.ndim >= 1 and weight.ndim == 2
             and (bias is None or bias.ndim == 1)):
         rows = math.prod(input.shape[:-1])
         if rows <= 2**31 - 1:

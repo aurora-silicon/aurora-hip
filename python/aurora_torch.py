@@ -1,4 +1,4 @@
-"""PyTorch CPU tensor bridge for Aurora HIP's Vulkan FP32 matrix product.
+"""PyTorch CPU tensor bridge for Aurora HIP's Vulkan matrix products.
 
 The explicit mm and bmm operators leave torch.mm, torch.bmm and the default
 device unchanged. Their inputs and outputs live on the CPU.
@@ -14,6 +14,7 @@ import torch
 P = c.c_void_p
 I = c.c_int
 F = c.c_float
+H = c.c_uint16
 S = c.c_size_t
 Stride = c.c_longlong
 
@@ -40,11 +41,23 @@ class _Backend:
         self.copy = _bind(self.runtime, 'hipMemcpy', P, P, S, I)
         self.create = _bind(self.blas, 'hipblasCreate', c.POINTER(P))
         self.destroy = _bind(self.blas, 'hipblasDestroy', P)
-        self.gemm = _bind(self.blas, 'hipblasSgemm', P, I, I, I, I, I, c.POINTER(F),
-                          P, I, P, I, c.POINTER(F), P, I)
-        self.batched = _bind(self.blas, 'hipblasSgemmStridedBatched', P, I, I, I, I, I,
-                             c.POINTER(F), P, I, Stride, P, I, Stride, c.POINTER(F),
-                             P, I, Stride, I)
+
+        def products(prefix, scalar):
+            ref = c.POINTER(scalar)
+            gemm = _bind(self.blas, prefix, P, I, I, I, I, I, ref,
+                         P, I, P, I, ref, P, I)
+            batched = _bind(self.blas, prefix + 'StridedBatched', P, I, I, I, I, I,
+                            ref, P, I, Stride, P, I, Stride, ref, P, I, Stride, I)
+            return gemm, batched
+
+        self.gemm, self.batched = products('hipblasSgemm', F)
+        self.hgemm = self.hbatched = None
+        capability = getattr(self.runtime, 'auroraHasHalf', None)
+        if capability is not None:
+            capability.argtypes = ()
+            capability.restype = I
+            if capability() == 1:
+                self.hgemm, self.hbatched = products('hipblasHgemm', H)
 
     def multiply(self, a, b):
         m, k = a.shape[-2:]
@@ -52,6 +65,16 @@ class _Backend:
         output = a.new_empty((*a.shape[:-1], n))
         if not output.numel() or not k:
             return output.zero_()
+        if a.dtype == torch.float16:
+            if self.hgemm is None:
+                raise RuntimeError('Aurora Vulkan FP16 matrix multiplication is unavailable')
+            # ctypes lacks a portable binary16 scalar. Pass the exact bits
+            # for one and zero to hipBLAS through 16-bit host pointers.
+            gemm, batched = self.hgemm, self.hbatched
+            one, zero = H(0x3c00), H(0)
+        else:
+            gemm, batched = self.gemm, self.batched
+            one, zero = F(1), F(0)
         with ExitStack() as scope:
             handle = P()
             self.create(c.byref(handle))
@@ -77,11 +100,11 @@ class _Backend:
             z = allocate(output.nbytes)
             # Row-major C = A B is column-major C^T = B^T A^T.
             if a.ndim == 2:
-                self.gemm(handle, 111, 111, n, m, k, c.byref(F(1)), y, n,
-                          x, k, c.byref(F(0)), z, n)
+                gemm(handle, 111, 111, n, m, k, c.byref(one), y, n,
+                     x, k, c.byref(zero), z, n)
             else:
-                self.batched(handle, 111, 111, n, m, k, c.byref(F(1)), y, n, sy,
-                             x, k, sx, c.byref(F(0)), z, n, m * n, a.shape[0])
+                batched(handle, 111, 111, n, m, k, c.byref(one), y, n, sy,
+                        x, k, sx, c.byref(zero), z, n, m * n, a.shape[0])
             self.copy(output.data_ptr(), z, output.nbytes, 2)
             return output
 
@@ -92,11 +115,16 @@ def _backend():
     return _Backend(Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve())
 
 
+def has_half():
+    """Whether this runtime and its selected Vulkan device support HGEMM."""
+    return _backend().hgemm is not None
+
+
 def _validate(a, b, rank):
     if a.device.type != 'cpu' or b.device.type != 'cpu':
         raise ValueError('expected CPU tensors')
-    if a.dtype != torch.float32 or b.dtype != torch.float32:
-        raise TypeError('expected float32 inputs')
+    if a.dtype != b.dtype or a.dtype not in (torch.float32, torch.float16):
+        raise TypeError('expected matching float32 or float16 inputs')
     if a.layout != torch.strided or b.layout != torch.strided:
         raise ValueError('expected dense tensors')
     if a.ndim != rank or b.ndim != rank or a.shape[-1] != b.shape[-2]:
@@ -109,7 +137,7 @@ def _validate(a, b, rank):
 
 @torch.library.custom_op('aurora_hip::mm', mutates_args=())
 def mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Compute a dense FP32 product on Vulkan and return a CPU tensor."""
+    """Compute a dense FP32 or FP16 product on Vulkan and return a CPU tensor."""
     _validate(a, b, 2)
     return _backend().multiply(a, b)
 
@@ -122,7 +150,7 @@ def _fake(a, b):
 
 @torch.library.custom_op('aurora_hip::bmm', mutates_args=())
 def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Multiply two equal-size batches of dense FP32 matrices on Vulkan."""
+    """Multiply two equal-size batches of dense FP32 or FP16 matrices on Vulkan."""
     _validate(a, b, 3)
     return _backend().multiply(a, b)
 

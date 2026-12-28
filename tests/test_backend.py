@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from aurora_backend import backend
-from aurora_torch import _backend
+from aurora_torch import _backend, has_half
 
 
 def compiled(fn, **options):
@@ -72,6 +72,43 @@ class BackendTests(unittest.TestCase):
             x = self.rand(*shape)
             self.compare(run(x), model(x), (x, *model.parameters()))
         self.assertEqual(self.products.call_count, 24)
+
+    def test_half_products(self):
+        if not has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        runtime = _backend()
+        hgemm = self.enterContext(patch.object(runtime, 'hgemm', wraps=runtime.hgemm))
+        hbatched = self.enterContext(patch.object(runtime, 'hbatched', wraps=runtime.hbatched))
+        for fn, shape in [(torch.mm, ()), (torch.bmm, (3,)),
+                          (lambda a, b: a @ b, ()), (torch.matmul, (3,)),
+                          (lambda a, b: nn.functional.linear(a, b.t()), ())]:
+            with self.subTest(fn=fn, shape=shape):
+                op = hbatched if shape else hgemm
+                op.reset_mock()
+                x = self.rand(*shape, 5, 7).detach().half().requires_grad_()
+                y = self.rand(*shape, 7, 3).detach().half().requires_grad_()
+                actual = compiled(fn)(x, y)
+                expected = fn(x.float(), y.float()).half()
+                torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+                grad = torch.randn(expected.shape, generator=self.rng).half()
+                torch.testing.assert_close(torch.autograd.grad(actual, (x, y), grad),
+                                           torch.autograd.grad(expected, (x, y), grad),
+                                           atol=2e-3, rtol=1e-3)
+                self.assertEqual(op.call_count, 3)
+
+    def test_half_native_paths(self):
+        x = self.rand(5, 7).detach().half()
+        y = self.rand(7, 3).detach().half()
+        bias = self.rand(3).detach().half()
+
+        def with_bias(a, b, c):
+            return torch.addmm(c, a, b) + nn.functional.linear(a, b.t(), c)
+
+        torch.testing.assert_close(compiled(with_bias)(x, y, bias), with_bias(x, y, bias))
+        with patch.object(_backend(), 'hgemm', None):
+            for fn, a, b in [(torch.mm, x, y), (torch.bmm, x[None], y[None])]:
+                torch.testing.assert_close(compiled(fn)(a, b), fn(a, b))
+        self.products.assert_not_called()
 
     def test_fallback(self):
         def model(a, b):
