@@ -63,7 +63,7 @@ DEVICE_SIGNATURE = re.compile(
 )
 SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{VECTOR_TYPE})\s+({IDENT})'
-    rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
+    rf'((?:\s*\[\s*(?:[1-9]\d*[uU]?)?\s*\])+)\s*;'
 )
 MATH = {
     '__fsub_rn': 'hipvk_fsub_rn',
@@ -599,7 +599,7 @@ def shader(args, body, helpers=None):
             raise ValueError('vector shared arrays are unsupported')
         if name in storage:
             raise ValueError(f'duplicate storage name {name}')
-        sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
+        sizes = re.findall(r'\[\s*(\d*)[uU]?\s*\]', dimensions)
         if external:
             if dynamic or sizes != ['']:
                 raise ValueError('expected one extern __shared__ array with empty brackets')
@@ -741,18 +741,61 @@ TEMPLATE_TYPES = {
 }
 
 
+def template_parameters(text):
+    parameters = {}
+    for item in text.split(','):
+        match = re.fullmatch(rf'(typename|class|int|unsigned(?: int)?|uint32_t) ({IDENT})',
+                             ' '.join(item.split()))
+        if not match:
+            raise ValueError('expected template parameters such as typename T or int N')
+        kind, name = match.groups()
+        if name in parameters:
+            raise ValueError(f'duplicate template parameter {name}')
+        if kind in ('typename', 'class'):
+            if 'type' in parameters.values():
+                raise ValueError('only one template type parameter is supported')
+            parameters[name] = 'type'
+        else:
+            parameters[name] = TEMPLATE_TYPES[kind]
+    return parameters
+
+
+def template_arguments(name, parameters, text):
+    items = text.split(',')
+    if len(items) != len(parameters):
+        raise ValueError(f'{name}: expected {len(parameters)} explicit template argument(s)')
+    result = []
+    for (param, kind), item in zip(parameters.items(), items):
+        spelling = ' '.join(item.split())
+        if kind == 'type':
+            concrete = TEMPLATE_TYPES.get(spelling)
+            if concrete is None:
+                raise ValueError(f'{name}: unsupported kernel template type {spelling!r}')
+            result.append(concrete)
+        else:
+            # The declared parameter determines signedness, even for <32u>
+            # passed to an int parameter or <32> passed to unsigned.
+            limit = 0xffffffff if kind == 'unsigned' else 0x7fffffff
+            number = re.fullmatch(r'([1-9][0-9]{0,9})[uU]?', spelling)
+            if not number or int(number[1]) > limit:
+                raise ValueError(f'{name}: {param} requires a positive decimal {kind} '
+                                 f'from 1 to {limit}, got {spelling!r}')
+            result.append(number[1] + ('u' if kind == 'unsigned' else ''))
+    return tuple(result)
+
+
 def specialize_templates(source, masked, preprocessed):
     """Resolve explicit launch types before the normal kernel and host passes."""
     edits = []
     headers = re.compile(r'\btemplate\s*<([^;{}]*?)>\s*(?=__global__\b)')
     for header in headers.finditer(masked):
-        parameter = re.fullmatch(rf'\s*(?:class|typename)\s+({IDENT})\s*', header[1])
+        parameters = template_parameters(header[1])
         sig = SIGNATURE.match(masked, header.end())
-        if not parameter or not sig:
-            raise ValueError('expected template<typename T> __global__ void name(arguments) { ... }')
+        if not sig:
+            raise ValueError('expected __global__ void name(arguments) after template parameters')
         name = sig[1]
-        if name == parameter[1] or any(other[1] == name and other.start() != sig.start()
-                                       for other in SIGNATURE.finditer(masked)):
+        if name in parameters or any(other[1] == name and other.start() != sig.start()
+                                     for other in SIGNATURE.finditer(masked)):
             raise ValueError(f'{name}: duplicate or conflicting kernel template name')
         end = body_end(masked, sig, name)
         validate_source(masked[:header.start()], masked[header.start():end])
@@ -761,37 +804,39 @@ def specialize_templates(source, masked, preprocessed):
         calls = re.compile(
             rf'(?P<macro>\bhipLaunchKernelGGL\s*\(\s*)?'
             rf'(?P<target>(?P<wrapped>\bHIP_KERNEL_NAME\s*\(\s*)?'
-            rf'\b{name}\b(?:\s*<(?!<)(?P<kind>[^;{{}}()<>]*)>)?'
+            rf'\b{name}\b(?:\s*<(?!<)(?P<args>[^;{{}}<>]*)>)?'
             rf'(?(wrapped)\s*\)))\s*(?P<after><<<|\(|,)')
         for call in calls.finditer(masked):
             if call['after'] == ',' and not call['macro']:
                 continue
             if call['after'] == '(':
-                if call.start() <= sig.start(1) or call['kind'] is None and not preprocessed:
+                if call.start() <= sig.start(1) or call['args'] is None and not preprocessed:
                     continue
                 if not preprocessed:
                     raise ValueError(f'{name}: use triple chevrons or hipLaunchKernelGGL')
             if call.start() < end:
                 raise ValueError(f'{name}: template must be defined before launch')
-            if call['kind'] is None:
-                raise ValueError(f'{name}: template launch requires an explicit type')
-            spelling = ' '.join(call['kind'].split())
-            kind = TEMPLATE_TYPES.get(spelling)
-            if kind is None:
-                raise ValueError(f'{name}: unsupported kernel template type {spelling!r}')
-            instance = instances.setdefault(kind, f'hipvk_spec_{name}_{kind.lstrip("_")}')
+            if call['args'] is None:
+                raise ValueError(f'{name}: template launch requires explicit template arguments')
+            values = template_arguments(name, parameters, call['args'])
+            suffix = '_'.join(value.lstrip('_') for value in values)
+            instance = instances.setdefault(values, f'hipvk_spec_{name}_{suffix}')
             edits.append((*call.span('target'), instance))
         if not instances:
             raise ValueError(f'{name}: kernel template requires an explicit launch in the same file')
         # Keep comments and literals intact so normal validation still sees
         # unsupported literals. Only replace whole tokens in the masked code.
-        tokens = list(re.compile(rf'\b{parameter[1]}\b').finditer(masked, sig.end(1), end))
+        # A parameter named x must not replace the component in threadIdx.x.
+        identifier = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
+        tokens = [token for token in identifier.finditer(masked, sig.end(1), end)
+                  if token[0] in parameters]
         clones = []
-        for kind, instance in instances.items():
+        for values, instance in instances.items():
+            bindings = dict(zip(parameters, values))
             clone = [source[sig.start():sig.start(1)], instance]
             start = sig.end(1)
             for token in tokens:
-                clone.extend([source[start:token.start()], kind])
+                clone.extend([source[start:token.start()], bindings[token[0]]])
                 start = token.end()
             clone.append(source[start:end])
             clones.append(''.join(clone))

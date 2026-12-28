@@ -58,33 +58,47 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 
 ## Kernel templates
 
-A kernel can have one named type parameter declared with `typename` or
-`class`. Specify the concrete type at each launch in the same source file,
-after the definition.
+A kernel template can declare one type parameter (`typename T` or
+`class T`), integer parameters, or both. Supply all arguments explicitly
+after the definition, in the same source file. Each distinct set of
+arguments generates one kernel. Repeated launches reuse it.
 
 ```cpp
-template <typename T>
-__global__ void fill(T* data, T base, unsigned n) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-        data[i] = base + T(i);
+template <typename T, unsigned Width>
+__global__ void broadcast_first(T* data) {
+    __shared__ T tile[Width];
+    unsigned lane = threadIdx.x;
+    unsigned i = blockIdx.x * Width + lane;
+    tile[lane] = data[i];
+    __syncthreads();
+    data[i] = tile[0];
 }
 
-fill<float><<<grid, block>>>(floats, 0.5f, n);
-hipLaunchKernelGGL(fill<int>, grid, block, 0, nullptr, ints, -2, n);
+broadcast_first<float, 64><<<grid, 64>>>(floats);
+hipLaunchKernelGGL(HIP_KERNEL_NAME(broadcast_first<int, 32>),
+                   grid, 32, 0, nullptr, ints);
 ```
 
-The translator generates one kernel per distinct type used at launch.
-It accepts `float`, `int`, `unsigned` (also `unsigned int` or `uint32_t`) and
-`__half` (also `half`). Half values can be local variables or buffer elements.
-The by-value parameter in the example rules out a half specialization.
-`hipLaunchKernelGGL` also accepts `HIP_KERNEL_NAME(fill<int>)`.
+Use `HIP_KERNEL_NAME(...)` inside `hipLaunchKernelGGL` to keep commas in a
+template argument list together on AMD HIP. The example assumes complete
+one-dimensional blocks of `Width` elements. The launch dimensions remain
+independent of template values, so the caller must match them. See
+[templates.hip](../tests/templates.hip) for partial final blocks.
 
-Each specialization follows the ordinary kernel rules. Give each template
-a unique name. Type deduction, defaults, multiple parameters, explicit
-specialization definitions and templated device helpers are unsupported.
-The translator needs at least one visible launch for each template, so a
-standalone HIPRTC kernel definition cannot request a specialization.
+- Type arguments can be `float`, `int`, `unsigned` (also `unsigned int` or
+  `uint32_t`) or `__half` (also `half`). Half values can be local variables
+  or buffer elements. Shared arrays and by-value arguments require
+  supported 32-bit types.
+- Integer parameters can be `int`, `unsigned`, `unsigned int` or `uint32_t`.
+  Use positive decimal literals within the declared 32-bit range, with
+  optional `u` or `U`. The declared type determines signedness. A value
+  can serve as a static shared dimension, as in `tile[Width]`, or appear
+  in an expression. Dimensions such as `tile[Width + 1]` remain unsupported.
+- Give each template a unique name. Type deduction, defaults, constant
+  expressions as template arguments, explicit specialization definitions
+  and templated device helpers are unsupported. The translator needs at
+  least one visible launch for each template, so a standalone HIPRTC
+  kernel definition cannot request a specialization.
 
 ## Vector buffers and local components
 

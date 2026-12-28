@@ -399,11 +399,62 @@ class Frontend(unittest.TestCase):
     def test_template_specializations(self):
         source = (Path(__file__).parent / 'templates.hip').read_text()
         out = hipvk.translate(source)
-        self.assertEqual(out.count('inline hipError_t hipvk_spec_'), 4)
+        self.assertEqual(out.count('inline hipError_t hipvk_spec_'), 7)
         self.assertIn('hipvk_spec_fill_progression_float(3, 64,0,0, f,', out)
         self.assertIn('hipLaunchKernelGGL(hipvk_spec_fill_progression_int, dim3(3)', out)
         self.assertIn('unsigned* values, unsigned base, unsigned step, unsigned count', out)
         self.assertEqual(out.count('hipvk_spec_double_values_float'), 3)
+        self.assertIn('hipvk_spec_add_lane_16(9, 16,0,0, s, n)', out)
+        self.assertIn('hipvk_spec_reverse_tiles_int_32u(5, 32,0,0, s, n)', out)
+        self.assertIn('hipLaunchKernelGGL(hipvk_spec_reverse_tiles_unsigned_64u, dim3(3)', out)
+
+    def test_template_integer_dimensions(self):
+        source = """
+            template<int Rows, typename T, unsigned int Columns>
+            __global__ void table(T* out) {
+                __shared__ T tile[Rows][Columns];
+                unsigned x = threadIdx.x;
+                tile[0][x] = T(Columns);
+                out[x] = tile[0][x];
+            }
+            table<2, unsigned int, 16><<<1,16>>>(a);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(table<2u, uint32_t, 16U>), 1, 16, 0, 0, a);
+            table<3, unsigned, 16><<<1,16>>>(a);
+            table<2, float, 32><<<1,32>>>(b);
+        """
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((args[0].shader_type, info.static_bytes)))
+        self.assertEqual(kernels, [('uint', 128), ('uint', 192), ('float', 256)])
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_integer_template_bounds(self, compile_shader):
+        source = """
+            template<uint32_t x, int S>
+            __global__ void limits(unsigned* out) {
+                out[threadIdx.x] = x;
+                out[1] = unsigned(S);
+            }
+            limits<4294967295, 2147483647u>(1,1,0,0,a);
+        """
+        hipvk.translate(source, preprocessed=True)
+        shader = compile_shader.call_args.args[0]
+        self.assertIn('gl_LocalInvocationID.x', shader)
+        self.assertIn(' = 4294967295u;', shader)
+        self.assertIn(' = uint(2147483647);', shader)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_integer_template_errors(self, compile_shader):
+        kernel = 'template<int Width> __global__ void tile(int* values) {}'
+        for value in ['0', '0u', '-1', '3.5', '8 + 8', '(8)', 'N', '032', '0x20', 'int', '2147483648']:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'positive decimal int'):
+                hipvk.translate(kernel + f'tile<{value}><<<1,1>>>(a);')
+        with self.assertRaisesRegex(ValueError, 'positive decimal unsigned'):
+            hipvk.translate(kernel.replace('int Width', 'unsigned Width')
+                            + 'tile<4294967296><<<1,1>>>(a);')
+        with self.assertRaisesRegex(ValueError, 'static shared storage exceeds'):
+            hipvk.translate(kernel.replace('{}', '{__shared__ int scratch[Width];}')
+                            + 'tile<1073741824><<<1,1>>>(a);')
 
     def test_template_aliases_and_half_layout(self):
         source = """
@@ -442,11 +493,13 @@ class Frontend(unittest.TestCase):
         launch = 'init<int><<<1,1>>>(a);'
         for source, message in [
             (kernel, 'requires an explicit launch'),
-            (kernel + 'init<<<1,1>>>(a);', 'requires an explicit type'),
-            (kernel + 'hipLaunchKernelGGL(init,1,1,0,0,a);', 'requires an explicit type'),
+            (kernel + 'init<<<1,1>>>(a);', 'requires explicit template arguments'),
+            (kernel + 'hipLaunchKernelGGL(init,1,1,0,0,a);', 'requires explicit template arguments'),
             (kernel + launch + 'init<double><<<1,1>>>(a);', 'unsupported kernel template type'),
-            (kernel + 'hipLaunchKernelGGL(init<float,int>,1,1,0,0,a);', 'unsupported kernel template type'),
-            (kernel.replace('class T', 'class T, int N') + launch, 'expected template'),
+            (kernel + 'hipLaunchKernelGGL(init<float,int>,1,1,0,0,a);', 'expected 1 explicit'),
+            (kernel.replace('class T', 'class T, int N') + launch, 'expected 2 explicit'),
+            (kernel.replace('class T', 'class T, class U') + launch, 'only one template type'),
+            (kernel.replace('class T', 'class T, unsigned T') + launch, 'duplicate template parameter'),
             (kernel.replace('class T', 'class T = int') + launch, 'expected template'),
             (kernel + '__global__ void init(int* x) {}' + launch, 'conflicting kernel'),
             (launch + kernel, 'defined before launch'),
