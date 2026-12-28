@@ -223,12 +223,14 @@ tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
 
 ## ROCm library clients
 
-The driver maps `-lrocblas`, `-lrocfft`, `-lrocsparse` and `-lrocsolver` to Aurora’s library
+The driver maps `-lrocblas`, `-lrocfft`, `-lrocsparse`, `-lrocrand` and `-lrocsolver` to Aurora’s library
 implementations. Use the same source files with AMD hipcc to compare
 the supported APIs. The optional native test links each program to
 the corresponding AMD library without adding Aurora include paths.
 
 ```sh
+tools/hipcc examples/noise.cpp -lrocrand -o build/noise
+tools/hipcc examples/token_norm.cpp -lMIOpen -o build/token_norm
 tools/hipcc examples/restore.cpp -lrocsparse -lrocsolver -lrocblas -o build/restore
 tools/hipcc examples/recommend.cpp -lhipsparse -o build/recommend
 tools/hipcc examples/rocblas_covariance.cpp -lrocblas -o build/covariance
@@ -239,7 +241,7 @@ tools/hipcc examples/register_volume.hip -lhipfft -lhipblas -o build/registratio
 For downstream C++ projects that already use ROCm CMake targets, set
 `CMAKE_PREFIX_PATH` to `<prefix>/share/aurora-hip/rocm` in a fresh
 build directory. This opt-in prefix provides `roc::rocblas`,
-`roc::rocfft`, `roc::rocsparse` and `roc::rocsolver`. For example,
+`roc::rocfft`, `roc::rocsparse`, `roc::rocrand` and `roc::rocsolver`. For example,
 
 ```cmake
 find_package(rocsolver CONFIG REQUIRED)

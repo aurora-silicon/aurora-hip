@@ -60,24 +60,26 @@ __global__ void philox(unsigned* out, unsigned start, unsigned n, unsigned block
 // Convert in the destination allocation. The upper 24 bits select exactly
 // representable points in (0,1], so Box–Muller never takes the log of zero.
 __global__ void convert(const unsigned* words, float* out, unsigned start, unsigned count,
-                        unsigned normal, float mean, float deviation) {
+                        unsigned transform, float mean, float deviation) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += blockDim.x * gridDim.x) {
-        unsigned j = start + (normal != 0u ? 2u * i : i);
+        unsigned j = start + (transform != 0u ? 2u * i : i);
         float u = float((words[j] >> 8u) + 1u) / 16777216.0f;
-        if (normal != 0u) {
+        if (transform != 0u) {
             float v = float((words[j + 1u] >> 8u) + 1u) / 16777216.0f;
             float radius = deviation * sqrtf(-2.0f * logf(u));
             float angle = 6.283185307179586f * v;
-            out[j] = mean + radius * cosf(angle);
-            out[j + 1u] = mean + radius * sinf(angle);
+            float first = mean + radius * cosf(angle);
+            float second = mean + radius * sinf(angle);
+            out[j] = transform == 2u ? expf(first) : first;
+            out[j + 1u] = transform == 2u ? expf(second) : second;
         } else {
             out[j] = u;
         }
     }
 }
 
-enum class Distribution { raw, uniform, normal };
+enum class Distribution { raw, uniform, normal, logNormal };
 
 unsigned groups(unsigned n) { return std::min(65535u, (n + 127u) / 128u); }
 
@@ -98,7 +100,7 @@ hiprandStatus_t generate(hiprandGenerator_t g, void* output, size_t n, Distribut
         return HIPRAND_STATUS_NOT_INITIALIZED;
     if (!n)
         return HIPRAND_STATUS_SUCCESS;
-    const bool normal = mode == Distribution::normal;
+    const bool normal = mode == Distribution::normal || mode == Distribution::logNormal;
     if (normal && ((n % 2) || reinterpret_cast<uintptr_t>(output) % 8))
         return HIPRAND_STATUS_LENGTH_NOT_MULTIPLE;
     if (!std::isfinite(mean) || !std::isfinite(deviation) || deviation < 0 || g->exhausted ||
@@ -127,8 +129,9 @@ hiprandStatus_t generate(hiprandGenerator_t g, void* output, size_t n, Distribut
         return status(err);
     if (mode != Distribution::raw) {
         const unsigned count = normal ? n / 2 : n;
+        const unsigned transform = mode == Distribution::logNormal ? 2u : unsigned(normal);
         err = hipLaunchKernelGGL(convert, groups(count), 128, 0, g->stream, words,
-                                 static_cast<float*>(base), start, count, normal, mean, deviation);
+                                 static_cast<float*>(base), start, count, transform, mean, deviation);
         if (err != hipSuccess)
             return status(err);
     }
@@ -189,4 +192,9 @@ hiprandStatus_t hiprandGenerateUniform(hiprandGenerator_t generator, float* outp
 hiprandStatus_t hiprandGenerateNormal(hiprandGenerator_t generator, float* output, size_t n,
                                       float mean, float stddev) {
     return generate(generator, output, n, Distribution::normal, mean, stddev);
+}
+
+hiprandStatus_t hiprandGenerateLogNormal(hiprandGenerator_t generator, float* output, size_t n,
+                                         float mean, float stddev) {
+    return generate(generator, output, n, Distribution::logNormal, mean, stddev);
 }

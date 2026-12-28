@@ -1,4 +1,5 @@
 #pragma once
+#define AURORA_MIOPEN_GATED_ACTIVATIONS 1
 
 #include <hip/hip_runtime.h>
 
@@ -27,6 +28,11 @@ enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
 };
+enum miopenNormMode_t {
+    MIOPEN_ELEMENTWISE_AFFINE = 0, MIOPEN_WEIGHT_BIAS = 1,
+    MIOPEN_ELEMENTWISE_AFFINE_FUSED_ADD = 2, MIOPEN_WEIGHT_BIAS_FUSED_ADD = 3,
+    MIOPEN_ELEMENTWISE_AFFINE_T5 = 4, MIOPEN_WEIGHT_BIAS_T5 = 5
+};
 enum miopenBatchNormMode_t { miopenBNPerActivation = 0, miopenBNSpatial = 1 };
 enum miopenPoolingMode_t {
     miopenPoolingMax = 0, miopenPoolingAverage = 1, miopenPoolingAverageInclusive = 2
@@ -41,7 +47,9 @@ enum miopenActivationMode_t {
     miopenActivationPASTHRU = 0, miopenActivationLOGISTIC = 1, miopenActivationTANH = 2,
     miopenActivationRELU = 3, miopenActivationSOFTRELU = 4, miopenActivationABS = 5,
     miopenActivationPOWER = 6, miopenActivationCLIPPEDRELU = 7, miopenActivationLEAKYRELU = 8,
-    miopenActivationELU = 9, miopenActivationCLAMP = 10
+    miopenActivationELU = 9, miopenActivationCLAMP = 10,
+    // Aurora extensions, outside the standard MIOpen range.
+    auroraActivationSiLU = 1001, auroraActivationGELU = 1002, auroraActivationGELUTanh = 1003
 };
 enum miopenSoftmaxAlgorithm_t {
     MIOPEN_SOFTMAX_FAST = 0, MIOPEN_SOFTMAX_ACCURATE = 1, MIOPEN_SOFTMAX_LOG = 2
@@ -216,4 +224,35 @@ miopenStatus_t miopenBatchNormalizationBackward(miopenHandle_t handle, miopenBat
     miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t dyDesc, const void* dy,
     miopenTensorDescriptor_t dxDesc, void* dx, miopenTensorDescriptor_t bnDesc, const void* scale,
     void* dScale, void* dBias, double epsilon, const void* savedMean, const void* savedInvVariance);
+
+miopenStatus_t miopenLayerNormForward(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc,
+    const void* weight, miopenTensorDescriptor_t biasDesc, const void* bias, float epsilon,
+    int32_t normalized_dim, miopenTensorDescriptor_t yDesc, void* y,
+    miopenTensorDescriptor_t meanDesc, void* mean, miopenTensorDescriptor_t rstdDesc, void* rstd);
+miopenStatus_t miopenGetLayerNormBackwardWorkspaceSize(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc, miopenTensorDescriptor_t weightDesc,
+    miopenTensorDescriptor_t meanDesc, miopenTensorDescriptor_t rstdDesc, int32_t normalized_dim,
+    miopenTensorDescriptor_t dxDesc, miopenTensorDescriptor_t dwDesc, miopenTensorDescriptor_t dbDesc,
+    size_t* sizeInBytes);
+miopenStatus_t miopenLayerNormBackward(miopenHandle_t handle, miopenNormMode_t mode,
+    void* workspace, size_t workspaceSizeInBytes, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc, const void* weight,
+    miopenTensorDescriptor_t meanDesc, const void* mean, miopenTensorDescriptor_t rstdDesc, const void* rstd,
+    int32_t normalized_dim, miopenTensorDescriptor_t dxDesc, void* dx,
+    miopenTensorDescriptor_t dwDesc, void* dw, miopenTensorDescriptor_t dbDesc, void* db);
+
+miopenStatus_t miopenT5LayerNormForward(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc,
+    const void* weight, float epsilon, miopenTensorDescriptor_t yDesc, void* y,
+    miopenTensorDescriptor_t rstdDesc, void* rstd);
+miopenStatus_t miopenGetT5LayerNormBackwardWorkspaceSize(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc, miopenTensorDescriptor_t weightDesc,
+    miopenTensorDescriptor_t rstdDesc, miopenTensorDescriptor_t dxDesc, miopenTensorDescriptor_t dwDesc,
+    size_t* sizeInBytes);
+miopenStatus_t miopenT5LayerNormBackward(miopenHandle_t handle, miopenNormMode_t mode,
+    void* workspace, size_t workspaceSizeInBytes, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc, const void* weight,
+    miopenTensorDescriptor_t rstdDesc, const void* rstd, miopenTensorDescriptor_t dxDesc, void* dx,
+    miopenTensorDescriptor_t dwDesc, void* dw);
 }

@@ -309,6 +309,20 @@ __device__ float logistic(float v) {
     return v < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e);
 }
 
+// Approximate the lower normal tail directly to avoid cancellation for x < 0.
+// Abramowitz and Stegun 26.2.17, absolute CDF error below 7.5e-8 in real arithmetic.
+__device__ float normal_cdf(float x) {
+    float t = 1.0f / (1.0f + 0.2316419f * fabsf(x));
+    float p = ((((1.330274429f * t - 1.821255978f) * t + 1.781477937f) * t
+               - 0.356563782f) * t + 0.319381530f) * t;
+    float tail = 0.3989422804f * expf(-0.5f * x * x) * p;
+    return x < 0.0f ? tail : 1.0f - tail;
+}
+
+__device__ float gelu_gate(float x) {
+    return logistic(1.5957691216f * x * (1.0f + 0.044715f * x * x));
+}
+
 // Use the public MIOpen mode numbers in device code. The frontend accepts
 // primitive scalars, so descriptor enums are converted at the call site.
 __global__ void activation_forward(const float* x, float* y, unsigned count, int mode,
@@ -316,6 +330,9 @@ __global__ void activation_forward(const float* x, float* y, unsigned count, int
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
         float v = x[i];
         float f = v;
+        if (mode == 1001) f = v * logistic(v);
+        if (mode == 1002) f = v * normal_cdf(v);
+        if (mode == 1003) f = v * gelu_gate(v);
         if (mode == 1) f = logistic(v);
         if (mode == 2) {
             float t = a * v;
@@ -349,6 +366,18 @@ __global__ void activation_backward(const float* y, const float* dy, const float
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
         float v = x[i];
         float slope = 1.0f;
+        if (mode == 1001) {
+            float gate = logistic(v);
+            slope = gate * (1.0f + v * (1.0f - gate));
+        }
+        if (mode == 1002)
+            slope = normal_cdf(v) + v * 0.3989422804f * expf(-0.5f * v * v);
+        if (mode == 1003) {
+            float gate = gelu_gate(v);
+            slope = gate;
+            if (fabsf(v) < 20.0f)
+                slope += v * gate * (1.0f - gate) * 1.5957691216f * (1.0f + 0.134145f * v * v);
+        }
         if (mode == 1) slope = y[i] * (1.0f - y[i]);
         if (mode == 2) {
             float e = expf(-2.0f * fabsf(a * v));
@@ -917,7 +946,8 @@ miopenStatus_t miopenDestroyActivationDescriptor(miopenActivationDescriptor_t de
 
 miopenStatus_t miopenSetActivationDescriptor(miopenActivationDescriptor_t desc,
     miopenActivationMode_t mode, double a, double b, double gamma) {
-    if (!desc || mode < miopenActivationPASTHRU || mode > miopenActivationCLAMP ||
+    if (!desc || mode < miopenActivationPASTHRU || (mode > miopenActivationCLAMP &&
+        (mode < auroraActivationSiLU || mode > auroraActivationGELUTanh)) ||
         (mode == miopenActivationCLIPPEDRELU && a < 0) ||
         (mode == miopenActivationCLAMP && a > b)) return miopenStatusBadParm;
     if (mode == miopenActivationPOWER) return miopenStatusNotImplemented;
@@ -1201,4 +1231,268 @@ miopenStatus_t miopenBatchNormalizationBackward(miopenHandle_t handle, miopenBat
     return batch_norm(handle, mode, BatchNormPass::Backward, alphaData, betaData, xDesc, x,
                       dxDesc, dx, bnDesc, scale, dy, epsilon, savedMean, savedInvVariance, 0,
                       dScale, dBias, alphaParam, betaParam);
+}
+
+namespace {
+// Each workgroup reduces a contiguous suffix. Subtract the first value
+// before summation to retain small differences around a large common offset.
+__global__ void layer_norm_forward(const float* x, const float* weight, const float* bias,
+    float* y, float* means, float* rstd, unsigned rows, unsigned width, float eps, unsigned mode) {
+    __shared__ float partial[128];
+    unsigned lane = threadIdx.x;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned start = row * width;
+        float mean = 0.0f;
+        if (mode < 4u) {
+            float origin = x[start];
+            float sum = 0.0f;
+            for (unsigned i = lane; i < width; i += blockDim.x)
+                sum += __fsub_rn(x[start + i], origin);
+            partial[lane] = sum;
+            __syncthreads();
+            for (unsigned step = 64u; step > 0u; step >>= 1u) {
+                if (lane < step) partial[lane] += partial[lane + step];
+                __syncthreads();
+            }
+            mean = origin + partial[0] / float(width);
+            __syncthreads();
+        }
+        float squares = 0.0f;
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float centered = __fsub_rn(x[start + i], mean);
+            squares += centered * centered;
+        }
+        partial[lane] = squares;
+        __syncthreads();
+        for (unsigned step = 64u; step > 0u; step >>= 1u) {
+            if (lane < step) partial[lane] += partial[lane + step];
+            __syncthreads();
+        }
+        float inv = 1.0f / sqrtf(partial[0] / float(width) + eps);
+        if (lane == 0u) {
+            if (mode < 4u) means[row] = mean;
+            rstd[row] = inv;
+        }
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float z = __fsub_rn(x[start + i], mean) * inv;
+            if ((mode & 1u) != 0u) z *= weight[i];
+            if (mode == 1u) z += bias[i];
+            y[start + i] = z;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void layer_norm_dx(const float* dy, const float* x, const float* weight,
+    const float* means, const float* rstd, float* dx, unsigned rows, unsigned width, unsigned mode) {
+    __shared__ float sums[128];
+    __shared__ float products[128];
+    unsigned lane = threadIdx.x;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned start = row * width;
+        float mean = mode < 4u ? means[row] : 0.0f;
+        float inv = rstd[row];
+        float sum = 0.0f;
+        float product = 0.0f;
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float g = dy[start + i];
+            if ((mode & 1u) != 0u) g *= weight[i];
+            sum += g;
+            product += g * (__fsub_rn(x[start + i], mean) * inv);
+        }
+        sums[lane] = sum;
+        products[lane] = product;
+        __syncthreads();
+        for (unsigned step = 64u; step > 0u; step >>= 1u) {
+            if (lane < step) {
+                sums[lane] += sums[lane + step];
+                products[lane] += products[lane + step];
+            }
+            __syncthreads();
+        }
+        float avg = mode < 4u ? sums[0] / float(width) : 0.0f;
+        float projection = products[0] / float(width);
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float z = __fsub_rn(x[start + i], mean) * inv;
+            float g = dy[start + i];
+            if ((mode & 1u) != 0u) g *= weight[i];
+            dx[start + i] = inv * (g - avg - z * projection);
+        }
+        __syncthreads();
+    }
+}
+
+// Each lane owns one parameter, avoiding atomic updates or temporary storage.
+__global__ void layer_norm_params(const float* dy, const float* x, const float* means,
+    const float* rstd, float* dw, float* db, unsigned rows, unsigned width, unsigned mode) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < width; i += gridDim.x * blockDim.x) {
+        float sum = 0.0f;
+        float product = 0.0f;
+        for (unsigned row = 0u; row < rows; ++row) {
+            unsigned pos = row * width + i;
+            sum += dy[pos];
+            float mean = mode < 4u ? means[row] : 0.0f;
+            product += dy[pos] * (__fsub_rn(x[pos], mean) * rstd[row]);
+        }
+        dw[i] = product;
+        if (mode < 4u) db[i] = sum;
+    }
+}
+
+miopenStatus_t layer_shape(miopenHandle_t handle, miopenNormMode_t mode, miopenTensorDescriptor_t x,
+    miopenTensorDescriptor_t weight, miopenTensorDescriptor_t bias, miopenTensorDescriptor_t mean,
+    miopenTensorDescriptor_t rstd, int32_t axis, miopenTensorDescriptor_t out) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (mode != MIOPEN_WEIGHT_BIAS && mode != MIOPEN_ELEMENTWISE_AFFINE)
+        return miopenStatusNotImplemented;
+    if (!matching(x, out) || !weight || !bias || !mean || !rstd || axis < 0 || axis > 3)
+        return miopenStatusBadParm;
+    const int dims[] = {x->n, x->c, x->h, x->w};
+    int width = 1;
+    for (int i = axis; i < 4; ++i) width *= dims[i];
+    const int rows = x->elements() / width;
+    if (weight->elements() != width || bias->elements() != width ||
+        mean->elements() != rows || rstd->elements() != rows) return miopenStatusBadParm;
+    return miopenStatusSuccess;
+}
+
+template<size_t Outputs = 3, size_t N> bool layer_buffers(const Span (&spans)[N]) {
+    // All outputs follow the read-only inputs.
+    for (size_t i = 0; i < N; ++i) {
+        if (!spans[i].valid()) return false;
+        if (i >= N - Outputs)
+            for (size_t j = 0; j < i; ++j)
+                if (spans[i].overlaps(spans[j])) return false;
+    }
+    return true;
+}
+} // namespace
+
+miopenStatus_t miopenLayerNormForward(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc,
+    const void* weight, miopenTensorDescriptor_t biasDesc, const void* bias, float epsilon,
+    int32_t normalized_dim, miopenTensorDescriptor_t yDesc, void* y,
+    miopenTensorDescriptor_t meanDesc, void* mean, miopenTensorDescriptor_t rstdDesc, void* rstd) {
+    auto rc = layer_shape(handle, mode, xDesc, weightDesc, biasDesc, meanDesc, rstdDesc,
+                          normalized_dim, yDesc);
+    if (rc != miopenStatusSuccess) return rc;
+    if (!(epsilon > 0) || !std::isfinite(epsilon)) return miopenStatusBadParm;
+    const size_t data = xDesc->elements() * sizeof(float);
+    const size_t params = weightDesc->elements() * sizeof(float);
+    const size_t stats = meanDesc->elements() * sizeof(float);
+    const Span spans[] = {{x, data}, {weight, params}, {bias, params}, {y, data}, {mean, stats}, {rstd, stats}};
+    if (!layer_buffers(spans)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(layer_norm_forward, std::min(65535, meanDesc->elements()), 128, 0,
+        handle->stream, static_cast<const float*>(x), static_cast<const float*>(weight),
+        static_cast<const float*>(bias), static_cast<float*>(y), static_cast<float*>(mean),
+        static_cast<float*>(rstd), meanDesc->elements(), weightDesc->elements(), epsilon, unsigned(mode)));
+}
+
+miopenStatus_t miopenGetLayerNormBackwardWorkspaceSize(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc, miopenTensorDescriptor_t weightDesc,
+    miopenTensorDescriptor_t meanDesc, miopenTensorDescriptor_t rstdDesc, int32_t normalized_dim,
+    miopenTensorDescriptor_t dxDesc, miopenTensorDescriptor_t dwDesc, miopenTensorDescriptor_t dbDesc,
+    size_t* sizeInBytes) {
+    auto rc = layer_shape(handle, mode, xDesc, weightDesc, dbDesc, meanDesc, rstdDesc,
+                          normalized_dim, dxDesc);
+    if (rc != miopenStatusSuccess) return rc;
+    if (!matching(dyDesc, xDesc) || !dwDesc || dwDesc->elements() != weightDesc->elements() ||
+        !sizeInBytes) return miopenStatusBadParm;
+    *sizeInBytes = 0;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenLayerNormBackward(miopenHandle_t handle, miopenNormMode_t mode,
+    void*, size_t, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc, const void* weight,
+    miopenTensorDescriptor_t meanDesc, const void* mean, miopenTensorDescriptor_t rstdDesc, const void* rstd,
+    int32_t normalized_dim, miopenTensorDescriptor_t dxDesc, void* dx,
+    miopenTensorDescriptor_t dwDesc, void* dw, miopenTensorDescriptor_t dbDesc, void* db) {
+    size_t bytes;
+    auto rc = miopenGetLayerNormBackwardWorkspaceSize(handle, mode, dyDesc, xDesc, weightDesc,
+        meanDesc, rstdDesc, normalized_dim, dxDesc, dwDesc, dbDesc, &bytes);
+    if (rc != miopenStatusSuccess) return rc;
+    const unsigned rows = meanDesc->elements(), width = weightDesc->elements();
+    const size_t data = xDesc->elements() * sizeof(float);
+    const size_t params = width * sizeof(float), stats = rows * sizeof(float);
+    const Span spans[] = {{dy, data}, {x, data}, {weight, params}, {mean, stats}, {rstd, stats},
+                          {dx, data}, {dw, params}, {db, params}};
+    if (!layer_buffers(spans)) return miopenStatusBadParm;
+    auto err = hipLaunchKernelGGL(layer_norm_dx, std::min(65535u, rows), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<const float*>(x), static_cast<const float*>(weight),
+        static_cast<const float*>(mean), static_cast<const float*>(rstd), static_cast<float*>(dx),
+        rows, width, unsigned(mode));
+    if (err != hipSuccess) return status(err);
+    return status(hipLaunchKernelGGL(layer_norm_params, blocks(width), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<const float*>(x), static_cast<const float*>(mean),
+        static_cast<const float*>(rstd), static_cast<float*>(dw), static_cast<float*>(db), rows, width, unsigned(mode)));
+}
+
+namespace {
+miopenStatus_t t5_shape(miopenHandle_t handle, miopenNormMode_t mode, miopenTensorDescriptor_t x,
+    miopenTensorDescriptor_t weight, miopenTensorDescriptor_t rstd, miopenTensorDescriptor_t out) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (mode != MIOPEN_ELEMENTWISE_AFFINE_T5 && mode != MIOPEN_WEIGHT_BIAS_T5)
+        return miopenStatusNotImplemented;
+    if (!matching(x, out) || !weight || !rstd || weight->elements() != x->w ||
+        rstd->elements() != x->elements() / x->w) return miopenStatusBadParm;
+    return miopenStatusSuccess;
+}
+} // namespace
+
+// T5 normalizes the last dimension without centering. Bind existing buffers
+// to unused slots so the same kernels can run with no temporary allocations.
+miopenStatus_t miopenT5LayerNormForward(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc,
+    const void* weight, float epsilon, miopenTensorDescriptor_t yDesc, void* y,
+    miopenTensorDescriptor_t rstdDesc, void* rstd) {
+    auto rc = t5_shape(handle, mode, xDesc, weightDesc, rstdDesc, yDesc);
+    if (rc != miopenStatusSuccess) return rc;
+    if (!(epsilon > 0) || !std::isfinite(epsilon)) return miopenStatusBadParm;
+    const size_t data = xDesc->elements() * sizeof(float);
+    const Span spans[] = {{x, data}, {weight, xDesc->w * sizeof(float)}, {y, data},
+                          {rstd, rstdDesc->elements() * sizeof(float)}};
+    if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
+    auto w = static_cast<const float*>(weight);
+    auto r = static_cast<float*>(rstd);
+    return status(hipLaunchKernelGGL(layer_norm_forward, std::min(65535, rstdDesc->elements()), 128, 0,
+        handle->stream, static_cast<const float*>(x), w, w, static_cast<float*>(y), r, r,
+        rstdDesc->elements(), xDesc->w, epsilon, unsigned(mode)));
+}
+
+miopenStatus_t miopenGetT5LayerNormBackwardWorkspaceSize(miopenHandle_t handle, miopenNormMode_t mode,
+    miopenTensorDescriptor_t dyDesc, miopenTensorDescriptor_t xDesc, miopenTensorDescriptor_t weightDesc,
+    miopenTensorDescriptor_t rstdDesc, miopenTensorDescriptor_t dxDesc, miopenTensorDescriptor_t dwDesc,
+    size_t* sizeInBytes) {
+    auto rc = t5_shape(handle, mode, xDesc, weightDesc, rstdDesc, dxDesc);
+    if (rc != miopenStatusSuccess) return rc;
+    if (!matching(dyDesc, xDesc) || !dwDesc || dwDesc->elements() != xDesc->w || !sizeInBytes)
+        return miopenStatusBadParm;
+    *sizeInBytes = 0;
+    return miopenStatusSuccess;
+}
+
+miopenStatus_t miopenT5LayerNormBackward(miopenHandle_t handle, miopenNormMode_t mode,
+    void*, size_t, miopenTensorDescriptor_t dyDesc, const void* dy,
+    miopenTensorDescriptor_t xDesc, const void* x, miopenTensorDescriptor_t weightDesc, const void* weight,
+    miopenTensorDescriptor_t rstdDesc, const void* rstd, miopenTensorDescriptor_t dxDesc, void* dx,
+    miopenTensorDescriptor_t dwDesc, void* dw) {
+    size_t bytes;
+    auto rc = miopenGetT5LayerNormBackwardWorkspaceSize(handle, mode, dyDesc, xDesc, weightDesc,
+                                                       rstdDesc, dxDesc, dwDesc, &bytes);
+    if (rc != miopenStatusSuccess) return rc;
+    const unsigned rows = rstdDesc->elements(), width = xDesc->w;
+    const size_t data = xDesc->elements() * sizeof(float), params = width * sizeof(float);
+    const Span spans[] = {{dy, data}, {x, data}, {weight, params}, {rstd, rows * sizeof(float)},
+                          {dx, data}, {dw, params}};
+    if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
+    auto r = static_cast<const float*>(rstd);
+    auto grad = static_cast<float*>(dw);
+    auto err = hipLaunchKernelGGL(layer_norm_dx, std::min(65535u, rows), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<const float*>(x), static_cast<const float*>(weight),
+        r, r, static_cast<float*>(dx), rows, width, unsigned(mode));
+    if (err != hipSuccess) return status(err);
+    return status(hipLaunchKernelGGL(layer_norm_params, blocks(width), 128, 0, handle->stream,
+        static_cast<const float*>(dy), static_cast<const float*>(x), r, r, grad, grad,
+        rows, width, unsigned(mode)));
 }

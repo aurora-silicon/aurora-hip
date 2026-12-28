@@ -27,4 +27,6 @@ hiprandStatus_t hiprandGenerate(hiprandGenerator_t generator, unsigned* output, 
 hiprandStatus_t hiprandGenerateUniform(hiprandGenerator_t generator, float* output, size_t n);
 hiprandStatus_t hiprandGenerateNormal(hiprandGenerator_t generator, float* output, size_t n,
                                       float mean, float stddev);
+hiprandStatus_t hiprandGenerateLogNormal(hiprandGenerator_t generator, float* output, size_t n,
+                                         float mean, float stddev);
 }

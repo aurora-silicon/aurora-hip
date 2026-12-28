@@ -94,6 +94,7 @@ int main() {
         # after preprocessing and resolve the public library spellings.
         for source, flags in [
             ('tests/templates.hip', ['--hip-preprocess']),
+            ('tests/helper_refs.hip', ['--hip-preprocess']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
             ('examples/register_volume.hip', ['-lhipfft', '-lhipblas']),
@@ -105,6 +106,8 @@ int main() {
             ('examples/trajectories.cpp', ['-lhipblas', '-lrocprim']),
             ('examples/voxelize.hip', ['-lrocprim']),
             ('tests/hipcub.cpp', ['-lhipcub']),
+            ('examples/noise.cpp', ['-lrocrand']),
+            ('examples/token_norm.cpp', ['-lMIOpen']),
             ('examples/normalize.cpp', ['-lMIOpen']),
             ('examples/intervals.hip', ['-lrocprim']),
             ('examples/least_squares.cpp', ['-lhipsolver', '-lhipblas']),

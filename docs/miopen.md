@@ -275,3 +275,73 @@ support HIP stream capture. Replays update the running statistics at the
 captured device addresses. [The BatchNorm test](../tests/batchnorm.cpp)
 checks graph replay, running statistics, missing pairs and gradients
 against a double-precision Jacobian.
+
+## LayerNorm and T5 RMSNorm
+
+For compatibility with the AMD SDK, define `MIOPEN_BETA_API` before
+including `<miopen/miopen.h>`. Both families use packed FP32 descriptors,
+a finite positive epsilon, and distinct device buffers for each output.
+Input and output data descriptors must match. The other descriptors
+are checked by element count.
+
+### LayerNorm
+
+`miopenLayerNormForward` normalizes each contiguous suffix of an NCHW
+tensor. As in the [MIOpen driver](https://github.com/ROCm/MIOpen/blob/develop/driver/layernorm_driver.hpp),
+`normalized_dim` is the zero-based axis where that suffix starts.
+
+| Axis | Normalized dimensions | Elements per weight or bias | Elements per saved statistic |
+| --- | --- | --- | --- |
+| 3 | W | W | N × C × H |
+| 2 | HW | H × W | N × C |
+| 1 | CHW | C × H × W | N |
+| 0 | NCHW | N × C × H × W | 1 |
+
+The operation saves each row's mean and reciprocal standard deviation
+`rstd = 1 / sqrt(population_variance + epsilon)`. In `MIOPEN_WEIGHT_BIAS`
+mode it computes `y = (x - mean) * rstd * weight + bias`. In
+`MIOPEN_ELEMENTWISE_AFFINE` mode it uses unit weights and zero bias.
+Both modes require parameter buffers and produce gradients for the
+input, weight and bias. The fused-add modes are unsupported.
+
+For example, use a descriptor `d` for NCHW, `p` for 1 × C × H × W and
+`s` for N × 1 × 1 × 1 to normalize each sample independently.
+
+```cpp
+constexpr auto mode = MIOPEN_WEIGHT_BIAS;
+constexpr int axis = 1;
+auto rc = miopenLayerNormForward(handle, mode, d, x, p, weight, p, bias,
+                                 1e-5f, axis, d, y, s, mean, s, rstd);
+if (rc == miopenStatusSuccess)
+    rc = miopenLayerNormBackward(handle, mode, nullptr, 0, d, dy, d, x, p, weight,
+                                 s, mean, s, rstd, axis, d, dx, p, dw, p, db);
+```
+
+### T5 RMSNorm
+
+`miopenT5LayerNormForward` uses the last dimension, matching the
+[MIOpen T5 driver](https://github.com/ROCm/MIOpen/blob/develop/driver/t5layernorm_driver.hpp).
+For each of N × C × H rows it saves `rstd = 1 / sqrt(mean(x²) + epsilon)`.
+The output is `x * rstd * weight` with `MIOPEN_WEIGHT_BIAS_T5`, or
+`x * rstd` with `MIOPEN_ELEMENTWISE_AFFINE_T5`. Neither mode takes
+a bias. Supply W weights and N × C × H saved reciprocals.
+`miopenT5LayerNormBackward` writes input and weight gradients.
+
+Both `miopenGetLayerNormBackwardWorkspaceSize` and
+`miopenGetT5LayerNormBackwardWorkspaceSize` return zero bytes on Aurora.
+Forward and backward enqueue on the handle stream and support graph
+capture. Keep all buffers alive through the last replay. The
+[normalization test](../tests/layernorm.cpp) replays both passes with
+changing inputs and compares gradients against a double-precision
+Jacobian, including singleton widths and constant rows.
+
+### Aurora activation extensions
+
+Aurora's activation descriptors also accept `auroraActivationSiLU`,
+`auroraActivationGELU` and `auroraActivationGELUTanh`. Guard these with
+`AURORA_MIOPEN_GATED_ACTIVATIONS` in programs built against multiple SDKs.
+They are local extensions. SiLU uses x times the logistic function.
+The standard GELU variant evaluates a normal CDF approximation and its
+backward kernel uses the CDF plus x times the normal density. The tanh
+variant uses the cubic approximation in both passes. The activation test
+checks all three against double-precision functions and finite differences.

@@ -59,6 +59,12 @@ struct Case {
         case miopenActivationLEAKYRELU: return x > 0 ? x : x * a;
         case miopenActivationELU: return x > 0 ? x : std::expm1(x) * a;
         case miopenActivationCLAMP: return std::clamp(x, a, b);
+#ifdef AURORA_MIOPEN_GATED_ACTIVATIONS
+        case auroraActivationSiLU: return x / (1 + std::exp(-x));
+        case auroraActivationGELU: return .5 * x * std::erfc(-x / std::sqrt(2.));
+        case auroraActivationGELUTanh:
+            return .5 * x * (1 + std::tanh(.7978845608028654 * x * (1 + .044715 * x * x)));
+#endif
         default: std::abort();
         }
     }
@@ -162,6 +168,9 @@ int main() {
         {miopenActivationTANH, 0.75, 1.25}, {miopenActivationTANH, 1, 0},
         {miopenActivationRELU}, {miopenActivationSOFTRELU}, {miopenActivationABS},
         {miopenActivationCLIPPEDRELU, 1.5}, {miopenActivationLEAKYRELU, 0.125},
+#ifdef AURORA_MIOPEN_GATED_ACTIVATIONS
+        {auroraActivationSiLU}, {auroraActivationGELU}, {auroraActivationGELUTanh},
+#endif
         {miopenActivationELU, 1.5}, {miopenActivationCLAMP, -1.5, 2}};
     for (auto test : cases) run(handle, stream, d, other, test);
     OK(miopenDestroyTensorDescriptor(other));

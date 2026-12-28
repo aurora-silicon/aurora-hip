@@ -43,8 +43,9 @@ should compare their expected sequences before migrating.
 | `hiprandGenerate` | Unsigned 32-bit words |
 | `hiprandGenerateUniform` | FP32 in `(0, 1]`, using `((word >> 8) + 1) / 2^24` |
 | `hiprandGenerateNormal` | FP32 Box–Muller pairs, cosine then sine, scaled by the specified standard deviation and shifted by the mean |
+| `hiprandGenerateLogNormal` | FP32 exponential of each normal sample, with mean and standard deviation specified in log space |
 
-Normals require an even count, an 8-byte aligned output pointer, a finite
+Normal and log-normal samples require an even count, an 8-byte aligned output pointer, a finite
 mean and a finite nonnegative standard deviation. Floating-point math in
 the normal transform can vary across GPUs. Each call supports up to
 2,147,483,647 outputs, subject to Vulkan storage-buffer limits.
@@ -53,3 +54,30 @@ The `rand` test checks the zero-key, zero-counter known answer and compares
 seeded results to a CPU implementation using 64-bit products. It covers
 partial blocks, split requests, counter carry, cursor exhaustion, exact
 uniforms and a double-precision reference for normal samples.
+
+## rocRAND host calls
+
+C++17 clients can include `<rocrand/rocrand.h>` and link `AuroraHIP::rand`
+or use `hipcc -lrocrand`. The source adapter submits work to the same GPU
+kernels as hipRAND. It supports `ROCRAND_RNG_PSEUDO_PHILOX4_32_10` and
+`ROCRAND_RNG_PSEUDO_DEFAULT`. Other generator types return
+`ROCRAND_STATUS_TYPE_ERROR`. The source adapter covers device output only.
+
+Create and destroy a generator with `rocrand_create_generator` and
+`rocrand_destroy_generator`. Configure it with `rocrand_set_stream`,
+`rocrand_set_seed` and `rocrand_set_offset`. The optional
+`rocrand_initialize_generator` call leaves the cursor unchanged because
+Philox needs no stored device state. Use `rocrand_generate` for unsigned
+words, `rocrand_generate_uniform` for uniform floats, `rocrand_generate_normal`
+for normal floats and `rocrand_generate_log_normal` for log-normal floats.
+
+For example, `rocrand_generate_log_normal(gen, weights, 4096, 0.0f, 0.25f)`
+draws samples whose natural logarithm has mean zero and standard deviation
+0.25. Large positive or negative log values can overflow to infinity or
+underflow to zero in FP32.
+
+Graph capture reserves the requested words once. Each replay writes the
+same sequence to the captured addresses. For fresh samples, submit a new
+generation call outside the graph or capture another interval. The
+[rocRAND test](../tests/rocrand.cpp) compares replay results with a CPU
+Philox and double-precision Box–Muller reference.
