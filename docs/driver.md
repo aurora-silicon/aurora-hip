@@ -91,8 +91,22 @@ preprocessor logic that depends on NVIDIA architecture macros.
 The driver recognizes file extensions and common host options. Select
 `-x hip`, `-x cuda` or `-x c++` for subsequent files regardless of their
 extension. Use `-x none` before object files to resume suffix detection.
-Joined forms like `-xhip` also work. AMD GPU target flags, device linking and
-compiling from stdin are unsupported. Temporary C++ files disappear
+Joined forms like `-xhip` also work. Use `-` once with an explicit language
+to read standard input. Offline `--genco -` assumes HIP. Quoted includes
+in standard input resolve relative to the working directory.
+
+```sh
+tools/hipcc -x hip - -o build/add < examples/vector_add.hip
+printf '%s\n' '-O2 examples/vector_add.hip -o "build/vector add"' > build/add.rsp
+tools/hipcc @build/add.rsp
+```
+
+Response files accept shell-style quotes and backslash escapes. They may
+include other response files up to 32 levels deep. All paths resolve
+from the invocation directory. No shell commands or variable substitutions
+run during expansion.
+
+AMD GPU target flags and device linking are unsupported. Temporary C++ files disappear
 after each call, so compiler-generated dependency files may refer to
 paths that no longer exist. For build systems that need persistent
 generated sources, invoke `hipvk.py` directly.

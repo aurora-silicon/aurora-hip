@@ -21,8 +21,8 @@ def check(build_dir, installed):
     with tempfile.TemporaryDirectory(prefix='hipcc test ') as temp:
         cwd = Path(temp)
 
-        def run(*args, error=None):
-            proc = subprocess.run(args, env=env, cwd=cwd, text=True, capture_output=True)
+        def run(*args, error=None, source=None):
+            proc = subprocess.run(args, env=env, cwd=cwd, text=True, input=source, capture_output=True)
             if error is None:
                 ok = proc.returncode == 0
             else:
@@ -36,6 +36,29 @@ def check(build_dir, installed):
         run(driver, '-o', error='requires a value')
         run(driver, '-x', error='requires a value')
         run(driver, '-x', 'opencl', error='unsupported input language')
+        run(driver, '-', error='standard input requires')
+        run(driver, '-xc++', '-', '-', source='', error='can only be read once')
+        (cwd / 'loop.rsp').write_text('@loop.rsp')
+        run(driver, '@loop.rsp', error='recursive')
+        (cwd / 'settings file.rsp').write_text('-x hip -DCOUNT=32 -o "standard input"')
+        (cwd / 'options.rsp').write_text('@"settings file.rsp" -')
+        (cwd / 'constants.h').write_text('constexpr unsigned count = COUNT;')
+        run(driver, '@options.rsp', source=r"""
+#include "constants.h"
+__global__ void write_index(int* x) { x[threadIdx.x] = int(threadIdx.x); }
+int main() {
+    int* x;
+    if (hipMallocManaged(&x, count * sizeof(int))) return 1;
+    write_index<<<1, count>>>(x);
+    if (hipDeviceSynchronize() || x[count-1] != 31) return 2;
+    return hipFree(x);
+}
+""")
+        run(cwd / 'standard input')
+        run(driver, '-xcuda', '-', '-o', 'stdin_cuda', source='int main(){return cudaDeviceSynchronize();}')
+        run(cwd / 'stdin_cuda')
+        run(driver, '-xc++', '-', '-o', 'stdin_host', source='int main(){return 0;}')
+        run(cwd / 'stdin_host')
         # A language selection persists until reset and applies regardless of suffix.
         (cwd / 'forced.cpp').write_text((ROOT / 'examples/vector_add.hip').read_text())
         (cwd / 'host.hip').write_text('int helper() { return 4; }')
@@ -53,6 +76,9 @@ def check(build_dir, installed):
         # executable on its runtime search path.
         run(driver, '--genco', ROOT / 'examples/vector_add.hip', '-o', 'add.bundle')
         before = (cwd / 'add.bundle').read_bytes()
+        run(driver, '--genco', '-', '-o', 'stdin.bundle', source=(cwd / 'forced.cpp').read_text())
+        if (cwd / 'stdin.bundle').read_bytes() != before:
+            raise RuntimeError('standard input changed the compiled module')
         run(driver, '--genco', 'bad.hip', '-o', 'add.bundle', error='unsupported kernel argument')
         if before != (cwd / 'add.bundle').read_bytes():
             raise RuntimeError('failed compilation overwrote a good module')
