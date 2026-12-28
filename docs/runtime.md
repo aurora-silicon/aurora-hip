@@ -289,8 +289,14 @@ original copy parameters.
 Start with `hipGraphCreate(&graph, 0)`. Add independent roots with zero
 dependencies, then pass an array of existing nodes to each dependent
 operation. Dependencies must be unique and belong to the same graph.
-The single queue executes nodes in insertion order. Queries preserve
-the declared roots, joins and edges. See [the two-branch pipeline](../tests/explicit_graph.hip).
+Use `hipGraphAddDependencies` and `hipGraphRemoveDependencies` with
+parallel arrays of source and destination nodes to change edges. Edits
+can connect a newer node to an older one. The single queue executes
+ready nodes in creation order. Node handles and enumeration order remain
+stable. A cycle, duplicate edge or missing edge on removal rejects the
+entire batch and preserves the previous roots and dependencies. Existing
+executables and clones retain their original ordering. See [the reversed
+chain and two-branch pipeline](../tests/explicit_graph.hip).
 
 - `hipGraphAddEmptyNode` creates a dependency join.
 - `hipGraphAddMemsetNode` accepts one-, two- and four-byte elements.

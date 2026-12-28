@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <set>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -79,8 +81,10 @@ struct Command {
 };
 struct Graph {
     std::vector<Command> commands;
-    // Dependency endpoints are command indices. Explicit nodes can depend
-    // only on earlier nodes, so insertion order is always topological.
+    // Node indices stay stable across dependency edits. Only a backward
+    // edge needs a separate execution order. Further appends always follow
+    // the sorted prefix because their dependencies already exist.
+    std::vector<size_t> order;
     std::vector<std::pair<size_t, size_t>> edges;
     std::vector<size_t> roots;
     std::map<uintptr_t, uint64_t> allocations;
@@ -1371,6 +1375,56 @@ hipError_t neighbors(hipGraphNode_t node, hipGraphNode_t* out, size_t* count, bo
     });
 }
 
+hipError_t editEdges(hipGraph_t graph, const hipGraphNode_t* from,
+                     const hipGraphNode_t* to, size_t count, bool add) {
+    if (count && (!from || !to)) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.graphs.find(graph);
+        if (it == r.graphs.end()) return hipErrorInvalidValue;
+        if (!count) return hipSuccess;
+        auto& view = it->second;
+        // Destination first reproduces the canonical order used by appendNode.
+        std::set<std::pair<size_t, size_t>> edges;
+        for (auto [a, b] : view.data->edges) edges.emplace(b, a);
+        for (size_t i = 0; i < count; ++i) {
+            size_t a = view.index(from[i]), b = view.index(to[i]);
+            if (a == SIZE_MAX || b == SIZE_MAX || a == b) return hipErrorInvalidValue;
+            if (add ? !edges.emplace(b, a).second : !edges.erase({b, a}))
+                return hipErrorInvalidValue;
+        }
+        auto next = std::make_shared<Graph>(*view.data);
+        next->edges.clear();
+        next->roots.clear();
+        next->order.clear();
+        size_t n = view.nodes.size();
+        std::vector<size_t> indegree(n);
+        std::vector<std::vector<size_t>> successors(n);
+        bool backward = false;
+        for (auto [b, a] : edges) {
+            next->edges.emplace_back(a, b);
+            successors[a].push_back(b);
+            ++indegree[b];
+            backward |= a > b;
+        }
+        for (size_t i = 0; i < n; ++i)
+            if (!indegree[i]) next->roots.push_back(i);
+        if (backward) {
+            std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready(
+                next->roots.begin(), next->roots.end());
+            while (!ready.empty()) {
+                size_t i = ready.top();
+                ready.pop();
+                next->order.push_back(i);
+                for (auto j : successors[i])
+                    if (!--indegree[j]) ready.push(j);
+            }
+            if (next->order.size() != n) return hipErrorInvalidValue;
+        }
+        view.data = std::move(next);
+        return hipSuccess;
+    });
+}
+
 hipError_t nodeEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* flag, bool update) {
     if (!flag) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
@@ -1394,6 +1448,14 @@ hipError_t nodeEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* flag,
 }
 } // namespace
 
+hipError_t hipGraphAddDependencies(hipGraph_t graph, const hipGraphNode_t* from,
+                                    const hipGraphNode_t* to, size_t count) {
+    return editEdges(graph, from, to, count, true);
+}
+hipError_t hipGraphRemoveDependencies(hipGraph_t graph, const hipGraphNode_t* from,
+                                    const hipGraphNode_t* to, size_t count) {
+    return editEdges(graph, from, to, count, false);
+}
 hipError_t hipGraphGetNodes(hipGraph_t graph, hipGraphNode_t* nodes, size_t* count) {
     return graphNodes(graph, nodes, count, false);
 }
@@ -1520,7 +1582,8 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
 
 hipError_t submitGraph(Runtime& r, hipStream_t stream, const Graph& graph,
                        const std::vector<unsigned char>& disabled) {
-    for (size_t i = 0; i < graph.commands.size(); ++i) {
+    for (size_t step = 0; step < graph.commands.size(); ++step) {
+        size_t i = step < graph.order.size() ? graph.order[step] : step;
         if (!disabled.empty() && disabled[i]) continue;
         const auto& command = graph.commands[i];
         if (command.child) {

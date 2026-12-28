@@ -12,6 +12,63 @@ __global__ void mix(const unsigned* x, const unsigned* y, unsigned* out) {
     out[i] = x[i] + 2u * y[i] + i;
 }
 
+// Build a chain in reverse creation order, then reverse its edges.
+// An already instantiated executable must keep the original order.
+static int rewire() {
+    hipGraph_t g{};
+    hipGraphExec_t descending{}, ascending{};
+    hipGraphNode_t nodes[3]{};
+    unsigned *data, *out;
+    constexpr size_t bytes = 64 * sizeof(unsigned);
+    OK(hipMalloc(&data, bytes));
+    OK(hipMalloc(&out, bytes));
+    OK(hipGraphCreate(&g, 0));
+    hipMemsetParams p{};
+    p.dst = data;
+    p.elementSize = 4;
+    p.width = 64;
+    p.height = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        p.value = 19 + 3 * i;
+        OK(hipGraphAddMemsetNode(nodes+i, g, nullptr, 0, &p));
+    }
+    OK(hipGraphAddDependencies(g, nodes+1, nodes, 2));
+    hipGraphNode_t root{};
+    size_t count = 1;
+    OK(hipGraphGetRootNodes(g, &root, &count));
+    CHECK(count == 1 && root == nodes[2]);
+#ifndef __HIP_PLATFORM_AMD__
+    CHECK(hipGraphAddDependencies(g, nodes, nodes+2, 1) == hipErrorInvalidValue);
+    CHECK(hipGraphAddDependencies(g, nodes+1, nodes, 1) == hipErrorInvalidValue);
+    hipGraphNode_t invalid[] = {nodes[0], nodes[2]};
+    CHECK(hipGraphRemoveDependencies(g, nodes+1, invalid, 2) == hipErrorInvalidValue);
+    OK(hipGraphGetEdges(g, nullptr, nullptr, &count));
+    CHECK(count == 2);
+#endif
+    hipGraphNode_t copy{};
+    OK(hipGraphAddMemcpyNode1D(&copy, g, nodes, 1, out, data, bytes, hipMemcpyDeviceToDevice));
+    OK(hipGraphInstantiateWithFlags(&descending, g, 0));
+    OK(hipGraphRemoveDependencies(g, nodes+1, nodes, 2));
+    OK(hipGraphRemoveDependencies(g, nodes, &copy, 1));
+    OK(hipGraphGetRootNodes(g, nullptr, &count));
+    CHECK(count == 4);
+    OK(hipGraphAddDependencies(g, nodes, nodes+1, 2));
+    OK(hipGraphAddDependencies(g, nodes+2, &copy, 1));
+    OK(hipGraphInstantiateWithFlags(&ascending, g, 0));
+    OK(hipGraphDestroy(g));
+    for (auto exec : {descending, ascending}) {
+        OK(hipGraphLaunch(exec, nullptr));
+        OK(hipDeviceSynchronize());
+        unsigned values[64];
+        OK(hipMemcpy(values, out, bytes, hipMemcpyDeviceToHost));
+        for (auto x : values) CHECK(x == (exec == descending ? 19u : 25u));
+        OK(hipGraphExecDestroy(exec));
+    }
+    OK(hipFree(data));
+    OK(hipFree(out));
+    return 0;
+}
+
 int main() {
     constexpr unsigned n = 64, bytes = n * sizeof(unsigned);
     hipStream_t stream{};
@@ -125,5 +182,6 @@ int main() {
 #endif
     OK(hipStreamDestroy(stream));
     for (auto ptr : {x, y, mid, dst}) OK(hipFree(ptr));
+    CHECK(!rewire());
     std::puts("Explicit fork, join, captured child and independent graph snapshots passed");
 }
