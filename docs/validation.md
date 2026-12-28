@@ -1168,3 +1168,38 @@ Framework passed all 181 Clang-validated static tests and 252 shared
 tests. The shared callback stress client, host node client and receiver
 each passed 15 consecutive additional runs. These are correctness checks.
 The single physical queue can delay unrelated streams during callbacks.
+
+### Managed ranges, packed dot products and complex outer products
+
+At f191dcf the M1, M4, M5 Max and M5 Ultra each passed 188 ARM64
+programs, five capability overrides and 106 mapped Python tests on
+daily41 with Borealis 2084903cff9. The [channel estimator](../examples/complex_channel.py)
+used six graph replays and 48 pilots for 13 transmitters and nine
+receivers. Each GPU matched the complex128 reference and reported
+0.698% relative error against the simulated noisy channel's ground truth.
+
+The [INT4 search](../examples/int4_search.hip) matched all 56,705 scores
+and all 55 top matches against unpacked CPU arithmetic on those Macs,
+Framework and native gfx1151. The scalar intrinsic test covered 2,197
+input triples with signed and unsigned lanes and both saturation modes.
+The [range model](../tests/test_advice.py) matched 16,384 attribute
+comparisons after 4,096 changes on 16 KiB Apple and 4 KiB Framework pages.
+These checks cover logical placement hints on coherent memory. No
+physical migration or throughput improvement was measured.
+
+Framework passed 185 static and 258 shared tests. A package run that
+staged headers during the cuBLAS edits failed to find the new functions.
+Both package configurations passed with matching headers and clients.
+The AMD SDK passed 34 syntax checks and 113 clients in the native batch.
+INT4 search passed separately as client 114. Batch prefetch with an
+explicit stream and location start indices {0, 2} reported GPU, GPU and
+CPU for three successive ranges on both runtimes. The installed AMD
+SDK rejected that probe with a null stream.
+
+At b336ee5 the extended [half-pair test](../tests/packed.hip) passed
+on all four Macs, native gfx1151 and both Framework library builds.
+For 131 finite pairs the two flag values preserved results outside
+[0, 1] within 4e-6 of the CPU calculation. The frontend, SPIR-V,
+packed arithmetic, integer intrinsic and INT4 search checks passed
+after updating the expected kernel list for the added dot kernel.
+The complete suites above precede this targeted extension.
