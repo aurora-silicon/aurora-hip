@@ -157,3 +157,25 @@ steps, using 84 MIOpen calls and 25 SGEMMs. Its initial training loss was
 correct. The largest absolute difference from eager PyTorch across the
 checked tensors was 1.67 × 10⁻⁶. The Macs ran the native convolution and
 gradient tests, without the Python training loop.
+
+## 2026-12-28, native revision 9c15c6a and Python through 759f4a4
+
+At b119a7c the M1 passed all 46 programs. The M4, M5 Max and M5 Ultra
+returned −4.22018711 × 10⁻⁵ for a one-element softmax gradient whose
+reference was zero. A diagnostic run isolated the backward check on the
+M4. Preserving the subtraction before exponentiation with `__fsub_rn`
+fixed that case without changing the 4 × 10⁻⁵ absolute tolerance.
+
+At 9c15c6a the M1, M4 and M5 Max passed all 46 ARM64 programs on daily41
+and Borealis 2084903cff9. Additions were explicit kernel templates,
+device-wide rocPRIM reductions, MIOpen softmax and captured attention.
+Three attention replays had maximum absolute errors of 4.78 × 10⁻⁸ on
+the M1 and 5.27 × 10⁻⁸ on the M4 and M5 Max. The M5 Ultra was occupied
+during the rerun and still needs the corrected suite.
+
+Framework passed 46 static tests with Clang validation and 64 shared
+tests. AMD HIP also ran the template client and syntax-checked five
+library clients. The array and Triton suites passed again after adding
+the mapped six-head attention test at 759f4a4. This Python test ran on
+the Radeon. Apple GPUs ran the native C++ graph and separate exported
+Triton modules.
