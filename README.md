@@ -30,6 +30,9 @@ ctest --test-dir build --output-on-failure
 ./build/voxelize
 ./build/normalize
 ./build/ridge
+./build/least_squares
+./build/trajectories
+./build/assemble
 ./build/bf_projection  # requires 16-bit storage
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
@@ -66,6 +69,11 @@ stable key-value sort with run counts and FP32 atomic accumulation.
 [Channel calibration](examples/normalize.cpp) compares spatial batch
 normalization and inference with a double-precision CPU calculation.
 
+[Trajectory reconstruction](examples/trajectories.cpp) fuses two sensor
+streams and resets the running position at each track boundary.
+[Sparse assembly](examples/assemble.cpp) sorts and sums graph Laplacian
+contributions that share a matrix coordinate.
+
 ## Supported paths
 
 - [Driver](docs/driver.md) and [kernel language](docs/frontend.md).
@@ -77,14 +85,14 @@ normalization and inference with a double-precision CPU calculation.
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
-- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV, symmetric rank-k updates
-  and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
+- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV, symmetric rank-k updates,
+  matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.
 - [MIOpen](docs/miopen.md) for FP32 grouped convolutions, batch normalization, pooling, activations, softmax and their gradients.
-- [rocPRIM](docs/scan.md) for stable radix sorts, scans, reductions, selection,
+- [rocPRIM](docs/scan.md) for stable radix sorts, segmented scans and reductions, selection,
   consecutive duplicate removal and run-length encoding.
-- [hipCUB](docs/hipcub.md) for nine device algorithms backed by rocPRIM.
+- [hipCUB](docs/hipcub.md) for fourteen device algorithms backed by rocPRIM.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
 - [hipFFT](docs/fft.md) for batched 1D and 2D real and complex transforms
   with power-of-two dimensions.
@@ -112,6 +120,8 @@ compare a [convolution classifier](examples/train_conv.py),
 [PageRank parameter fit](examples/train_pagerank.py),
 [quantile fit](examples/train_quantiles.py),
 [orthogonal subspace fit](examples/train_qr.py),
+[motion calibration](examples/train_motion.py),
+[variable-length classifier](examples/train_bags.py),
 [shared frequency fit](examples/train_frequency.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.

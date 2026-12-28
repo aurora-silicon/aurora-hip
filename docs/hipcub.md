@@ -9,6 +9,8 @@ Link `AuroraHIP::rocprim` from the installed CMake package,
 | Header under `hipcub/device/` | hipCUB entry points | Supported data |
 | --- | --- | --- |
 | `device_scan.hpp` | `DeviceScan::InclusiveSum`, `DeviceScan::ExclusiveSum` | Matching 32-bit signed or unsigned integers |
+| `device_scan.hpp` | `DeviceScan::InclusiveSumByKey`, `ExclusiveSumByKey`, `InclusiveScanByKey`, `ExclusiveScanByKey` | Integer keys, FP32 or 32-bit integer values |
+| `device_reduce.hpp` | `DeviceReduce::ReduceByKey` | Same types as scans by key |
 | `device_radix_sort.hpp` | `DeviceRadixSort::SortKeys`, `DeviceRadixSort::SortPairs` and both `Descending` variants | 32-bit signed or unsigned integers and FP32 keys or values |
 | `device_select.hpp` | `DeviceSelect::Flagged` | 32-bit integer or FP32 data with 32-bit integer flags |
 | `device_select.hpp` | `DeviceSelect::Unique` | Consecutive equal 32-bit integer keys |
@@ -37,8 +39,12 @@ hipError_t prefixes(const int* input, int* output, int count, hipStream_t stream
 }
 ```
 
-- Scans support exact in-place operation. Exclusive sum starts at zero.
+- Plain integer scans support exact in-place operation. Exclusive sum starts at zero.
   Both implement addition modulo 2³².
+- Scans and reductions by key use `hipcub::Sum` and `hipcub::Equality`.
+  Sums restart whenever adjacent keys differ. Exclusive scans take a
+  starting value, while exclusive sums start at zero. ReduceByKey writes
+  one sum per run in encounter order and a device-side run count.
 - Radix sorts are stable in either direction. Integer keys accept a nonempty
   bit interval `[begin_bit, end_bit)` within 32 bits. FP32 keys use the
   full 32-bit range. Provide separate input and output buffers.
@@ -50,6 +56,6 @@ hipError_t prefixes(const int* input, int* output, int count, hipStream_t stream
   successive operations in one stream after checking each size query.
   Keep allocations alive until queued operations finish.
 
-[The portable consumer](../tests/hipcub.cpp) compares all nine entry points
+[The portable consumer](../tests/hipcub.cpp) compares all fourteen entry points
 with CPU results for 1,031 signed keys containing duplicates. It includes
-the same four individual headers on Aurora and AMD hipCUB.
+the same five individual headers on Aurora and AMD hipCUB.

@@ -277,3 +277,39 @@ with ar.Array((n, m)) as at, ar.Array((m, p)) as b, ar.Array((n, p)) as x, \
 Reload Aᵀ before every replay. After execution, the upper triangle of
 `at.numpy().T[:n]` holds R. The solve reads that triangle with the original
 leading dimension, so no separate packed copy of R is needed.
+
+## Matrix addition and segmented sums
+
+`ar.geam(a, b, out, alpha=1, beta=1, transpose_a=False, transpose_b=False)`
+writes the weighted sum of two FP32 matrices. Transpose either input
+independently. An untransposed input can also be the output.
+
+`aurora_scan.scan_by_key(keys, values, out)` computes one prefix sum per
+run of adjacent equal keys. With `initial=7`, for example, each run
+starts with 7 and excludes the current input. Values and output can
+be the same allocation. `reduce_by_key` writes one key and sum per run,
+plus an integer count. It requires five distinct allocations. Provide
+full-length output vectors and a one-element count.
+
+To sum all values with the same key even if they are scattered, sort
+before reducing. Both calls can be captured in one graph.
+
+```python
+from aurora_scan import reduce_by_key
+from aurora_sort import sort_pairs
+
+with ar.capture() as graph:
+    sort_pairs(keys, values, ordered, payloads)
+    reduce_by_key(ordered, payloads, unique, sums, count)
+graph.replay()
+ar.synchronize()
+n = int(count.numpy()[0])
+print(unique.numpy()[:n], sums.numpy()[:n])
+graph.close()
+```
+
+Use signed or unsigned 32-bit integer keys and counts. Values can also
+be FP32. Only the first n entries of each reduced output are defined.
+The [mapped tests](../tests/test_mapped_scan.py) reuse this captured
+graph with different keys and run counts. They check both totals and
+keys against NumPy.

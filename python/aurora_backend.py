@@ -18,7 +18,7 @@ from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
 from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
-from aurora_torch_scan import cumsum
+from aurora_torch_scan import cumsum, segment_reduce
 from aurora_torch_sort import argsort, sort
 
 
@@ -262,6 +262,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    torch.segment_reduce: segment_reduce, torch.ops.aten.segment_reduce.default: segment_reduce,
     torch.cumsum: cumsum, torch.ops.aten.cumsum.default: cumsum,
     **FFT_FUNCTIONS,
     torch.linalg.qr: _qr, torch.ops.aten.linalg_qr.default: _qr,
@@ -298,6 +299,7 @@ _METHODS = {'cumsum': cumsum, 'sort': sort, 'argsort': argsort, 'sigmoid': _sigm
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    segment_reduce: {"data", "reduce", "lengths", "indices", "offsets", "axis", "unsafe", "initial"},
     cumsum: {"input", "dim", "dtype"},
     _qr: {'A', 'mode'},
     sort: {'input', 'dim', 'descending', 'stable'},

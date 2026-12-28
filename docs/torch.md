@@ -402,3 +402,38 @@ projection. At every step, the current frequency determines the sine
 and cosine basis. Least squares fits the amplitudes and offsets for
 three signals. Autograd then differentiates through the fit to update
 the frequency. The test compares each step to PyTorch's CPU GELS driver.
+
+## Cumulative sums and consecutive segments
+
+The compiler handles `torch.cumsum` and `Tensor.cumsum` on nonempty
+strided CPU FP32 tensors. For int32 inputs, specify `dtype=torch.int32`
+to request 32-bit addition. The default integer promotion to int64 stays
+in PyTorch. The bridge moves the selected axis to the end, creates row
+keys on the host, and dispatches one rocPRIM inclusive scan by key.
+Backward uses a reversed scan over reversed keys. Parallel FP32 addition
+can differ from serial accumulation.
+
+For irregular runs, use `aurora_torch_scan.scan_by_key(keys, values)`
+with int32 keys and an equally long FP32 or int32 vector. A repeated
+key starts a new run whenever it differs from the preceding key.
+
+`torch.segment_reduce(data, 'sum', lengths=lengths)` and the `'mean'`
+variant reduce nonempty FP32 inputs along the first axis with int32
+or int64 vector lengths. The bridge flattens feature columns into one
+GPU reduction. The host expands lengths into keys, restores empty
+segments as zeros for sums and NaNs for means, and performs mean
+normalization. Backward gathers the derivative for each segment member.
+Other axes, offsets, explicit initial values and other reductions use
+PyTorch. Input and output must each have fewer than 2³⁰ elements.
+
+[Variable-length classification](../examples/train_bags.py) encodes
+each observation with a learned matrix and tanh, averages features
+within each collection, then applies a second learned matrix. The test
+compares losses, gradients, weights and validation logits against eager
+PyTorch for 12 training steps and 36 held-out synthetic collections.
+
+The [motion example](../examples/train_motion.py) calibrates three
+accelerometer gains from 13 synthetic motion records. It integrates
+each axis twice and compares with an independent double-precision
+impulse response. Each of 18 updates performs two forward scans and
+two reverse scans on Vulkan.

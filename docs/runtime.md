@@ -208,6 +208,14 @@ bytes per element. The loader still accepts v1 through v5 images.
 The [driver test](../tests/test_driver.py) runs the same scalar kernel
 with both v5 and v6 metadata.
 
+Version 7 adds a per-kernel maximum block size after the vector masks.
+Zero means the device limit applies. The compiler emits v7 when any
+kernel specifies `__launch_bounds__`, including mixed images containing
+unbounded kernels. Images without bounds retain the v6 encoding.
+`hipFuncGetAttribute` reports the smaller of the device and kernel limits.
+Direct and module launches reject oversized three-dimensional blocks
+before submission.
+
 ## Stream flags
 
 Use `hipStreamCreateWithFlags` with `hipStreamNonBlocking` to omit the

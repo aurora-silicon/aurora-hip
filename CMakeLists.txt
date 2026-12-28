@@ -276,6 +276,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(torch_sort "${AURORA_TORCH_PYTHON}" tests/test_sort.py)
     aurora_python_test(torch_scan "${AURORA_TORCH_PYTHON}" tests/test_torch_scan.py)
     aurora_python_test(training_motion "${AURORA_TORCH_PYTHON}" examples/train_motion.py)
+    aurora_python_test(training_bags "${AURORA_TORCH_PYTHON}" examples/train_bags.py)
     aurora_python_test(torch_batchnorm "${AURORA_TORCH_PYTHON}" tests/test_batchnorm.py)
     aurora_python_test(training_quantiles "${AURORA_TORCH_PYTHON}" examples/train_quantiles.py)
     aurora_python_test(training_batchnorm "${AURORA_TORCH_PYTHON}" examples/train_conv.py --batch-norm)

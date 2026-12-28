@@ -37,6 +37,40 @@ class Prefix(unittest.TestCase):
                                        run(x))
             self.assertEqual(calls.call_count, 1)
 
+    def test_reduce(self):
+        def run(x, lengths):
+            return torch.segment_reduce(x, 'sum', lengths=lengths)
+        compiled = torch.compile(run, backend=backend, fullgraph=True)
+        lengths = torch.tensor([0, 127, 0, 1, 128, 331, 0], dtype=torch.int32)
+        data = torch.arange(1174.)[::2].requires_grad_()
+        with patch.object(ops, 'segment_sum', wraps=ops.segment_sum) as called:
+            actual, ref = compiled(data, lengths), run(data, lengths)
+            self.assertEqual(called.call_count, 1)
+            torch.testing.assert_close(actual, ref)
+            seed = torch.randn_like(actual)
+            torch.testing.assert_close(torch.autograd.grad(actual, data, seed),
+                                       torch.autograd.grad(ref, data, seed))
+            torch.testing.assert_close(compiled(data.double(), lengths), run(data.double(), lengths))
+            self.assertEqual(called.call_count, 1)
+        with self.assertRaises(ValueError):
+            ops.segment_sum(data, lengths + 1)
+
+    def test_feature_segments(self):
+        torch.manual_seed(451)
+        def pool(x, sizes):
+            return (torch.segment_reduce(x, 'mean', lengths=sizes),
+                    torch.segment_reduce(x, 'sum', lengths=sizes))
+        run = torch.compile(pool, backend=backend, fullgraph=True)
+        lengths = torch.tensor([0, 31, 2, 0, 128, 13])
+        x = torch.randn(174, 3, 7).transpose(1, 2).requires_grad_()
+        with patch.object(ops, 'segment_sum', wraps=ops.segment_sum) as called:
+            actual, ref = run(x, lengths), pool(x, lengths)
+            self.assertEqual(called.call_count, 2)
+            torch.testing.assert_close(actual, ref, equal_nan=True, atol=2e-5, rtol=1e-5)
+            seed = tuple(torch.randn_like(t) for t in actual)
+            torch.testing.assert_close(torch.autograd.grad(actual, x, seed),
+                                       torch.autograd.grad(ref, x, seed))
+
     def test_segments(self):
         keys = torch.tensor([4, 4, 2, 2, 4, 4, 4, 1], dtype=torch.int32)
         x = torch.arange(8.).requires_grad_()

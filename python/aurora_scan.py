@@ -28,6 +28,7 @@ def _call(directory, allocate, keys, values, out, count, kind, initial, stream):
 
 
 def _allocator(ctx):
+    import numpy as np
     from aurora_array import _storage, Array
 
     def allocate(size):
