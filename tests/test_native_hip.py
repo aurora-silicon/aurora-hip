@@ -74,6 +74,7 @@ def main():
             ('tests/graph_nodes.hip', []),
             ('tests/graph_update.hip', []),
             ('examples/heat3d.hip', []),
+            ('examples/transport.hip', []),
             ('tests/rotation.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/rank_one.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/syr.cpp', ['-lhipblas', '-lrocblas']),

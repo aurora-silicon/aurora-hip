@@ -25,6 +25,7 @@ ctest --test-dir build --output-on-failure
 ./build/poisson
 ./build/diffusion
 ./build/heat3d
+./build/transport
 ./build/spectral
 ./build/register_volume
 ./build/rocfft_volume
@@ -52,6 +53,9 @@ including a partially occupied workgroup. The [training example](examples/mlp.hi
 uses matrix multiplies and handwritten kernels for forward propagation,
 backpropagation and gradient updates. It compares the trained network's
 probabilities with a double-precision CPU implementation.
+[Periodic transport](examples/transport.hip) updates one captured kernel's
+velocity and array slices for 73 queued launches. It checks every time
+step against double-precision upwind advection.
 The [attention example](docs/attention.md) checks tiled online softmax
 with and without causal masking.
 The [ridge regression example](examples/ridge.cpp) fits three targets with
