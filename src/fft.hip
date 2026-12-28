@@ -13,6 +13,63 @@ struct AuroraFftPlan {
 namespace {
 static_assert(sizeof(hipfftComplex) == 2 * sizeof(float));
 
+// Each block owns one or more complete lines of the selected axis. The same lane
+// loads and stores each global element, even when the views alias. Only
+// the shared-memory index is bit reversed.
+__global__ void local_fft(const float* input, unsigned src, float* output, unsigned dst,
+                          unsigned n, unsigned lines, unsigned stride, unsigned inplace,
+                          unsigned padded, float angle, unsigned logLines) {
+    __shared__ float sr[1024];
+    __shared__ float si[1024];
+    unsigned shift = unsigned(__clz(int(n))) + 1u;
+    // Interleave lines in shared memory so adjacent lanes can load
+    // adjacent columns. The low logLines bits always select the line,
+    // even during bit reversal and the butterfly stages.
+    unsigned batch = 1u << logLines;
+    unsigned lane = threadIdx.x & (batch - 1u);
+    unsigned size = n * batch;
+    for (unsigned first = blockIdx.x * batch; first < lines; first += gridDim.x * batch) {
+        unsigned line = first + lane;
+        // Only the innermost axis of a packed real
+        // transform reserves an extra bin after each line.
+        unsigned start = (line / stride) * n * stride + line % stride;
+        unsigned gap = padded != 0u ? line : 0u;
+        for (unsigned k = threadIdx.x; k < size && line < lines; k += blockDim.x) {
+            unsigned i = src + 2u * (start + (k >> logLines) * stride + (inplace != 0u ? gap : 0u));
+            unsigned rev = ((__brev(k >> logLines) >> shift) << logLines) + lane;
+            sr[rev] = inplace != 0u ? output[i] : input[i];
+            si[rev] = inplace != 0u ? output[i + 1u] : input[i + 1u];
+        }
+        __syncthreads();
+        for (unsigned span = batch; span < size; span <<= 1u) {
+            for (unsigned p = threadIdx.x; p < size / 2u && line < lines; p += blockDim.x) {
+                unsigned j = p & (span - 1u);
+                unsigned a = 2u * p - j;
+                unsigned b = a + span;
+                float t = angle * float(j - lane) / float(span);
+                float c = cosf(t);
+                float s = sinf(t);
+                float x = sr[a];
+                float y = si[a];
+                float re = c * sr[b] - s * si[b];
+                float im = c * si[b] + s * sr[b];
+                sr[a] = x + re;
+                si[a] = y + im;
+                sr[b] = x - re;
+                si[b] = y - im;
+            }
+            __syncthreads();
+        }
+        for (unsigned k = threadIdx.x; k < size && line < lines; k += blockDim.x) {
+            unsigned i = dst + 2u * (start + (k >> logLines) * stride + gap);
+            output[i] = sr[k];
+            output[i + 1u] = si[k];
+        }
+        // The grid may be capped. Finish reading before reusing the tile.
+        if (first + gridDim.x * batch < lines) __syncthreads();
+    }
+}
+
 // A bit-reversal permutation consists only of fixed points and swaps. In
 // place, the lower index owns both halves of each swap. Out of place, every
 // lane copies one value to a unique destination.
@@ -202,6 +259,24 @@ unsigned groups(unsigned n) { return std::min(65535u, (n + 127u) / 128u); }
 
 hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned count, unsigned length,
                        unsigned stride, int direction, bool padded = false) {
+    if (length >= 2 && length <= 1024) {
+        const unsigned lines = count / length;
+        // Fill a wave for short contiguous lines. On outer axes, pack
+        // adjacent lines up to the shared tile and thread count limits.
+        unsigned batch = 1, logLines = 0;
+        const unsigned limit = stride == 1 ? 128 : 1024;
+        while (batch * length * 2 <= limit && batch < 128 && batch < lines) {
+            batch *= 2;
+            ++logLines;
+        }
+        const unsigned threads = std::min(128u, batch * length / 2);
+        const unsigned blocks = std::min(65535u, (lines + batch - 1) / batch);
+        const bool inplace = src.base == dst.base && src.offset == dst.offset;
+        const float angle = float(direction) * 3.14159265358979323846f;
+        return status(hipLaunchKernelGGL(local_fft, blocks, threads, 0, plan->stream,
+                                         src.base, src.offset, dst.base, dst.offset,
+                                         length, lines, stride, inplace, padded, angle, logLines));
+    }
     auto err = hipLaunchKernelGGL(permute, groups(count), 128, 0, plan->stream, src.base,
                                   src.offset, dst.base, dst.offset, length, count, stride,
                                   src.base == dst.base && src.offset == dst.offset, padded);

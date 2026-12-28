@@ -27,7 +27,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 ```
 
 - Parameters may be `float` or a [32-bit integer](#fixed-width-integers),
-  by value or as pointers. Half and vector parameters must
+  by value or as pointers. Typed launches also accept
+  [wide index scalars](#wide-index-spellings). Half and vector parameters must
   be pointers or arrays. Use `const float* p` or `float const* p` for a
   read-only buffer. Each pointer is a separate storage buffer in set
   zero, in pointer order. Push constants use four bytes per scalar in scalar order,
@@ -45,7 +46,8 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   dimensions, for example `__shared__ float tile[8][8 + 1];`. Dynamic
   arrays such as `extern __shared__ float scratch[];` share a single
   allocation sized at launch. Both forms support the
-  same 32-bit element types as kernel arguments.
+  same 32-bit element types as kernel arguments. Static arrays also accept
+  [simple structs](#simple-structs).
 - All threads in the block must reach each `__syncthreads()` together.
   This maps to GLSL `barrier()` for shared memory. Do not use it to
   publish global buffer writes.
@@ -137,6 +139,67 @@ the high four bits of a signed word. Equivalent spellings reuse the
 same template specialization. The [fixed-width test](../tests/fixed_width.hip)
 compares a tiled computation against a CPU reference using negative
 integers and unsigned values with the high bit set.
+
+## Wide index spellings
+
+Use `size_t`, `uint64_t`, `unsigned long long`, `int64_t` and `long long`
+for index variables, integer casts and by-value parameters. The standard
+library names also work with `std::`. Include the appropriate C++ headers.
+
+```cpp
+__global__ void scale(const float* a, float* c, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = 2.0f * a[i];
+}
+```
+
+**All shader index arithmetic is 32-bit.** The first three spellings
+map to `uint` and the last two to `int`. Keep every intermediate within
+the corresponding range. The final element index, including any subview
+and row offsets, must fit in 0…4,294,967,295 and stay inside the buffer
+and the device's storage range. Use consistent signedness and 32-bit
+literals. The shader does no overflow or bounds checking.
+
+Typed launches preserve the host signature. Before dispatch the wrapper
+checks unsigned values against UINT32_MAX and signed values against
+INT32_MIN and INT32_MAX, returning `hipErrorInvalidValue` on overflow.
+Each accepted scalar occupies one four-byte push constant. Kernels with
+wide scalar parameters require typed launches. They cannot use HIPRTC
+bundles, address-based launches or explicit graph nodes that copy raw
+scalar slots. Wide array elements and general 64-bit math are unsupported.
+The separate two-word ballot representation is unchanged.
+
+## Simple structs
+
+Declare a named aggregate at file scope before its first device use.
+Use one field per declaration, with a 32-bit scalar or a two- or
+four-component vector of 32-bit values. The frontend preserves the host
+definition and emits a matching shader declaration before device functions.
+
+```cpp
+struct Pair { float value; int tag; };
+
+__device__ Pair adjust(Pair x) {
+    Pair result = {x.value * 2.0f, x.tag + 1};
+    return result;
+}
+
+__global__ void mirror(float* a) {
+    __shared__ Pair tile[32];
+    unsigned i = threadIdx.x;
+    Pair x = {a[i], int(i)};
+    tile[i] = adjust(x);
+    __syncthreads();
+    a[i] = tile[31u - i].value;
+}
+```
+
+Launch this example with one block of 32 threads. Local brace lists
+initialize fields in order and zero omitted fields. Helpers can take
+and return structs by value. Static shared storage accounts for field
+alignment and trailing padding. Keep structs flat, without methods,
+constructors, pointers, arrays or nested records. Struct kernel arguments,
+struct buffers and dynamic shared struct arrays are unsupported.
 
 ## Per-thread arrays
 
@@ -627,8 +690,9 @@ Ballot locals may also use `uint64_t` or `auto`. Initialize them directly
 from the collective. The frontend implements just the two word extractions
 shown above, also with `uint32_t(...)` or `int(...)`. It represents the
 mask with two 32-bit words and needs no native 64-bit integer support.
-General 64-bit arithmetic, 64-bit kernel arguments and masked CUDA
-`_sync` intrinsics are unsupported.
+For a [wide index scalar](#wide-index-spellings), the shader uses only
+one checked word. General 64-bit arithmetic and masked CUDA `_sync`
+intrinsics are unsupported.
 
 All three operations vote over the active subgroup. Shuffle partitions
 do not apply. The version 5 bundle records vote and ballot capabilities
@@ -656,9 +720,9 @@ Use `__half2float` for FP32 accumulation and `__float2half`,
 to a shader helper that rounds FP32 to the nearest binary16 value with
 ties to even. It preserves signed zero and computes subnormal bits before
 reinterpreting the result. Half arithmetic still follows the device's
-native precision and denormal behavior. Kernel scalar arguments, shared arrays and device
-helper parameters and return types remain 32-bit. Helpers may use local
-half expressions.
+native precision and denormal behavior. Half values are unsupported as
+by-value arguments, shared array elements and helper return types.
+Helpers may use half buffer pointers and local half expressions.
 
 Version 4 HIPRTC bundles record a 32-bit mask of half buffers and a
 separate half capability flag. Bit zero corresponds to the first
@@ -733,7 +797,7 @@ kernel parameters, shared BF16 arrays, atomics and direct BF16 arithmetic
 are unsupported. See the [BF16 test](../tests/bfloat.hip) for bitwise
 conversion checks and odd-element subviews.
 
-## Scalar device functions
+## Device functions
 
 Define a helper before its first use in the same input file. Helpers can
 call earlier helpers and read indexing built-ins. For example, two
@@ -752,14 +816,49 @@ __global__ void magnitude_squared(const float* x, const float* y, float* out, un
 Helpers taking only scalar arguments by value return a scalar.
 Use `float` or a supported 32-bit integer type.
 The optional `static`, `inline` and `__forceinline__`
-qualifiers are accepted. The shader compiler controls inlining. Pass
-individual elements to a helper and store the result in the kernel.
-Pointers, shared storage, barriers, atomics, recursion,
+qualifiers are accepted. The shader compiler controls inlining.
+Shared storage, barriers, atomics, recursion,
 forward declarations and overloading are unsupported in helpers.
 
 Helper definitions appear only in shader source, in declaration order.
 They add no launch arguments or entries to HIPRTC bundles. See
 [the two-kernel test](../tests/device.hip) for nested calls and reuse.
+
+### Buffer pointers and row offsets
+
+A device helper can take explicit `T*` or `const T*` parameters and
+return a value or `void`. Pass a kernel buffer, an initialized pointer
+alias or either one plus an element offset. The frontend specializes the
+helper for each combination of buffers and passes offsets by value.
+Nested calls preserve the launch subview exactly once.
+
+```cpp
+__device__ float load_scaled(const float* p, unsigned i, float s) {
+    return p[i] * s;
+}
+
+__global__ void scale_rows(const float* a, float* c, size_t lda, size_t ldc) {
+    size_t r = blockIdx.x;
+    unsigned col = threadIdx.x;
+    const float* row = a + r * lda;
+    float* out_row = c + r * ldc;
+    out_row[col] = load_scaled(row, col, 2.0f);
+}
+```
+
+Each alias stores an element offset evaluated at declaration. Update it
+with `row += stride;` or `row = a + offset;` inside a loop. Use a unique
+alias name, initialize it at declaration and keep it bound to the same
+underlying kernel parameter. Match the element type and preserve
+read-only access. Use subscripts to read or write elements. Pointer
+returns, arbitrary dereferences, pointer differences, local or shared
+array arguments and atomics through aliases are unsupported. Float
+atomic targets cannot be passed to a helper.
+
+The [extended frontend test](../tests/frontend_extended.hip) combines
+offset subviews, nested helper calls, a shared struct tile and a
+BabelStream-style triad. It checks padding, a partial final block and
+out-of-range host arguments.
 
 ### Writable scalar references
 
@@ -982,7 +1081,7 @@ numbers relative to each function or kernel definition.
 
 Clang catches undeclared variables, invalid calls and writes to constants.
 The frontend then checks Clang's syntax tree for unsupported operations,
-including pointer arithmetic and ambiguous implicit conversions. Use
+including unsupported pointer expressions and ambiguous implicit conversions. Use
 `float(threadIdx.x)` for an explicit conversion and `1.0f` for a float
 literal. Validation is opt-in and deliberately conservative. Clang checks
 each definition with earlier device helpers in scope. GLSL and `glslc` still determine its executable
@@ -997,8 +1096,9 @@ header guards around a file are accepted. Use `hipcc --hip-preprocess`
 to expand includes and conditionals before translation. The standalone
 translator cannot see definitions from compiler arguments or headers.
 
-Avoid overloaded names, pointer arithmetic and block-scoped shared
-names even after preprocessing. The named C++ casts `reinterpret_cast`,
+Avoid overloaded names and block-scoped shared names even after
+preprocessing. Use only the [buffer pointer forms](#buffer-pointers-and-row-offsets)
+described above. The named C++ casts `reinterpret_cast`,
 `dynamic_cast` and `const_cast` are unsupported. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.

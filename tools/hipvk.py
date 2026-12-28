@@ -31,6 +31,9 @@ SIGNATURE = re.compile(rf'__global__\s+(?:{BOUNDS})?void\s+(?:{BOUNDS})?'
 FIXED_WIDTH = r'(?:std\s*::\s*)?u?int32_t'
 INTEGER_TYPE = rf'int|unsigned(?:\s+int)?|{FIXED_WIDTH}'
 TYPE = rf'float|{INTEGER_TYPE}'
+# These source spellings denote *indices*, never 64-bit shader storage.
+INDEX_TYPE = r'(?:(?:std\s*::\s*)?(?:size_t|u?int64_t)|(?:unsigned\s+)?long\s+long(?:\s+int)?)'
+INDEX_WORD = re.compile(rf'\b{INDEX_TYPE}\b')
 SCALAR_TYPES = {
     'float': 'float', 'int': 'int', 'int32_t': 'int', 'std::int32_t': 'int',
     'unsigned': 'unsigned', 'unsigned int': 'unsigned',
@@ -137,10 +140,10 @@ PACKED_OPS = {
 DEVICE_MARKER = r'(?:(?:inline|static|__forceinline__)\s+)*__device__'
 DEVICE_SIGNATURE = re.compile(
     rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
-    rf'({TYPE}|void)\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
+    rf'({TYPE}|{INDEX_TYPE}|{IDENT})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
 )
 SHARED = re.compile(
-    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})'
+    rf'\b(extern\s+)?__shared__\s+({TYPE}|{IDENT})\s+({IDENT})'
     r'((?:\s*\[[^\[\];{}]*\])+)\s*;'
 )
 # Discard at most eight low bits before converting to binary32. The
@@ -407,7 +410,8 @@ def argument_pattern(types):
         rf'(?:({RESTRICT})\s+)?({IDENT})(?P<array>\s*\[\s*(?:[1-9][0-9]*[uU]?)?\s*\])?')
 
 
-ARGUMENT = argument_pattern(rf'{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}')
+ARG_TYPES = rf'{TYPE}|{INDEX_TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}'
+ARGUMENT = argument_pattern(ARG_TYPES)
 COUNTER_OPS = {
     'atomicInc': 'expected >= limit ? 0u : expected + 1u',
     'atomicDec': '(expected == 0u || expected > limit) ? limit : expected - 1u',
@@ -470,19 +474,24 @@ class Argument:
     pointer: bool
     readonly: bool
     reference: bool = False
+    wide: bool = False
 
 
 @dataclass(frozen=True)
 class DeviceHelper:
     args: tuple
     code: str
+    body: str = ''  # Pointer helpers are lowered after the kernel binds descriptors.
+    result: str = ''
 
 
 @dataclass(frozen=True)
 class Storage:
     shader_type: str
-    offset: str = ''  # Only descriptors have a subview offset.
+    offset: str = ''  # Absolute element offset including the launch subview.
     readonly: bool = False
+    buffer: str = ''  # GLSL descriptor member shared by all derived pointers.
+    alias: bool = False
     extents: tuple = (None,)  # Descriptors and dynamic arrays have no static bound.
     float_atomic: bool = False
     shared_name: str = ''  # Dynamic aliases share one GLSL workgroup array.
@@ -510,6 +519,11 @@ def type_spelling(kind):
     return re.sub(r'\s*::\s*', '::', ' '.join(kind.split()))
 
 
+def index_type(kind):
+    spelling = type_spelling(kind).removeprefix('std::')
+    return 'int' if spelling in ('int64_t', 'long long', 'long long int') else 'unsigned'
+
+
 def shader_type(kind):
     if kind in VECTORS:
         return VECTORS[kind]
@@ -521,13 +535,14 @@ def shader_type(kind):
     return 'uint' if scalar == 'unsigned' else scalar
 
 
-def arguments(params, *, helper=False):
+def arguments(params, *, helper=False, structs=()):
     if helper and not params.strip():
         return []
     result = []
+    pattern = argument_pattern(rf'{ARG_TYPES}|{"|".join(structs)}') if helper and structs else ARGUMENT
     for declaration in params.split(','):
         declaration = declaration.strip()
-        match = ARGUMENT.fullmatch(declaration)
+        match = pattern.fullmatch(declaration)
         if not match:
             raise ValueError(f'unsupported kernel argument {declaration!r}')
         leading, kind, trailing, qualifier, restrict, name, array = match.groups()
@@ -537,6 +552,8 @@ def arguments(params, *, helper=False):
         if restrict and qualifier != '*':
             raise ValueError('__restrict__ must follow the pointer star')
         if array:
+            if helper:
+                raise ValueError('use explicit pointers or scalar arguments in device helpers')
             if qualifier:
                 raise ValueError('arrays of pointers and references are unsupported')
             # HIP function parameters declared as T a[] or T a[N] decay
@@ -555,10 +572,11 @@ def arguments(params, *, helper=False):
         if (name == 'warpSize' or name in HALF + BFLOAT or name in VECTORS or name in BUILTINS or
                 name.startswith('hipvk_') or any(a.name == name for a in result)):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
-        result.append(Argument(declaration, name, shader_type(kind),
-                               pointer, bool(const), reference))
-    if helper and any(a.pointer for a in result):
-        raise ValueError('device helpers accept only scalar arguments')
+        wide = bool(INDEX_WORD.fullmatch(kind))
+        if (wide or kind in structs) and qualifier:
+            raise ValueError('indices and structs must be passed by value')
+        target = 'v_' + kind if kind in structs else shader_type(index_type(kind) if wide else kind)
+        result.append(Argument(declaration, name, target, pointer, bool(const), reference, wide))
     if not helper and not any(a.pointer for a in result):
         raise ValueError('a kernel needs at least one buffer')
     return result
@@ -613,8 +631,10 @@ def clang_preamble():
         '#define __forceinline__ inline',
         'using int32_t = int;',
         'using uint32_t = unsigned int;',
-        'namespace std { using ::int32_t; using ::uint32_t; }',
-        'using uint64_t = unsigned long long;',
+        'using size_t = __SIZE_TYPE__;',
+        'using int64_t = __INT64_TYPE__;',
+        'using uint64_t = __UINT64_TYPE__;',
+        'namespace std { using ::int32_t; using ::uint32_t; using ::size_t; using ::int64_t; using ::uint64_t; }',
         'template<class P> __device__ unsigned long long __ballot(P);',
         'template<class P> __device__ int __any(P);',
         'template<class P> __device__ int __all(P);',
@@ -698,7 +718,7 @@ def clang_preamble():
     return '\n'.join(lines) + '\n'
 
 
-def check_ast(node, array_element=False, constants=None, ldg_address=False):
+def check_ast(node, array_element=False, constants=None, pointer_context=False, structs=()):
     if constants is None:
         constants = set()
     if node.get('kind') in ('TypeAliasDecl', 'TypedefDecl'):
@@ -711,7 +731,10 @@ def check_ast(node, array_element=False, constants=None, ldg_address=False):
         return
     kind = node.get('kind')
     children = node.get('inner', [])
-    if kind not in {
+    typ = node.get('type', {}).get('qualType', '')
+    pod = typ.removeprefix('const ').split('[')[0] in structs
+    if not (pod and kind in ('CXXConstructExpr', 'CXXOperatorCallExpr', 'CXXTemporaryObjectExpr',
+                             'MaterializeTemporaryExpr', 'CXXBindTemporaryExpr', 'ExprWithCleanups')) and kind not in {
         None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
         'CUDAGlobalAttr', 'CUDADeviceAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
         'CXXFunctionalCastExpr', 'CStyleCastExpr', 'CXXStaticCastExpr',
@@ -722,9 +745,8 @@ def check_ast(node, array_element=False, constants=None, ldg_address=False):
         'IfStmt', 'ForStmt', 'WhileStmt', 'DoStmt', 'BreakStmt', 'ContinueStmt',
         'CXXBoolLiteralExpr', 'ReturnStmt', 'NullStmt', 'InitListExpr', 'ImplicitValueInitExpr',
     }:
-        raise ValueError(f'unsupported HIP AST expression {kind}')
-    typ = node.get('type', {}).get('qualType', '')
-    if kind == 'InitListExpr' and not typ.endswith(']'):
+        raise ValueError(f'unsupported HIP AST expression {kind} ({typ})')
+    if kind == 'InitListExpr' and not pod and not typ.endswith(']'):
         raise ValueError('initializer lists are only supported for local arrays')
     if kind in ('IntegerLiteral', 'FloatingLiteral') and typ not in ('int', 'unsigned int', 'float'):
         raise ValueError(f'unsupported {typ} literal, use 32-bit values and an f suffix for floats')
@@ -732,7 +754,8 @@ def check_ast(node, array_element=False, constants=None, ldg_address=False):
         raise ValueError('comma expressions are unsupported')
     if kind in ('BinaryOperator', 'UnaryOperator', 'CompoundAssignOperator'):
         if '*' in typ and node.get('opcode') != '&' and not (
-                ldg_address and kind == 'BinaryOperator' and node.get('opcode') == '+'):
+                node.get('opcode') in ('=', '+=') or
+                pointer_context and kind == 'BinaryOperator' and node.get('opcode') == '+'):
             raise ValueError('pointer arithmetic is unsupported')
     if kind == 'ImplicitCastExpr' and not node.get('isPartOfExplicitCast'):
         cast = node['castKind']
@@ -745,21 +768,22 @@ def check_ast(node, array_element=False, constants=None, ldg_address=False):
         # standard float array idiom {0} without relaxing ordinary casts.
         if array_element and cast in ('IntegralToFloating', 'IntegralCast'):
             literal = True
+        if cast == 'IntegralCast' and (INDEX_WORD.fullmatch(typ) or
+                                       INDEX_WORD.fullmatch(operand.get('type', {}).get('qualType', ''))):
+            literal = True
         if not literal and cast not in ('LValueToRValue', 'ArrayToPointerDecay',
                                         'FunctionToPointerDecay', 'NoOp', 'VectorSplat'):
             raise ValueError(f'unsupported implicit {cast}, use an explicit constructor conversion')
-    # A direct __ldg(buffer + index) argument is the one supported
-    # exception to the ban on pointer arithmetic.
-    load = (kind == 'CallExpr' and len(children) == 2
-            and children[0].get('castKind') == 'FunctionToPointerDecay'
-            and children[0]['inner'][0].get('referencedDecl', {}).get('name') == '__ldg')
+    # Pointer sums are legal only as arguments or initializers/updates.
+    # The lowering pass checks the descriptor, type and operation at each use.
+    pointer = kind == 'CallExpr' or ('*' in typ and (kind == 'VarDecl' or node.get('opcode') == '='))
     # For partially initialized arrays Clang puts the explicit elements
     # alongside the implicit filler in array_filler instead of inner.
     for child in children + node.get('array_filler', []):
-        check_ast(child, kind == 'InitListExpr', constants, load and child is children[1])
+        check_ast(child, kind == 'InitListExpr', constants, pointer, structs)
 
 
-def validate_clang(kernel, name, previous, helper):
+def validate_clang(kernel, name, previous, helper, structs=()):
     # Parsing each definition with only its predecessors in scope also
     # enforces C++ declaration order for nested calls.
     prefix = clang_preamble() + '\n'.join(previous) + '\n#line 1 "kernel.hip"\n'
@@ -774,7 +798,7 @@ def validate_clang(kernel, name, previous, helper):
     for node in ast['inner']:
         if node.get('kind') == 'FunctionDecl' and node.get('name') == name and any(
                 item.get('kind') == attr for item in node.get('inner', [])):
-            check_ast(node)
+            check_ast(node, structs=structs)
             return
     raise ValueError('Clang did not find a HIP kernel definition')
 
@@ -894,7 +918,8 @@ def cas_update_helper(operation, name, target):
     parameters = ', '.join('uint ' + index for index in indices)
     if target.offset:
         indices[0] = f'{target.offset} + {indices[0]}'
-    address = f'v_{target.shared_name or name}' + ''.join(f'[{index}]' for index in indices)
+    base = target.buffer or f'v_{target.shared_name or name}'
+    address = base + ''.join(f'[{index}]' for index in indices)
     return f"""uint hipvk_{operation}_{name}({parameters}, uint limit) {{
     uint observed = 0u;
     uint expected;
@@ -913,6 +938,8 @@ def atomic_call(body, start, name, storage, helpers, masks):
     if len(args) != arity or not all(args):
         raise ValueError(f'{name} requires {arity} arguments')
     address, target = atomic_address(args[0], storage)
+    if target.alias:
+        raise ValueError('atomics require the original kernel buffer')
     if name in COUNTER_OPS:
         if target.readonly or target.shader_type != 'uint':
             raise ValueError(f'{name} requires a writable unsigned 32-bit address')
@@ -1146,9 +1173,108 @@ def resolve_aliases(body, args):
     return ''.join(parts) + body[start:]
 
 
-def prepare_body(body, args):
+def member_name(name):
+    # Keep vector swizzles intact. Prefix other fields, including GLSL
+    # keywords, just as we do for local variables.
+    return name if re.fullmatch('[xyzw]{1,4}', name) else 'v_' + name
+
+
+@dataclass(frozen=True)
+class DeviceStruct:
+    fields: tuple
+    size: int
+    alignment: int
+
+    def declaration(self, name):
+        fields = ' '.join(f'{shader_type(kind)} {member_name(field)};' for kind, field in self.fields)
+        return f'struct v_{name} {{ {fields} }};'
+
+
+def file_structs(masked):
+    """Find simple file-scope aggregates without interpreting unrelated host classes."""
+    scan = re.sub(r'^[ \t]*#(?:\\\n|[^\n])*', lambda m: ' ' * len(m[0]), masked, flags=re.M)
+    events = re.compile(rf'\bstruct\s+({IDENT})\s*\{{([^{{}}]+)\}}\s*;|[{{}}]')
+    depth = 0
+    for event in events.finditer(scan):
+        if not event[1]:
+            depth += 1 if event[0] == '{' else -1
+            continue
+        if depth or event[1] in VECTORS or event[1] in HALF + BFLOAT:
+            continue
+        fields = []
+        size, alignment = 0, 4
+        for part in event[2].strip().removesuffix(';').split(';'):
+            field = re.fullmatch(rf'\s*({TYPE}|{VECTOR_TYPE})\s+({IDENT})\s*', part)
+            if not field or shader_type(field[1]) == 'f16vec2':
+                break
+            fields.append(field.groups())
+            width = 4 * int(shader_type(field[1])[-1]) if field[1] in VECTORS else 4
+            alignment = max(alignment, width)
+            size = (size + width - 1) // width * width + width
+        else:
+            size = (size + alignment - 1) // alignment * alignment
+            yield event, DeviceStruct(tuple(fields), size, alignment)
+
+
+def struct_initializers(body, structs, result):
+    # Emit separate stores for locals to preserve initializer evaluation order.
+    names = '|'.join(structs)
+    pattern = re.compile(rf'\b(?:({names})\s+({IDENT})\s*(?:=\s*)?|({names})\s*|'
+                         rf'(return)\s*)\{{([^{{}};]*)\}}')
+
+    def initialize(match):
+        kind, local, temporary, ret, items = match.groups()
+        kind = kind or temporary or result
+        if kind not in structs:
+            raise ValueError('expected a struct initializer')
+        values = []
+        if items.strip():
+            values, _ = call_arguments('(' + items.strip().removesuffix(',') + ')', 0, kind)
+        fields = structs[kind].fields
+        if not all(values) or len(values) > len(fields):
+            raise ValueError(f'{kind}: invalid struct initializer')
+        for field_type, _ in fields[len(values):]:
+            typ = shader_type(field_type)
+            if field_type in VECTORS:
+                zero = '0.0f' if typ.startswith('vec') else '0u' if typ.startswith('u') else '0'
+                values.append(f'make_{field_type}(' + ', '.join([zero] * int(typ[-1])) + ')')
+            else:
+                values.append({'float': '0.0f', 'uint': '0u', 'int': '0'}[typ])
+        if local:
+            stores = [f'{local}.{field} = {value}' for (_, field), value in zip(fields, values)]
+            return f'{kind} {local}; ' + '; '.join(stores)
+        return ('return ' if ret else '') + kind + '(' + ', '.join(values) + ')'
+
+    return pattern.sub(initialize, body)
+
+
+def prepare_body(body, args, structs=(), result=None):
     body = resolve_aliases(body, args)
-    return scalar_casts(fold_constants(body, args))
+    if INDEX_WORD.search(body):
+        # Preserve the special two-word ballot path. Narrow integer indices
+        # before the existing cast pass so precedence and nesting stay intact.
+        floats = {a.name for a in args if a.shader_type == 'float'}
+        floats.update(re.findall(rf'\bfloat\s+({IDENT})\b', body))
+        for cast in re.finditer(rf'\(\s*{INDEX_TYPE}\s*\)\s*({IDENT})\b', body):
+            if cast[1] in floats:
+                raise ValueError('wide index casts require integer operands')
+
+        # In C++ an unsigned thread ID widens to a signed int64_t. GLSL
+        # requires an explicit conversion once both have the same width.
+        signed_init = re.compile(rf'\b({INDEX_TYPE})\s+({IDENT})\s*=(?!=)\s*([^;{{}}]+);')
+        body = signed_init.sub(lambda m: f'int {m[2]} = int({m[3]});'
+                               if index_type(m[1]) == 'int' else m[0], body)
+
+        def narrow(match):
+            if BALLOT_LOCAL.match(body, match.start()):
+                return match[0]
+            if re.match(rf'\s+{IDENT}\s*\[', body[match.end():]):
+                raise ValueError('wide index types cannot be used for array storage')
+            return index_type(match[0])
+
+        body = INDEX_WORD.sub(narrow, body)
+    body = scalar_casts(fold_constants(body, args))
+    return struct_initializers(body, structs, result) if structs else body
 
 
 def fold_constants(body, args):
@@ -1344,7 +1470,7 @@ CAST = re.compile(
     r'bool|double|short|long|char|size_t|uint64_t|int64_t|void|signed)'
     r'(?:\s+(?:short|long|int|char|double|const|volatile)|\s*[*&]\s*(?:const|volatile)?)*)\s*\)')
 CAST_PREFIX = re.compile(r'\s*(?:(?:\+\+|--|[+!~-])\s*)*')
-CAST_POSTFIX = re.compile(r'\s*(\(|\[|\.\s*[xyzw]{1,4}\b|\+\+|--)')
+CAST_POSTFIX = re.compile(rf'\s*(\(|\[|\.\s*{IDENT}\b|\+\+|--)')
 CAST_PRIMARY = re.compile(
     rf'{IDENT}|0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?')
 
@@ -1429,6 +1555,52 @@ def scalar_casts(body):
     return body
 
 
+LOCAL_POINTER = re.compile(
+    rf'(?:(const)\s+)?({TYPE}|{VECTOR_TYPE}|half|__half|{BFLOAT_TYPE})\s*(const\b)?\s*'
+    rf'\*\s*(?:{RESTRICT}\s+)?({IDENT})\s*=(?!=)\s*([^;{{}}]+);')
+
+
+def pointer_value(expr, kind, readonly, storage, helpers, masks):
+    """Resolve the descriptor statically and compute the absolute element offset once."""
+    pointer = re.fullmatch(rf'({IDENT})(?:\s*\+(?!\+)\s*(.+))?', expr.strip(), re.S)
+    source = storage.get(pointer[1]) if pointer else None
+    if not source or not source.offset or source.shader_type != kind:
+        raise ValueError(f'expected a matching {kind} buffer pointer with optional offset')
+    if source.readonly and not readonly:
+        raise ValueError('cannot discard const from a buffer pointer')
+    offset = source.offset
+    if pointer[2]:
+        index = lower_body(pointer[2], storage, helpers, masks)
+        offset += f' + uint({index})'
+    return source, offset
+
+
+def pointer_call(body, start, name, storage, helpers, masks):
+    # Specialize only the descriptor identities. Calls with different offsets
+    # into the same buffers share a function and pass the offsets by value.
+    helper = helpers[name]
+    actual, end = call_arguments(body, start, name)
+    if len(actual) != len(helper.args) or not all(actual):
+        raise ValueError(f'{name}: expected {len(helper.args)} arguments')
+    bound = {}
+    operands = []
+    for arg, expr in zip(helper.args, actual):
+        if arg.pointer:
+            source, offset = pointer_value(expr, arg.shader_type, arg.readonly, storage, helpers, masks)
+            if source.float_atomic:
+                raise ValueError('cannot pass an atomic target to a pointer helper')
+            bound[arg.name] = Storage(arg.shader_type, f'v_{arg.name}', arg.readonly, source.buffer)
+            operands.append(offset)
+        else:
+            operands.append(lower_body(expr, storage, helpers, masks))
+    suffix = '_'.join(item.buffer for item in bound.values())
+    key = f'hipvk_bound_{name}_{suffix}'
+    if key not in helpers:
+        code = helper_code(key, helper.result, helper.args, helper.body, helpers, bound)
+        helpers[key] = DeviceHelper(helper.args, code)
+    return f'hipvk_fn_{key}({", ".join(operands)})', end
+
+
 def lower_body(body, storage, helpers=(), masks=None, references=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -1439,7 +1611,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
     bracket_after = re.compile(r'\s*\[')
     token = re.compile(
         rf'\b({"|".join(BUILTINS)})\s*\.\s*([xyz])\b'
-        rf'|\.\s*[xyzw]{{1,4}}\b'
+        rf'|\.\s*{IDENT}\b'
         rf'|0[xX][0-9a-fA-F]+[uU]?'
         rf'|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?'
         rf'|{IDENT}|\s+|[+*/%=!<>&|^~(){{}}\[\];,?:-]'
@@ -1455,6 +1627,18 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
         if not match:
             raise ValueError(f'unsupported kernel syntax near {body[pos:pos+24]!r}')
         value = match[0]
+        declaration = LOCAL_POINTER.match(body, pos)
+        if declaration:
+            leading, kind, trailing, name, expr = declaration.groups()
+            if name in storage or name.startswith('hipvk_'):
+                raise ValueError(f'duplicate or reserved pointer alias {name}')
+            readonly = bool(leading or trailing)
+            source, offset = pointer_value(expr, shader_type(kind), readonly, storage, helpers, masks)
+            base = f'hipvk_base_{name}'
+            storage[name] = replace(source, offset=base, readonly=readonly, alias=True)
+            output.append(f'uint {base} = {offset};')
+            pos = declaration.end()
+            continue
         declaration = LOCAL_ARRAY.match(body, pos)
         if declaration:
             code, pos = local_array(body, declaration, storage, helpers, masks)
@@ -1481,16 +1665,31 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                 continue
         if match[1]:
             value = BUILTINS[match[1]] + '.' + match[2]
+        elif value.startswith('.') and re.fullmatch(IDENT, value[1:].strip()):
+            value = '.' + member_name(value[1:].strip())
         elif value == '__ldg':
             expression, pos = ldg_call(body, match.end(), storage, helpers, masks)
             output.append(expression)
             continue
         elif value in storage and storage[value].offset:
             bracket = bracket_after.match(body, match.end())
+            target = storage[value]
             if not bracket:
-                raise ValueError(f'kernel pointer {value} requires direct indexing')
-            subscripts.append((len(output), storage[value], pos, 1))
-            output.append(f'v_{value}[{storage[value].offset} + (')
+                update = re.compile(r'\s*(\+?=)(?!=)\s*([^;{}]+);').match(body, match.end())
+                if not target.alias or not update:
+                    raise ValueError(f'kernel pointer {value} requires direct indexing')
+                if update[1] == '=':
+                    source, offset = pointer_value(update[2], target.shader_type, target.readonly,
+                                                   storage, helpers, masks)
+                    if source.buffer != target.buffer:
+                        raise ValueError('a pointer alias cannot change its underlying buffer')
+                else:
+                    offset = 'uint(' + lower_body(update[2], storage, helpers, masks) + ')'
+                output.append(f'{target.offset} {update[1]} {offset};')
+                pos = update.end()
+                continue
+            subscripts.append((len(output), target, pos, 1))
+            output.append(f'{target.buffer}[{target.offset} + (')
             pos = bracket.end()
             continue
         elif value in storage:
@@ -1519,6 +1718,9 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
                     pos = bracket_after.match(body, match.end()).end()
                     continue
                 value = ')]'
+                if buffer.readonly and (body[:pointer_pos].rstrip().endswith(('++', '--')) or
+                        re.match(r'\s*(?:\.\s*\w+\s*)?(?:=(?!=)|[+*/%&|^-]=|<<=|>>=|\+\+|--)', body[match.end():])):
+                    raise ValueError('expected a writable buffer pointer')
                 if buffer.shader_type == 'uint16_t' or buffer.float_atomic or buffer.encoded_shared:
                     store = re.compile(r'\s*=(?!=)').match(body, match.end())
                     if store:
@@ -1583,6 +1785,10 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
         elif value == '__syncthreads':
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
+            if helpers[value].result:
+                expression, pos = pointer_call(body, match.end(), value, storage, helpers, masks)
+                output.append(expression)
+                continue
             value = 'hipvk_fn_' + value
         elif value == 'amd_mixed_dot':
             args, pos = call_arguments(body, match.end(), value)
@@ -1680,33 +1886,51 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
     return ''.join(output)
 
 
-def lower_helper(name, result, args, body, helpers):
+def helper_code(name, kind, args, body, helpers, storage):
+    refs = {a.name: a.shader_type for a in args if a.reference}
+    parameters = ', '.join(('inout ' if arg.reference else 'const ' if arg.readonly and not arg.pointer else '') +
+                           f'{"uint" if arg.pointer else arg.shader_type} v_{arg.name}' for arg in args)
+    return (f'{kind} hipvk_fn_{name}({parameters}) {{\n'
+            + lower_body(body, storage, helpers, references=refs) + '\n}')
+
+
+def lower_helper(name, result, args, body, helpers, structs=()):
     if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name in ATOMICS:
         raise ValueError('reserved device helper name')
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
             token in ATOMICS or token in FENCES for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
-    body = prepare_body(body, args)
+    body = prepare_body(body, args, structs, result)
+    pointers = any(a.pointer for a in args)
     refs = {a.name: a.shader_type for a in args if a.reference}
-    if refs:
-        if result != 'void' or re.search(r'\breturn\b(?!\s*;)', body):
-            raise ValueError('device helpers with references must return void')
-    elif result == 'void' or not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
-        raise ValueError('device helpers without references must return a scalar value')
+    if refs and result != 'void':
+        raise ValueError('device helpers with references must return void')
+    if result == 'void':
+        if not (refs or pointers) or re.search(r'\breturn\b(?!\s*;)', body):
+            raise ValueError('device helpers with outputs must return void')
+        kind = 'void'
+    elif not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
+        raise ValueError('device helpers must return a value')
+    elif result in structs:
+        kind = 'v_' + result
+    elif INDEX_WORD.fullmatch(result):
+        kind = shader_type(index_type(result))
+    elif re.fullmatch(TYPE, result):
+        kind = shader_type(result)
+    else:
+        raise ValueError(f'unsupported device helper result {result}')
     validate_reference_calls(body, helpers, refs)
-    parameters = ', '.join(('inout ' if arg.reference else 'const ' if arg.readonly else '') +
-                           f'{arg.shader_type} v_{arg.name}' for arg in args)
-    kind = 'void' if refs else shader_type(result)
-    code = (f'{kind} hipvk_fn_{name}({parameters}) {{\n'
-            + lower_body(body, {}, helpers, references=refs) + '\n}')
-    return DeviceHelper(tuple(args), code)
+    if pointers:
+        return DeviceHelper(tuple(args), '', body, kind)
+    return DeviceHelper(tuple(args), helper_code(name, kind, args, body, helpers, {}))
 
 
-def shader(args, body, helpers=None):
+def shader(args, body, helpers=None, structs=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
-    helpers = helpers or {}
-    body = prepare_body(body, args)
+    helpers = dict(helpers or {})
+    structs = structs or {}
+    body = prepare_body(body, args, structs)
     # Give only float atomic targets a uint view. Every access to a given
     # argument then uses the same descriptor and subview offset.
     add_targets = set(re.findall(rf'\batomicAdd\s*\(\s*&?\s*({IDENT})\b', body))
@@ -1719,6 +1943,7 @@ def shader(args, body, helpers=None):
     half_mask = vec2_mask = vec4_mask = 0
     scalars = []
     storage = {}
+    pointer_helpers = any(helper.result for helper in helpers.values())
     for arg in args:
         if arg.pointer:
             binding = len(storage)
@@ -1732,14 +1957,18 @@ def shader(args, body, helpers=None):
                 else:
                     vec4_mask |= 1 << binding
             float_atomic = arg.shader_type == 'float' and arg.name in atomic_targets and not arg.readonly
+            # A helper's locals can have the same names as kernel buffers.
+            # Keep specialized descriptor references outside the v_ namespace.
+            buffer = (f'hipvk_buffer_{binding}' if pointer_helpers and not float_atomic
+                      else f'v_{arg.name}')
             storage[arg.name] = Storage(arg.shader_type, f'hipvk_offset_{binding}', arg.readonly,
-                                        float_atomic=float_atomic)
+                                        buffer, float_atomic=float_atomic)
             element = 'uint' if float_atomic else arg.shader_type
             access = 'readonly ' if arg.readonly else ''
             if block_votes or fences or float_atomic:
                 access = 'coherent ' + access
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
-                         f'{{ {element} v_{arg.name}[]; }};')
+                         f'{{ {element} {buffer}[]; }};')
         else:
             scalars.append(f'    {arg.shader_type} v_{arg.name};')
     # The launch ABI appends one element offset per descriptor after all
@@ -1759,6 +1988,10 @@ def shader(args, body, helpers=None):
     def declare_shared(match):
         nonlocal static_bytes
         external, kind, name, dimensions = match.groups()
+        if kind not in structs and (INDEX_WORD.fullmatch(kind) or not re.fullmatch(ARG_TYPES, kind)):
+            raise ValueError(f'unsupported shared type {kind}')
+        if kind in structs and external:
+            raise ValueError('struct arrays require static shared storage')
         if kind in BFLOAT:
             raise ValueError('bfloat16 shared arrays are unsupported')
         if kind in HALF:
@@ -1785,13 +2018,17 @@ def shader(args, body, helpers=None):
             raise ValueError('unsized shared array requires extern')
         extents = tuple(shared_extent(name, part) for part in sizes)
         dimensions = ''.join(f'[{size}]' for size in extents)
-        static_bytes += 4 * math.prod(extents)
+        pod = structs.get(kind)
+        if pod:
+            static_bytes = (static_bytes + pod.alignment - 1) // pod.alignment * pod.alignment
+        static_bytes += (pod.size if pod else 4) * math.prod(extents)
         if static_bytes > 0xffffffff:
             raise ValueError('static shared storage exceeds 32-bit size')
-        atomic = shader_type(kind) == 'float' and name in atomic_targets
-        storage[name] = Storage(shader_type(kind), extents=extents, float_atomic=atomic,
+        target = 'v_' + kind if pod else shader_type(kind)
+        atomic = target == 'float' and name in atomic_targets
+        storage[name] = Storage(target, extents=extents, float_atomic=atomic,
                                 shared_name=name, encoded_shared=atomic)
-        element = 'uint' if atomic else shader_type(kind)
+        element = 'uint' if atomic else target
         lines.append(f'shared {element} v_{name}{dimensions};')
         if atomic and name in add_targets:
             lines.append(float_atomic_helper(name, '0u', len(extents)))
@@ -1832,8 +2069,15 @@ def shader(args, body, helpers=None):
     for name, definition in reversed(helpers.items()):
         if name in used:
             used.update(calls.findall(definition.code))
-    # Place helpers before all bindings to prevent accidental capture.
-    lines[2:2] = [helper.code for name, helper in helpers.items() if name in used]
+    # Only the bound specializations need descriptor visibility. Keep
+    # ordinary helpers before bindings to prevent accidental capture.
+    ordinary = []
+    for name, helper in helpers.items():
+        if name in used:
+            target = lines if any(arg.pointer for arg in helper.args) else ordinary
+            target.append(helper.code)
+    lines[2:2] = ordinary
+    lines[2:2] = [pod.declaration(name) for name, pod in structs.items()]
     lines.extend(['void main() {', main, '}'])
     if any('hipvk_bf' in line for line in lines):
         # Preserve ordinary float constructors in mixed expressions via overloads.
@@ -1931,15 +2175,26 @@ def compile_shader(source):
 def wrapper(name, args, words, info):
     declarations = ', '.join(a.declaration for a in args)
     pointers = ', '.join(a.name for a in args if a.pointer)
-    values = ', '.join(f'aurora::bits({a.name})' for a in args if not a.pointer)
+    values = []
+    for arg in args:
+        if not arg.pointer:
+            cast = 'uint32_t' if arg.shader_type == 'uint' else 'int32_t'
+            value = f'static_cast<{cast}>({arg.name})' if arg.wide else arg.name
+            values.append(f'aurora::bits({value})')
+    values = ', '.join(values)
     code = '\n'.join('        ' + ', '.join(f'0x{w:08x}' for w in words[i:i+8]) + ','
                      for i in range(0, len(words), 8))
     guard = ''
     if info.max_threads:
         guard = (f'    if (!aurora::fitsLaunchBounds(hipvk_block, {info.max_threads}u))\n'
                  '        return aurora::recordError(hipErrorInvalidConfiguration);\n')
+    for arg in args:
+        if arg.wide:
+            test = (f'{arg.name} > 4294967295u' if arg.shader_type == 'uint' else
+                    f'{arg.name} < (-2147483647 - 1) || {arg.name} > 2147483647')
+            guard += f'    if ({test}) return aurora::recordError(hipErrorInvalidValue);\n'
     layout = ''.join('p' if a.pointer else 's' for a in args)
-    return f"""auto {name}(dim3, dim3, size_t, hipStream_t, {declarations}) -> hipError_t;
+    host = f"""auto {name}(dim3, dim3, size_t, hipStream_t, {declarations}) -> hipError_t;
 static constexpr uint32_t hipvk_code_{name}[] = {{
 {code}
 }};
@@ -1950,7 +2205,12 @@ inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
                           {info.static_bytes}, {str(info.dynamic).lower()}, true, {info.half_mask}u,
                           {str(info.needs_half).lower()}, {info.subgroup_ops}u, {info.min_warp_size}u,
                           {info.vec2_mask}u, {info.vec4_mask}u);
-}}
+}}"""
+    # The address-based ABI reads four bytes per scalar and cannot perform
+    # the checks above. Never register a wrapper that would bypass them.
+    if any(a.wide for a in args):
+        return host
+    return host + f"""
 static aurora::KernelRegistration hipvk_registration_{name}(
     reinterpret_cast<const void*>(&{name}),
     {{hipvk_code_{name}, sizeof(hipvk_code_{name}), "{layout}", {info.static_bytes},
@@ -2320,7 +2580,8 @@ def file_aliases(source, masked):
                 continue
             name, target = alias_binding(event)
             # Preprocessed runtime headers also define built-in HIP aliases.
-            if name in HALF + BFLOAT or name in VECTORS or name in TEMPLATE_TYPES:
+            if (name in HALF + BFLOAT or name in VECTORS or name in TEMPLATE_TYPES
+                    or INDEX_WORD.fullmatch(name)):
                 continue
             if re.fullmatch(TYPE, target):
                 kind, origins = TEMPLATE_TYPES[target], ()
@@ -2381,6 +2642,8 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
     names = set()
     helpers = {}
     declarations = []
+    structs = {}
+    candidates = list(file_structs(masked)) if 'struct' in masked else []
     helper_names = {m[2] for m in DEVICE_SIGNATURE.finditer(masked)}
     start = 0
     for marker in re.finditer(rf'\b(?:__global__|{DEVICE_MARKER})\b', masked):
@@ -2423,19 +2686,27 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
                     raise ValueError('kernel strings and character constants are unsupported')
             kernel = masked[marker.start():end]
             validate_source(masked[:marker.start()], kernel)
-            args = arguments(params, helper=helper)
+            for definition, pod in candidates:
+                tag = definition[1]
+                if tag not in structs and definition.end() <= marker.start() and re.search(rf'\b{tag}\b', kernel):
+                    validate_source(masked[:definition.start()], definition[0])
+                    structs[tag] = pod
+                    declarations.append(definition[0])
+            args = arguments(params, helper=helper, structs=structs)
+            if expressions is not None and any(a.wide for a in args):
+                raise ValueError('wide scalar parameters require a typed host wrapper')
             body = masked[signature.end():end-1]
             for call in re.findall(rf'\b({IDENT})\s*\(', body):
                 if call in helper_names and call not in helpers:
                     raise ValueError(f'device helper {call} must be defined before use')
             if validate:
-                validate_clang(kernel, name, declarations, helper)
+                validate_clang(kernel, name, declarations, helper, structs)
             if helper:
-                helpers[name] = lower_helper(name, result, args, body, helpers)
+                helpers[name] = lower_helper(name, result, args, body, helpers, structs)
                 declarations.append(kernel)
             else:
                 names.add(name)
-                glsl, info = shader(args, body, helpers)
+                glsl, info = shader(args, body, helpers, structs)
                 info = replace(info, max_threads=max_threads)
                 words = compile_shader(glsl)
         except ValueError as exc:

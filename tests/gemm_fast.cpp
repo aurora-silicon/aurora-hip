@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #define CHECK(x) do { \
@@ -39,10 +40,12 @@ struct DevBuf {
     }
 };
 
+double val(hipblasBfloat16 x) { return double(float(x)); }
 double val(float x) { return double(x); }
 double val(hipblasHalf x) { return double(float(x)); }
 
 template <class T> T fromFloat(float x);
+template <> hipblasBfloat16 fromFloat<hipblasBfloat16>(float x) { return hipblasBfloat16(x); }
 template <> float fromFloat<float>(float x) { return x; }
 template <> hipblasHalf fromFloat<hipblasHalf>(float x) { return __float2half(x); }
 
@@ -65,10 +68,15 @@ void checkGemm(hipblasHandle_t h, hipblasOperation_t opA, hipblasOperation_t opB
 
     std::vector<In> hA(totalA), hB(totalB);
     std::vector<Out> hC(totalC);
+    // Opposite powers of two preserve the reference products while putting
+    // both BF16 operands outside the representable nonzero FP16 range.
+    constexpr bool bf = std::is_same_v<In, hipblasBfloat16>;
+    constexpr float scaleA = bf ? 0x1p37f : 0.125f;
+    constexpr float scaleB = bf ? 0x1p-43f : 0.125f;
     for (size_t i = 0; i < totalA; ++i)
-        hA[i] = fromFloat<In>(float(int((i * 17 + 3) % 11) - 5) * 0.125f);
+        hA[i] = fromFloat<In>(float(int((i * 17 + 3) % 11) - 5) * scaleA);
     for (size_t i = 0; i < totalB; ++i)
-        hB[i] = fromFloat<In>(float(int((i * 13 + 7) % 9) - 4) * 0.125f);
+        hB[i] = fromFloat<In>(float(int((i * 13 + 7) % 9) - 4) * scaleB);
     for (size_t i = 0; i < totalC; ++i) {
         if (nanC) hC[i] = fromFloat<Out>(std::numeric_limits<float>::quiet_NaN());
         else hC[i] = fromFloat<Out>(float(int((i * 5 + 1) % 7) - 3) * 0.25f);
@@ -115,15 +123,22 @@ void checkGemm(hipblasHandle_t h, hipblasOperation_t opA, hipblasOperation_t opB
                                              batches, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
         }
     } else {
+        constexpr auto input = std::is_same_v<In, hipblasBfloat16> ? HIP_R_16BF : HIP_R_16F;
         st = hipblasGemmStridedBatchedEx(h, opA, opB, m, n, k, &alpha,
-                                         dA.ptr + offA, HIP_R_16F, lda, strideA,
-                                         dB.ptr + offB, HIP_R_16F, ldb, strideB, &beta,
+                                         dA.ptr + offA, input, lda, strideA,
+                                         dB.ptr + offB, input, ldb, strideB, &beta,
                                          dC.ptr + offC, HIP_R_32F, ldc, strideC,
                                          batches, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
     }
     CHECK(st == HIPBLAS_STATUS_SUCCESS);
 
     auto got = dC.download();
+    // Subview prefix, row padding and batch gaps must remain untouched.
+    for (size_t i = 0; i < totalC; ++i) {
+        size_t offset = (i - offC) % strideC;
+        if (i >= size_t(offC) && offset / ldc < size_t(n) && offset % ldc < size_t(m)) continue;
+        CHECK(nanC ? std::isnan(val(got[i])) : val(got[i]) == val(hC[i]));
+    }
     for (int b = 0; b < batches; ++b) {
         const size_t a0 = size_t(offA) + size_t(b) * size_t(strideA);
         const size_t b0 = size_t(offB) + size_t(b) * size_t(strideB);
@@ -147,6 +162,57 @@ void checkGemm(hipblasHandle_t h, hipblasOperation_t opA, hipblasOperation_t opB
                 }
             }
         }
+    }
+}
+
+// Exercise independent tails in all three dimensions, including both
+// orientations of the parallel reduction and partial row groups.
+template<class In, class Out>
+void checkEdges(hipblasHandle_t h, hipblasOperation_t opA, hipblasOperation_t opB) {
+    struct Shape { int m, n, k; };
+    const Shape shapes[] = {
+        {100, 137, 73}, {257, 313, 193}, {33, 65, 17}, {65, 67, 8},
+        {16, 16, 16}, {64, 64, 64}, {1, 256, 512}, {4, 256, 512},
+        {8, 256, 512}, {16, 256, 512}, {256, 1, 512}, {256, 4, 512},
+        {31, 139, 131}, {129, 5, 67},
+    };
+    for (auto [m, n, k] : shapes) {
+        if (k == 8 && !std::is_same_v<In, float>) continue;
+        const int lda = (opA == HIPBLAS_OP_N ? m : k) + 3;
+        const int ldb = (opB == HIPBLAS_OP_N ? k : n) + 5;
+        for (float beta : {0.0f, -0.5f}) {
+            checkGemm<In, Out>(h, opA, opB, m, n, k, lda, ldb, m + 7, 3, 5, 7,
+                               beta == 0 ? 1 : 2, 3, 7, 5, 0.75f, beta, beta == 0,
+                               std::is_same_v<Out, hipblasHalf> ? 0.02 : 1e-4, true);
+        }
+    }
+}
+
+void checkGemv(hipblasHandle_t h, hipblasOperation_t op, int m, int n, float beta) {
+    const int lda = m + 3;
+    const bool ta = op != HIPBLAS_OP_N;
+    const int rows = ta ? n : m, k = ta ? m : n;
+    const float alpha = -1.25f;
+    std::vector<float> a(3 + lda * n), x(1 + k), y(5 + rows + 1, 77.0f);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = (int((i * 13) % 31) - 15) / 16.f;
+    for (int i = 0; i < k; ++i) x[1 + i] = ((i * 17) % 23 - 11) / 8.f;
+    for (int i = 0; i < rows; ++i)
+        y[5 + i] = beta == 0 ? std::numeric_limits<float>::quiet_NaN() : i * 0.125f;
+    DevBuf<float> da(a.size()), dx(x.size()), dy(y.size());
+    da.upload(a);
+    dx.upload(x);
+    dy.upload(y);
+    CHECK(hipblasSgemv(h, op, m, n, &alpha, da.ptr + 3, lda, dx.ptr + 1, 1, &beta,
+                       dy.ptr + 5, 1) == HIPBLAS_STATUS_SUCCESS);
+    auto got = dy.download();
+    CHECK(got[4] == 77 && got.back() == 77);
+    for (int i = 0; i < rows; ++i) {
+        double sum = 0;
+        for (int p = 0; p < k; ++p)
+            sum += double(a[3 + (ta ? i * lda + p : p * lda + i)]) * x[1 + p];
+        double ref = alpha * sum;
+        if (beta != 0) ref += double(beta) * y[5 + i];
+        CHECK(std::fabs(got[5 + i] - ref) <= 1e-4);
     }
 }
 
@@ -222,10 +288,10 @@ int main() {
                                     64 + 4, 8, 4, 4, 1, 0, 0, 0, 1.0f, 0.25f, false, 1e-4, false);
         }
     }
-    // Unaligned lda/offset hits gemm_tile fallback cleanly.
+    // Unaligned lda/offset with complete tiles.
     checkGemm<float, float>(h, HIPBLAS_OP_N, HIPBLAS_OP_N, 32, 32, 64, 33, 65, 35,
                             3, 5, 7, 1, 0, 0, 0, 1.25f, 0.5f, false, 1e-4, false);
-    // Non-multiple size hits scalar fallback cleanly.
+    // Non-multiple size with an unpadded output.
     checkGemm<float, float>(h, HIPBLAS_OP_T, HIPBLAS_OP_N, 37, 29, 41, 41, 41, 37,
                             0, 0, 0, 2, 0, 0, 0, 0.5f, -0.25f, false, 1e-4, true);
 
@@ -250,15 +316,34 @@ int main() {
                     64, 64, 64, 0, 0, 0, 2, 0, 0, 0, 1.25f, -0.5f, false, 1e-3, true);
             }
         }
-        // Unaligned NN FP16 hits gemm_tile<__half> fallback.
+        // Unaligned NN FP16 with complete tiles.
         checkGemm<hipblasHalf, hipblasHalf>(h, HIPBLAS_OP_N, HIPBLAS_OP_N, 32, 32, 64,
             34, 66, 34, 2, 2, 2, 1, 0, 0, 0, 1.0f, 0.5f, false, 2e-2, false);
+    }
+
+    for (auto opA : ops) {
+        for (auto opB : ops) {
+            checkEdges<float, float>(h, opA, opB);
+            if (props.hasHalf) {
+                checkEdges<hipblasHalf, hipblasHalf>(h, opA, opB);
+                checkEdges<hipblasHalf, float>(h, opA, opB);
+                checkEdges<hipblasBfloat16, float>(h, opA, opB);
+                checkGemm<hipblasBfloat16, float>(h, opA, opB, 64, 192, 64, 72,
+                    opB == HIPBLAS_OP_N ? 72 : 200, 68, 8, 16, 4, 2, 8, 16, 4,
+                    1.25f, -0.5f, false, 1e-4, true);
+            }
+        }
+        for (float beta : {0.0f, 0.5f}) {
+            checkGemv(h, opA, 512, 1024, beta);
+            checkGemv(h, opA, 137, 251, beta);
+        }
     }
 
     testQueryFlushAndBatchOverflow(h);
 
     CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
     auto caps = aurora::coopMatrixCaps();
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK(caps.mask == 0);
     std::printf("gemm_fast passed (coopMask=0x%x subgroup=%u)\n", caps.mask, caps.subgroupSize);
     return 0;
 }

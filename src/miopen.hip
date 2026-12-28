@@ -101,6 +101,114 @@ struct Span {
 
 unsigned blocks(unsigned elements) { return std::min(65535u, (elements + 127u) / 128u); }
 
+// Implicit GEMM. Each 16 x 8 group accumulates a 32 x 64 output tile
+// in 4 x 4 register blocks. Use 2 x 2 for the gradients to expose more
+// parallelism, especially when reducing many pixels into a small filter.
+//   1. Y  = W * patches(X)
+//   2. dX = transposed taps(W) * reverse patches(dY), for unit stride
+//   3. dW = dY * patches(X)^T, folding the batch into the reduction.
+// Keep the original tap order and never materialize a patch matrix.
+template<int PassId>
+__global__ void convolution_tiled(const float* a, const float* b, float* dst,
+    int m, int n, int depth, int channels, int ih, int iw, int outputs, int oh, int ow,
+    int kh, int kw, int ph, int pw, int sh, int sw, float alpha, float beta) {
+    __shared__ float lhs[8][33];
+    __shared__ float rhs[8][65];
+    __shared__ int valid[8][65];
+    int tx = int(threadIdx.x);
+    int ty = int(threadIdx.y);
+    int lane = ty * 16 + tx;
+    int extent = PassId == 1 ? 4 : 2;
+    int row = int(blockIdx.y) * (8 * extent);
+    int cols = 16 * extent;
+    int col = int(blockIdx.x) * cols;
+    int batch = int(blockIdx.z);
+    int plane = oh * ow;
+    int taps = kh * kw;
+    float4 acc0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 acc1 = acc0;
+    float4 acc2 = acc0;
+    float4 acc3 = acc0;
+    for (int base = 0; base < depth; base += 8) {
+        // Adjacent threads fetch adjacent taps or dY pixels. For dX,
+        // transpose the channel indices and reduce over (r, s, oc).
+        for (int j = 0; j < 8 * extent; j += 16) {
+            int i = lane / 8 + j;
+            int o = row + i;
+            int k = base + lane % 8;
+            float v = 0.f;
+            if (o < m && k < depth) {
+                if (PassId == 1) v = b[o * depth + k];
+                if (PassId == 2) v = b[((k % outputs) * channels + o) * taps + k / outputs];
+                if (PassId == 3) v = a[((k / plane) * outputs + o) * plane + k % plane];
+            }
+            lhs[lane % 8][i] = v;
+        }
+        for (int j = 0; j < 8 * cols; j += 128) {
+            // dW reads consecutive spatial positions and transposes on
+            // store to shared memory. Padding avoids bank conflicts.
+            int i = PassId == 3 ? (lane + j) / 8 : lane % cols;
+            int t = PassId == 3 ? lane % 8 : (lane + j) / cols;
+            int p = col + i;
+            int k = base + t;
+            float v = 0.f;
+            int inside = 0;
+            if (p < n && k < depth) {
+                if (PassId == 2) {
+                    int tap = k / outputs;
+                    int y = p / iw + ph - tap / kw;
+                    int x = p % iw + pw - tap % kw;
+                    if (y >= 0 && y < oh && x >= 0 && x < ow) {
+                        inside = 1;
+                        v = a[((batch * outputs + k % outputs) * oh + y) * ow + x];
+                    }
+                } else {
+                    int tap = PassId == 3 ? p : k;
+                    int pos = PassId == 3 ? k % plane : p;
+                    int image = PassId == 3 ? k / plane : batch;
+                    int y = pos / ow * sh - ph + tap / kw % kh;
+                    int x = pos % ow * sw - pw + tap % kw;
+                    if (y >= 0 && y < ih && x >= 0 && x < iw) {
+                        inside = 1;
+                        int offset = ((image * channels + tap / taps) * ih + y) * iw + x;
+                        v = PassId == 3 ? b[offset] : a[offset];
+                    }
+                }
+            }
+            rhs[t][i] = v;
+            valid[t][i] = inside;
+        }
+        __syncthreads();
+        for (int t = 0; t < 8; ++t) {
+            // Skip padded taps even for non-finite filters or upstream
+            // gradients. Multiplying infinity by a synthetic zero gives NaN.
+            float4 v = make_float4(lhs[t][ty], lhs[t][ty + 8],
+                                   extent == 4 ? lhs[t][ty + 16] : 0.f,
+                                   extent == 4 ? lhs[t][ty + 24] : 0.f);
+            if (valid[t][tx] != 0) acc0 += v * rhs[t][tx];
+            if (valid[t][tx + 16] != 0) acc1 += v * rhs[t][tx + 16];
+            if (extent == 4 && valid[t][tx + 32] != 0) acc2 += v * rhs[t][tx + 32];
+            if (extent == 4 && valid[t][tx + 48] != 0) acc3 += v * rhs[t][tx + 48];
+        }
+        __syncthreads();
+    }
+    for (int r = 0; r < extent; ++r) {
+        int o = row + ty + r * 8;
+        if (o < m) {
+            for (int s = 0; s < extent; ++s) {
+                int p = col + tx + s * 16;
+                if (p < n) {
+                    int index = (batch * m + o) * n + p;
+                    float4 v = s == 0 ? acc0 : (s == 1 ? acc1 : (s == 2 ? acc2 : acc3));
+                    float value = alpha * (r == 0 ? v.x : (r == 1 ? v.y : (r == 2 ? v.z : v.w)));
+                    if (beta != 0.f) value += beta * dst[index];
+                    dst[index] = value;
+                }
+            }
+        }
+    }
+}
+
 // A lane owns one output, with contiguous lanes traversing the width first.
 // All filters belonging to the same group read the same input channel range.
 __global__ void convolution(const float* x, const float* weights, float* y, unsigned elements,
@@ -232,6 +340,47 @@ __global__ void add_bias(const float* bias, float* y, unsigned count, unsigned p
         y[i] += bias[(i / plane) % channels];
 }
 
+// Keep the shuffle-free kernels separate: hipvk records subgroup features
+// for a whole shader, even when a runtime branch would skip the shuffle.
+// Eight 32-lane teams publish one value each. Every team then reduces the
+// same eight values, so the broadcast needs no second workgroup barrier.
+bool use_shuffle() {
+    hipDeviceProp_t props{};
+    return hipGetDeviceProperties(&props, 0) == hipSuccess &&
+           props.hasShuffle && props.warpSize >= 32 &&
+           props.maxThreadsPerBlock >= 256 && props.maxThreadsDim[0] >= 256;
+}
+
+template<class Kernel, class... Args>
+hipError_t reduce_launch(Kernel shuffle, Kernel shared, unsigned grid, hipStream_t stream, Args... args) {
+    if (use_shuffle()) return hipLaunchKernelGGL(shuffle, grid, 256, 0, stream, args...);
+    return hipLaunchKernelGGL(shared, grid, 128, 0, stream, args...);
+}
+
+__device__ float sum8(float v) {
+    v += __shfl_xor(v, 4u, 8);
+    v += __shfl_xor(v, 2u, 8);
+    return v + __shfl_xor(v, 1u, 8);
+}
+
+__device__ float sum32(float v) {
+    v += __shfl_xor(v, 16u, 32);
+    v += __shfl_xor(v, 8u, 32);
+    return sum8(v);
+}
+
+__device__ float max8(float v) {
+    v = fmaxf(v, __shfl_xor(v, 4u, 8));
+    v = fmaxf(v, __shfl_xor(v, 2u, 8));
+    return fmaxf(v, __shfl_xor(v, 1u, 8));
+}
+
+__device__ float max32(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16u, 32));
+    v = fmaxf(v, __shfl_xor(v, 8u, 32));
+    return max8(v);
+}
+
 // One workgroup owns a normalization domain. The channel mode interleaves
 // neighboring spatial positions while instance mode uses a contiguous row.
 __global__ void softmax_forward(const float* x, float* y, unsigned rows, unsigned width,
@@ -274,6 +423,42 @@ __global__ void softmax_forward(const float* x, float* y, unsigned rows, unsigne
     }
 }
 
+__global__ void softmax_forward_shuffle(const float* x, float* y, unsigned rows, unsigned width,
+                                unsigned stride, unsigned logarithmic, float alpha, float beta) {
+    __shared__ float peaks[8];
+    __shared__ float partial[8];
+    unsigned lane = threadIdx.x;
+    unsigned team = lane >> 5u;
+    unsigned slot = lane & 7u;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned base = (row / stride) * width * stride + row % stride;
+        float largest = -3.402823466e38f;
+        for (unsigned j = lane; j < width; j += blockDim.x)
+            largest = fmaxf(largest, x[base + j * stride]);
+        largest = max32(largest);
+        if ((lane & 31u) == 0u) peaks[team] = largest;
+        __syncthreads();
+        largest = max8(peaks[slot]);
+        float sum = 0.0f;
+        for (unsigned j = lane; j < width; j += blockDim.x)
+            sum += expf(__fsub_rn(x[base + j * stride], largest));
+        sum = sum32(sum);
+        if ((lane & 31u) == 0u) partial[team] = sum;
+        __syncthreads();
+        sum = sum8(partial[slot]);
+        float normalizer = logarithmic != 0u ? logf(sum) : 1.0f / sum;
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            float shifted = __fsub_rn(x[i], largest);
+            float value = logarithmic != 0u ? shifted - normalizer : expf(shifted) * normalizer;
+            value = alpha != 0.0f ? alpha * value : 0.0f;
+            if (beta != 0.0f) value += beta * y[i];
+            y[i] = value;
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
 __global__ void softmax_backward(const float* y, const float* dy, float* dx, unsigned rows,
                                  unsigned width, unsigned stride, unsigned logarithmic,
                                  float alpha, float beta) {
@@ -301,6 +486,35 @@ __global__ void softmax_backward(const float* y, const float* dy, float* dx, uns
             dx[i] = value;
         }
         __syncthreads();
+    }
+}
+
+__global__ void softmax_backward_shuffle(const float* y, const float* dy, float* dx, unsigned rows,
+                                 unsigned width, unsigned stride, unsigned logarithmic,
+                                 float alpha, float beta) {
+    __shared__ float partial[8];
+    unsigned lane = threadIdx.x;
+    unsigned team = lane >> 5u;
+    unsigned slot = lane & 7u;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned base = (row / stride) * width * stride + row % stride;
+        float sum = 0.0f;
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            sum += logarithmic != 0u ? dy[i] : dy[i] * y[i];
+        }
+        sum = sum32(sum);
+        if ((lane & 31u) == 0u) partial[team] = sum;
+        __syncthreads();
+        sum = sum8(partial[slot]);
+        for (unsigned j = lane; j < width; j += blockDim.x) {
+            unsigned i = base + j * stride;
+            float value = logarithmic != 0u ? dy[i] - expf(y[i]) * sum : y[i] * (dy[i] - sum);
+            value = alpha != 0.0f ? alpha * value : 0.0f;
+            if (beta != 0.0f) value += beta * dx[i];
+            dx[i] = value;
+        }
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -592,6 +806,114 @@ __global__ void spatial_bn(const float* x, const float* scale, const float* bias
     }
 }
 
+__global__ void spatial_bn_shuffle(const float* x, const float* scale, const float* biasOrDy, float* out,
+                           float* means, float* variances, float* aux1, float* aux2,
+                           unsigned count, unsigned channels, unsigned plane, unsigned pass,
+                           unsigned stats, unsigned running, float epsilon, float factor,
+                           float alpha, float beta, float alphaParam, float betaParam) {
+    __shared__ float offsets[8];
+    __shared__ float partial[8];
+    __shared__ float products[8];
+    unsigned lane = threadIdx.x;
+    unsigned team = lane >> 5u;
+    unsigned slot = lane & 7u;
+    float size = float(count);
+    for (unsigned c = blockIdx.x; c < channels; c += gridDim.x) {
+        float mean = 0.0f;
+        float inv = 0.0f;
+        if (pass == 0u || stats == 0u) {
+            // Center before summation to retain small differences when the
+            // channel has a large common offset. Avoid E[x²] - E[x]².
+            float origin = x[c * plane];
+            float sum = 0.0f;
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                sum += __fsub_rn(x[i], origin);
+            }
+            sum = sum32(sum);
+            if ((lane & 31u) == 0u) offsets[team] = sum;
+            __syncthreads();
+            sum = sum8(offsets[slot]);
+            mean = origin + sum / size;
+            float squared = 0.0f;
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                float centered = __fsub_rn(x[i], mean);
+                squared += centered * centered;
+            }
+            squared = sum32(squared);
+            if ((lane & 31u) == 0u) partial[team] = squared;
+            __syncthreads();
+            squared = sum8(partial[slot]);
+            float variance = squared / size;
+            inv = 1.0f / sqrtf(variance + epsilon);
+            if (lane == 0u && pass == 0u) {
+                if (stats != 0u) {
+                    means[c] = mean;
+                    variances[c] = inv;
+                }
+                if (running != 0u && factor != 0.0f) {
+                    float sample = count > 1u ? squared / float(count - 1u) : variance;
+                    float nextMean = factor * mean;
+                    float nextVar = factor * sample;
+                    if (factor != 1.0f) {
+                        nextMean += (1.0f - factor) * aux1[c];
+                        nextVar += (1.0f - factor) * aux2[c];
+                    }
+                    aux1[c] = nextMean;
+                    aux2[c] = nextVar;
+                }
+            }
+            __syncthreads();
+        } else {
+            mean = means[c];
+            inv = pass == 1u ? 1.0f / sqrtf(variances[c] + epsilon) : variances[c];
+        }
+        float db = 0.0f;
+        float dg = 0.0f;
+        if (pass == 2u) {
+            for (unsigned j = lane; j < count; j += blockDim.x) {
+                unsigned i = (j / plane * channels + c) * plane + j % plane;
+                float normalized = __fsub_rn(x[i], mean) * inv;
+                db += biasOrDy[i];
+                dg += biasOrDy[i] * normalized;
+            }
+            db = sum32(db);
+            dg = sum32(dg);
+            if ((lane & 31u) == 0u) {
+                partial[team] = db;
+                products[team] = dg;
+            }
+            __syncthreads();
+            db = sum8(partial[slot]);
+            dg = sum8(products[slot]);
+            if (lane == 0u) {
+                float gradScale = alphaParam * dg;
+                float gradBias = alphaParam * db;
+                if (betaParam != 0.0f) {
+                    gradScale += betaParam * aux1[c];
+                    gradBias += betaParam * aux2[c];
+                }
+                aux1[c] = gradScale;
+                aux2[c] = gradBias;
+            }
+        }
+        for (unsigned j = lane; j < count; j += blockDim.x) {
+            unsigned i = (j / plane * channels + c) * plane + j % plane;
+            float normalized = __fsub_rn(x[i], mean) * inv;
+            float v = 0.0f;
+            if (pass == 2u)
+                v = scale[c] * inv * (biasOrDy[i] - (db + normalized * dg) / size);
+            else
+                v = scale[c] * normalized + biasOrDy[c];
+            float result = alpha * v;
+            if (beta != 0.0f) result += beta * out[i];
+            out[i] = result;
+        }
+        if (c + gridDim.x < channels) __syncthreads();
+    }
+}
+
 bool matching(miopenTensorDescriptor_t a, miopenTensorDescriptor_t b) {
     return a && b && a->n && a->n == b->n && a->c == b->c && a->h == b->h && a->w == b->w;
 }
@@ -836,12 +1158,48 @@ miopenStatus_t launch(Kernel kernel, Pass pass, miopenHandle_t handle, const voi
     Span out{dst, output->elements() * sizeof(float)};
     if (!in.valid() || !filter.valid() || !out.valid() || out.overlaps(in) || out.overlaps(filter))
         return miopenStatusBadParm;
+
+    // Only tile when both output dimensions have useful parallelism
+    // and the 3D grid fits the minimum Vulkan workgroup count limits.
+    // The scalar path also handles zero alpha without reading either input.
+    const float scale = *static_cast<const float*>(alpha);
+    const float residual = *static_cast<const float*>(beta);
+    const int m = pass == Pass::WeightGradient ? wDesc->n : output->c;
+    const int n = pass == Pass::WeightGradient ? wDesc->elements() / m : output->h * output->w;
+    const int batch = pass == Pass::WeightGradient ? 1 : output->n;
+    const int depth = pass == Pass::Forward ? wDesc->elements() / wDesc->n :
+                      pass == Pass::InputGradient ? wDesc->elements() / wDesc->c :
+                      yDesc->elements() / yDesc->c;
+    const int rows = pass == Pass::Forward ? 32 : 16;
+    const int cols = 2 * rows;
+    if (conv->groups == 1 && conv->dh == 1 && conv->dw == 1 && scale != 0.f &&
+        (pass != Pass::InputGradient || (conv->sh == 1 && conv->sw == 1)) &&
+        m >= 16 && n >= 32 && depth >= 8 &&
+        m <= rows * 65535 && n <= cols * 65535 && batch <= 65535) {
+        dim3 grid((n + cols - 1) / cols, (m + rows - 1) / rows, batch), block(16, 8);
+        auto firstData = static_cast<const float*>(a);
+        auto secondData = static_cast<const float*>(b);
+        auto target = static_cast<float*>(dst);
+        if (pass == Pass::Forward)
+            return status(hipLaunchKernelGGL(convolution_tiled<1>, grid, block, 0, handle->stream,
+                firstData, secondData, target, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
+                yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
+                conv->sh, conv->sw, scale, residual));
+        if (pass == Pass::InputGradient)
+            return status(hipLaunchKernelGGL(convolution_tiled<2>, grid, block, 0, handle->stream,
+                firstData, secondData, target, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
+                yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
+                conv->sh, conv->sw, scale, residual));
+        return status(hipLaunchKernelGGL(convolution_tiled<3>, grid, block, 0, handle->stream,
+            firstData, secondData, target, m, n, depth, xDesc->c, xDesc->h, xDesc->w,
+            yDesc->c, yDesc->h, yDesc->w, wDesc->h, wDesc->w, conv->ph, conv->pw,
+            conv->sh, conv->sw, scale, residual));
+    }
     return status(hipLaunchKernelGGL(kernel, blocks(output->elements()), 128, 0, handle->stream,
         static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(dst),
         output->elements(), xDesc->n, xDesc->c, xDesc->h, xDesc->w, yDesc->c, yDesc->h, yDesc->w,
         wDesc->h, wDesc->w, wDesc->c, yDesc->c / conv->groups, conv->ph, conv->pw,
-        conv->sh, conv->sw, conv->dh, conv->dw,
-        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
+        conv->sh, conv->sw, conv->dh, conv->dw, scale, residual));
 }
 } // namespace
 
@@ -970,7 +1328,7 @@ miopenStatus_t miopenSoftmaxForward_V2(miopenHandle_t handle, const void* alpha,
     Softmax op;
     auto result = op.init(handle, alpha, beta, xDesc, x, yDesc, y, algorithm, mode);
     if (result != miopenStatusSuccess) return result;
-    return status(hipLaunchKernelGGL(softmax_forward, op.grid(), 128, 0, handle->stream,
+    return status(reduce_launch(softmax_forward_shuffle, softmax_forward, op.grid(), handle->stream,
         static_cast<const float*>(x), static_cast<float*>(y), op.rows, op.width, op.stride,
         op.logarithmic, op.alpha, op.beta));
 }
@@ -985,7 +1343,7 @@ miopenStatus_t miopenSoftmaxBackward_V2(miopenHandle_t handle, const void* alpha
     if (!matching(yDesc, dyDesc)) return miopenStatusBadParm;
     Span in{dy, dyDesc->elements() * sizeof(float)}, out{dx, in.bytes};
     if (!in.valid() || (dy != dx && in.overlaps(out))) return miopenStatusBadParm;
-    return status(hipLaunchKernelGGL(softmax_backward, op.grid(), 128, 0, handle->stream,
+    return status(reduce_launch(softmax_backward_shuffle, softmax_backward, op.grid(), handle->stream,
         static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<float*>(dx),
         op.rows, op.width, op.stride, op.logarithmic, op.alpha, op.beta));
 }
@@ -1248,7 +1606,7 @@ miopenStatus_t batch_norm(miopenHandle_t handle, miopenBatchNormMode_t mode, Bat
     auto savedMean = stats ? static_cast<float*>(const_cast<void*>(mean)) : data;
     auto savedVar = stats ? static_cast<float*>(const_cast<void*>(variance)) : data;
     int plane = xDesc->h * xDesc->w;
-    return status(hipLaunchKernelGGL(spatial_bn, std::min(xDesc->c, 65535), 128, 0, handle->stream,
+    return status(reduce_launch(spatial_bn_shuffle, spatial_bn, std::min(xDesc->c, 65535), handle->stream,
         static_cast<const float*>(x), static_cast<const float*>(scale), static_cast<const float*>(biasOrDy),
         data, savedMean, savedVar, use[6] ? static_cast<float*>(aux1) : data,
         use[7] ? static_cast<float*>(aux2) : data, xDesc->n * plane, xDesc->c, plane,
@@ -1339,6 +1697,51 @@ __global__ void layer_norm_forward(const float* x, const float* weight, const fl
     }
 }
 
+__global__ void layer_norm_forward_shuffle(const float* x, const float* weight, const float* bias,
+    float* y, float* means, float* rstd, unsigned rows, unsigned width, float eps, unsigned mode) {
+    __shared__ float offsets[8];
+    __shared__ float partial[8];
+    unsigned lane = threadIdx.x;
+    unsigned team = lane >> 5u;
+    unsigned slot = lane & 7u;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned start = row * width;
+        float mean = 0.0f;
+        if (mode < 4u) {
+            float origin = x[start];
+            float sum = 0.0f;
+            for (unsigned i = lane; i < width; i += blockDim.x)
+                sum += __fsub_rn(x[start + i], origin);
+            sum = sum32(sum);
+            if ((lane & 31u) == 0u) offsets[team] = sum;
+            __syncthreads();
+            sum = sum8(offsets[slot]);
+            mean = origin + sum / float(width);
+        }
+        float squares = 0.0f;
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float centered = __fsub_rn(x[start + i], mean);
+            squares += centered * centered;
+        }
+        squares = sum32(squares);
+        if ((lane & 31u) == 0u) partial[team] = squares;
+        __syncthreads();
+        squares = sum8(partial[slot]);
+        float inv = 1.0f / sqrtf(squares / float(width) + eps);
+        if (lane == 0u) {
+            if (mode < 4u) means[row] = mean;
+            rstd[row] = inv;
+        }
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float z = __fsub_rn(x[start + i], mean) * inv;
+            if ((mode & 1u) != 0u) z *= weight[i];
+            if (mode == 1u) z += bias[i];
+            y[start + i] = z;
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
 __global__ void layer_norm_dx(const float* dy, const float* x, const float* weight,
     const float* means, const float* rstd, float* dx, unsigned rows, unsigned width, unsigned mode) {
     __shared__ float sums[128];
@@ -1375,6 +1778,46 @@ __global__ void layer_norm_dx(const float* dy, const float* x, const float* weig
             dx[start + i] = inv * (g - avg - z * projection);
         }
         __syncthreads();
+    }
+}
+
+__global__ void layer_norm_dx_shuffle(const float* dy, const float* x, const float* weight,
+    const float* means, const float* rstd, float* dx, unsigned rows, unsigned width, unsigned mode) {
+    __shared__ float sums[8];
+    __shared__ float products[8];
+    unsigned lane = threadIdx.x;
+    unsigned team = lane >> 5u;
+    unsigned slot = lane & 7u;
+    for (unsigned row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned start = row * width;
+        float mean = mode < 4u ? means[row] : 0.0f;
+        float inv = rstd[row];
+        float sum = 0.0f;
+        float product = 0.0f;
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float g = dy[start + i];
+            if ((mode & 1u) != 0u) g *= weight[i];
+            sum += g;
+            product += g * (__fsub_rn(x[start + i], mean) * inv);
+        }
+        sum = sum32(sum);
+        product = sum32(product);
+        if ((lane & 31u) == 0u) {
+            sums[team] = sum;
+            products[team] = product;
+        }
+        __syncthreads();
+        sum = sum8(sums[slot]);
+        product = sum8(products[slot]);
+        float avg = mode < 4u ? sum / float(width) : 0.0f;
+        float projection = product / float(width);
+        for (unsigned i = lane; i < width; i += blockDim.x) {
+            float z = __fsub_rn(x[start + i], mean) * inv;
+            float g = dy[start + i];
+            if ((mode & 1u) != 0u) g *= weight[i];
+            dx[start + i] = inv * (g - avg - z * projection);
+        }
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -1438,8 +1881,9 @@ miopenStatus_t miopenLayerNormForward(miopenHandle_t handle, miopenNormMode_t mo
     const size_t stats = meanDesc->elements() * sizeof(float);
     const Span spans[] = {{x, data}, {weight, params}, {bias, params}, {y, data}, {mean, stats}, {rstd, stats}};
     if (!layer_buffers(spans)) return miopenStatusBadParm;
-    return status(hipLaunchKernelGGL(layer_norm_forward, std::min(65535, meanDesc->elements()), 128, 0,
-        handle->stream, static_cast<const float*>(x), static_cast<const float*>(weight),
+    return status(reduce_launch(layer_norm_forward_shuffle, layer_norm_forward,
+        std::min(65535, meanDesc->elements()), handle->stream,
+        static_cast<const float*>(x), static_cast<const float*>(weight),
         static_cast<const float*>(bias), static_cast<float*>(y), static_cast<float*>(mean),
         static_cast<float*>(rstd), meanDesc->elements(), weightDesc->elements(), epsilon, unsigned(mode)));
 }
@@ -1474,7 +1918,7 @@ miopenStatus_t miopenLayerNormBackward(miopenHandle_t handle, miopenNormMode_t m
     const Span spans[] = {{dy, data}, {x, data}, {weight, params}, {mean, stats}, {rstd, stats},
                           {dx, data}, {dw, params}, {db, params}};
     if (!layer_buffers(spans)) return miopenStatusBadParm;
-    auto err = hipLaunchKernelGGL(layer_norm_dx, std::min(65535u, rows), 128, 0, handle->stream,
+    auto err = reduce_launch(layer_norm_dx_shuffle, layer_norm_dx, std::min(65535u, rows), handle->stream,
         static_cast<const float*>(dy), static_cast<const float*>(x), static_cast<const float*>(weight),
         static_cast<const float*>(mean), static_cast<const float*>(rstd), static_cast<float*>(dx),
         rows, width, unsigned(mode));
@@ -1511,8 +1955,9 @@ miopenStatus_t miopenT5LayerNormForward(miopenHandle_t handle, miopenNormMode_t 
     if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
     auto w = static_cast<const float*>(weight);
     auto r = static_cast<float*>(rstd);
-    return status(hipLaunchKernelGGL(layer_norm_forward, std::min(65535, rstdDesc->elements()), 128, 0,
-        handle->stream, static_cast<const float*>(x), w, w, static_cast<float*>(y), r, r,
+    return status(reduce_launch(layer_norm_forward_shuffle, layer_norm_forward,
+        std::min(65535, rstdDesc->elements()), handle->stream,
+        static_cast<const float*>(x), w, w, static_cast<float*>(y), r, r,
         rstdDesc->elements(), xDesc->w, epsilon, unsigned(mode)));
 }
 
@@ -1544,7 +1989,7 @@ miopenStatus_t miopenT5LayerNormBackward(miopenHandle_t handle, miopenNormMode_t
     if (!layer_buffers<2>(spans)) return miopenStatusBadParm;
     auto r = static_cast<const float*>(rstd);
     auto grad = static_cast<float*>(dw);
-    auto err = hipLaunchKernelGGL(layer_norm_dx, std::min(65535u, rows), 128, 0, handle->stream,
+    auto err = reduce_launch(layer_norm_dx_shuffle, layer_norm_dx, std::min(65535u, rows), handle->stream,
         static_cast<const float*>(dy), static_cast<const float*>(x), static_cast<const float*>(weight),
         r, r, static_cast<float*>(dx), rows, width, unsigned(mode));
     if (err != hipSuccess) return status(err);

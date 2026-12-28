@@ -6,7 +6,7 @@
 #include <type_traits>
 
 namespace aurora {
-hipError_t fastGemm(bool isHalfIn, bool isHalfOut, bool ta, bool tb,
+hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     int m, int n, int k, float alpha,
                     const void* baseA, unsigned offA, int lda, long long strideA,
                     const void* baseB, unsigned offB, int ldb, long long strideB,
@@ -1268,16 +1268,14 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
             transB == HIPBLAS_OP_C ? -1.f : 1.f, scaleC.x, scaleC.y, vc.base, vc.offset, ldc,
             batchCount, strideA, strideB, strideC));
     } else {
-        if constexpr ((std::is_same_v<T, float> && std::is_same_v<Output, float>) ||
-                      (std::is_same_v<T, __half> &&
-                       (std::is_same_v<Output, __half> || std::is_same_v<Output, float>))) {
-            bool handled = false;
-            auto fast = aurora::fastGemm(std::is_same_v<T, __half>, std::is_same_v<Output, __half>,
-                                         ta, tb, m, n, k, scaleA, va.base, va.offset, lda, strideA,
-                                         vb.base, vb.offset, ldb, strideB, scaleC, vc.base,
-                                         vc.offset, ldc, strideC, batchCount, stream, handled);
-            if (handled) return status(fast);
-        }
+        constexpr auto input = std::is_same_v<T, float> ? HIP_R_32F :
+                               std::is_same_v<T, __half> ? HIP_R_16F : HIP_R_16BF;
+        bool handled = false;
+        auto fast = aurora::fastGemm(input, std::is_same_v<Output, __half>, ta, tb,
+                                     m, n, k, scaleA, va.base, va.offset, lda, strideA,
+                                     vb.base, vb.offset, ldb, strideB, scaleC, vc.base,
+                                     vc.offset, ldc, strideC, batchCount, stream, handled);
+        if (handled) return status(fast);
         if constexpr (std::is_same_v<T, Output> &&
                       (std::is_same_v<T, float> || std::is_same_v<T, __half>)) {
             // Whole tiles only. Larger grids need the scalar grid-stride loop.
@@ -1954,6 +1952,16 @@ hipblasStatus_t hipblasSgemvStridedBatched(
     // Each vector is a single column. The row stride encodes the signed
     // increment within a vector, independent of the distance between batches.
     auto stream = static_cast<Context*>(handle)->stream;
+    // Reuse the split-K reduction for dense vectors. It coalesces along
+    // rows for OP_N and along the reduction dimension for OP_T.
+    if (incx == 1 && incy == 1 && k >= 64) {
+        bool handled = false;
+        auto fast = aurora::fastGemm(HIP_R_32F, false, ta, false, rows, 1, k, scaleA,
+                                     va.base, va.offset, lda, strideA, vx.base, vx.offset, k,
+                                     strideX, scaleY, vy.base, vy.offset, rows, strideY,
+                                     batchCount, stream, handled);
+        if (handled) return status(fast);
+    }
     dim3 grid(groups(rows, 128), 1, groups(batchCount, 1));
     return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(128), 0, stream, rows, 1, k, scaleA,
                                      va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,

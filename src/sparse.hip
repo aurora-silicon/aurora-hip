@@ -175,12 +175,41 @@ __global__ void csr_spmv(const int* offsets, const int* columns, const float* va
     }
 }
 
-// Traverse each CSR row in storage order for one output column. Effective
-// strides fold a transpose of B into addressing without a staging copy.
-__global__ void csr_spmm(const int* offsets, const int* columns, const float* values,
-                         const float* rhs, float* dst, unsigned total, unsigned width,
-                         unsigned inner, unsigned nnz, int base, unsigned br, unsigned bc,
-                         unsigned cr, unsigned cc, float alpha, float beta) {
+// Eight adjacent lanes read consecutive entries. All lanes of a valid
+// team participate in the reduction, including tails and empty rows.
+__global__ void csr_spmv_team(const int* offsets, const int* columns, const float* values,
+                              const float* x, float* y, unsigned rows, unsigned cols, unsigned nnz,
+                              int base, float alpha, float beta) {
+    unsigned lane = threadIdx.x & 7u;
+    for (unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 8u; row < rows;
+         row += gridDim.x * (blockDim.x / 8u)) {
+        int first = offsets[row];
+        int last = offsets[row + 1u];
+        if (first >= base && first <= last && last <= int(nnz) + base) {
+            float sum = 0.0f;
+            for (unsigned p = unsigned(first - base) + lane; p < unsigned(last - base); p += 8u) {
+                int col = columns[p];
+                if (col >= base && unsigned(col) < cols + unsigned(base))
+                    sum += values[p] * x[col - base];
+            }
+            sum += __shfl_xor(sum, 4u);
+            sum += __shfl_xor(sum, 2u);
+            sum += __shfl_xor(sum, 1u);
+            if (lane == 0u) {
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * y[row];
+                y[row] = result;
+            }
+        }
+    }
+}
+
+// For narrow outputs, pack multiple rows into a block. Staging a row
+// would leave many lanes idle and add two barriers per chunk.
+__global__ void csr_spmm_narrow(const int* offsets, const int* columns, const float* values,
+                                const float* rhs, float* dst, unsigned total, unsigned width,
+                                unsigned inner, unsigned nnz, int base, unsigned br, unsigned bc,
+                                unsigned cr, unsigned cc, float alpha, float beta) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
         unsigned row = i / width;
         unsigned col = i % width;
@@ -197,6 +226,62 @@ __global__ void csr_spmm(const int* offsets, const int* columns, const float* va
             float result = alpha * sum;
             if (beta != 0.0f) result += beta * dst[pos];
             dst[pos] = result;
+        }
+    }
+}
+
+// Each block shares a row of CSR entries across two adjacent column
+// tiles. Effective strides fold a transpose of B into the addressing.
+__global__ void csr_spmm(const int* offsets, const int* columns, const float* values,
+                         const float* rhs, float* dst, unsigned jobs, unsigned width,
+                         unsigned inner, unsigned nnz, int base, unsigned br, unsigned bc,
+                         unsigned cr, unsigned cc, float alpha, float beta) {
+    __shared__ unsigned rhsRows[64];
+    __shared__ float weights[64];
+    unsigned tile = 2u * blockDim.x;
+    unsigned tiles = (width + tile - 1u) / tile;
+    for (unsigned job = blockIdx.x; job < jobs; job += gridDim.x) {
+        unsigned row = job / tiles;
+        unsigned col = (job % tiles) * tile + threadIdx.x;
+        unsigned next = col + blockDim.x;
+        int first = offsets[row];
+        int last = offsets[row + 1u];
+        if (first >= base && first <= last && last <= int(nnz) + base) {
+            float sum = 0.0f;
+            float sum2 = 0.0f;
+            unsigned end = unsigned(last - base);
+            for (unsigned start = unsigned(first - base); start < end; start += blockDim.x) {
+                unsigned p = start + threadIdx.x;
+                if (p < end) {
+                    int k = columns[p];
+                    rhsRows[threadIdx.x] = k >= base && unsigned(k) < inner + unsigned(base)
+                                               ? unsigned(k - base) * br : ~0u;
+                    weights[threadIdx.x] = values[p];
+                }
+                __syncthreads();
+                if (col < width) {
+                    for (unsigned j = 0u; j < blockDim.x && start + j < end; ++j) {
+                        unsigned offset = rhsRows[j];
+                        if (offset != ~0u) {
+                            sum += weights[j] * rhs[offset + col * bc];
+                            if (next < width) sum2 += weights[j] * rhs[offset + next * bc];
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            if (col < width) {
+                unsigned pos = row * cr + col * cc;
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * dst[pos];
+                dst[pos] = result;
+            }
+            if (next < width) {
+                unsigned pos = row * cr + next * cc;
+                float result = alpha * sum2;
+                if (beta != 0.0f) result += beta * dst[pos];
+                dst[pos] = result;
+            }
         }
     }
 }
@@ -406,6 +491,13 @@ hipsparseStatus_t hipsparseSpMV(
     if (!mat->nnz || a == 0.0f)
         return status(hipLaunchKernelGGL(scale_output, grid, 128, 0, ctx.stream, output->values,
                                          mat->rows, b));
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, 0) == hipSuccess && props.hasShuffle && props.warpSize >= 32) {
+        const unsigned blocks = std::min(65535u, (mat->rows + 15u) / 16u);
+        return status(hipLaunchKernelGGL(csr_spmv_team, blocks, 128, 0, ctx.stream,
+                                         mat->offsets, mat->columns, mat->values, input->values,
+                                         output->values, mat->rows, mat->cols, mat->nnz, mat->base, a, b));
+    }
     return status(hipLaunchKernelGGL(csr_spmv, grid, 128, 0, ctx.stream,
                                      mat->offsets, mat->columns, mat->values, input->values,
                                      output->values, mat->rows, mat->cols, mat->nnz, mat->base, a, b));
@@ -526,12 +618,20 @@ hipsparseStatus_t hipsparseSpMM(
         return status(hipLaunchKernelGGL(scale_matrix, grid, 128, 0, ctx.stream, c->values,
                                          c->elements(), c->cols, c->rowStride(), c->colStride(), scaleC));
     const bool trans = opB == HIPSPARSE_OPERATION_TRANSPOSE;
-    return status(hipLaunchKernelGGL(csr_spmm, grid, 128, 0, ctx.stream,
+    const unsigned br = trans ? b->colStride() : b->rowStride();
+    const unsigned bc = trans ? b->rowStride() : b->colStride();
+    if (c->cols <= 64)
+        return status(hipLaunchKernelGGL(csr_spmm_narrow, grid, 128, 0, ctx.stream,
+                                         matA->offsets, matA->columns, matA->values, b->values, c->values,
+                                         c->elements(), c->cols, matA->cols, matA->nnz, matA->base,
+                                         br, bc, c->rowStride(), c->colStride(), scaleA, scaleC));
+    constexpr unsigned threads = 64;
+    const unsigned tiles = (c->cols + 2 * threads - 1) / (2 * threads);
+    const unsigned jobs = c->rows * tiles;
+    return status(hipLaunchKernelGGL(csr_spmm, std::min(65535u, jobs), threads, 0, ctx.stream,
                                      matA->offsets, matA->columns, matA->values, b->values, c->values,
-                                     c->elements(), c->cols, matA->cols, matA->nnz, matA->base,
-                                     trans ? b->colStride() : b->rowStride(),
-                                     trans ? b->rowStride() : b->colStride(),
-                                     c->rowStride(), c->colStride(), scaleA, scaleC));
+                                     jobs, c->cols, matA->cols, matA->nnz, matA->base,
+                                     br, bc, c->rowStride(), c->colStride(), scaleA, scaleC));
 }
 
 // Workspace queries have no coefficient arguments. Validate shape without

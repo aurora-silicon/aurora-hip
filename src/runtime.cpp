@@ -411,6 +411,7 @@ struct Runtime {
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
                 bool advertised = core;
                 bool hasCoopExt = false;
+                bool hasBfloatExt = false;
                 bool hasVmmExt = core;
                 uint32_t extensions = 0;
                 if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
@@ -421,10 +422,11 @@ struct Runtime {
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+                            hasBfloatExt |= std::strcmp(ext.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0;
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[4]{};
+                const char* enabled[5]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -461,6 +463,8 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
                 VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopFeat{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
                 uint32_t detectedCoopMask = 0;
                 if (hasCoopExt && hasVmmExt && !std::getenv("AURORA_HIP_DISABLE_COOPMAT")) {
                     auto getCoopProps =
@@ -471,6 +475,7 @@ struct Runtime {
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                     features.pNext = &vmm;
                     vmm.pNext = &coopFeat;
+                    if (hasHalf && hasBfloatExt) coopFeat.pNext = &bfloat;
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
                     VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopProps{
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
@@ -500,6 +505,13 @@ struct Runtime {
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                                         detectedCoopMask |= aurora::CoopMatFP16_16x16x16_F32;
+                                    if (bfloat.shaderBFloat16Type && bfloat.shaderBFloat16CooperativeMatrix &&
+                                        !s.saturatingAccumulation && s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
+                                        s.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
                                     if (s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
                                         s.AType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.BType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
@@ -516,6 +528,11 @@ struct Runtime {
                         coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
                         appendFeature(&vmm);
                         appendFeature(&coopFeat);
+                        if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) {
+                            bfloat.shaderBFloat16DotProduct = VK_FALSE;
+                            appendFeature(&bfloat);
+                            enabled[dc.enabledExtensionCount++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+                        }
                         enabled[dc.enabledExtensionCount++] =
                             VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
                         if (!core)

@@ -175,13 +175,19 @@ H_COOP_DIR = r'''#version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#if BF
+#extension GL_EXT_bfloat16 : require
+#define INPUT bfloat16_t
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define INPUT float16_t
+#endif
 #extension GL_EXT_shader_16bit_storage : require
 #pragma use_vulkan_memory_model
 
 layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
-layout(binding=0) readonly buffer A { float16_t a[]; };
-layout(binding=1) readonly buffer B { float16_t b[]; };
+layout(binding=0) readonly buffer A { INPUT a[]; };
+layout(binding=1) readonly buffer B { INPUT b[]; };
 #if C_F32
 layout(binding=2) buffer C { float c[]; };
 #else
@@ -204,8 +210,8 @@ layout(push_constant) uniform Params {
     uint tilesN;
 };
 
-#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MA coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<INPUT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
@@ -688,12 +694,242 @@ void main() {
 }
 '''
 
+# All guarded variants use element offsets. Keep the global loads contiguous
+# in the stored orientation, then normalize the layout in shared memory.
+GUARDED = r'''#version 460
+#if COOP
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+#endif
+#if BF && COOP
+#extension GL_EXT_bfloat16 : require
+#define INPUT bfloat16_t
+#elif BF
+// Widen directly from storage. No native BF16 or Int16 arithmetic needed.
+#define INPUT uint16_t
+#elif HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define INPUT float16_t
+#else
+#define INPUT float
+#endif
+#if BF || HALF
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#if C_F32
+#define OUTPUT float
+#else
+#define OUTPUT float16_t
+#endif
+#if COOP
+#define TILE INPUT
+#define READ(x) (x)
+#else
+#define TILE float
+#if BF
+#define READ(x) uintBitsToFloat(uint(x) << 16u)
+#else
+#define READ(x) float(x)
+#endif
+#endif
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer A { INPUT a[]; };
+layout(binding=1) readonly buffer B { INPUT b[]; };
+layout(binding=2) buffer C { OUTPUT c[]; };
+layout(push_constant) uniform Params {
+    uint k, lda, ldb, ldc;
+    uint baseA, baseB, baseC;
+    uint strideA, strideB, strideC;
+    float alpha, beta;
+    uint tilesM, tilesN, m, n;
+#if ROWS
+    uint transA, transC;
+#endif
+};
+
+void writeC(uint c0, uint r, uint col, float sum) {
+    if (r < m && col < n) {
+        uint idx = c0 + col * ldc + r;
+#if ROWS
+        if (transC != 0) idx = c0 + r * ldc + col;
+#endif
+        float value = alpha * sum;
+        if (beta != 0.0) value += beta * float(c[idx]);
+        c[idx] = OUTPUT(value);
+    }
+}
+'''
+
+TAIL = GUARDED + r'''
+#define AS (BM + PAD)
+#define BS (BN + PAD)
+shared TILE As[BK * AS];
+shared TILE Bs[BK * BS];
+#if COOP
+#define MA coopmat<INPUT, gl_ScopeSubgroup, D, D, gl_MatrixUseA>
+#define MB coopmat<INPUT, gl_ScopeSubgroup, D, D, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, D, D, gl_MatrixUseAccumulator>
+shared float Cs[BM * BN];
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint nt = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+    uint batch = gl_WorkGroupID.z;
+    uint a0 = baseA + batch * strideA;
+    uint b0 = baseB + batch * strideB;
+    uint c0 = baseC + batch * strideC;
+    uint row0 = gl_WorkGroupID.x * BM;
+    uint col0 = gl_WorkGroupID.y * BN;
+
+#if COOP
+    uint sr = (gl_SubgroupID % 2u) * RM * D;
+    uint sc = (gl_SubgroupID / 2u) * RN * D;
+    MC acc[RM * RN];
+    for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
+#else
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    vec4 acc[4];
+    for (int i = 0; i < 4; ++i) acc[i] = vec4(0.0);
+#endif
+
+    for (uint p = 0; p < k; p += BK) {
+        for (uint i = tid; i < BM * BK; i += nt) {
+#if TA
+            uint r = i / BK, q = i % BK;
+            uint ix = (row0 + r) * lda + p + q;
+#else
+            uint r = i % BM, q = i / BM;
+            uint ix = (p + q) * lda + row0 + r;
+#endif
+            // Redirect invalid lanes to a valid address before loading, then
+            // zero them. This lets the driver issue the loads together.
+            bool valid = row0 + r < m && p + q < k;
+            TILE value = READ(a[a0 + (valid ? ix : 0)]);
+            As[q * AS + r] = valid ? value : TILE(0.0);
+        }
+        for (uint i = tid; i < BN * BK; i += nt) {
+#if TB
+            uint col = i % BN, q = i / BN;
+            uint ix = (p + q) * ldb + col0 + col;
+#else
+            uint col = i / BK, q = i % BK;
+            uint ix = (col0 + col) * ldb + p + q;
+#endif
+            bool valid = col0 + col < n && p + q < k;
+            TILE value = READ(b[b0 + (valid ? ix : 0)]);
+            Bs[q * BS + col] = valid ? value : TILE(0.0);
+        }
+        barrier();
+#if COOP
+        for (uint q = 0; q < BK; q += D) {
+            MA x[RM];
+            MB y[RN];
+            for (int i = 0; i < RM; ++i)
+                coopMatLoad(x[i], As, q * AS + sr + i * D, AS, gl_CooperativeMatrixLayoutColumnMajor);
+            for (int j = 0; j < RN; ++j)
+                coopMatLoad(y[j], Bs, q * BS + sc + j * D, BS, gl_CooperativeMatrixLayoutRowMajor);
+            for (int j = 0; j < RN; ++j)
+                for (int i = 0; i < RM; ++i)
+                    acc[j * RM + i] = coopMatMulAdd(x[i], y[j], acc[j * RM + i]);
+        }
+#else
+        for (uint q = 0; q < BK; ++q) {
+            vec4 x;
+            for (uint i = 0; i < 4; ++i) x[i] = As[q * AS + tx + i * 16];
+            for (uint j = 0; j < 4; ++j)
+                acc[j] = fma(x, vec4(Bs[q * BS + ty + j * 16]), acc[j]);
+        }
+#endif
+        barrier();
+    }
+
+#if COOP
+    // All subgroups store full fragments, even at the right and bottom edges.
+    for (int j = 0; j < RN; ++j)
+        for (int i = 0; i < RM; ++i)
+            coopMatStore(acc[j * RM + i], Cs, (sc + j * D) * BM + sr + i * D,
+                         BM, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+    for (uint i = tid; i < BM * BN; i += nt)
+        writeC(c0, row0 + i % BM, col0 + i / BM, Cs[i]);
+#else
+    for (uint j = 0; j < 4; ++j)
+        for (uint i = 0; i < 4; ++i)
+            writeC(c0, row0 + tx + i * 16, col0 + ty + j * 16, acc[j][i]);
+#endif
+}
+'''
+
+# Normalize skinny-N as C^T = B^T A^T in the launcher. B holds the weights.
+# Map the low lane bits to whichever axis is contiguous, then distribute
+# the final reductions across every (row, column) pair.
+SKINNY = GUARDED + r'''
+shared float partial[ROWS][128];
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint batch = gl_WorkGroupID.z;
+    uint a0 = baseA + batch * strideA;
+    uint b0 = baseB + batch * strideB;
+    uint c0 = baseC + batch * strideC;
+    uint r = gl_WorkGroupID.y * ROWS;
+    uint col0 = gl_WorkGroupID.x * COLS;
+#if TB
+    uint j = tid % COLS, q = tid / COLS;
+#else
+    uint j = tid / (128 / COLS), q = tid % (128 / COLS);
+#endif
+    uint col = col0 + j;
+    float acc[ROWS];
+    for (uint i = 0; i < ROWS; ++i) acc[i] = 0.0;
+    uint ar = transA != 0 ? lda : 1, ak = transA != 0 ? 1 : lda;
+    if (col < n) {
+        for (uint p = q; p < k; p += 128 / COLS) {
+#if TB
+            float w = READ(b[b0 + p * ldb + col]);
+#else
+            float w = READ(b[b0 + col * ldb + p]);
+#endif
+            // Duplicate the last activation for surplus rows. writeC skips
+            // their stores, keeping per-row branches out of the K loop.
+            for (uint i = 0; i < ROWS; ++i) {
+                uint ix = a0 + min(r + i, m - 1) * ar + p * ak;
+                acc[i] = fma(w, READ(a[ix]), acc[i]);
+            }
+        }
+    }
+    for (uint i = 0; i < ROWS; ++i) partial[i][q * COLS + j] = acc[i];
+    barrier();
+#if COLS == 1
+    // A single dot product spans the whole group. Reduce in two stages.
+    if (tid < 16) {
+        float v = partial[0][tid];
+        for (uint l = 16; l < 128; l += 16) v += partial[0][tid + l];
+        partial[0][tid] = v;
+    }
+    barrier();
+#define END 16
+#else
+#define END 128
+#endif
+    for (uint t = tid; t < ROWS * COLS; t += 128) {
+        uint row = t / COLS, cidx = t % COLS;
+        float sum = partial[row][cidx];
+        for (uint l = COLS; l < END; l += COLS) sum += partial[row][cidx + l];
+        writeC(c0, r + row, col0 + cidx, sum);
+    }
+}
+'''
+
 def compile_glsl(glslc: str, source: str, env: str, defines: dict) -> str:
     cmd = [glslc, '-fshader-stage=compute', f'--target-env={env}', '-O', '-mfmt=num', '-o', '-']
     for k, v in defines.items():
         cmd.append(f'-D{k}={v}')
     cmd.append('-')
-    res = subprocess.run(cmd, input=source.encode(), capture_output=True, check=True)
+    res = subprocess.run(cmd, input=source.encode(), stdout=subprocess.PIPE, check=True)
     return res.stdout.decode().strip()
 
 def main() -> None:
@@ -733,6 +969,26 @@ def main() -> None:
             mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
             specs.append((f"s_port_sm_{mt}", S_PORT_SM, 'vulkan1.1', dict(TA=ta, TB=tb)))
 
+    for tag in ('s', 'h', 'hf', 'bf'):
+        types = dict(HALF=int(tag in ('h', 'hf')), BF=int(tag == 'bf'), C_F32=int(tag != 'h'))
+        for rows, cols in ((1, 1), (8, 2), (16, 8)):
+            for tb in (0, 1):
+                specs.append((f"{tag}_skinny_{rows}{'t' if tb else 'n'}", SKINNY, 'vulkan1.1',
+                              dict(types, ROWS=rows, COLS=16 if tb else cols, TB=tb)))
+        for ta in (0, 1):
+            for tb in (0, 1):
+                mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
+                mode = dict(types, TA=ta, TB=tb)
+                if tag == 'bf':
+                    specs.append((f"bf_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                  dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))
+                tile = (dict(D=8, BM=32, BN=32, BK=16, RM=2, RN=4, PAD=4) if tag == 's' else
+                        dict(D=16, BM=32, BN=64, BK=32, RM=1, RN=2, PAD=8))
+                specs.append((f"{tag}_coop_tail_{mt}", TAIL, 'vulkan1.2',
+                              dict(mode, COOP=1, **tile)))
+                specs.append((f"{tag}_port_tail_{mt}", TAIL, 'vulkan1.1',
+                              dict(mode, COOP=0, BM=64, BN=64, BK=16, PAD=4)))
+
     lines = [
         "// Generated by tools/gemm_shaders.py. Do not edit by hand.",
         "#pragma once",
@@ -745,6 +1001,20 @@ def main() -> None:
         words = compile_glsl(glslc, src, env, defs)
         lines.append(f"static constexpr uint32_t k_{name}[] = {{{words}}};")
         lines.append(f"static constexpr Shader {name} = {{k_{name}, sizeof(k_{name})}};")
+    # Keep the dispatch geometry paired with each skinny specialization.
+    lines.append("struct Projection { Shader shader; unsigned rows, cols; };")
+    for tag in ('s', 'h', 'hf', 'bf'):
+        lines.append(f"static constexpr Projection {tag}_skinny[] = {{")
+        for name, _, _, defs in specs:
+            if name.startswith(tag + '_skinny_'):
+                lines.append(f"    {{{name}, {defs['ROWS']}, {defs['COLS']}}},")
+        lines.append("};")
+    # Dispatch indexes transpose variants by (TA << 1) | TB.
+    for name, *_ in specs:
+        if name.endswith('_nn'):
+            prefix = name[:-3]
+            variants = ', '.join(f'{prefix}_{suffix}' for suffix in ('nn', 'nt', 'tn', 'tt'))
+            lines.append(f"static constexpr Shader {prefix}[] = {{{variants}}};")
     lines.append("} // namespace aurora::gemm_spv")
     lines.append("")
 

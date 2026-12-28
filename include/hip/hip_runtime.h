@@ -809,6 +809,7 @@ template <class T> uint32_t bits(T value) {
 enum CoopMatrixMask : uint32_t {
     CoopMatFP16_16x16x16_F32 = 1u << 0,
     CoopMatFP32_8x8x8_F32 = 1u << 1,
+    CoopMatBF16_16x16x16_F32 = 1u << 2,
 };
 struct CoopMatrixCaps {
     uint32_t mask;
