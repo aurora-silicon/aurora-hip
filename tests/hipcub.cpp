@@ -109,6 +109,27 @@ int main() {
     total.check({int(unique.size())});
     positions.check(unique);
     values.check(lengths);
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return hipcub::DeviceSelect::Unique(temp, bytes, output.ptr, values.ptr, total.ptr, count, stream);
+    });
+    total.check({int(unique.size())});
+    values.check(unique);
+    std::iota(sequence.begin(), sequence.end(), 0);
+    positions.write(sequence);
+    std::stable_sort(sequence.begin(), sequence.end(), [&](int i, int j) { return keys[i] > keys[j]; });
+    std::reverse(sorted.begin(), sorted.end());
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return hipcub::DeviceRadixSort::SortPairsDescending(temp, bytes, input.ptr, output.ptr,
+                                                            positions.ptr, values.ptr, count, 0, 32, stream);
+    });
+    output.check(sorted);
+    values.check(sequence);
+    output.write(keys);
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return hipcub::DeviceRadixSort::SortKeysDescending(temp, bytes, input.ptr, output.ptr,
+                                                           count, 0, 32, stream);
+    });
+    output.check(sorted);
     HIP(hipStreamDestroy(stream));
     std::puts("hipCUB scan, selection, stable radix sort and run-length checks passed");
 }
