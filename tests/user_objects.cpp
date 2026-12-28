@@ -92,6 +92,54 @@ int main() {
     CHECK(watch.done.finished() && watch.valid);
     CHECK(hipUserObjectRetain(token) == hipErrorInvalidValue);
     OK(hipFree(watch.data));
+
+    // A failed update keeps the original owner. A successful update
+    // releases it, even if the executable itself is still live.
+    Probe old, replacement;
+    OK(hipGraphCreate(&graph, 0));
+    OK(hipGraphAddEmptyNode(&node, graph, nullptr, 0));
+    OK(hipUserObjectCreate(&token, &old, notify, 1, hipUserObjectNoDestructorSync));
+    OK(hipGraphRetainUserObject(graph, token, 1, hipGraphUserObjectMove));
+    OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    OK(hipGraphDestroy(graph));
+    OK(hipGraphCreate(&graph, 0));
+    OK(hipUserObjectCreate(&payload, &replacement, notify, 1, hipUserObjectNoDestructorSync));
+    OK(hipGraphRetainUserObject(graph, payload, 1, hipGraphUserObjectMove));
+    hipGraphExecUpdateResult result{};
+    hipGraphNode_t error{};
+    CHECK(hipGraphExecUpdate(exec, graph, &error, &result) == hipErrorGraphExecUpdateFailure);
+    CHECK(result == hipGraphExecUpdateErrorTopologyChanged && !old.calls);
+    OK(hipGraphAddEmptyNode(&node, graph, nullptr, 0));
+    OK(hipGraphExecUpdate(exec, graph, &error, &result));
+    OK(hipGraphDestroy(graph));
+    CHECK(old.finished() && !replacement.calls);
+    OK(hipGraphExecDestroy(exec));
+    CHECK(replacement.finished());
+
+    // Borrow references from one live graph on several host threads.
+    // Each clone gets an independent count and relinquishes it in full.
+    Probe contested;
+    OK(hipGraphCreate(&graph, 0));
+    OK(hipUserObjectCreate(&token, &contested, notify, 1, hipUserObjectNoDestructorSync));
+    OK(hipGraphRetainUserObject(graph, token, 1, hipGraphUserObjectMove));
+    std::thread threads[8];
+    std::atomic<int> failures{0};
+    for (auto& thread : threads) thread = std::thread([&] {
+        for (int i = 0; i < 128; ++i) {
+            hipGraph_t copy{};
+            if (hipUserObjectRetain(token, 2) || hipGraphClone(&copy, graph) ||
+                hipGraphRetainUserObject(copy, token, 1, hipGraphUserObjectMove) ||
+                hipUserObjectRelease(token) || hipGraphReleaseUserObject(copy, token, 2) ||
+                hipGraphDestroy(copy) || contested.calls) {
+                ++failures;
+                break;
+            }
+        }
+    });
+    for (auto& thread : threads) thread.join();
+    CHECK(!failures && !contested.calls);
+    OK(hipGraphDestroy(graph));
+    CHECK(contested.finished());
 #endif
     OK(hipStreamDestroy(stream));
     CHECK(direct.calls == 1 && shared.calls == 1);
