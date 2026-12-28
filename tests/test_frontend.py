@@ -46,6 +46,10 @@ class Frontend(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[6:8] for line in result.stdout.splitlines()[1:]],
                          [['1', '0'], ['17', '0'], ['17', '4'], ['17', '128']])
+        result = compile_source((Path(__file__).parent / 'vote.hip').read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[6:8] for line in result.stdout.splitlines()[1:]],
+                         [['3', '0'], ['9', '0']])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -191,6 +195,38 @@ class Frontend(unittest.TestCase):
         self.assertIn('false, 1u, 0u);', host)
         self.assertIn('false, 0u, 0u);', host)
         self.assertIn('false, 17u, 16u);', host)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_vote_lowering(self, compile_shader):
+        host = hipvk.translate("""
+            __device__ int some(unsigned i) { return __any(i == 0u); }
+            __global__ void plain(int* out) { out[0] = 1; }
+            __global__ void together(unsigned* out) {
+                unsigned i = threadIdx.x;
+                const unsigned long long bits = __ballot(some(i) != 0);
+                out[i] = unsigned(bits) ^ uint32_t(bits >> 32);
+                out[i] += unsigned(__all(unsigned(bits >> 32u) == 0u));
+            }
+        """)
+        plain, code = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertNotIn('subgroup', plain)
+        self.assertIn('GL_KHR_shader_subgroup_vote : require', code)
+        self.assertIn('GL_KHR_shader_subgroup_ballot : require', code)
+        self.assertNotIn('shader_explicit_arithmetic_types_int64', code)
+        self.assertIn('int(subgroupAny(bool(v_i == 0u)))', code)
+        self.assertIn('uvec2 v_bits = subgroupBallot(bool(hipvk_fn_some(v_i) != 0)).xy', code)
+        self.assertIn('uint(v_bits.x) ^ uint(v_bits.y)', code)
+        self.assertIn('subgroupAll(bool(uint(v_bits.y) == 0u))', code)
+        self.assertIn('false, 11u, 0u);', host)
+
+    def test_vote_rejections(self):
+        args = hipvk.arguments('int* out')
+        for body in ['out[0] = __all();', 'out[0] = __any(1, 0);',
+                     'uint64_t m = __ballot(1); out[0] = int(m >> 16);',
+                     'uint64_t m = __ballot(1) >> 16;',
+                     'out[0] = __ballot_sync(0xffffffffu, 1);']:
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                hipvk.shader(args, body)
 
     def test_shuffle_rejections(self):
         args = hipvk.arguments('int* a, int w')

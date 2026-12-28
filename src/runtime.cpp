@@ -208,6 +208,10 @@ struct Runtime {
                     subgroupOps = subgroups.supportedOperations;
                 if (std::getenv("AURORA_HIP_DISABLE_SHUFFLE"))
                     subgroupOps &= ~VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+                if (std::getenv("AURORA_HIP_DISABLE_VOTE"))
+                    subgroupOps &= ~VK_SUBGROUP_FEATURE_VOTE_BIT;
+                if (subgroupSize > 64 || std::getenv("AURORA_HIP_DISABLE_BALLOT"))
+                    subgroupOps &= ~VK_SUBGROUP_FEATURE_BALLOT_BIT;
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
                 // Several types often reference the same physical heap.
                 // Count only heaps that can back our coherent allocations.
@@ -335,6 +339,8 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     p->warpSize = runtime().subgroupSize;
     p->hasShuffle = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    p->hasVote = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0;
+    p->hasBallot = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     p->totalGlobalMem = runtime().totalGlobalMem;
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;

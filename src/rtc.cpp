@@ -10,9 +10,11 @@
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 struct _hiprtcProgram {
     std::string source, name, code, log;
+    int headers{};
 };
 
 namespace {
@@ -24,7 +26,7 @@ bool readFile(FILE* file, std::string& result) {
         result.append(buffer, n);
     return !std::ferror(file);
 }
-hiprtcResult compile(_hiprtcProgram& program) {
+hiprtcResult compile(_hiprtcProgram& program, std::vector<char*>& argv) {
     File input(std::tmpfile(), std::fclose), output(std::tmpfile(), std::fclose),
         errors(std::tmpfile(), std::fclose);
     if (!input || !output || !errors)
@@ -39,7 +41,7 @@ hiprtcResult compile(_hiprtcProgram& program) {
     const char* tool = std::getenv("AURORA_HIPRTC_COMPILER");
     if (!tool || !*tool)
         tool = "hiprtc-compile";
-    char* argv[] = {const_cast<char*>(tool), nullptr};
+    argv.front() = const_cast<char*>(tool);
     pid_t pid;
     int error = posix_spawn_file_actions_adddup2(&actions, fileno(input.get()), 0);
     if (!error)
@@ -47,7 +49,7 @@ hiprtcResult compile(_hiprtcProgram& program) {
     if (!error)
         error = posix_spawn_file_actions_adddup2(&actions, fileno(errors.get()), 2);
     if (!error)
-        error = posix_spawnp(&pid, tool, &actions, nullptr, argv, environ);
+        error = posix_spawnp(&pid, tool, &actions, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
     if (error) {
         program.log = std::string(tool) + ": " + std::strerror(error);
@@ -71,10 +73,30 @@ hiprtcResult compile(_hiprtcProgram& program) {
 }
 } // namespace
 hiprtcResult hiprtcCreateProgram(hiprtcProgram* prog, const char* src, const char* name, int n,
-                                 const char**, const char**) try {
-    if (!prog || !src || n != 0)
+                                 const char** headers, const char** names) try {
+    if (!prog || !src || n < 0 || (n && (!headers || !names)))
         return HIPRTC_ERROR_INVALID_INPUT;
-    *prog = new _hiprtcProgram{src, name ? name : "kernel.hip", {}, {}};
+    auto program = std::make_unique<_hiprtcProgram>();
+    program->name = name ? name : "kernel.hip";
+    program->headers = n;
+    // Inputs are C strings, so NUL separates virtual files without a
+    // quoting convention or a command-line size limit for header contents.
+    for (int i = 0; i < n; ++i) {
+        if (!headers[i] || !names[i] || !*names[i])
+            return HIPRTC_ERROR_INVALID_INPUT;
+        std::string path(names[i]);
+        if (path.front() == '/' || path.back() == '/' || path.find("//") != std::string::npos ||
+            ("/" + path + "/").find("/../") != std::string::npos ||
+            ("/" + path + "/").find("/./") != std::string::npos)
+            return HIPRTC_ERROR_INVALID_INPUT;
+        for (int j = 0; j < i; ++j)
+            if (path == names[j])
+                return HIPRTC_ERROR_INVALID_INPUT;
+        program->source.append(path).push_back(0);
+        program->source.append(headers[i]).push_back(0);
+    }
+    program->source.append(src);
+    *prog = program.release();
     return HIPRTC_SUCCESS;
 } catch (const std::bad_alloc&) {
     return HIPRTC_ERROR_OUT_OF_MEMORY;
@@ -87,10 +109,22 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char** option
     prog->log.clear();
     if (n < 0 || (n && !options))
         return HIPRTC_ERROR_INVALID_INPUT;
-    for (int i = 0; i < n; ++i)
-        if (!options[i] || std::strcmp(options[i], "--std=c++17"))
+    std::vector<char*> args{nullptr};
+    std::string count = "--headers=" + std::to_string(prog->headers);
+    if (prog->headers)
+        args.push_back(count.data());
+    for (int i = 0; i < n; ++i) {
+        const char* option = options[i];
+        if (!option)
             return HIPRTC_ERROR_INVALID_OPTION;
-    return compile(*prog);
+        if (!std::strcmp(option, "--std=c++17") || !std::strcmp(option, "-std=c++17"))
+            continue;
+        if ((std::strncmp(option, "-D", 2) && std::strncmp(option, "-U", 2)) || !option[2])
+            return HIPRTC_ERROR_INVALID_OPTION;
+        args.push_back(const_cast<char*>(option));
+    }
+    args.push_back(nullptr);
+    return compile(*prog, args);
 } catch (const std::bad_alloc&) {
     return HIPRTC_ERROR_OUT_OF_MEMORY;
 }

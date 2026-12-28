@@ -91,7 +91,7 @@ struct hipDeviceProp_t {
     int integrated, warpSize;
     size_t totalGlobalMem;
     int canMapHostMemory;
-    int hasHalf, hasShuffle;
+    int hasHalf, hasShuffle, hasVote, hasBallot;
     int managedMemory, unifiedAddressing;
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];

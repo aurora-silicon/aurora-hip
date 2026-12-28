@@ -95,6 +95,38 @@ and the largest explicit partition width. Only `warpSize` needs basic
 subgroup support alone. The four shuffle forms use the basic and shuffle
 features, including when called through a device helper.
 
+## Warp votes and ballots
+
+Check `hipDeviceProp_t::hasVote` for `__any(predicate)` and
+`__all(predicate)`. They return integer 1 or 0 for whether any or all
+active lanes satisfy the predicate. Use `__any(predicate) != 0` as a
+boolean condition. Integer predicates count as true when nonzero.
+
+Check `hipDeviceProp_t::hasBallot` separately for `__ballot(predicate)`.
+Bit zero corresponds to Vulkan subgroup invocation zero. A set bit
+identifies an active lane that satisfies the predicate. Bits above the
+native subgroup width are zero. On a 32-lane GPU, the high word is zero.
+On a 64-lane GPU, it covers lanes 32 through 63. Wider subgroups cannot
+use this 64-bit interface.
+
+```cpp
+const unsigned long long mask = __ballot(value > 0.0f);
+unsigned low = unsigned(mask);
+unsigned high = unsigned(mask >> 32);
+```
+
+Ballot locals may also use `uint64_t` or `auto`. Initialize them directly
+from the collective. The frontend implements just the two word extractions
+shown above, also with `uint32_t(...)` or `int(...)`. It represents the
+mask with two 32-bit words and needs no native 64-bit integer support.
+General 64-bit arithmetic, 64-bit kernel arguments and masked CUDA
+`_sync` intrinsics are unsupported.
+
+All three operations vote over the active subgroup. Shuffle partitions
+do not apply. The version 5 bundle records vote and ballot capabilities
+independently. The [vote test](../tests/vote.hip) checks each feature
+and reconstructs the lane mapping with one-hot masks.
+
 ## Half precision
 
 Include `<hip/hip_fp16.h>` in HIP source to use `half` or `__half`.

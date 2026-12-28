@@ -20,6 +20,7 @@ cmake --build build --parallel 3
 ctest --test-dir build --output-on-failure
 ./build/vector_add
 ./build/mlp
+./build/attention
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```
@@ -29,6 +30,8 @@ including a partially occupied workgroup. The [training example](examples/mlp.hi
 uses matrix multiplies and handwritten kernels for forward propagation,
 backpropagation and gradient updates. It compares the trained network's
 probabilities with a double-precision CPU implementation.
+The [attention example](docs/attention.md) checks tiled online softmax
+with and without causal masking.
 
 Install under a private prefix to try the driver from another project.
 

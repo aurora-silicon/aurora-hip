@@ -1,0 +1,67 @@
+#include <cstdio>
+#include <hip/hip_runtime.h>
+#include <hip/hiprtc.h>
+#include <string>
+#include <vector>
+
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            std::fprintf(stderr, "line %d: %s\n", __LINE__, #x);                                   \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+int main() {
+    hiprtcProgram program{};
+    const char* source = R"(
+#include "ops/apply.h"
+__global__ void apply(int* out) { out[0] = APPLY(7); }
+)";
+    const char* names[] = {"ops/apply.h", "ops/config.h"};
+    char formula[] = "#include \"config.h\"\n#define APPLY(x) ((x) * FACTOR + OFFSET)\n";
+    const char* headers[] = {formula, R"(
+#if !defined(FACTOR) || defined(BAD) || !defined(__HIPCC_RTC__)
+#error missing compile options
+#endif
+#define OFFSET 2
+)"};
+    const char* bad[] = {"../outside.h", "/abs.h", "a//b", "", nullptr};
+    for (const char* name : bad)
+        CHECK(hiprtcCreateProgram(&program, source, nullptr, 1, headers, &name) ==
+              HIPRTC_ERROR_INVALID_INPUT);
+    const char* duplicate[] = {"x", "x"};
+    CHECK(hiprtcCreateProgram(&program, source, nullptr, 2, headers, duplicate) ==
+          HIPRTC_ERROR_INVALID_INPUT);
+    CHECK(!hiprtcCreateProgram(&program, source, "apply.hip", 2, headers, names));
+    formula[0] = 0; // Creation owns a snapshot of every header.
+    size_t size;
+    for (int factor : {3, -8}) {
+        auto define = "-DFACTOR=" + std::to_string(factor);
+        const char* options[] = {"-std=c++17", "-DBAD", "-UBAD", define.c_str()};
+        CHECK(!hiprtcCompileProgram(program, 4, options));
+        CHECK(!hiprtcGetCodeSize(program, &size));
+        std::vector<char> code(size);
+        CHECK(!hiprtcGetCode(program, code.data()));
+        hipModule_t module;
+        hipFunction_t apply;
+        CHECK(!hipModuleLoadData(&module, code.data()));
+        CHECK(!hipModuleGetFunction(&apply, module, "apply"));
+        int* out;
+        CHECK(!hipMallocManaged(&out, sizeof(int)));
+        void* args[] = {&out};
+        CHECK(!hipModuleLaunchKernel(apply, 1, 1, 1, 1, 1, 1, 0, nullptr, args, nullptr));
+        CHECK(!hipDeviceSynchronize());
+        CHECK(*out == 7 * factor + 2);
+        CHECK(!hipFree(out));
+        CHECK(!hipModuleUnload(module));
+    }
+    CHECK(hiprtcCompileProgram(program, 0, nullptr) == HIPRTC_ERROR_COMPILATION);
+    CHECK(hiprtcGetCodeSize(program, &size) == HIPRTC_ERROR_INVALID_PROGRAM);
+    CHECK(!hiprtcGetProgramLogSize(program, &size));
+    std::vector<char> log(size);
+    CHECK(!hiprtcGetProgramLog(program, log.data()));
+    CHECK(std::string(log.data()).find("missing compile options") != std::string::npos);
+    CHECK(!hiprtcDestroyProgram(&program));
+    std::puts("HIPRTC nested headers, macro specialization and diagnostics passed");
+}

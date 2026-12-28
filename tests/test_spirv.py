@@ -29,9 +29,9 @@ def check(path):
             i += words[i] >> 16
         if capabilities.intersection({9, 4433}) and not info.needs_half:
             raise AssertionError(f'{path.name}/{name} has unguarded FP16 operations')
-        # GroupNonUniform and GroupNonUniformShuffle are capabilities
-        # 61 and 65. Device subgroup operation flags use a different enum.
-        for capability, flag in ((61, 1), (65, 16)):
+        # Basic, vote, ballot and shuffle have SPIR-V capabilities
+        # 61, 62, 64 and 65. Device subgroup operation flags use a different enum.
+        for capability, flag in ((61, 1), (62, 2), (64, 8), (65, 16)):
             if capability in capabilities and not info.subgroup_ops & flag:
                 raise AssertionError(f'{path.name}/{name} has unguarded subgroup capability {capability}')
         count += 1

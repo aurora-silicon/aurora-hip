@@ -69,6 +69,9 @@ MATH = {
 ARGUMENT = re.compile(
     rf'(?:(const)\s+)?({TYPE}|half|__half)\b\s*(\*)?\s*({IDENT})'
 )
+VOTES = {'__all': 'subgroupAll', '__any': 'subgroupAny', '__ballot': 'subgroupBallot'}
+BALLOT_LOCAL = re.compile(
+    rf'\b(?:uint64_t|unsigned\s+long\s+long|auto)\s+({IDENT})\s*=\s*(?=__ballot\s*\()')
 SHUFFLES = {'__shfl': 'index', '__shfl_xor': 'xor', '__shfl_up': 'up', '__shfl_down': 'down'}
 BUILTINS = {
     'blockIdx': 'gl_WorkGroupID',
@@ -175,6 +178,10 @@ def clang_preamble():
         '#define __device__ __attribute__((device))',
         '#define __forceinline__ inline',
         'using uint32_t = unsigned int;',
+        'using uint64_t = unsigned long long;',
+        'template<class P> __device__ unsigned long long __ballot(P);',
+        'template<class P> __device__ int __any(P);',
+        'template<class P> __device__ int __all(P);',
         'using __half = _Float16;',
         'using half = __half;',
         '__device__ float __half2float(__half);',
@@ -247,7 +254,7 @@ def validate_clang(kernel, name, previous, helper):
     raise ValueError('Clang did not find a HIP kernel definition')
 
 
-def shuffle_call(body, start, name, offsets, helpers):
+def call_arguments(body, start, name):
     # Split only at commas belonging to this call. A value or selector may
     # contain pointer indexing, helper calls or another shuffle.
     opening = re.compile(r'\s*\(').match(body, start)
@@ -269,6 +276,11 @@ def shuffle_call(body, start, name, offsets, helpers):
             depth -= 1
     else:
         raise ValueError(f'unterminated {name} call')
+    return args, pos + 1
+
+
+def shuffle_call(body, start, name, offsets, helpers, masks):
+    args, end = call_arguments(body, start, name)
     if len(args) not in (2, 3) or not all(args):
         raise ValueError(f'expected {name}(value, selector[, width])')
     width = args[2] if len(args) == 3 else 'warpSize'
@@ -278,9 +290,9 @@ def shuffle_call(body, start, name, offsets, helpers):
         width = width.rstrip('uU')
     else:
         raise ValueError(f'{name} width must be warpSize or a power-of-two literal from 1 to 128')
-    value, selector = (lower_body(expr, offsets, helpers) for expr in args[:2])
+    value, selector = (lower_body(expr, offsets, helpers, masks) for expr in args[:2])
     lane = f'hipvk_lane_{SHUFFLES[name]}_{width}(uint({selector}))'
-    return f'subgroupShuffle({value}, {lane})', pos + 1
+    return f'subgroupShuffle({value}, {lane})', end
 
 
 def shuffle_lane(mode, width):
@@ -301,7 +313,41 @@ def shuffle_lane(mode, width):
 }}"""
 
 
-def lower_body(body, offsets, helpers=()):
+def vote_call(body, start, name, offsets, helpers, masks):
+    args, end = call_arguments(body, start, name)
+    if len(args) != 1 or not args[0]:
+        raise ValueError(f'expected {name}(predicate)')
+    predicate = lower_body(args[0], offsets, helpers, masks)
+    vote = f'{VOTES[name]}(bool({predicate}))'
+    if name == '__ballot':
+        # Vulkan returns 128 bits. HIP exposes up to 64, ordered low word
+        # first. The runtime excludes subgroup widths above 64 for ballots.
+        return f'{vote}.xy', end
+    return f'int({vote})', end
+
+
+def ballot_word(body, start, cast, offsets, helpers, masks):
+    # Support unsigned(mask), unsigned(mask >> 32) and the equivalent
+    # nested __ballot(...) spelling without enabling general 64-bit math.
+    prefix = re.compile(rf'\s*\(\s*({IDENT})\b').match(body, start)
+    if not prefix:
+        return None
+    name = prefix[1]
+    if name == '__ballot':
+        value, end = vote_call(body, prefix.end(), name, offsets, helpers, masks)
+    elif name in masks:
+        value, end = 'v_' + name, prefix.end()
+    else:
+        return None
+    tail = re.compile(r'\s*(>>\s*32[uU]?)?\s*\)').match(body, end)
+    if not tail:
+        raise ValueError('use unsigned(mask) or unsigned(mask >> 32) to extract ballot words')
+    field = 'y' if tail[1] else 'x'
+    kind = 'int' if cast == 'int' else 'uint'
+    return f'{kind}({value}.{field})', tail.end()
+
+
+def lower_body(body, offsets, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
@@ -317,6 +363,7 @@ def lower_body(body, offsets, helpers=()):
         rf'|{IDENT}|\s+|[+*/%=!<>&|^(){{}}\[\];,?:-]'
     )
     output = []
+    masks = set() if masks is None else masks
     # Track every subscript, including local and shared arrays nested inside
     # pointer indices. Only close an offset expression where we opened one.
     subscripts = []
@@ -326,6 +373,25 @@ def lower_body(body, offsets, helpers=()):
         if not match:
             raise ValueError(f'unsupported kernel syntax near {body[pos:pos+24]!r}')
         value = match[0]
+        if value in ('uint64_t', 'unsigned', 'auto'):
+            declaration = BALLOT_LOCAL.match(body, pos)
+            if declaration:
+                name = declaration[1]
+                if name in offsets or name in masks:
+                    raise ValueError(f'duplicate ballot local {name}')
+                masks.add(name)
+                vote, pos = vote_call(body, declaration.end() + len('__ballot'), '__ballot',
+                                      offsets, helpers, masks)
+                if not body[pos:].lstrip().startswith(';'):
+                    raise ValueError('expected a single ballot initializer')
+                output.append(f'uvec2 v_{name} = {vote}')
+                continue
+        if value in ('unsigned', 'uint32_t', 'int') and (masks or '__ballot' in body):
+            word = ballot_word(body, match.end(), value, offsets, helpers, masks)
+            if word:
+                expression, pos = word
+                output.append(expression)
+                continue
         if match[1]:
             value = BUILTINS[match[1]] + '.' + match[2]
         elif value in offsets:
@@ -345,8 +411,14 @@ def lower_body(body, offsets, helpers=()):
                 value = ')]'
         elif value.startswith('atomicAdd') and value.endswith('&'):
             value = 'atomicAdd('
+        elif value in masks or value == '__ballot':
+            raise ValueError('use unsigned(mask) or unsigned(mask >> 32) to extract ballot words')
+        elif value in VOTES:
+            expression, pos = vote_call(body, match.end(), value, offsets, helpers, masks)
+            output.append(expression)
+            continue
         elif value in SHUFFLES:
-            expression, pos = shuffle_call(body, match.end(), value, offsets, helpers)
+            expression, pos = shuffle_call(body, match.end(), value, offsets, helpers, masks)
             output.append(expression)
             continue
         elif value == 'warpSize':
@@ -462,10 +534,18 @@ def shader(args, body, helpers=None):
              re.findall(r'\bhipvk_lane_(index|xor|up|down)_(native|\d+)\(', line)}
     min_warp = max((int(width) for _, width in lanes if width != 'native'), default=0)
     subgroup_ops = 0
-    if lanes or any('gl_SubgroupSize' in line for line in lines):
+    votes = any(re.search(r'\bsubgroup(?:Any|All)\(', line) for line in lines)
+    ballots = any('subgroupBallot(' in line for line in lines)
+    if lanes or votes or ballots or any('gl_SubgroupSize' in line for line in lines):
         subgroup_ops = 1  # VK_SUBGROUP_FEATURE_BASIC_BIT
         lines[2:2] = [shuffle_lane(*pair) for pair in sorted(lanes)]
         lines.insert(1, '#extension GL_KHR_shader_subgroup_basic : require')
+        if votes:
+            subgroup_ops |= 2  # VK_SUBGROUP_FEATURE_VOTE_BIT
+            lines.insert(2, '#extension GL_KHR_shader_subgroup_vote : require')
+        if ballots:
+            subgroup_ops |= 8  # VK_SUBGROUP_FEATURE_BALLOT_BIT
+            lines.insert(2, '#extension GL_KHR_shader_subgroup_ballot : require')
         if lanes:
             subgroup_ops |= 16  # VK_SUBGROUP_FEATURE_SHUFFLE_BIT
             lines.insert(2, '#extension GL_KHR_shader_subgroup_shuffle : require')

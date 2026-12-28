@@ -58,8 +58,16 @@ Aurora image. Put the installed tools on PATH or set
 `AURORA_HIPRTC_COMPILER` to the absolute path of
 [hiprtc-compile](../tools/hiprtc-compile). The helper reads source from
 standard input. Compiler diagnostics are available through the program
-log API. Only the default language mode and `--std=c++17` are accepted.
-Virtual headers are unsupported.
+log API. The default language is C++17. Both `-std=c++17` and
+`--std=c++17` are accepted. Pass joined `-DNAME=value` and `-UNAME`
+options to specialize a kernel. Provide parallel arrays of header contents
+and relative names to `hiprtcCreateProgram`. The program copies the strings
+and permits nested includes. Duplicate names and dot components are invalid.
+
+Virtual headers or macro flags invoke the host `c++` preprocessor with
+`__HIPCC_RTC__` defined and standard include paths disabled. Supply every
+required header. Treat source and options as trusted input, as for any
+compiler. See [the specialization test](../tests/rtc_headers.cpp).
 
 Load an image with `hipModuleLoadData`, look up a kernel by source name,
 and pass an array of addresses of argument values to
@@ -144,6 +152,10 @@ launch, before pipeline creation or graph capture. Use
 `hipDeviceProp_t::hasShuffle` to select portable kernels. Set
 `AURORA_HIP_DISABLE_SHUFFLE` before initialization to exercise the
 unsupported path without disabling unrelated kernels in the same image.
+Vote and ballot have independent `hasVote` and `hasBallot` properties
+and `AURORA_HIP_DISABLE_VOTE` and `AURORA_HIP_DISABLE_BALLOT` controls.
+A HIP ballot represents at most 64 lanes. The runtime disables it on
+wider subgroups.
 
 ## Stream flags
 
