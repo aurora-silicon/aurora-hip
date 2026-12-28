@@ -29,9 +29,9 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 - Parameters may be 32-bit `float`, `int`, `unsigned`, `unsigned int` or
   `uint32_t`, by value or as pointers. Use leading `const` for read-only
   buffers. Each pointer is a separate storage buffer in set zero, in
-  pointer order. Each scalar consumes four bytes in the push constant
-  block, in scalar order. Observe the device's range, alignment, descriptor
-  and push constant limits.
+  pointer order. Push constants use four bytes per scalar in scalar order,
+  followed by four bytes per pointer in pointer order. Observe the
+  device's range, descriptor and push constant limits.
 - Use `threadIdx`, `blockIdx`, `blockDim` and `gridDim` with `.x`, `.y` and
   `.z`. Workgroup dimensions use specialization IDs 0, 1 and 2.
 - The body supports indexed loads and stores, local arithmetic, comparisons,
@@ -59,6 +59,26 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
 
+## Passing a view of a device allocation
+
+Pass a four-byte-aligned pointer inside an allocation, such as
+`roots<<<blocks, threads>>>(input + 1, output + 3, n);`. Inside the
+kernel, `input[0]` now denotes the second element of the original input.
+Keep indices nonnegative and within the remaining allocation. Only direct
+subscripting is supported. Use `a[i + 1]` instead of `(a + 1)[i]`.
+
+Vulkan may require descriptor offsets to be aligned more strictly. The
+runtime rounds the descriptor start down and supplies the remaining
+element offset as a push constant. The frontend adds it to each pointer
+subscript, including nested indices and atomic operations. Multiple
+arguments may refer to the same allocation. Ensure overlapping accesses
+from different threads are race-free. See [the subview test](../tests/subview.hip).
+
+`AURORA_HIP_3` runtime bundles use this same offset convention. The
+offsets are supplied by the runtime, so callers pass only the original
+arguments. Regenerate older bundles to enable four-byte subviews. They
+retain their original Vulkan descriptor alignment requirement.
+
 ## Sizing dynamic shared memory
 
 Pass the dynamic byte count per block in the third launch field. For
@@ -73,7 +93,7 @@ kernel that combines fixed and dynamic storage.
 
 The frontend counts static array bytes from the declared dimensions.
 It emits specialization ID 3 for the dynamic length in 32-bit words.
-Generated wrappers and `AURORA_HIP_2` runtime bundles carry the static
+Generated wrappers and version 2 or newer runtime bundles carry the static
 byte count and a flag indicating whether the kernel declares dynamic
 storage. The loader also accepts older `AURORA_HIP_1` bundles, which
 lack this metadata. Regenerate them to enable static budget checks.

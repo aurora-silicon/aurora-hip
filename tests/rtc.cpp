@@ -45,8 +45,11 @@ int main(int argc, char** argv) {
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
     float *x, *y, scale = 0.5f, bias = 7.25f;
-    CHECK(!hipMallocManaged(&x, 64 * sizeof(float)));
-    CHECK(!hipMallocManaged(&y, 64 * sizeof(float)));
+    CHECK(!hipMallocManaged(&x, 65 * sizeof(float)));
+    CHECK(!hipMallocManaged(&y, 67 * sizeof(float)));
+    x[0] = y[2] = -76.0f;
+    ++x;
+    y += 3;
     for (int i = 0; i < 64; ++i)
         x[i] = float(i);
     void* args[] = {&scale, &x, &bias, &y};
@@ -62,6 +65,7 @@ int main(int argc, char** argv) {
     CHECK(!hipDeviceSynchronize());
     for (int i = 0; i < 64; ++i)
         CHECK(y[i] == 2 * (scale * x[63 - i] + bias));
-    CHECK(!hipFree(x) && !hipFree(y));
+    CHECK(x[-1] == -76.0f && y[-1] == -76.0f);
+    CHECK(!hipFree(x - 1) && !hipFree(y - 3));
     std::puts("two module kernels and mixed argument layout passed");
 }

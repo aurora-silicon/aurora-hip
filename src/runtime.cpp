@@ -22,6 +22,8 @@ hipError_t record(hipError_t status) {
 }
 
 struct Allocation {
+    hipMemoryType type{};
+    unsigned allocationFlags{};
     VkDevice device;
     VkBuffer buffer{};
     VkDeviceMemory memory{};
@@ -117,9 +119,11 @@ struct Runtime {
 
     // Coherent mappings double as device pointers. Keep the requested size
     // separate from the driver's rounded allocation to validate subranges.
-    hipError_t allocate(void** ptr, size_t bytes) {
+    hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned allocationFlags) {
         auto a = std::make_unique<Allocation>(device);
         a->size = bytes;
+        a->type = type;
+        a->allocationFlags = allocationFlags;
         VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bc.size = bytes;
         bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -210,7 +214,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     const auto& props = runtime().props;
     *p = {};
     std::memcpy(p->name, props.deviceName, sizeof(p->name));
-    p->managedMemory = p->unifiedAddressing = 1;
+    p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
     p->sharedMemPerBlock = props.limits.maxComputeSharedMemorySize;
     for (int i = 0; i < 3; ++i) {
@@ -219,21 +223,74 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     }
     return hipSuccess;
 }
-hipError_t hipMalloc(void** ptr, size_t bytes) {
+namespace {
+hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags) {
     if (!ptr)
         return record(hipErrorInvalidValue);
     *ptr = nullptr;
-    return bytes ? locked([&](Runtime& r) { return r.allocate(ptr, bytes); }) : hipSuccess;
+    return bytes ? locked([&](Runtime& r) { return r.allocate(ptr, bytes, type, flags); })
+                 : hipSuccess;
 }
-hipError_t hipFree(void* ptr) {
+hipError_t release(void* ptr, bool host) {
     if (!ptr)
         return hipSuccess;
     return locked([&](Runtime& r) {
+        auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
+        if (it == r.allocations.end() || (it->second->type == hipMemoryTypeHost) != host)
+            return hipErrorInvalidDevicePointer;
         if (auto e = aurora::synchronize(r.device))
             return e;
-        return r.allocations.erase(reinterpret_cast<uintptr_t>(ptr)) ? hipSuccess
-                                                                     : hipErrorInvalidDevicePointer;
+        r.allocations.erase(it);
+        return hipSuccess;
     });
+}
+} // namespace
+hipError_t hipMalloc(void** ptr, size_t bytes) {
+    return allocate(ptr, bytes, hipMemoryTypeDevice, 0);
+}
+hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags) {
+    if (flags & ~hipHostMallocMapped)
+        return record(hipErrorNotSupported);
+    return allocate(ptr, bytes, hipMemoryTypeHost, flags);
+}
+hipError_t hipFree(void* ptr) { return release(ptr, false); }
+hipError_t hipHostFree(void* ptr) { return release(ptr, true); }
+hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr) {
+    if (!attrs || !ptr)
+        return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto a = r.find(ptr).alloc;
+        auto address = const_cast<void*>(ptr);
+        *attrs = {a ? a->type : hipMemoryTypeUnregistered,
+                  a ? 0 : -1,
+                  a ? address : nullptr,
+                  a && a->type == hipMemoryTypeDevice ? nullptr : address,
+                  a && a->type == hipMemoryTypeManaged,
+                  a ? a->allocationFlags : 0};
+        return hipSuccess;
+    });
+}
+hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned flags) {
+    if (!device || flags)
+        return record(hipErrorInvalidValue);
+    hipPointerAttribute_t info;
+    if (auto e = hipPointerGetAttributes(&info, host))
+        return e;
+    if (info.type != hipMemoryTypeHost)
+        return record(hipErrorInvalidValue);
+    *device = info.devicePointer;
+    return hipSuccess;
+}
+hipError_t hipHostGetFlags(unsigned* flags, void* ptr) {
+    if (!flags)
+        return record(hipErrorInvalidValue);
+    hipPointerAttribute_t info;
+    if (auto e = hipPointerGetAttributes(&info, ptr))
+        return e;
+    if (info.type != hipMemoryTypeHost)
+        return record(hipErrorInvalidValue);
+    *flags = info.allocationFlags;
+    return hipSuccess;
 }
 hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
     return locked([&](Runtime& r) {
@@ -252,7 +309,7 @@ hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags) {
     // host and kernel wrappers. Host access still requires completion.
     if (flags != hipMemAttachGlobal)
         return record(hipErrorNotSupported);
-    return hipMalloc(ptr, bytes);
+    return allocate(ptr, bytes, hipMemoryTypeManaged, flags);
 }
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height) {
     if (!ptr || !pitch || width > SIZE_MAX - 127)
@@ -270,9 +327,29 @@ bool fitsRows(size_t pitch, size_t width, size_t height, Runtime::Span span) {
     return width <= pitch && width <= limit && height - 1 <= (limit - width) / pitch;
 }
 hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
-    auto actual = d.alloc ? (s.alloc ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
-                          : (s.alloc ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
-    return kind == hipMemcpyDefault || kind == actual ? hipSuccess : hipErrorInvalidMemcpyDirection;
+    // Host-mapped and managed storage can participate on either side.
+    auto host = [](Runtime::Span span) {
+        return !span.alloc || span.alloc->type != hipMemoryTypeDevice;
+    };
+    bool valid = false;
+    switch (kind) {
+    case hipMemcpyDefault:
+        valid = true;
+        break;
+    case hipMemcpyHostToDevice:
+        valid = d.alloc && host(s);
+        break;
+    case hipMemcpyDeviceToHost:
+        valid = host(d) && s.alloc;
+        break;
+    case hipMemcpyDeviceToDevice:
+        valid = d.alloc && s.alloc;
+        break;
+    case hipMemcpyHostToHost:
+        valid = host(d) && host(s);
+        break;
+    }
+    return valid ? hipSuccess : hipErrorInvalidMemcpyDirection;
 }
 } // namespace
 
@@ -347,8 +424,8 @@ const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
 
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
-                          const std::vector<const void*>& pointers,
-                          const std::vector<uint32_t>& scalars, size_t staticBytes, bool dynamic) {
+                          const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
+                          size_t staticBytes, bool dynamic, bool subviews) {
     if (shared && !dynamic)
         return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
@@ -359,14 +436,26 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             shared > limit - staticBytes)
             return hipErrorInvalidConfiguration;
         std::vector<VkDescriptorBufferInfo> buffers;
+        buffers.reserve(pointers.size());
+        if (subviews)
+            scalars.reserve(scalars.size() + pointers.size());
         for (auto ptr : pointers) {
             auto s = r.find(ptr);
             if (!s.alloc)
                 return hipErrorInvalidDevicePointer;
-            if (s.offset % r.props.limits.minStorageBufferOffsetAlignment ||
-                s.remaining > r.props.limits.maxStorageBufferRange)
+            // Descriptor alignment can exceed the element size. Bind the
+            // closest aligned prefix and let the shader skip that prefix.
+            const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
+            if (subviews) {
+                if (s.offset % 4)
+                    return hipErrorInvalidValue;
+                scalars.push_back(static_cast<uint32_t>(prefix / 4));
+            } else if (prefix) {
                 return hipErrorNotSupported;
-            buffers.push_back({s.alloc->buffer, s.offset, s.remaining});
+            }
+            if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
+                return hipErrorNotSupported;
+            buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
         }
         auto result = dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
                                bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));

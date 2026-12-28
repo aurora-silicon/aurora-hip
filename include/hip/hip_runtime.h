@@ -40,7 +40,23 @@ using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
 constexpr unsigned hipMemAttachGlobal = 1;
+enum hipMemoryType {
+    hipMemoryTypeUnregistered,
+    hipMemoryTypeHost,
+    hipMemoryTypeDevice,
+    hipMemoryTypeManaged
+};
+constexpr unsigned hipHostMallocDefault = 0, hipHostMallocMapped = 2;
+struct hipPointerAttribute_t {
+    hipMemoryType type;
+    int device;
+    void* devicePointer;
+    void* hostPointer;
+    int isManaged;
+    unsigned allocationFlags;
+};
 struct hipDeviceProp_t {
+    int canMapHostMemory;
     int managedMemory, unifiedAddressing;
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
@@ -61,6 +77,11 @@ hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
 hipError_t hipMalloc(void** ptr, size_t bytes);
+hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags = hipHostMallocDefault);
+hipError_t hipHostFree(void* ptr);
+hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned flags);
+hipError_t hipHostGetFlags(unsigned* flags, void* ptr);
+hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr);
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);
 hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
@@ -103,6 +124,14 @@ template <class T> hipError_t hipMallocPitch(T** ptr, size_t* pitch, size_t widt
     return hipMallocPitch(reinterpret_cast<void**>(ptr), pitch, width, height);
 }
 
+template <class T>
+hipError_t hipHostMalloc(T** ptr, size_t bytes, unsigned flags = hipHostMallocDefault) {
+    return hipHostMalloc(reinterpret_cast<void**>(ptr), bytes, flags);
+}
+template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, unsigned flags) {
+    return hipHostGetDevicePointer(reinterpret_cast<void**>(device), host, flags);
+}
+
 namespace aurora {
 template <class T> uint32_t bits(T value) {
     static_assert(sizeof(T) == 4);
@@ -112,7 +141,7 @@ template <class T> uint32_t bits(T value) {
 }
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
                   size_t bytes, const std::vector<const void*>& pointers,
-                  const std::vector<uint32_t>& scalars, size_t staticBytes = 0,
-                  bool dynamic = false);
+                  std::vector<uint32_t> scalars, size_t staticBytes = 0, bool dynamic = false,
+                  bool subviews = false);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

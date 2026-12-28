@@ -6,10 +6,20 @@ The runtime owns one Vulkan device. Each allocation owns one storage
 buffer backed by a persistent, host-visible, host-coherent mapping. Its
 host address is the handle passed to kernel wrappers. The launch code
 looks up the requested range, binds a descriptor for each buffer and
-packs 32-bit scalars into push constants. Interior kernel pointers must
-satisfy the device's storage buffer offset alignment. A binding cannot
+packs 32-bit scalars into push constants. Interior kernel pointers can start at any four-byte aligned address.
+Version 3 modules bind an aligned descriptor and pass the residual word
+offset in push constants, one word per pointer after the scalar arguments.
+Earlier modules require the descriptor alignment of the device. A binding cannot
 exceed the device's maximum storage buffer range. The BLAS wrappers
 represent subviews using scalar offsets.
+
+For host staging, `hipHostMalloc` returns coherent mapped Vulkan storage.
+Use `hipHostGetDevicePointer` to obtain its device alias and `hipHostFree`
+to release it. Queueing a copy between a mapped host block and a device
+allocation can use a Vulkan transfer. Wait for completion before the CPU
+touches either region. No OS-level memory locking guarantee is made.
+`hipPointerGetAttributes` distinguishes device, host, managed and
+unregistered pointers.
 
 Use `hipMallocManaged` with `hipMemAttachGlobal` for direct CPU access.
 Synchronize the stream before reading or rewriting its results. Managed

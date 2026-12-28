@@ -29,7 +29,7 @@ class Frontend(unittest.TestCase):
         result = compile_source(first + '\n' + second)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        self.assertRegex(result.stdout, r'^AURORA_HIP_2\nscale sp 0 0 07230203(?:[0-9a-f]{8})+\n'
+        self.assertRegex(result.stdout, r'^AURORA_HIP_3\nscale sp 0 0 07230203(?:[0-9a-f]{8})+\n'
                                         r'copy pps 24 1 07230203(?:[0-9a-f]{8})+\n\Z')
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
@@ -54,7 +54,7 @@ class Frontend(unittest.TestCase):
             glsl = compile_shader.call_args.args[0]
             self.assertIn('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;', glsl)
             self.assertIn(f'shared {mapped} v_scratch[hipvk_dynamic_words];', glsl)
-            self.assertIn('56, true);', host)
+            self.assertIn('56, true, true);', host)
         for declaration in [
             'extern __shared__ float a[1];',
             'extern __shared__ float a[][2];',
@@ -66,6 +66,24 @@ class Frontend(unittest.TestCase):
                 hipvk.translate('__global__ void f(float* out) {' + declaration + '}')
         self.assertEqual(compile_shader.call_count, 3)
 
+    def test_pointer_subscripts(self):
+        args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
+        source, _, _ = hipvk.shader(args, '''
+            __shared__ int tmp[16];
+            unsigned i = threadIdx.x;
+            out[i < n ? idx[tmp[i]] : 0] += 1;
+            atomicAdd(&bins[idx [i] & 3], 0xFU ^ 3u);
+        ''')
+        self.assertIn('v_out[hipvk_offset_0 + (v_i < v_n ? '
+                      'v_idx[hipvk_offset_1 + (v_tmp[v_i])] : 0)] += 1;', source)
+        self.assertIn('atomicAdd(v_bins[hipvk_offset_2 + (v_idx[hipvk_offset_1 + (v_i)] & 3)], '
+                      '0xFU ^ 3u);', source)
+        self.assertNotIn('restrict', source)
+        for invalid in ['out[0 = 1;', 'out[0]] = 1;', '(out + 1)[0] = 1;',
+                        '__shared__ int out[2];', '{ int out[2]; }']:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                hipvk.shader(args, invalid)
+
     def test_argument_order_and_builtins(self):
         args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
         source, static_bytes, dynamic = hipvk.shader(args, """
@@ -74,13 +92,15 @@ class Frontend(unittest.TestCase):
         """)
         self.assertIn('binding=0) readonly buffer B0 { float v_a[];', source)
         self.assertIn('binding=1) buffer B1 { float v_out[];', source)
-        self.assertIn('float v_scale;\n    uint v_n;', source)
+        self.assertIn('float v_scale;\n    uint v_n;\n    uint hipvk_offset_0;\n'
+                      '    uint hipvk_offset_1;', source)
         self.assertIn('uint v_i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;', source)
-        self.assertIn('v_out[v_i] = v_scale * v_a[v_i];', source)
+        self.assertIn('v_out[hipvk_offset_1 + (v_i)] = v_scale * v_a[hipvk_offset_0 + (v_i)];', source)
         self.assertEqual((static_bytes, dynamic), (0, False))
         host = hipvk.wrapper('scale_copy', args, [0x07230203], static_bytes, dynamic)
         self.assertIn('{a, out}, {aurora::bits(scale), aurora::bits(n)}', host)
         self.assertIn('0x07230203', host)
+        self.assertIn('0, false, true);', host)
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_host_preserved_and_nested_braces(self, compile_shader):
@@ -92,7 +112,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('inline hipError_t g(', out)
         self.assertEqual(compile_shader.call_count, 2)
         shader = compile_shader.call_args.args[0]
-        self.assertNotIn('push_constant', shader)
+        self.assertIn('uint hipvk_offset_0;', shader)
         self.assertIn('gl_NumWorkGroups.y', shader)
 
     def test_workgroup_and_integer_operations(self):
@@ -109,8 +129,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('buffer B1 { uint v_out[];', source)
         self.assertLess(source.index('shared uint v_tile[8][8];'), source.index('void main()'))
         self.assertIn('barrier();', source)
-        self.assertIn('atomicAdd(v_out[0], v_tile[0][0]);', source)
-        self.assertIn('sqrt(abs(float(v_in[0])))', source)
+        self.assertIn('atomicAdd(v_out[hipvk_offset_1 + (0)], v_tile[0][0]);', source)
+        self.assertIn('sqrt(abs(float(v_in[hipvk_offset_0 + (0)])))', source)
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_direct_launch(self, compile_shader):
@@ -152,7 +172,8 @@ class Frontend(unittest.TestCase):
     @unittest.skipUnless(shutil.which('clang++'), 'optional Clang HIP validation')
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_clang_validation(self, compile_shader):
-        for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip', 'tests/dynamic.hip']:
+        for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip',
+                     'tests/dynamic.hip', 'tests/subview.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
         for body, message in [
             ('const int i = 0; i = 1;', 'Clang rejected'),

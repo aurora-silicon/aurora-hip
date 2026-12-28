@@ -8,7 +8,7 @@ import hipvk
 
 
 def main():
-    lines = ['AURORA_HIP_2']
+    lines = ['AURORA_HIP_3']
 
     def emit_kernel(name, args, words, static_bytes, dynamic):
         if not name.isascii():

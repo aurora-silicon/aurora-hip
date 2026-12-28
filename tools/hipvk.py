@@ -178,17 +178,25 @@ def validate_clang(kernel, name):
     raise ValueError('Clang did not find a HIP kernel definition')
 
 
-def lower_body(body):
+def lower_body(body, offsets):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
+    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t)\s+({IDENT})\b', body):
+        if local in offsets:
+            raise ValueError(f'local variable shadows kernel pointer {local}')
+    bracket_after = re.compile(r'\s*\[')
     token = re.compile(
         rf'\b({"|".join(BUILTINS)})\s*\.\s*([xyz])\b'
         rf'|\batomicAdd\s*\(\s*&'
+        rf'|0[xX][0-9a-fA-F]+[uU]?'
         rf'|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[uUfF]?'
-        rf'|{IDENT}|\s+|[+*/%=!<>&|(){{}}\[\];,?:-]'
+        rf'|{IDENT}|\s+|[+*/%=!<>&|^(){{}}\[\];,?:-]'
     )
     output = []
+    # Track every subscript, including local and shared arrays nested inside
+    # pointer indices. Only close an offset expression where we opened one.
+    subscripts = []
     pos = 0
     while pos < len(body):
         match = token.match(body, pos)
@@ -197,6 +205,21 @@ def lower_body(body):
         value = match[0]
         if match[1]:
             value = BUILTINS[match[1]] + '.' + match[2]
+        elif value in offsets:
+            bracket = bracket_after.match(body, match.end())
+            if not bracket:
+                raise ValueError(f'kernel pointer {value} requires direct indexing')
+            output.append(f'v_{value}[{offsets[value]} + (')
+            subscripts.append(True)
+            pos = bracket.end()
+            continue
+        elif value == '[':
+            subscripts.append(False)
+        elif value == ']':
+            if not subscripts:
+                raise ValueError('unmatched closing subscript')
+            if subscripts.pop():
+                value = ')]'
         elif value.startswith('atomicAdd') and value.endswith('&'):
             value = 'atomicAdd('
         elif value == '__syncthreads':
@@ -214,6 +237,8 @@ def lower_body(body):
             value = 'v_' + value
         output.append(value)
         pos = match.end()
+    if subscripts:
+        raise ValueError('unterminated subscript')
     return ''.join(output)
 
 
@@ -221,17 +246,20 @@ def shader(args, body):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
     scalars = []
-    binding = 0
+    offsets = {}
     for arg in args:
         if arg.pointer:
+            binding = len(offsets)
+            offsets[arg.name] = f'hipvk_offset_{binding}'
             access = 'readonly ' if arg.readonly else ''
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
                          f'{{ {arg.shader_type} v_{arg.name}[]; }};')
-            binding += 1
         else:
             scalars.append(f'    {arg.shader_type} v_{arg.name};')
-    if scalars:
-        lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
+    # The launch ABI appends one element offset per descriptor after all
+    # the source scalars. Different views may alias the same allocation.
+    scalars.extend(f'    uint {name};' for name in offsets.values())
+    lines.extend(['layout(push_constant, std430) uniform Params {', *scalars, '};'])
     # Workgroup arrays are module-scoped in GLSL. Preserve their launch
     # requirements even if the shader compiler removes unused storage.
     static_bytes = 0
@@ -240,6 +268,8 @@ def shader(args, body):
     def declare_shared(match):
         nonlocal static_bytes, dynamic
         external, kind, name, dimensions = match.groups()
+        if name in offsets:
+            raise ValueError(f'shared array shadows kernel pointer {name}')
         sizes = re.findall(r'\[\s*(\d*)\s*\]', dimensions)
         if external:
             if dynamic or sizes != ['']:
@@ -257,7 +287,7 @@ def shader(args, body):
         return ''
 
     body = SHARED.sub(declare_shared, body)
-    lines.extend(['void main() {', lower_body(body), '}'])
+    lines.extend(['void main() {', lower_body(body, offsets), '}'])
     return '\n'.join(lines) + '\n', static_bytes, dynamic
 
 
@@ -284,7 +314,7 @@ def wrapper(name, args, words, static_bytes, dynamic):
     }};
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
                           hipvk_code, sizeof(hipvk_code), {{{pointers}}}, {{{values}}},
-                          {static_bytes}, {str(dynamic).lower()});
+                          {static_bytes}, {str(dynamic).lower()}, true);
 }}"""
 
 

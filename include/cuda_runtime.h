@@ -69,3 +69,18 @@ inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned flags = 0) {
     return hipStreamWaitEvent(stream, event, flags);
 }
+
+using cudaPointerAttributes = hipPointerAttribute_t;
+using cudaMemoryType = hipMemoryType;
+inline constexpr auto cudaMemoryTypeUnregistered = hipMemoryTypeUnregistered;
+inline constexpr auto cudaMemoryTypeHost = hipMemoryTypeHost;
+inline constexpr auto cudaMemoryTypeDevice = hipMemoryTypeDevice;
+inline constexpr auto cudaMemoryTypeManaged = hipMemoryTypeManaged;
+inline constexpr auto cudaHostAllocDefault = hipHostMallocDefault;
+inline constexpr auto cudaHostAllocMapped = hipHostMallocMapped;
+#define cudaMallocHost hipHostMalloc
+#define cudaHostAlloc hipHostMalloc
+#define cudaFreeHost hipHostFree
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaHostGetFlags hipHostGetFlags
+#define cudaPointerGetAttributes hipPointerGetAttributes
