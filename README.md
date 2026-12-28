@@ -57,7 +57,25 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 
 This is a single-device implementation. It does not yet support general
 C++ device code, vendor assembly, full ROCm
-libraries, Triton or a general PyTorch device backend. Device buffers and shaders are
+libraries, a general Triton backend or a PyTorch device backend. Device buffers and shaders are
 trusted inputs. Keep accesses in bounds and verify new workloads against
 an independent reference. The examples test correctness and make no
 throughput claims.
+
+## Optional compiler integrations
+
+[PyTorch graph lowering](docs/torch.md) supports selected CPU FP32 matrix
+operations through `torch.compile`. A [Triton adapter](docs/triton.md)
+targets one-dimensional pointwise kernels. These optional checks can
+use different Python environments.
+
+```sh
+cmake -S . -B build-shared -DBUILD_SHARED_LIBS=ON \
+  -DAURORA_TORCH_PYTHON=/path/to/torch/bin/python \
+  -DAURORA_TRITON_PYTHON=/path/to/triton/bin/python
+cmake --build build-shared --parallel 3
+ctest --test-dir build-shared --output-on-failure
+```
+
+Omit either interpreter to skip its tests. These settings have no effect
+on the interpreter used by the HIP frontend.
