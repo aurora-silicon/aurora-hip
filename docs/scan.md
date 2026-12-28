@@ -1,6 +1,6 @@
-# Device-wide prefix sums
+# Device-wide prefix sums and reductions
 
-The Aurora rocPRIM subset provides `rocprim::inclusive_scan` and
+For prefix sums, the Aurora rocPRIM subset provides `rocprim::inclusive_scan` and
 `rocprim::exclusive_scan` for addition over 32-bit `int` and `unsigned`
 device arrays. Include `<rocprim/rocprim.hpp>` or
 `<rocprim/device/device_scan.hpp>`. Link `aurora_rocprim` in the source
@@ -61,7 +61,7 @@ alive through the last replay. One workspace can serve successive scans on
 the same stream. Enabling `debug_synchronous` waits after every kernel and
 is unsuitable for capture.
 
-This subset supports `rocprim::default_config`, plain pointers of matching
+The scans support `rocprim::default_config`, plain pointers of matching
 element type and `rocprim::plus<T>` or `rocprim::plus<>`. Other operators,
 iterator adaptors, custom accumulators and custom configurations are
 outside the subset. The maximum count is 1,073,741,823 and the device's
@@ -70,3 +70,46 @@ storage-buffer range can impose a smaller limit.
 [The test](../tests/scan.cpp) compares results against CPU prefixes and
 replays two captured scans with three different inputs. Run it with
 `ctest --test-dir build -R '^scan$' --output-on-failure`.
+
+## Reduce an array to one value
+
+Include `<rocprim/device/device_reduce.hpp>` or `<rocprim/rocprim.hpp>`.
+`rocprim::reduce` accepts matching `float`, `int` or `unsigned` input and
+output pointers. The output holds one element. Choose `rocprim::plus`
+(the default), `rocprim::minimum` or `rocprim::maximum`, with either the
+element type or empty template arguments.
+
+For example, to reduce a device array of floats to its minimum, query the
+storage size and then submit the reduction. Here `result` points to one
+device float and `scratch` is a device allocation of at least `bytes` bytes.
+
+```cpp
+size_t bytes = 0;
+void* scratch = nullptr;
+auto op = rocprim::minimum<float>{};
+hipError_t status = rocprim::reduce(nullptr, bytes, input, result, count, op);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::reduce(scratch, bytes, input, result, count, op, stream);
+```
+
+Keep the allocations alive until the stream finishes. To include a starting
+value, insert it before the count. For instance,
+`rocprim::reduce(scratch, bytes, input, result, 10.0f, count, op, stream)`
+computes the minimum of 10 and the input values. The starting value
+participates once, in the final workgroup. An empty input writes the starting
+value or zero if omitted. The input pointer may be null for an empty range.
+
+Each workgroup reduces up to 256 values using a shared-memory tree. The
+next dispatch reads one partial per workgroup. Only intermediate levels
+use scratch, so 65,537 elements require (257 + 2) × 4 = 1036 bytes.
+Queries return at least four bytes even when only one dispatch is needed.
+Scratch, input and output must be disjoint and four-byte aligned. The scan
+count limit and stream capture rules above also apply to reductions.
+
+Integer sums use modulo 2³² arithmetic. FP32 sums follow the GPU tree
+order, so rounding can differ from a sequential fold. Use finite inputs
+for floating-point comparisons. [The reduction tests](../tests/primitive_reduce.cpp)
+check all three operations against CPU folds and replay captured work
+with new input values.

@@ -1,11 +1,11 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <rocprim/config.hpp>
 #include <rocprim/functional.hpp>
 #include <type_traits>
 
 namespace rocprim {
-struct default_config {};
 
 namespace detail {
 hipError_t scan(void* temporary, size_t& bytes, const void* input, void* output, size_t size,
