@@ -9,6 +9,7 @@ import operator
 import torch
 from torch.nn import functional as F
 
+from aurora_conv import conv2d
 from aurora_torch import bmm, has_half, mm
 
 
@@ -80,6 +81,16 @@ def _linear(input, weight, bias=None):
     return F.linear(input, weight, bias)
 
 
+def _conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    # Preserve the native path for unbatched and empty tensors, string
+    # padding, and layouts whose memory format is part of the result.
+    if (_eligible(input, weight, bias) and input.ndim == weight.ndim == 4
+            and input.numel() and weight.numel() and not isinstance(padding, str)
+            and input.is_contiguous() and weight.is_contiguous()):
+        return conv2d(input, weight, bias, stride, padding, dilation, groups)
+    return F.conv2d(input, weight, bias, stride, padding, dilation, groups)
+
+
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
@@ -87,12 +98,14 @@ _FUNCTIONS = {
     torch.bmm: _bmm, torch.ops.aten.bmm.default: _bmm,
     torch.matmul: _matmul, operator.matmul: _matmul, torch.ops.aten.matmul.default: _matmul,
     torch.addmm: _addmm, torch.ops.aten.addmm.default: _addmm,
+    F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
 _METHODS = {'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
     _mm: {'input', 'mat2'}, _bmm: {'input', 'mat2'}, _matmul: {'input', 'other'},
     _addmm: {'input', 'mat1', 'mat2', 'alpha', 'beta'},
+    _conv2d: {'input', 'weight', 'bias', 'stride', 'padding', 'dilation', 'groups'},
     _linear: {'input', 'weight', 'bias'},
 }
 

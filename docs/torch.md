@@ -1,4 +1,4 @@
-# PyTorch matrix multiplication
+# PyTorch matrix multiplication and convolution
 
 The optional [Python bridge](../python/aurora_torch.py) registers
 `torch.ops.aurora_hip.mm` and `torch.ops.aurora_hip.bmm` with autograd
@@ -132,3 +132,40 @@ and 12 weight-gradient products, totaling 111 calls. The input explicitly
 requires gradients so this includes backward through the first layer.
 The counters check that the bridge reached Vulkan. They measure neither
 elapsed GPU time nor work performed by CPU operations.
+
+## Convolution and training
+
+Build the shared `aurora_miopen` and `aurora_hipblas` targets. Use
+[the convolution bridge](../python/aurora_conv.py) directly on nonempty
+FP32 CPU tensors in NCHW and OIHW order, or compile a model with
+`aurora_backend.backend`. The explicit operator packs strided inputs
+and supports integer or paired stride, padding and dilation, groups,
+depthwise filters and an optional bias. An example using groups follows.
+
+```python
+from aurora_conv import conv2d
+x = torch.randn(2, 4, 11, 15, requires_grad=True)
+w = torch.randn(6, 2, 3, 2, requires_grad=True)
+y = conv2d(x, w, groups=2, stride=(1, 2), padding=(2, 1), dilation=(2, 1))
+y.square().mean().backward()
+```
+
+The first backward pass computes only the requested input, filter and
+bias gradients with MIOpen. Higher-order differentiation uses PyTorch's
+differentiable CPU gradient functions when `create_graph=True`.
+The compiled path leaves unbatched input, string padding, empty tensors,
+autocast, unsupported dtypes and noncontiguous convolution input or
+weights with native PyTorch. Intermediate tensors still return to CPU
+between operators. No private PyTorch device type is registered.
+
+```sh
+PYTHONPATH=python python3 -B tests/test_conv.py
+PYTHONPATH=python python3 -B examples/train_conv.py
+```
+
+[The convolution classifier](../examples/train_conv.py) trains on three
+synthetic textures for eight SGD steps. The network uses a regular
+convolution, a grouped convolution and a linear layer. Every step compares
+output logits, loss, input and parameter gradients and updated weights to
+eager CPU execution. The test counts calls to the shared libraries and
+checks the final classifier on 30 new examples.

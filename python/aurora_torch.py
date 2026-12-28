@@ -34,6 +34,7 @@ def _bind(lib, name, *types):
 
 class _Backend:
     def __init__(self, directory):
+        self.directory = directory
         self.runtime = c.CDLL(str(directory / 'libaurora_hip.so'))
         self.blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
         self.malloc = _bind(self.runtime, 'hipMalloc', c.POINTER(P), S)
