@@ -1,0 +1,61 @@
+# Aurora HIP
+
+Run a subset of HIP compute programs on Apple Silicon Linux with Mesa
+Borealis. Aurora HIP translates kernels into Vulkan compute shaders,
+compiles the host program with a C++17 compiler and submits work through
+the system Vulkan driver. The project is experimental. It implements a
+source interface and its own module format. It cannot load AMD code
+objects or run an existing ROCm PyTorch wheel.
+
+## First run
+
+Use Linux with CMake 3.20+, a C++17 compiler, Python 3, glslc, Vulkan
+headers and loader, and a Vulkan 1.1 compute device with coherent,
+host-visible storage buffers. The examples run on the first compatible
+compute queue. No ROCm installation or model files are needed.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 3
+ctest --test-dir build --output-on-failure
+./build/vector_add
+./build/mlp
+tools/hipcc examples/vector_add.hip -o build/add
+./build/add
+```
+
+[Vector addition](examples/vector_add.hip) verifies 10,007 elements,
+including a partially occupied workgroup. The [training example](examples/mlp.hip)
+uses matrix multiplies and handwritten kernels for forward propagation,
+backpropagation and gradient updates. It compares the trained network's
+probabilities with a double-precision CPU implementation.
+
+Install under a private prefix to try the driver from another project.
+
+```sh
+cmake --install build --prefix "$PWD/build/prefix"
+export PATH="$PWD/build/prefix/bin:$PATH"
+hipcc examples/mlp.hip -lhipblas -o build/train
+./build/train
+```
+
+## Supported paths
+
+- [Driver](docs/driver.md) and [kernel language](docs/frontend.md).
+  Enable optional Clang HIP validation with `AURORA_HIP_VALIDATE_CLANG=1`.
+  This checks the kernel's syntax and selected conversions. Lowering
+  still uses the project's restricted expression translator.
+- [Runtime](docs/runtime.md) for memory, launches, streams, events and
+  runtime compilation. The [reduction](tests/reduce.hip) uses static
+  shared arrays, synchronization and integer atomic addition.
+- [hipBLAS](docs/blas.md) for FP32 vector and matrix operations.
+- [hipFFT](docs/fft.md) for 1D complex power-of-two transforms.
+
+## Scope
+
+This is a single-device implementation. It does not yet support general
+C++ device code, dynamic shared memory, vendor assembly, full ROCm
+libraries, Triton or PyTorch integration. Device buffers and shaders are
+trusted inputs. Keep accesses in bounds and verify new workloads against
+an independent reference. The examples test correctness and make no
+throughput claims.

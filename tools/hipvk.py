@@ -301,7 +301,7 @@ def host_launches(source, masked):
     return ''.join(parts) + source[start:]
 
 
-def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False):
+def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allow_host_only=False):
     """Visit compiled kernels in source order, optionally retaining host spans."""
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
     masked = NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
@@ -338,13 +338,13 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False):
             emit_host(source[start:marker.start()], masked[start:marker.start()])
         emit_kernel(name, args, words)
         start = end
-    if not names:
+    if not names and not allow_host_only:
         raise ValueError('no __global__ kernels found')
     if emit_host:
         emit_host(source[start:], masked[start:])
 
 
-def translate(source, *, validate=False):
+def translate(source, *, validate=False, allow_host_only=False):
     parts = ['#include <hip/hip_runtime.h>\n']
 
     def emit_host(text, masked):
@@ -353,7 +353,8 @@ def translate(source, *, validate=False):
     def emit_kernel(name, args, words):
         parts.append(wrapper(name, args, words))
 
-    compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate)
+    compile_kernels(source, emit_kernel, emit_host=emit_host, validate=validate,
+                    allow_host_only=allow_host_only)
     return ''.join(parts)
 
 

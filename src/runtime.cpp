@@ -334,6 +334,7 @@ const char* hipGetErrorName(hipError_t e) {
         CASE(hipErrorNoDevice);
         CASE(hipErrorInvalidDevice);
         CASE(hipErrorLaunchFailure);
+        CASE(hipErrorNotFound);
         CASE(hipErrorNotReady);
         CASE(hipErrorInvalidResourceHandle);
         CASE(hipErrorNotSupported);
@@ -346,8 +347,8 @@ const char* hipGetErrorString(hipError_t e) { return hipGetErrorName(e); }
 
 hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
-                          std::initializer_list<const void*> pointers,
-                          std::initializer_list<uint32_t> scalars) {
+                          const std::vector<const void*>& pointers,
+                          const std::vector<uint32_t>& scalars) {
     if (shared)
         return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
@@ -527,3 +528,4 @@ hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
                                r.props.limits.timestampPeriod, r.timestampBits);
     });
 }
+hipError_t aurora::recordError(hipError_t error) { return record(error); }

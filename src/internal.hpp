@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 
 namespace aurora {
+hipError_t recordError(hipError_t error);
 // The runtime holds its device mutex around all queue operations. Synchronize
 // before touching or freeing any mapped buffer that a dispatch might use.
 // Stream and event markers snapshot the last successful queue submission.

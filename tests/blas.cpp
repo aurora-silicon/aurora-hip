@@ -147,6 +147,46 @@ void vectors(hipblasHandle_t h) {
     CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST) == HIPBLAS_STATUS_SUCCESS);
 }
 
+void swap_and_rank_one(hipblasHandle_t h) {
+    Buffer x({1, 7, 2}), y({3, 8, 4, 8, 5}), a({1, 2, 9, 3, 4, 9, 5, 6, 9});
+    const float alpha = -2, zero = 0;
+    CHECK(hipblasSger(h, 2, 3, &alpha, x.ptr, -2, y.ptr, 2, a.ptr, 3) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSger(h, 2, 3, &zero, nullptr, -2, nullptr, 2, nullptr, 3) == HIPBLAS_STATUS_SUCCESS);
+    a.check({-11, -4, 9, -13, -4, 9, -15, -4, 9});
+    CHECK(hipblasSswap(h, 2, x.ptr, -2, y.ptr, 2) == HIPBLAS_STATUS_SUCCESS);
+    x.check({4, 7, 3});
+    y.check({2, 8, 1, 8, 5});
+    CHECK(hipblasSswap(h, 2, x.ptr, 3, y.ptr, 1) == HIPBLAS_STATUS_INVALID_VALUE);
+}
+
+void norms(hipblasHandle_t h) {
+    float out = 1;
+    CHECK(hipblasSnrm2(h, 4, nullptr, -1, &out) == HIPBLAS_STATUS_SUCCESS && out == 0);
+    CHECK(hipblasSasum(h, 4, nullptr, 0, &out) == HIPBLAS_STATUS_SUCCESS && out == 0);
+    Buffer small({-3, 99, 4}), dst({1, 1, 1});
+    CHECK(hipblasSasum(h, 2, small.ptr, 2, &out) == HIPBLAS_STATUS_SUCCESS && out == 7);
+    CHECK(hipblasSnrm2(h, 2, small.ptr, 2, &out) == HIPBLAS_STATUS_SUCCESS && out == 5);
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_DEVICE) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSnrm2(h, 2, small.ptr, 2, dst.ptr + 1) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSasum(h, 2, small.ptr, 2, dst.ptr + 2) == HIPBLAS_STATUS_SUCCESS);
+    dst.check({1, 5, 7});
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST) == HIPBLAS_STATUS_SUCCESS);
+
+    // Force separate blocks to hold large magnitudes. Squaring a single
+    // component directly would overflow or underflow even though the true
+    // norm is representable and normal in FP32.
+    for (float scale : {1.0e-30f, 1.0e30f}) {
+        Vector values(2049, 0);
+        values[1] = -3 * scale;
+        values[400] = 4 * scale;
+        Buffer v(values);
+        CHECK(hipblasSnrm2(h, int(values.size()), v.ptr, 1, &out) == HIPBLAS_STATUS_SUCCESS);
+        CHECK(std::abs(out / scale - 5) < 1e-5f);
+        CHECK(hipblasSasum(h, int(values.size()), v.ptr, 1, &out) == HIPBLAS_STATUS_SUCCESS);
+        CHECK(std::abs(out / scale - 7) < 1e-5f);
+    }
+}
+
 void gemv(hipblasHandle_t h) {
     // A = [[1, 3, 5], [2, 4, 6]] with a padding element after each column.
     Buffer a({1, 2, 9, 3, 4, 9, 5, 6, 9}), x({1, 9, 2, 9, 3}), y({3, 9, 4, 9, 5});
@@ -221,6 +261,8 @@ int main() {
     CHECK(hipblasGetStream(handle, &selected) == HIPBLAS_STATUS_SUCCESS && selected == stream);
     batched(handle);
     vectors(handle);
+    swap_and_rank_one(handle);
+    norms(handle);
     gemv(handle);
     edge_cases(handle);
     CHECK(hipblasSetStream(handle, nullptr) == HIPBLAS_STATUS_SUCCESS);

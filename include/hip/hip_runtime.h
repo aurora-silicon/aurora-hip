@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <initializer_list>
+#include <vector>
 
 struct dim3 {
     unsigned x, y, z;
@@ -21,6 +21,7 @@ enum hipError_t {
     hipErrorNoDevice = 100,
     hipErrorInvalidDevice = 101,
     hipErrorInvalidResourceHandle = 400,
+    hipErrorNotFound = 500,
     hipErrorNotReady = 600,
     hipErrorLaunchFailure = 719,
     hipErrorNotSupported = 801,
@@ -33,6 +34,8 @@ enum hipMemcpyKind {
     hipMemcpyDeviceToDevice,
     hipMemcpyDefault
 };
+using hipModule_t = struct ihipModule_t*;
+using hipFunction_t = struct ihipFunction_t*;
 using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
@@ -45,6 +48,13 @@ struct hipDeviceProp_t {
 };
 
 extern "C" {
+hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
+hipError_t hipModuleLoad(hipModule_t* module, const char* path);
+hipError_t hipModuleUnload(hipModule_t module);
+hipError_t hipModuleGetFunction(hipFunction_t* func, hipModule_t module, const char* name);
+hipError_t hipModuleLaunchKernel(hipFunction_t func, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned by, unsigned bz, unsigned shared,
+                                 hipStream_t stream, void** args, void** extra);
 hipError_t hipInit(unsigned flags);
 hipError_t hipGetDeviceCount(int* count);
 hipError_t hipGetDevice(int* device);
@@ -101,7 +111,7 @@ template <class T> uint32_t bits(T value) {
     return word;
 }
 hipError_t launch(dim3 grid, dim3 block, size_t shared, hipStream_t stream, const uint32_t* code,
-                  size_t bytes, std::initializer_list<const void*> pointers,
-                  std::initializer_list<uint32_t> scalars);
+                  size_t bytes, const std::vector<const void*>& pointers,
+                  const std::vector<uint32_t>& scalars);
 } // namespace aurora
 #define hipLaunchKernelGGL(kernel, ...) kernel(__VA_ARGS__)

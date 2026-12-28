@@ -35,12 +35,19 @@ hipblasStatus_t hipblasSaxpy(hipblasHandle_t handle, int n, const float* alpha,
 
 hipblasStatus_t hipblasScopy(hipblasHandle_t handle, int n, const float* x, int incx,
                              float* y, int incy);
+hipblasStatus_t hipblasSswap(hipblasHandle_t handle, int n, float* x, int incx,
+                             float* y, int incy);
 hipblasStatus_t hipblasSscal(hipblasHandle_t handle, int n, const float* alpha,
                              float* x, int incx);
 hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,
                             const float* y, int incy, float* result);
 
+hipblasStatus_t hipblasSasum(hipblasHandle_t handle, int n, const float* x, int incx, float* result);
+hipblasStatus_t hipblasSnrm2(hipblasHandle_t handle, int n, const float* x, int incx, float* result);
+
 // Matrices are column-major. Leading dimensions count elements, including padding.
+hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* alpha,
+                            const float* x, int incx, const float* y, int incy, float* a, int lda);
 hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
                              const float* alpha, const float* a, int lda, const float* x,
                              int incx, const float* beta, float* y, int incy);

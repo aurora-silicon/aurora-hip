@@ -1,0 +1,46 @@
+// Exercise the CUDA source subset without referencing HIP names.
+#include <cstdio>
+#include <cuda_runtime.h>
+
+__global__ void affine(float* data, unsigned n, float scale, float offset) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        data[i] = scale * data[i] + offset;
+}
+
+#define CHECK(call)                                                                                \
+    do {                                                                                           \
+        cudaError_t error = (call);                                                                \
+        if (error != cudaSuccess) {                                                                \
+            std::fprintf(stderr, "%s failed with %s\n", #call, cudaGetErrorString(error));         \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+int main() {
+    constexpr unsigned n = 257;
+    float host[n], *device = nullptr;
+    for (unsigned i = 0; i < n; ++i)
+        host[i] = float(i);
+
+    cudaDeviceProp props{};
+    CHECK(cudaGetDeviceProperties(&props, 0));
+    cudaStream_t stream;
+    cudaEvent_t ready;
+    CHECK(cudaStreamCreate(&stream));
+    CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    CHECK(cudaMalloc(&device, sizeof(host)));
+    CHECK(cudaMemcpy(device, host, sizeof(host), cudaMemcpyHostToDevice));
+    affine<<<dim3((n + 63) / 64), 64, 0, stream>>>(device, n, 2.0f, -3.0f);
+    CHECK(cudaGetLastError());
+    CHECK(cudaEventRecord(ready, stream));
+    CHECK(cudaEventSynchronize(ready));
+    CHECK(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost));
+    CHECK(cudaEventDestroy(ready));
+    CHECK(cudaStreamDestroy(stream));
+    CHECK(cudaFree(device));
+    for (unsigned i = 0; i < n; ++i)
+        if (host[i] != 2.0f * float(i) - 3.0f)
+            return 2;
+    std::printf("%s verified %u CUDA-source elements\n", props.name, n);
+}

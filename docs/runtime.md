@@ -1,0 +1,59 @@
+# Runtime architecture
+
+## Memory
+
+The runtime owns one Vulkan device. Each allocation owns one storage
+buffer backed by a persistent, host-visible, host-coherent mapping. Its
+host address is the handle passed to kernel wrappers. The launch code
+looks up the requested range, binds a descriptor for each buffer and
+packs 32-bit scalars into push constants. Interior kernel pointers must
+satisfy the device's storage buffer offset alignment. A binding cannot
+exceed the device's maximum storage buffer range. The BLAS wrappers
+represent subviews using scalar offsets.
+
+Use `hipMallocManaged` with `hipMemAttachGlobal` for direct CPU access.
+Synchronize the stream before reading or rewriting its results. Managed
+memory here uses coherent shared storage with no page migration.
+`hipMallocPitch` rounds rows up to a multiple of 128 bytes.
+`hipMemcpy2D` and `hipMemset2D` validate the complete region before
+touching the first row. Widths and pitches are byte counts. The caller
+owns the validity and size of ordinary host memory.
+
+## Execution
+
+Kernel launches return after submission. All streams submit to one
+ordered Vulkan compute queue. They provide ordering, with no promise
+of concurrent execution. A stream tracks its last submission and the
+default stream's dependencies. Events capture a submission sequence
+number. Re-recording an event leaves prior waits intact. Timed events
+use GPU query pools when the selected queue exposes valid timestamp
+bits. Measure durations shorter than one wrap of the hardware counter.
+`hipEventDisableTiming` avoids timestamp work.
+
+Each pending submission retains its command pool, descriptor pool,
+pipeline or query objects and fence. A 16-entry cache keys compute
+pipelines on shader words, block dimensions and parameter layout.
+At 32 pending submissions the runtime waits for the oldest fence to
+bound resource use. Event and stream queries poll the relevant fences.
+Synchronous copies and frees wait for pending work. Aligned
+device-to-device asynchronous copies and fills use transfer commands.
+Pageable host transfers and unaligned operations complete synchronously.
+
+## Runtime compilation
+
+See [the module test](../tests/rtc.cpp). Use `hiprtcCreateProgram`,
+`hiprtcCompileProgram` and `hiprtcGetCode` to generate a NUL-terminated
+Aurora image. Put the installed tools on PATH or set
+`AURORA_HIPRTC_COMPILER` to the absolute path of
+[hiprtc-compile](../tools/hiprtc-compile). The helper reads source from
+standard input. Compiler diagnostics are available through the program
+log API. Only the default language mode and `--std=c++17` are accepted.
+Virtual headers are unsupported.
+
+Load an image with `hipModuleLoadData`, look up a kernel by source name,
+and pass an array of addresses of argument values to
+`hipModuleLaunchKernel`. Packed extra parameters are unsupported.
+`hipModuleLoad` reads a text bundle produced by redirecting the helper's
+standard output. Use only trusted compiler output. Module unloading
+invalidates its function handles while already submitted work retains
+its Vulkan resources.

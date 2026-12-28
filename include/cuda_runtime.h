@@ -1,0 +1,71 @@
+#pragma once
+
+// Source aliases for the Aurora HIP subset. Preserve the typed allocation
+// overloads and default arguments of the underlying C++ declarations.
+#include <hip/hip_runtime.h>
+
+using cudaError_t = hipError_t;
+using cudaMemcpyKind = hipMemcpyKind;
+using cudaDeviceProp = hipDeviceProp_t;
+using cudaStream_t = hipStream_t;
+using cudaEvent_t = hipEvent_t;
+
+inline constexpr auto cudaSuccess = hipSuccess;
+inline constexpr auto cudaErrorInvalidValue = hipErrorInvalidValue;
+inline constexpr auto cudaErrorMemoryAllocation = hipErrorOutOfMemory;
+inline constexpr auto cudaErrorInitializationError = hipErrorInitializationError;
+inline constexpr auto cudaErrorInvalidConfiguration = hipErrorInvalidConfiguration;
+inline constexpr auto cudaErrorInvalidDevicePointer = hipErrorInvalidDevicePointer;
+inline constexpr auto cudaErrorInvalidMemcpyDirection = hipErrorInvalidMemcpyDirection;
+inline constexpr auto cudaErrorNoDevice = hipErrorNoDevice;
+inline constexpr auto cudaErrorInvalidDevice = hipErrorInvalidDevice;
+inline constexpr auto cudaErrorInvalidResourceHandle = hipErrorInvalidResourceHandle;
+inline constexpr auto cudaErrorNotReady = hipErrorNotReady;
+inline constexpr auto cudaErrorLaunchFailure = hipErrorLaunchFailure;
+inline constexpr auto cudaErrorNotSupported = hipErrorNotSupported;
+inline constexpr auto cudaErrorUnknown = hipErrorUnknown;
+
+inline constexpr auto cudaMemcpyHostToHost = hipMemcpyHostToHost;
+inline constexpr auto cudaMemcpyHostToDevice = hipMemcpyHostToDevice;
+inline constexpr auto cudaMemcpyDeviceToHost = hipMemcpyDeviceToHost;
+inline constexpr auto cudaMemcpyDeviceToDevice = hipMemcpyDeviceToDevice;
+inline constexpr auto cudaMemcpyDefault = hipMemcpyDefault;
+inline constexpr auto cudaMemAttachGlobal = hipMemAttachGlobal;
+inline constexpr auto cudaEventDefault = hipEventDefault;
+inline constexpr auto cudaEventBlockingSync = hipEventBlockingSync;
+inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
+
+#define cudaGetDeviceCount hipGetDeviceCount
+#define cudaGetDevice hipGetDevice
+#define cudaSetDevice hipSetDevice
+#define cudaGetDeviceProperties hipGetDeviceProperties
+#define cudaMalloc hipMalloc
+#define cudaMallocManaged hipMallocManaged
+#define cudaMallocPitch hipMallocPitch
+#define cudaFree hipFree
+#define cudaMemcpy hipMemcpy
+#define cudaMemcpy2D hipMemcpy2D
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemset hipMemset
+#define cudaMemset2D hipMemset2D
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaStreamCreate hipStreamCreate
+#define cudaStreamDestroy hipStreamDestroy
+#define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamQuery hipStreamQuery
+#define cudaEventCreate hipEventCreate
+#define cudaEventCreateWithFlags hipEventCreateWithFlags
+#define cudaEventDestroy hipEventDestroy
+#define cudaEventRecord hipEventRecord
+#define cudaEventElapsedTime hipEventElapsedTime
+#define cudaEventQuery hipEventQuery
+#define cudaEventSynchronize hipEventSynchronize
+#define cudaGetLastError hipGetLastError
+#define cudaPeekAtLastError hipPeekAtLastError
+#define cudaGetErrorName hipGetErrorName
+#define cudaGetErrorString hipGetErrorString
+
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned flags = 0) {
+    return hipStreamWaitEvent(stream, event, flags);
+}

@@ -68,6 +68,28 @@ int main() {
         run(driver, 'driver.o', '-lhipblas', '-o', 'test_driver')
         run(cwd / 'test_driver')
 
+        run(driver, ROOT / 'tests' / 'cuda.cu', '-lcudart', '-o', 'test_cuda')
+        run(cwd / 'test_cuda')
+
+        # A host-only CUDA file receives the runtime header automatically.
+        # Use both spellings of -l and make every library supply a symbol.
+        (cwd / 'libraries.cu').write_text(r'''
+#include <hip/hiprtc.h>
+#include <hipblas/hipblas.h>
+#include <hipfft/hipfft.h>
+int main() {
+    hipfftHandle plan;
+    hipblasHandle_t blas;
+    if (hipfftPlan1d(&plan, 8, HIPFFT_C2C, 1) || hipfftDestroy(plan)) return 1;
+    if (hipblasCreate(&blas) || hipblasDestroy(blas)) return 2;
+    if (!hiprtcGetErrorString(HIPRTC_SUCCESS)) return 3;
+    return cudaDeviceSynchronize() != cudaSuccess;
+}
+''')
+        run(driver, '-lhiprtc', '-l', 'hipfft', 'libraries.cu', '-lamdhip64',
+            '-lhipblas', '-lhipfft', '-o', 'test_libraries')
+        run(cwd / 'test_libraries')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

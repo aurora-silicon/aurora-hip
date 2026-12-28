@@ -7,9 +7,13 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | Routine | Operation | Increments |
 | --- | --- | --- |
 | `hipblasScopy` | y = x | Signed, nonzero |
+| `hipblasSswap` | Exchange x and y | Signed, nonzero |
 | `hipblasSscal` | x = αx | Positive, otherwise a no-op |
 | `hipblasSaxpy` | y = αx + y | Signed, nonzero |
 | `hipblasSdot` | result = xᵀy | Signed, nonzero |
+| `hipblasSasum` | Sum of absolute values | Positive, otherwise returns zero |
+| `hipblasSnrm2` | Euclidean norm | Positive, otherwise returns zero |
+| `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
@@ -35,14 +39,19 @@ with `hipblasDestroy` to release any temporary reduction storage.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
-  dot result. The default is `HIPBLAS_POINTER_MODE_HOST`.
+  reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Input scalars in
   device mode are copied to the host and the stream is synchronized to
-  prepare push constants. A host dot result also waits for its copy.
+  prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
   allocation must fit a Vulkan storage buffer descriptor. Shaders use
   32-bit element indices. The reduction tree can change rounding compared
   with a sequential CPU implementation.
+
+DOT, ASUM and NRM2 use a tree reduction in shared memory. Long vectors
+use a second GPU launch to combine partials. NRM2 keeps the largest
+magnitude and a scaled sum of squares per partial so large and small
+inputs avoid intermediate overflow or underflow.
 
 The implementation covers these source APIs only. It does not load ROCm
 binaries or implement mixed precision. [The tests](../tests/blas.cpp)

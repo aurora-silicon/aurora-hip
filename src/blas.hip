@@ -5,6 +5,7 @@
 
 namespace {
 constexpr unsigned max_partials = 512;
+constexpr unsigned result_slot = 2 * max_partials; // NRM2 writes two floats per partial.
 
 struct Context {
     hipStream_t stream = nullptr;
@@ -92,17 +93,29 @@ hipblasStatus_t transform(Context* ctx, int n, float scale, const float* x, int 
                                      n, scale, vx.base, vx.offset, incx, vy.base, vy.offset, incy, add));
 }
 
-// The first launch writes one partial dot product per block. A second launch
+__global__ void swap_kernel(unsigned n, float* x, unsigned x0, unsigned incx,
+                            float* y, unsigned y0, unsigned incy) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+        unsigned xi = x0 + i * incx;
+        unsigned yi = y0 + i * incy;
+        float temp = x[xi];
+        x[xi] = y[yi];
+        y[yi] = temp;
+    }
+}
+
+// The first launch writes one partial sum per block. A second launch
 // sums those partials without floating-point atomics or a CPU reduction.
 __global__ void reduce_kernel(unsigned n, const float* x, unsigned x0, unsigned incx,
-                              const float* y, unsigned y0, unsigned incy, unsigned product,
+                              const float* y, unsigned y0, unsigned incy, unsigned op,
                               float* result, unsigned start) {
     __shared__ float sums[128];
     unsigned lane = threadIdx.x;
     float sum = 0.0f;
     for (unsigned i = blockIdx.x * blockDim.x + lane; i < n; i += blockDim.x * gridDim.x) {
         float term = x[x0 + i * incx];
-        if (product != 0u) term *= y[y0 + i * incy];
+        if (op == 1u) term *= y[y0 + i * incy];
+        if (op == 2u) term = fabsf(term);
         sum += term;
     }
     sums[lane] = sum;
@@ -112,6 +125,107 @@ __global__ void reduce_kernel(unsigned n, const float* x, unsigned x0, unsigned 
         __syncthreads();
     }
     if (lane == 0u) result[start + blockIdx.x] = sums[0];
+}
+
+// A norm partial is represented as scale² * ssq. Rescale the smaller
+// partial before adding, so squaring a finite input never overflows.
+__global__ void norm_kernel(unsigned n, const float* x, unsigned x0, unsigned incx,
+                            unsigned partials, float* result, unsigned start) {
+    __shared__ float scales[128];
+    __shared__ float sums[128];
+    unsigned lane = threadIdx.x;
+    float scale = 0.0f;
+    float ssq = 0.0f;
+    for (unsigned i = blockIdx.x * blockDim.x + lane; i < n; i += blockDim.x * gridDim.x) {
+        float other = fabsf(x[x0 + i * incx]);
+        float weight = other == 0.0f ? 0.0f : 1.0f;
+        if (partials != 0u) weight = x[x0 + i * incx + 1u];
+        if (other > scale) {
+            float ratio = scale / other;
+            ssq = weight + ssq * ratio * ratio;
+            scale = other;
+        } else if (scale == other) {
+            ssq += weight;
+        } else {
+            float ratio = other / scale;
+            ssq += weight * ratio * ratio;
+        }
+    }
+    scales[lane] = scale;
+    sums[lane] = ssq;
+    __syncthreads();
+    for (unsigned step = 64u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            float other = scales[lane + step];
+            float weight = sums[lane + step];
+            if (other > scale) {
+                float ratio = scale / other;
+                ssq = weight + ssq * ratio * ratio;
+                scale = other;
+            } else if (scale == other) {
+                ssq += weight;
+            } else {
+                float ratio = other / scale;
+                ssq += weight * ratio * ratio;
+            }
+            scales[lane] = scale;
+            sums[lane] = ssq;
+        }
+        __syncthreads();
+    }
+    if (lane == 0u) {
+        if (gridDim.x == 1u) result[start] = scale * sqrtf(ssq);
+        else {
+            result[start + 2u * blockIdx.x] = scale;
+            result[start + 2u * blockIdx.x + 1u] = ssq;
+        }
+    }
+}
+
+enum class Reduction : unsigned { Sum, Dot, Absolute, Norm };
+
+hipblasStatus_t reduce(hipblasHandle_t handle, Reduction op, int n, const float* x, int incx,
+                       const float* y, int incy, float* result) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!result) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    bool host = ctx->mode == HIPBLAS_POINTER_MODE_HOST;
+    if (n <= 0 || (op != Reduction::Dot && incx <= 0)) {
+        if (!host) return status(hipMemsetAsync(result, 0, sizeof(float), ctx->stream));
+        *result = 0;
+        return HIPBLAS_STATUS_SUCCESS;
+    }
+    View vx, dst{};
+    if (!vector_view(x, n, incx, vx) || (!host && !view(result, 0, dst)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    View vy = vx;
+    if (op == Reduction::Dot && !vector_view(y, n, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    unsigned count = std::min(max_partials, groups(n, 512));
+    if ((host || count > 1) && !ctx->workspace) {
+        auto err = hipMalloc(&ctx->workspace, (result_slot + 1) * sizeof(float));
+        if (err != hipSuccess) return status(err);
+    }
+    if (host) dst = {ctx->workspace, result_slot};
+    View partial = count == 1 ? dst : View{ctx->workspace, 0};
+    auto pass = [&](bool first, View dest) {
+        dim3 grid(first ? count : 1u);
+        unsigned length = first ? static_cast<unsigned>(n) : count;
+        View src = first ? vx : partial;
+        if (op == Reduction::Norm) {
+            return hipLaunchKernelGGL(norm_kernel, grid, dim3(128), 0, ctx->stream, length, src.base,
+                                      src.offset, first ? incx : 2, !first, dest.base, dest.offset);
+        }
+        unsigned mode = static_cast<unsigned>(first ? op : Reduction::Sum);
+        return hipLaunchKernelGGL(reduce_kernel, grid, dim3(128), 0, ctx->stream, length, src.base,
+                                  src.offset, first ? incx : 1, vy.base, vy.offset, incy, mode,
+                                  dest.base, dest.offset);
+    };
+    auto err = pass(true, partial);
+    if (err == hipSuccess && count > 1) err = pass(false, dst);
+    if (err != hipSuccess) return status(err);
+    if (!host) return HIPBLAS_STATUS_SUCCESS;
+    err = hipMemcpyAsync(result, dst.base + dst.offset, sizeof(float), hipMemcpyDeviceToHost, ctx->stream);
+    return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
 }
 
 bool operation(hipblasOperation_t op) {
@@ -234,39 +348,47 @@ hipblasStatus_t hipblasSscal(hipblasHandle_t handle, int n, const float* alpha, 
     return transform(static_cast<Context*>(handle), n, scale, x, incx, x, incx, false);
 }
 
+hipblasStatus_t hipblasSswap(hipblasHandle_t handle, int n, float* x, int incx, float* y, int incy) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (n <= 0) return HIPBLAS_STATUS_SUCCESS;
+    View vx, vy;
+    if (!vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    return status(hipLaunchKernelGGL(swap_kernel, dim3(groups(n, 128)), dim3(128), 0, stream,
+                                     n, vx.base, vx.offset, incx, vy.base, vy.offset, incy));
+}
+
 hipblasStatus_t hipblasSdot(hipblasHandle_t handle, int n, const float* x, int incx,
                             const float* y, int incy, float* result) {
+    return reduce(handle, Reduction::Dot, n, x, incx, y, incy, result);
+}
+
+hipblasStatus_t hipblasSasum(hipblasHandle_t handle, int n, const float* x, int incx, float* result) {
+    return reduce(handle, Reduction::Absolute, n, x, incx, nullptr, 0, result);
+}
+
+hipblasStatus_t hipblasSnrm2(hipblasHandle_t handle, int n, const float* x, int incx, float* result) {
+    return reduce(handle, Reduction::Norm, n, x, incx, nullptr, 0, result);
+}
+
+hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* alpha,
+                            const float* x, int incx, const float* y, int incy, float* a, int lda) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
-    if (!result) return HIPBLAS_STATUS_INVALID_VALUE;
-    auto ctx = static_cast<Context*>(handle);
-    bool host = ctx->mode == HIPBLAS_POINTER_MODE_HOST;
-    if (n <= 0) {
-        if (!host) return status(hipMemsetAsync(result, 0, sizeof(float), ctx->stream));
-        *result = 0;
-        return HIPBLAS_STATUS_SUCCESS;
-    }
-    View vx, vy, dst{};
-    if (!vector_view(x, n, incx, vx) || !vector_view(y, n, incy, vy) ||
-        (!host && !view(result, 0, dst))) return HIPBLAS_STATUS_INVALID_VALUE;
-    unsigned count = std::min(max_partials, groups(n, 512));
-    if ((host || count > 1) && !ctx->workspace) {
-        auto err = hipMalloc(&ctx->workspace, (max_partials + 1) * sizeof(float));
-        if (err != hipSuccess) return status(err);
-    }
-    if (host) dst = {ctx->workspace, max_partials};
-    View partial = count == 1 ? dst : View{ctx->workspace, 0};
-    auto err = hipLaunchKernelGGL(reduce_kernel, dim3(count), dim3(128), 0, ctx->stream, n,
-                                  vx.base, vx.offset, incx, vy.base, vy.offset, incy, 1,
-                                  partial.base, partial.offset);
-    if (err != hipSuccess) return status(err);
-    if (count > 1) {
-        err = hipLaunchKernelGGL(reduce_kernel, dim3(1), dim3(128), 0, ctx->stream, count,
-                                 partial.base, 0, 1, partial.base, 0, 1, 0, dst.base, dst.offset);
-        if (err != hipSuccess) return status(err);
-    }
-    if (!host) return HIPBLAS_STATUS_SUCCESS;
-    err = hipMemcpyAsync(result, dst.base + dst.offset, sizeof(float), hipMemcpyDeviceToHost, ctx->stream);
-    return status(err == hipSuccess ? hipStreamSynchronize(ctx->stream) : err);
+    if (m < 0 || n < 0 || lda < std::max(1, m) || !incx || !incy)
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    float scale;
+    auto err = scalar(handle, alpha, scale);
+    if (err != HIPBLAS_STATUS_SUCCESS || scale == 0) return err;
+    View vx, vy, va;
+    if (!vector_view(x, m, incx, vx) || !vector_view(y, n, incy, vy) ||
+        !view(a, last_element(m, n, lda), va)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    dim3 grid(groups(m, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(sgemm_kernel, grid, dim3(16, 8), 0, stream, m, n, 1, scale,
+                                     vx.base, vx.offset, incx, 0, vy.base, vy.offset, 0, incy,
+                                     1, va.base, va.offset, 1, lda, 1, 0, 0, 0));
 }
 
 hipblasStatus_t hipblasSgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,

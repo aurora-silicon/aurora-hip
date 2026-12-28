@@ -14,11 +14,12 @@ import hipvk
 BINDIR = Path(__file__).resolve().parent
 PREFIX = BINDIR.parent
 VERSION = 'Aurora HIP hipcc (experimental, Vulkan 1.1)'
-HELP = """Usage: hipcc [host compiler options] [-c] input.hip ... [-lhipblas] [-o output]
+HELP = """Usage: hipcc [host options] [-c] input.hip|input.cu ... [-lLIB] [-o output]
 
-Translate .hip kernels, then compile or link with the host C++ compiler.
+Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
-runtime by default. Add -lhipblas for the Aurora hipBLAS subset.
+runtime by default. Add -lhipblas or -lhipfft for the corresponding
+libraries. -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
 Environment:
   CXX                   host C++ compiler (default c++)
@@ -31,6 +32,7 @@ WITH_VALUE = {
     '-imacros', '-isysroot', '--sysroot', '-L', '-l', '-MF', '-MT', '-MQ',
     '-Xcompiler', '-Xlinker', '-Xpreprocessor', '-Xassembler', '-target', '-B',
 }
+LIBRARIES = {'hipblas', 'hipfft', 'hiprtc', 'amdhip64', 'cudart'}
 NO_LINK = {'-c', '-S', '-E', '-fsyntax-only', '-M', '-MM'}
 
 
@@ -39,19 +41,25 @@ def library_dir():
     return Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve()
 
 
-def link_libraries(blas):
+def link_libraries(requested):
     directory = library_dir()
     result = []
-    for name in (['aurora_hipblas', 'aurora_hip'] if blas else ['aurora_hip']):
+    # Place the runtime last so dependencies from either archive resolve.
+    libraries = ['aurora_' + lib for lib in ('hipblas', 'hipfft') if lib in requested]
+    needs_rpath = False
+    for name in libraries + ['aurora_hip']:
         archive = directory / f'lib{name}.a'
         shared = directory / f'lib{name}.so'
         if archive.is_file():
             result.append(str(archive))
         elif shared.is_file():
-            result.extend([str(shared), '-Xlinker', '-rpath', '-Xlinker', str(directory)])
+            result.append(str(shared))
+            needs_rpath = True
         else:
             raise ValueError(f'missing {archive} or {shared.name}. Build Aurora HIP or '
                              'set AURORA_HIP_BUILD_DIR to the library directory')
+    if needs_rpath:
+        result.extend(['-Xlinker', '-rpath', '-Xlinker', str(directory)])
     return result + ['-lvulkan']
 
 
@@ -59,7 +67,9 @@ def lower(path, directory):
     directory.mkdir()
     target = directory / (path.stem + '.cpp')
     try:
-        target.write_text(hipvk.translate(path.read_text()))
+        cuda = path.suffix == '.cu'
+        header = '#include <cuda_runtime.h>\n' if cuda else ''
+        target.write_text(header + hipvk.translate(path.read_text(), allow_host_only=cuda))
     except (ValueError, OSError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
     return ['-iquote', str(path.resolve().parent), str(target)]
@@ -71,19 +81,19 @@ def command(args, temp):
         raise ValueError('empty CXX command')
     result = compiler + ['-std=c++17', '-I', str(PREFIX / 'include')]
     link = True
-    blas = False
+    requested = set()
     output = None
     sources = []
     tokens = iter(args)
     for arg in tokens:
-        if arg == '-lhipblas':
-            blas = True
+        if arg.startswith('-l') and arg[2:] in LIBRARIES:
+            requested.add(arg[2:])
         elif arg in WITH_VALUE:
             value = next(tokens, None)
             if value is None:
                 raise ValueError(f'{arg} requires a value')
-            if arg == '-l' and value == 'hipblas':
-                blas = True
+            if arg == '-l' and value in LIBRARIES:
+                requested.add(value)
                 continue
             if arg == '-o':
                 output = value
@@ -94,12 +104,12 @@ def command(args, temp):
             if arg.startswith('-o') and len(arg) > 2:
                 output = arg[2:]
             if arg.startswith(('-x', '--offload-arch', '--amdgpu-target')):
-                raise ValueError(f'unsupported option {arg}. Use .hip inputs for Vulkan kernels')
+                raise ValueError(f'unsupported option {arg}. Use .hip or .cu inputs for Vulkan kernels')
             result.append(arg)
         else:
             path = Path(arg)
             sources.append(path)
-            if path.suffix == '.hip':
+            if path.suffix in ('.hip', '.cu'):
                 result.extend(lower(path, temp / str(len(sources))))
             else:
                 result.append(arg)
@@ -108,7 +118,7 @@ def command(args, temp):
     if output and any(Path(output).resolve() == source.resolve() for source in sources):
         raise ValueError('output would overwrite an input file')
     if link:
-        result.extend(link_libraries(blas))
+        result.extend(link_libraries(requested))
     return result
 
 

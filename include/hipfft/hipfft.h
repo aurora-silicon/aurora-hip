@@ -1,0 +1,31 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+// Single-precision complex arrays are packed real, imaginary, real, imaginary.
+struct alignas(8) hipfftComplex {
+    float x, y;
+};
+using hipfftHandle = struct AuroraFftPlan*;
+enum hipfftType { HIPFFT_C2C = 0x29 };
+enum hipfftResult {
+    HIPFFT_SUCCESS = 0,
+    HIPFFT_INVALID_PLAN = 1,
+    HIPFFT_ALLOC_FAILED = 2,
+    HIPFFT_INVALID_TYPE = 3,
+    HIPFFT_INVALID_VALUE = 4,
+    HIPFFT_INTERNAL_ERROR = 5,
+    HIPFFT_EXEC_FAILED = 6,
+    HIPFFT_SETUP_FAILED = 7,
+    HIPFFT_INVALID_SIZE = 8,
+    HIPFFT_NOT_SUPPORTED = 16
+};
+constexpr int HIPFFT_FORWARD = -1, HIPFFT_BACKWARD = 1, HIPFFT_INVERSE = HIPFFT_BACKWARD;
+
+extern "C" {
+hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch);
+hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream);
+hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComplex* output,
+                           int direction);
+hipfftResult hipfftDestroy(hipfftHandle plan);
+}

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,30 @@ import hipvk
 
 
 class Frontend(unittest.TestCase):
+    def test_runtime_compiler(self):
+        tool = Path(__file__).resolve().parents[1] / 'tools' / 'hiprtc-compile'
+
+        def compile_source(text):
+            return subprocess.run([tool], input=text, text=True, capture_output=True)
+
+        first = 'extern "C" __global__ void scale(float x, float* a) { a[0] *= x; }'
+        second = '__global__ void copy(const int* a, int* b, int i) { b[i] = a[i]; }'
+        result = compile_source(first + '\n' + second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertRegex(result.stdout, r'^AURORA_HIP_1\nscale sp 07230203(?:[0-9a-f]{8})+\n'
+                                        r'copy pps 07230203(?:[0-9a-f]{8})+\n\Z')
+        for text, message in [
+            (first + '\n' + first, 'duplicate kernel name scale'),
+            (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
+            ('// no kernels', 'no __global__ kernels found'),
+        ]:
+            with self.subTest(text=text):
+                result = compile_source(text)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(message, result.stderr)
+
     def test_argument_order_and_builtins(self):
         args = hipvk.arguments('float scale, const float *a, unsigned int n, float* out')
         source = hipvk.shader(args, """

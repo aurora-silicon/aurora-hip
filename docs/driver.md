@@ -1,7 +1,7 @@
 # Using hipcc
 
-The Aurora driver translates `.hip` files through [hipvk](frontend.md) and
-runs a host C++ compiler. It builds ordinary Linux programs with embedded
+The Aurora driver translates `.hip` and `.cu` files through
+[hipvk](frontend.md) and runs a host C++ compiler. It builds ordinary Linux programs with embedded
 SPIR-V. The executable requires Vulkan and a compute-capable driver. The
 build host also needs Python 3, `glslc`, a C++17 compiler and Vulkan
 development files.
@@ -23,12 +23,42 @@ tools/hipcc tests/blas.cpp -lhipblas -o build/my_blas
 ```
 
 The driver adds the Aurora header directory, C++17, the Aurora HIP
-runtime and Vulkan. Use `-lhipblas` at link time to select Aurora's BLAS
-library. Ordinary compiler options such as `-I`, `-D`, `-g` and `-O2`
-apply to host compilation. Shader translation happens before the C++
-preprocessor. Keep kernel definitions in `.hip` files and host-only code
-in ordinary C++ files. Use separate compile steps for sources with
-conflicting local header names.
+runtime and Vulkan. Ordinary compiler options such as `-I`, `-D`, `-g`
+and `-O2` apply to host compilation. Shader translation happens before
+the C++ preprocessor. Keep kernel definitions in `.hip` or `.cu` files.
+Use separate compile steps for sources with conflicting local header names.
+
+## Library selection
+
+| Link flag | Aurora implementation |
+| --- | --- |
+| `-lhipblas` | `libaurora_hipblas` |
+| `-lhipfft` | `libaurora_hipfft` |
+| `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
+
+Combine these flags as needed. The driver resolves both `-lhipfft` and
+`-l hipfft`, removes duplicate requests and links the runtime last. It
+prefers static archives when both formats exist. For shared libraries
+it adds the selected directory to the executable's runtime search path.
+
+## CUDA source subset
+
+```sh
+tools/hipcc tests/cuda.cu -o build/my_cuda
+build/my_cuda
+```
+
+For `.cu` files the driver includes [cuda_runtime.h](../include/cuda_runtime.h)
+automatically. Host-only files are accepted too. The header aliases
+common device queries, memory operations, streams, events, error codes
+and synchronization calls to Aurora HIP. The [CUDA test](../tests/cuda.cu)
+shows a triple-chevron launch on a named stream.
+
+The same kernel subset and execution limits apply to both file types.
+Device properties expose the fields implemented by Aurora. Diagnostic
+strings use HIP names. This source interface cannot load CUDA binaries,
+PTX or NVIDIA libraries. Avoid NVCC flags, CUDA-specific intrinsics and
+preprocessor logic that depends on NVIDIA architecture macros.
 
 ## Layout and configuration
 
