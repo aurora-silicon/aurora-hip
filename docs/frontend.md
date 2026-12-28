@@ -363,10 +363,12 @@ checks rejection of misaligned launches.
 
 ## Integer atomics
 
-These operations act on writable 32-bit signed or unsigned integers in
-device buffers and shared arrays. Each call returns the value held at
-the address **before** the operation. Match operand signedness to the
-destination, including for comparisons in `atomicMin` and `atomicMax`.
+These operations act on writable 32-bit integers in device buffers
+and shared arrays. The increment and decrement operations require
+unsigned storage. The others support signed and unsigned storage.
+Each call returns the value held at the address **before** the operation.
+Match operand signedness to the destination, including for comparisons
+in `atomicMin` and `atomicMax`.
 
 | Call | Update |
 | --- | --- |
@@ -375,16 +377,25 @@ destination, including for comparisons in `atomicMin` and `atomicMax`.
 | `atomicAnd(p, x)`, `atomicOr(p, x)`, `atomicXor(p, x)` | Apply the corresponding bitwise operation |
 | `atomicExch(p, x)` | Replace the value with `x` |
 | `atomicCAS(p, compare, x)` | Replace the value with `x` only if the old value equals `compare` |
+| `atomicInc(p, limit)` | Store zero if `old >= limit`, otherwise store `old + 1` |
+| `atomicDec(p, limit)` | Store `limit` if `old == 0` or `old > limit`, otherwise store `old - 1` |
+
+For example, a counter initialized to zero with `atomicInc(p, 3u)`
+returns 0, 1, 2, 3, 0 in successive calls. With `atomicDec(p, 3u)`
+it returns 0, 3, 2, 1, 0. Both operations use a 32-bit compare-and-swap
+loop. The caller's indices and limit are evaluated once, even if another
+thread updates the counter and the operation retries.
 
 Use `&buffer[i]` for a device element or `&tile[row][col]` for a shared
 element. A bare buffer pointer or one-dimensional shared array addresses
 element zero. Pointer arithmetic, read-only storage and private local
-arrays are unsupported. Each operation
-provides atomicity for its addressed word. Use `__syncthreads()` when
-a block must finish initializing shared memory before concurrent access.
+arrays are unsupported. Each operation provides atomicity for its addressed
+word. Use `__syncthreads()` when a block must finish initializing shared
+memory before concurrent access.
 
 The [atomic test](../tests/atomics.hip) checks both CAS outcomes, signed
-and unsigned limits, subviews and concurrent ticket allocation. The
+and unsigned limits, subviews, counter wraparound and concurrent
+ticket allocation in global and shared memory. The
 [reduction test](../tests/reduce.hip) combines partial sums across blocks.
 
 ## FP32 atomic addition

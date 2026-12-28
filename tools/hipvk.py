@@ -232,7 +232,12 @@ def argument_pattern(types):
 
 
 ARGUMENT = argument_pattern(rf'{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}')
+COUNTER_OPS = {
+    'atomicInc': 'expected >= limit ? 0u : expected + 1u',
+    'atomicDec': '(expected == 0u || expected > limit) ? limit : expected - 1u',
+}
 ATOMICS = {
+    **{name: 'hipvk_' + name for name in COUNTER_OPS},
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
     'atomicMin': 'atomicMin', 'atomicMax': 'atomicMax',
     'atomicAnd': 'atomicAnd', 'atomicOr': 'atomicOr', 'atomicXor': 'atomicXor',
@@ -451,7 +456,8 @@ def clang_preamble():
     for name, (result, params, _) in PACKED_OPS.items():
         lines.append(f'__device__ {result} {name}({", ".join(params)});')
     for name in ATOMICS:
-        for kind in ('int', 'unsigned'):
+        kinds = ('unsigned',) if name in COUNTER_OPS else ('int', 'unsigned')
+        for kind in kinds:
             values = f'{kind}, {kind}' if name == 'atomicCAS' else kind
             lines.append(f'__device__ {kind} {name}({kind}*, {values});')
     for name in SHUFFLES:
@@ -656,12 +662,41 @@ def float_atomic_helper(name, offset):
 }}"""
 
 
+def counter_helper(operation, name, target):
+    # GLSL atomics need an actual buffer or shared lvalue. A function with
+    # an inout parameter would operate on a private copy instead. Pass the
+    # indices by value so retries never repeat caller-side effects.
+    indices = [f'i{axis}' for axis in range(target.rank)]
+    parameters = ', '.join('uint ' + index for index in indices)
+    if target.offset:
+        indices[0] = f'{target.offset} + {indices[0]}'
+    address = f'v_{name}' + ''.join(f'[{index}]' for index in indices)
+    return f"""uint {ATOMICS[operation]}_{name}({parameters}, uint limit) {{
+    uint observed = 0u;
+    uint expected;
+    do {{
+        expected = observed;
+        uint desired = {COUNTER_OPS[operation]};
+        observed = atomicCompSwap({address}, expected, desired);
+    }} while (observed != expected);
+    return expected;
+}}"""
+
+
 def atomic_call(body, start, name, storage, helpers, masks):
     args, end = call_arguments(body, start, name)
     arity = 3 if name == 'atomicCAS' else 2
     if len(args) != arity or not all(args):
         raise ValueError(f'{name} requires {arity} arguments')
     address, target = atomic_address(args[0], storage)
+    if name in COUNTER_OPS:
+        if target.readonly or target.shader_type != 'uint':
+            raise ValueError(f'{name} requires a writable unsigned 32-bit address')
+        pointer = address.split('[', 1)[0].strip()
+        indices = checked_indices(address, len(pointer), pointer, target)
+        operands = [f'uint({lower_body(expr, storage, helpers, masks)})'
+                    for expr in [*indices, args[1]]]
+        return f'{ATOMICS[name]}_{pointer}({", ".join(operands)})', end
     if target.shader_type == 'float':
         if name != 'atomicAdd' or not target.float_atomic or target.readonly:
             raise ValueError(f'{name}: only atomicAdd on writable float device buffers is supported')
@@ -970,11 +1005,12 @@ def shared_extent(name, text):
     return size
 
 
-def check_shared_access(body, pos, name, storage):
+def checked_indices(body, pos, name, storage):
     # Leave lowering of the indices to the normal expression pass so
     # nested descriptor lookups retain their own subview offsets.
     opening = re.compile(r'\s*\[')
     message = f'{name}: shared array requires {storage.rank} complete indices'
+    indices = []
     for axis, extent in enumerate(storage.extents, 1):
         bracket = opening.match(body, pos)
         if not bracket:
@@ -992,8 +1028,10 @@ def check_shared_access(body, pos, name, storage):
             value = int(literal[1] + literal[2], 0)
             if value < 0 or (extent is not None and value >= extent):
                 raise ValueError(f'{name}: index {value} out of bounds on dimension {axis}')
+        indices.append(index)
     if opening.match(body, pos):
         raise ValueError(message)
+    return indices
 
 
 def writable_locals(prefix, references):
@@ -1209,7 +1247,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             pos = bracket.end()
             continue
         elif value in storage:
-            check_shared_access(body, match.end(), value, storage[value])
+            checked_indices(body, match.end(), value, storage[value])
             value = 'v_' + value
         elif value == '[':
             subscripts.append(False)
@@ -1431,6 +1469,10 @@ def shader(args, body, helpers=None):
     body = SHARED.sub(declare_shared, body)
     validate_reference_calls(body, helpers, {})
     main = lower_body(body, storage, helpers)
+    for operation in COUNTER_OPS:
+        pattern = rf'\b{ATOMICS[operation]}_({IDENT})\('
+        for name in sorted(set(re.findall(pattern, main))):
+            lines.append(counter_helper(operation, name, storage[name]))
     # A half-using helper must not require FP16 on unrelated kernels. Calls
     # always point to earlier definitions, so one reverse pass suffices.
     calls = re.compile(rf'\bhipvk_fn_({IDENT})\s*\(')

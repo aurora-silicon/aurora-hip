@@ -49,6 +49,37 @@ __global__ void tickets(unsigned* counter, unsigned* previous, unsigned* results
     }
 }
 
+__global__ void counter_limits(unsigned* state, unsigned* log) {
+    unsigned index = 0u;
+    unsigned limit = 3u;
+    log[0] = atomicInc(&state[index++], limit++);
+    log[1] = atomicDec(state, 3u);
+    log[2] = atomicInc(state, 3u);
+    log[3] = atomicDec(state, 0xffffffffu);
+    log[4] = atomicDec(state, 2u);
+    log[5] = atomicDec(state, 2u);
+    log[6] = atomicInc(state, 0xffffffffu);
+    log[7] = atomicInc(state, 0u);
+    log[8] = atomicDec(state, 0u);
+    log[9] = atomicInc(state, 0xffffffffu);
+    log[10] = index;
+    log[11] = limit;
+}
+
+__global__ void counter_tickets(unsigned* counter, unsigned* previous, unsigned n) {
+    __shared__ unsigned local[1][2];
+    unsigned lane = threadIdx.x;
+    if (lane == 0u) {
+        local[0][0] = 0u;
+        local[0][1] = 0u;
+    }
+    __syncthreads();
+    unsigned i = blockIdx.x * blockDim.x + lane;
+    previous[i] = atomicInc(counter, n - 1u);
+    previous[n + i] = atomicInc(&local[0][0], 15u);
+    previous[2u * n + i] = atomicDec(&local[0][1], 7u);
+}
+
 #define CHECK(expr)                                                                                \
     do {                                                                                           \
         if (!(expr)) {                                                                             \
@@ -62,7 +93,8 @@ int main() {
     int* ds = nullptr;
     CHECK(hipMalloc(&ds, sizeof(s)) == hipSuccess);
     CHECK(hipMemcpy(ds, s, sizeof(s), hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(hipLaunchKernelGGL(signed_ops, 1, 1, 0, nullptr, ds + 1, ds + 3) == hipSuccess);
+    signed_ops<<<1, 1>>>(ds + 1, ds + 3);
+    CHECK(hipGetLastError() == hipSuccess);
     CHECK(hipMemcpy(s, ds, sizeof(s), hipMemcpyDeviceToHost) == hipSuccess);
     const int signed_expected[] = {77, INT_MIN, 88, 11, -5, -9, -3, 13, 45, 34, -2, -2, 0};
     CHECK(std::equal(s, s + 13, signed_expected));
@@ -72,7 +104,8 @@ int main() {
     unsigned* du = nullptr;
     CHECK(hipMalloc(&du, sizeof(u)) == hipSuccess);
     CHECK(hipMemcpy(du, u, sizeof(u), hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(hipLaunchKernelGGL(unsigned_ops, 1, 1, 0, nullptr, du + 1, du + 3) == hipSuccess);
+    unsigned_ops<<<1, 1>>>(du + 1, du + 3);
+    CHECK(hipGetLastError() == hipSuccess);
     CHECK(hipMemcpy(u, du, sizeof(u), hipMemcpyDeviceToHost) == hipSuccess);
     const unsigned unsigned_expected[] = {77, 12,          88,          0x80000000u,
                                           9,  0xf0000000u, 0x80000000u, 0x80000003u,
@@ -84,8 +117,8 @@ int main() {
     unsigned host[1 + n + 2 * groups] = {n};
     CHECK(hipMalloc(&du, sizeof(host)) == hipSuccess);
     CHECK(hipMemcpy(du, host, sizeof(host), hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(hipLaunchKernelGGL(tickets, groups, 32, 0, nullptr, du, du + 1, du + 1 + n) ==
-          hipSuccess);
+    tickets<<<groups, 32>>>(du, du + 1, du + 1 + n);
+    CHECK(hipGetLastError() == hipSuccess);
     CHECK(hipMemcpy(host, du, sizeof(host), hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(host[0] == 0);
     std::sort(host + 1, host + n + 1);
@@ -96,5 +129,37 @@ int main() {
         CHECK(host[2 + n + 2 * i] == 31);
     }
     CHECK(hipFree(du) == hipSuccess);
-    std::puts("Signed and unsigned atomics, old values and contention passed");
+    unsigned wrapped[15] = {77, 5, 88};
+    CHECK(hipMalloc(&du, sizeof(wrapped)) == hipSuccess);
+    CHECK(hipMemcpy(du, wrapped, sizeof(wrapped), hipMemcpyHostToDevice) == hipSuccess);
+    counter_limits<<<1, 1>>>(du + 1, du + 3);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipMemcpy(wrapped, du, sizeof(wrapped), hipMemcpyDeviceToHost) == hipSuccess);
+    const unsigned wrap_expected[] = {77, 1, 88, 5, 0, 3, 0, UINT_MAX, 2, 1, 2, 0, 0, 1, 4};
+    CHECK(std::equal(wrapped, wrapped + 15, wrap_expected));
+    CHECK(hipFree(du) == hipSuccess);
+
+    unsigned counts[2 + 3 * n] = {99, 0};
+    CHECK(hipMalloc(&du, sizeof(counts)) == hipSuccess);
+    CHECK(hipMemcpy(du, counts, sizeof(counts), hipMemcpyHostToDevice) == hipSuccess);
+    counter_tickets<<<groups, 32>>>(du + 1, du + 2, n);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipMemcpy(counts, du, sizeof(counts), hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(counts[0] == 99 && counts[1] == 0);
+    unsigned* global = counts + 2;
+    std::sort(global, global + n);
+    for (unsigned i = 0; i < n; ++i)
+        CHECK(global[i] == i);
+    for (unsigned block = 0; block < groups; ++block) {
+        unsigned* inc = global + n + 32 * block;
+        unsigned* dec = inc + n;
+        std::sort(inc, inc + 32);
+        std::sort(dec, dec + 32);
+        for (unsigned i = 0; i < 32; ++i) {
+            CHECK(inc[i] == i / 2);
+            CHECK(dec[i] == i / 4);
+        }
+    }
+    CHECK(hipFree(du) == hipSuccess);
+    std::puts("Signed and unsigned atomics, wraparound, old values and contention passed");
 }

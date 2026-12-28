@@ -1119,6 +1119,59 @@ class Frontend(unittest.TestCase):
         self.assertIn('atomicAdd(v_b[hipvk_offset_1 + (1)], 0u - uint(2u))', code)
         self.assertIn('atomicXor(v_values[0], v_v)', code)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_atomic_counters(self, compile_shader):
+        source = (Path(__file__).parent / 'atomics.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            kernels = {}
+            hipvk.compile_kernels(source, lambda name, args, words, info:
+                                  kernels.update({name: info.static_bytes}), validate=validate)
+            self.assertEqual(kernels['counter_limits'], 0)
+            self.assertEqual(kernels['counter_tickets'], 8)
+            signed, unsigned, tickets, limits, concurrent = [
+                call.args[0] for call in compile_shader.call_args_list]
+            for code in (signed, unsigned, tickets):
+                self.assertNotIn('hipvk_atomicInc_', code)
+                self.assertNotIn('hipvk_atomicDec_', code)
+            self.assertEqual(limits.count('uint hipvk_atomicInc_state('), 1)
+            self.assertEqual(limits.count('uint hipvk_atomicDec_state('), 1)
+            self.assertEqual(limits.count('v_index++'), 1)
+            self.assertEqual(limits.count('v_limit++'), 1)
+            self.assertIn('expected >= limit ? 0u : expected + 1u', limits)
+            self.assertIn('(expected == 0u || expected > limit) ? limit : expected - 1u', limits)
+            self.assertEqual(limits.count('while (observed != expected);'), 2)
+            self.assertEqual(limits.count('return expected;'), 2)
+            self.assertEqual(limits.count('atomicCompSwap(v_state[hipvk_offset_0 + i0],'), 2)
+            self.assertEqual(concurrent.count('atomicCompSwap(v_local[i0][i1],'), 2)
+            self.assertIn('atomicCompSwap(v_counter[hipvk_offset_0 + i0],', concurrent)
+            self.assertLess(concurrent.index('shared uint v_local'),
+                            concurrent.index('uint hipvk_atomicInc_local'))
+
+    def test_atomic_counter_addresses(self):
+        args = hipvk.arguments('uint32_t* state, const unsigned* ids, unsigned* out')
+        code, info = hipvk.shader(args, """
+            extern __shared__ unsigned bins[];
+            unsigned lane = threadIdx.x;
+            out[lane] = atomicDec(&state[ids[lane]], atomicInc(bins, 17u));
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic, info.subgroup_ops), (0, True, 0))
+        self.assertIn('atomicCompSwap(v_bins[i0], expected, desired)', code)
+        self.assertIn('hipvk_atomicDec_state(uint(v_ids[hipvk_offset_1 + (v_lane)]), '
+                      'uint(hipvk_atomicInc_bins(uint(0), uint(17u))))', code)
+        self.assertNotIn('hipvk_atomicInc_state', code)
+        self.assertNotIn('hipvk_atomicDec_bins', code)
+
+    def test_atomic_counter_limits(self):
+        args = hipvk.arguments('unsigned* a, int* b, const unsigned* c, float* f, uint2* v')
+        for name in ('atomicInc', 'atomicDec'):
+            for operands in ['a', 'a, 2u, 3u', 'b, 2u', '&c[0], 2u', 'f, 2u', 'v, 2u',
+                             'a + 1, 2u', '&private_array[0], 2u', '&tile[0], 2u',
+                             '&tile[0][2], 2u', '&tile[-1][1], 2u', 'tile, 2u']:
+                with self.subTest(name=name, operands=operands), self.assertRaises(ValueError):
+                    hipvk.shader(args, '__shared__ unsigned tile[1][2]; unsigned private_array[1]; '
+                                 + f'{name}({operands});')
+
     def test_float_atomic_storage(self):
         args = hipvk.arguments('const float* src, float* out, const unsigned* ids, float* state')
         code, info = hipvk.shader(args, """
