@@ -625,7 +625,7 @@ checks the final GPU write after immediate executable destruction.
 The [generic node test](../tests/generic_node.hip) builds a fill, kernel
 and copy with `hipGraphAddNode`. Zero-initialize `hipGraphNodeParams`,
 set its type and populate the matching union member. Kernel, memcpy,
-memset, event record, event wait, child graph and empty nodes use the
+memset, host, event record, event wait, child graph and empty nodes use the
 same validation as the typed functions. Reserved fields and copy flags
 must be zero. Use `hipGraphNodeSetParams` to change a graph or
 `hipGraphExecNodeSetParams` for one executable. The type must match
@@ -647,6 +647,7 @@ executables and clones retain their original ordering. See [the reversed
 chain and two-branch pipeline](../tests/explicit_graph.hip).
 
 - `hipGraphAddEmptyNode` creates a dependency join.
+- `hipGraphAddHostNode` schedules a function with a caller-owned data pointer.
 - `hipGraphAddMemsetNode` accepts one-, two- and four-byte elements.
   Width counts elements and pitch counts bytes.
 - `hipGraphAddMemcpyNode1D` and `hipGraphAddMemcpyNode` copy disjoint

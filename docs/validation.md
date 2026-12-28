@@ -1137,3 +1137,34 @@ every registered helper in a HIP-only kernel. At 2217a4c the test
 checks each language separately and rejects unused helpers. The frontend,
 SPIR-V, driver, CUDA and package checks passed in both configurations
 after rerunning the corrected test.
+
+### Stream callbacks, bitfields and complex receiver graphs
+
+At fba04d8 the M1, M4, M5 Max and M5 Ultra each passed 184 ARM64
+programs, five capability overrides and 104 mapped Python tests on
+daily41 with Borealis 2084903cff9. Each machine ran live HIPRTC,
+checked 8,192 unsigned bitfield combinations, and passed normal,
+transposed and conjugate-transposed strided complex GEMV. Both FP32
+and Q4 decoders matched all 282 reference tokens. All 24 peak delays
+in the [four-channel radar example](../examples/complex_radar.py)
+matched the simulated motion across six graph replays.
+
+Each Mac also ran the [threaded callback client](../tests/test_callback_threads.py).
+Eight streams processed 1,024 sequences of GPU fill, host edit, GPU copy
+and completion notification. All 2,048 callbacks ran in the expected
+per-stream order with the expected data. The [receiver](../examples/receiver.hip)
+ran 12 frames of 4,099 samples with a maximum absolute error of 1.18e-6
+against the FP64 reference on each Mac, Framework Vulkan and AMD HIP.
+
+The native gfx1151 batch passed 34 syntax checks and 109 client runs.
+The receiver passed separately as the 110th client. On the installed
+AMD runtime a graph executable parameter edit could change the callback
+data of an earlier pending launch. The native client synchronizes before
+that edit. Aurora checks the in-flight edit directly, including the
+original launch observing the original data. This does not establish
+identical behavior across runtimes.
+
+Framework passed all 181 Clang-validated static tests and 252 shared
+tests. The shared callback stress client, host node client and receiver
+each passed 15 consecutive additional runs. These are correctness checks.
+The single physical queue can delay unrelated streams during callbacks.
