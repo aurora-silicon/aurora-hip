@@ -75,7 +75,8 @@ The frontend counts static array bytes from the declared dimensions.
 It emits specialization ID 3 for the dynamic length in 32-bit words.
 Generated wrappers and `AURORA_HIP_2` runtime bundles carry the static
 byte count and a flag indicating whether the kernel declares dynamic
-storage. Regenerate older bundles before loading them.
+storage. The loader also accepts older `AURORA_HIP_1` bundles, which
+lack this metadata. Regenerate them to enable static budget checks.
 
 ## Optional Clang validation
 
