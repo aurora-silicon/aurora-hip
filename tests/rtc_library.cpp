@@ -1,6 +1,7 @@
 // Discover the packed parameter layout of a runtime-compiled kernel and
 // use it to launch without a host declaration of the argument structure.
 #include <hip/hip_runtime.h>
+#include <hip/hip_ext.h>
 #include <hip/hiprtc.h>
 #include <cstdio>
 #include <cstring>
@@ -94,6 +95,15 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     OK(hipKernelGetParamInfo(blend, 1, &size, nullptr));
     CHECK(size == sizeof(void*));
 #endif
+    hipEvent_t begin{}, end{};
+    OK(hipEventCreate(&begin));
+    OK(hipEventCreate(&end));
+    bias = -3.f;
+    OK(hipExtModuleLaunchKernel(fn, 128,1,1, 32,1,1, 0, nullptr, args, nullptr, begin, end, 0));
+    OK(hipEventSynchronize(end));
+    for (int i = 0; i < 128; ++i) CHECK(y[i] == -3.f - .5f * i);
+    OK(hipEventDestroy(begin));
+    OK(hipEventDestroy(end));
     bias = 7.f;
     OK(hipLaunchKernel(blend, dim3(4), dim3(32), args, 0, nullptr));
     OK(hipDeviceSynchronize());

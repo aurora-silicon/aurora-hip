@@ -13,7 +13,57 @@ extern "C" __global__ void __launch_bounds__(64) add_scaled(float* out, float ga
     if (i < n) out[i] += gain * float(i + 1u);
 }
 
+extern "C" __global__ void reverse_block(unsigned* out, unsigned base) {
+    extern __shared__ unsigned tile[];
+    unsigned thread = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    unsigned block = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+    unsigned size = blockDim.x * blockDim.y * blockDim.z;
+    tile[thread] = base + block * size + thread;
+    __syncthreads();
+    out[block * size + thread] = tile[size - 1u - thread];
+}
+
+static int multidimensional() {
+    constexpr unsigned threads = 4 * 4 * 2, blocks = 3 * 2 * 2;
+    constexpr unsigned bytes = threads * sizeof(unsigned);
+    unsigned* data;
+    OK(hipMallocManaged(&data, blocks * bytes));
+    hipLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(3, 2, 2);
+    cfg.blockDim = dim3(4, 4, 2);
+    cfg.dynamicSmemBytes = bytes;
+    auto verify = [&](unsigned base) {
+        OK(hipDeviceSynchronize());
+        for (unsigned b = 0; b < blocks; ++b)
+            for (unsigned i = 0; i < threads; ++i)
+                CHECK(data[b*threads+i] == base + (b+1)*threads - 1 - i);
+        return 0;
+    };
+    OK(hipLaunchKernelEx(&cfg, reverse_block, data, 17));
+    CHECK(!verify(17));
+    hipFunction_t fn{};
+    OK(hipGetFuncBySymbol(&fn, reinterpret_cast<const void*>(reverse_block)));
+    struct Buffer { unsigned* ptr; unsigned base; } buffer{data, 137};
+    size_t size = sizeof(buffer);
+    void* packed[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &buffer, HIP_LAUNCH_PARAM_BUFFER_SIZE,
+                      &size, HIP_LAUNCH_PARAM_END};
+    HIP_LAUNCH_CONFIG launch{};
+    launch.gridDimX = 3;
+    launch.gridDimY = launch.gridDimZ = 2;
+    launch.blockDimX = launch.blockDimY = 4;
+    launch.blockDimZ = 2;
+    launch.sharedMemBytes = bytes;
+    OK(hipDrvLaunchKernelEx(&launch, fn, nullptr, packed));
+    CHECK(!verify(137));
+    buffer.base = 401;
+    OK(hipExtModuleLaunchKernel(fn, 12,8,4, 4,4,2, bytes, nullptr, nullptr, packed));
+    CHECK(!verify(401));
+    OK(hipFree(data));
+    return 0;
+}
+
 int main() {
+    CHECK(!multidimensional());
     constexpr unsigned count = 192;
     float* out;
     OK(hipMallocManaged(&out, count * sizeof(float)));
