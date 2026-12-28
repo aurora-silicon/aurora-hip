@@ -240,7 +240,7 @@ __global__ void softmax_forward(const float* x, float* y, unsigned rows, unsigne
         __syncthreads();
         float sum = 0.0f;
         for (unsigned j = lane; j < width; j += blockDim.x)
-            sum += expf(x[base + j * stride] - largest);
+            sum += expf(__fsub_rn(x[base + j * stride], largest));
         partial[lane] = sum;
         __syncthreads();
         for (unsigned step = 64u; step > 0u; step >>= 1u) {
@@ -251,7 +251,7 @@ __global__ void softmax_forward(const float* x, float* y, unsigned rows, unsigne
         float normalizer = logarithmic != 0u ? logf(sum) : 1.0f / sum;
         for (unsigned j = lane; j < width; j += blockDim.x) {
             unsigned i = base + j * stride;
-            float shifted = x[i] - largest;
+            float shifted = __fsub_rn(x[i], largest);
             float value = logarithmic != 0u ? shifted - normalizer : expf(shifted) * normalizer;
             value = alpha != 0.0f ? alpha * value : 0.0f;
             if (beta != 0.0f) value += beta * y[i];

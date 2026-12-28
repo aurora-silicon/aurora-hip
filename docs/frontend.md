@@ -359,3 +359,8 @@ an invocation ID. Unsupported code may fail during translation, shader
 compilation or host compilation. Code that compiles can still differ from
 HIP, particularly with mixed signedness or out-of-range indexing. Test
 results against a CPU reference and keep all buffer accesses in bounds.
+
+Use `__fsub_rn(a, b)` to preserve a separate FP32 subtraction before a
+subsequent operation. The generated GLSL uses a `precise` intermediate.
+This keeps the centering step of softmax intact before exponentiation.
+Subnormal handling still depends on the Vulkan device.

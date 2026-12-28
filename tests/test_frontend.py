@@ -153,6 +153,14 @@ class Frontend(unittest.TestCase):
         self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u,\s*0u, 0u\);')
         self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
 
+    def test_centered_exp(self):
+        args = hipvk.arguments('float* a, float b')
+        code, _ = hipvk.shader(args, 'a[0] = expf(__fsub_rn(a[0], b));')
+        self.assertIn('precise float d = a - b;', code)
+        self.assertIn('exp(hipvk_fsub_rn(', code)
+        plain, _ = hipvk.shader(args, 'a[0] = expf(a[0] - b);')
+        self.assertNotIn('hipvk_fsub_rn', plain)
+
     def test_half_native_arithmetic(self):
         args = hipvk.arguments('half* a, const __half* b')
         code, info = hipvk.shader(args, 'a[0] = a[0] + b[0];')

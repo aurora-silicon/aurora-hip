@@ -66,6 +66,7 @@ SHARED = re.compile(
     rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
 )
 MATH = {
+    '__fsub_rn': 'hipvk_fsub_rn',
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
     'tanf': 'tan', 'fabsf': 'abs', 'expf': 'exp', 'exp2f': 'exp2',
     'logf': 'log', 'log2f': 'log2', 'powf': 'pow', 'floorf': 'floor',
@@ -234,7 +235,7 @@ def clang_preamble():
             lines.append(f'template<class I> __device__ {kind} {name}({kind}, I);')
             lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
     for name in MATH:
-        arity = {'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
+        arity = {'__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
     return '\n'.join(lines) + '\n'
 
@@ -629,6 +630,8 @@ def shader(args, body, helpers=None):
     lines.extend(['void main() {', main, '}'])
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
+    if any('hipvk_fsub_rn(' in line for line in lines):
+        lines.insert(2, 'float hipvk_fsub_rn(float a, float b) { precise float d = a - b; return d; }')
     needs_half = any(re.search(r'\bfloat16_t\b', line) for line in lines)
     # Only reachable helper definitions contribute feature requirements.
     lanes = {pair for line in lines for pair in
