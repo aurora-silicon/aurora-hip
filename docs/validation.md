@@ -179,3 +179,41 @@ library clients. The array and Triton suites passed again after adding
 the mapped six-head attention test at 759f4a4. This Python test ran on
 the Radeon. Apple GPUs ran the native C++ graph and separate exported
 Triton modules.
+
+## 2026-12-28, programs at ab2c0a3 and packer at d2db9d2
+
+The M5 Ultra first passed the corrected 46-program suite. The M1, M4,
+M5 Max and M5 Ultra then each passed the same 49 ARM64 executables and
+four feature override runs on daily41 with Borealis 2084903cff9. The
+new programs check stable rocPRIM selection, ten MIOpen activations
+and eight HIP bit operations. Kernel template coverage now combines
+types and integer arguments. The attention graph now checks gradients.
+The [packer](driver.md#packing-arm64-correctness-tests) validated eight
+shaders across four modules. Repacking gave a byte-identical archive.
+Corrupting a local copy of the RTC module caused the expected checksum
+failure before any executable ran.
+
+Maximum absolute errors over three attention replays against a double
+CPU reference were as follows. Gradient errors cover dQ, dK and dV.
+
+| Device and implementation | Output | Gradients |
+| --- | ---: | ---: |
+| M1, Aurora Vulkan | 4.78e-8 | 1.03e-7 |
+| M4, M5 Max and M5 Ultra, Aurora Vulkan | 5.27e-8 | 7.81e-8 |
+| Radeon 8060S, Aurora Vulkan | 6.25e-8 | 8.58e-8 |
+| Radeon 8060S, AMD HIP and libraries | 5.50e-8 | 7.85e-8 |
+
+An initial AMD graph run faulted after early destruction of library
+handles, descriptor and stream. Retaining those resources through
+execution resolved the fault with managed buffers unchanged. The
+individual resource responsible was not isolated. AMD HIP ran seven
+clients including the classifier and attention graph, and syntax-checked
+six other library clients. Framework passed 70 shared tests and 49
+static tests with Clang validation enabled for the static build.
+
+The Framework PyTorch causal attention model reduced held-out mean
+squared error from 0.2063532 to 0.0088067 over 16 SGD steps. Maximum
+absolute difference from eager PyTorch was 4.77e-7. This included 98
+SGEMMs, 114 batched products, 33 softmax forwards and 16 backwards.
+The convolution classifier passed with 118 MIOpen calls including
+tanh and its derivative. Python training ran on Framework only.
