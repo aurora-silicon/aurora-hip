@@ -128,6 +128,41 @@ standard output. Use only trusted compiler output. Module unloading
 invalidates its function handles while already submitted work retains
 its Vulkan resources.
 
+### Looking up compiled host kernels
+
+For a translated host kernel, pass its address to `hipFuncGetAttributes`
+to query the thread limit, static shared bytes and available dynamic
+shared bytes. Fields for vendor versions, registers, cache mode and
+compiler resource usage are zero placeholders. Use `hipGetFuncBySymbol`
+to obtain a `hipFunction_t` for individual attribute queries or
+`hipModuleLaunchKernel`. Both argument arrays and packed buffers work.
+`hipKernelNameRefByPtr` takes a host address and stream. `hipKernelNameRef`
+takes a function handle. The returned name belongs to the loaded code.
+See the [symbol client](../tests/symbol.hip) for a packed launch recorded
+into a graph.
+
+### Loading a kernel library
+
+`hipLibraryLoadData` accepts an Aurora image, including HIPRTC output.
+`hipLibraryLoadFromFile` reads the same format from disk. Pass null
+option arrays and zero counts. Nonempty JIT and library options return
+`hipErrorNotSupported`. This restriction also applies to `hipModuleLoadDataEx`.
+
+Count entries with `hipLibraryGetKernelCount`, enumerate them with
+`hipLibraryEnumerateKernels` or use `hipLibraryGetKernel` to find one by
+name. Use `hipKernelGetName`, `hipKernelGetLibrary`, `hipKernelGetAttribute`
+and `hipKernelGetParamInfo` to inspect a kernel. Parameter indices start
+at zero. The offset and size in bytes match the packed launch layout.
+The [library client](../tests/rtc_library.cpp) assembles a buffer from
+these offsets and compares its output with a direct `hipLaunchKernel`
+call using the kernel handle.
+
+`hipLibraryGetModule` and `hipKernelGetFunction` return borrowed handles.
+Release the library with `hipLibraryUnload`. Calling `hipModuleUnload`
+on its module returns `hipErrorNotPermitted`. Unloading invalidates all
+borrowed handles and names. Captured operations retain their own shader
+and argument data, so replay can continue with live device allocations.
+
 ## Shared memory
 
 Static workgroup array sizes are counted by the translator. A kernel may

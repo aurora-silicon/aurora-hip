@@ -177,18 +177,21 @@ chained casts and nested helper calls.
 
 ## Scalar type aliases
 
-Declare `using Name = Type;` at file scope or in the outermost block of a
-kernel or device helper. Use `float`, `int`, `unsigned`, `unsigned int`,
-`uint32_t` or an earlier visible alias. A local alias can also name a
-template type parameter that specializes to one of these types.
+Declare `using Name = Type;` or `typedef Type Name;` at file scope or in
+the outermost block of a kernel or device helper. Both spellings accept
+`float`, `int`, `unsigned`, `unsigned int`, `uint32_t` or an earlier
+visible alias. You can mix the two spellings in a chain. A local alias
+can also name a template type parameter that specializes to one of
+these types.
 
 A file-scope alias can appear in later kernel signatures, helper return
 types, parameters and device expressions. The frontend expands it only
 in device definitions and preserves the host declarations.
 
 ```cpp
-using Real = float;
-using Index = unsigned;
+typedef float Scalar;
+using Real = Scalar;
+typedef unsigned int Index;
 
 __device__ Real weight(Index i) { return Real(i) * 0.5f; }
 
@@ -203,7 +206,7 @@ Local aliases have the scope of one function.
 ```cpp
 template <class T>
 __global__ void assign_lane(T* out) {
-    using Real = T;
+    typedef T Real;
     using Index = unsigned;
     Index i = threadIdx.x;
     Real value = static_cast<Real>(i);
@@ -217,9 +220,10 @@ shadowing it in inner blocks. Keep file-scope aliases and the device
 functions that use them outside namespaces and conditional compilation.
 Host-function aliases stay local to the host. Use concrete types for host
 template launches. Explicit helper template arguments can use file-scope
-aliases, but are resolved before local aliases. Pointer, reference,
-qualified and vector aliases are unsupported. The [tiled example](../tests/type_alias.hip) uses
-aliases for shared storage, per-thread arrays and a helper's return value.
+aliases, but are resolved before local aliases. Declare one name per
+`typedef`. Pointer, reference, qualified, array, function and vector aliases
+are unsupported. The [tiled example](../tests/type_alias.hip) uses aliases
+for shared storage, per-thread arrays and a helper's return value.
 
 ## Local integer constants
 

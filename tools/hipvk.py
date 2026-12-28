@@ -475,7 +475,7 @@ def clang_preamble():
 def check_ast(node, array_element=False, constants=None, ldg_address=False):
     if constants is None:
         constants = set()
-    if node.get('kind') == 'TypeAliasDecl':
+    if node.get('kind') in ('TypeAliasDecl', 'TypedefDecl'):
         # resolve_aliases checks scope, names and the complete type spelling.
         return
     if node.get('kind') == 'VarDecl' and node.get('constexpr'):
@@ -809,11 +809,22 @@ def integer_constant(text, label, constants=None):
     return result
 
 
+# Keep the declaration grammar identical at file and function scope.
+# Capture unsupported target spellings too, so a referenced host-only
+# alias produces a diagnostic instead of resolving to a different type.
+ALIAS_DECL = re.compile(
+    rf'\b(?:using\s+({IDENT})\s*=\s*([^;{{}}]+)|typedef\s+([^;{{}}]+?)\s+({IDENT}))\s*;')
+
+
+def alias_binding(declaration):
+    name, target, typedef_target, typedef_name = declaration.groups()
+    return name or typedef_name, ' '.join((target or typedef_target).split())
+
+
 def resolve_aliases(body, args):
     """Resolve local scalar type aliases after template specialization."""
-    if not re.search(r'\busing\b', body):
+    if not re.search(r'\b(?:using|typedef)\b', body):
         return body
-    declaration = re.compile(rf'using\s+({IDENT})\s*=\s*({TYPE}|{IDENT})\s*;')
     tokens = re.compile(rf'[{{}}]|\.\s*{IDENT}|\b{IDENT}\b')
     used = {arg.name for arg in args}
     aliases = {}
@@ -824,15 +835,15 @@ def resolve_aliases(body, args):
             continue
         word = token[0]
         depth += (word == '{') - (word == '}')
-        if word == 'using':
-            decl = declaration.match(body, token.start())
+        if word in ('using', 'typedef'):
+            decl = ALIAS_DECL.match(body, token.start())
             prefix = body[:token.start()].rstrip()
             if not decl or depth or (prefix and prefix[-1] not in ';}'):
-                raise ValueError('expected a function-scope scalar using alias')
-            name, target = decl.groups()
+                raise ValueError('expected a function-scope scalar using or typedef alias')
+            name, target = alias_binding(decl)
             if (name in used or name in aliases or name in BUILTINS or name in VECTORS
                     or name in HALF + BFLOAT or name in TEMPLATE_TYPES
-                    or name in ('warpSize', 'bool', 'void', 'const', 'using', 'constexpr',
+                    or name in ('warpSize', 'bool', 'void', 'const', 'using', 'typedef', 'constexpr',
                                 'auto', 'short', 'long', 'double', 'char', 'signed', 'volatile',
                                 'return', 'if', 'else', 'for', 'while', 'do', 'break', 'continue',
                                 'true', 'false', 'static_cast', 'class', 'struct', 'template')
@@ -1528,7 +1539,7 @@ static aurora::KernelRegistration hipvk_registration_{name}(
     {{hipvk_code_{name}, sizeof(hipvk_code_{name}), "{layout}", {info.static_bytes},
       {str(info.dynamic).lower()}, {str(info.needs_half).lower()}, {info.max_threads}u,
       {info.half_mask}u, {info.subgroup_ops}u, {info.min_warp_size}u,
-      {info.vec2_mask}u, {info.vec4_mask}u}});"""
+      {info.vec2_mask}u, {info.vec4_mask}u, "{name}"}});"""
 
 
 def host_launches(source, masked):
@@ -1873,13 +1884,12 @@ def mask_source(source):
 
 def file_aliases(source, masked):
     """Expand earlier global aliases in device code, never in host C++."""
-    if 'using' not in masked:
+    if 'using' not in masked and 'typedef' not in masked:
         return source, masked
     # Braces or declarations in a macro body do not introduce C++ scopes.
     scan = re.sub(r'^[ \t]*#(?:\\\n|[^\n])*', lambda m: ' ' * len(m[0]), masked, flags=re.M)
     events = re.compile(
-        rf'\busing\s+({IDENT})\s*=\s*([^;{{}}]+);'
-        rf'|\b(?:__global__|__device__)\b[^;{{}}]*\{{|[{{}}]')
+        ALIAS_DECL.pattern + r'|\b(?:__global__|__device__)\b[^;{}]*\{|[{}]')
     identifiers = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
     bindings = {}
     parts = []
@@ -1893,14 +1903,13 @@ def file_aliases(source, masked):
                          scan[begin:pos])
 
     for event in events.finditer(scan):
-        if event[1]:
+        if event.lastindex is not None:  # Only alias declarations capture groups.
             if depth:
                 continue
-            name, target = event.groups()
+            name, target = alias_binding(event)
             # Preprocessed runtime headers also define built-in HIP aliases.
             if name in HALF + BFLOAT or name in VECTORS or name in TEMPLATE_TYPES:
                 continue
-            target = ' '.join(target.split())
             if re.fullmatch(TYPE, target):
                 kind, origins = TEMPLATE_TYPES[target], ()
             else:

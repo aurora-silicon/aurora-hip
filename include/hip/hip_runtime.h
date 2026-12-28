@@ -26,6 +26,7 @@ enum hipError_t {
     hipErrorNotFound = 500,
     hipErrorNotReady = 600,
     hipErrorLaunchFailure = 719,
+    hipErrorNotPermitted = 800,
     hipErrorNotSupported = 801,
     hipErrorStreamCaptureUnsupported = 900,
     hipErrorStreamCaptureInvalidated = 901,
@@ -109,6 +110,16 @@ enum hipStreamCaptureStatus {
     hipStreamCaptureStatusActive,
     hipStreamCaptureStatusInvalidated
 };
+struct hipFuncAttributes {
+    int binaryVersion, cacheModeCA;
+    size_t constSizeBytes, localSizeBytes;
+    int maxDynamicSharedSizeBytes, maxThreadsPerBlock, numRegs, preferredShmemCarveout, ptxVersion;
+    size_t sharedSizeBytes;
+};
+using hipLibrary_t = struct ihipLibrary_t*;
+using hipKernel_t = struct ihipKernel_t*;
+enum hipJitOption { hipJitOptionMaxRegisters = 0, hipJitOptionOptimizationLevel = 7 };
+enum hipLibraryOption { hipLibraryHostUniversalFunctionAndDataTable = 0, hipLibraryBinaryIsPreserved = 1 };
 using hipModule_t = struct ihipModule_t*;
 using hipFunction_t = struct ihipFunction_t*;
 #define HIP_LAUNCH_PARAM_BUFFER_POINTER ((void*)0x01)
@@ -245,6 +256,27 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNod
                               hipGraphExecUpdateResult* result);
 hipError_t hipGraphDestroy(hipGraph_t graph);
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec);
+hipError_t hipFuncGetAttributes(hipFuncAttributes* attr, const void* func);
+hipError_t hipGetFuncBySymbol(hipFunction_t* function, const void* symbol);
+const char* hipKernelNameRef(hipFunction_t function);
+const char* hipKernelNameRefByPtr(const void* symbol, hipStream_t stream);
+hipError_t hipLibraryLoadData(hipLibrary_t* library, const void* code, hipJitOption*, void**,
+                              unsigned, hipLibraryOption*, void**, unsigned);
+hipError_t hipLibraryLoadFromFile(hipLibrary_t* library, const char* path, hipJitOption*, void**,
+                                  unsigned, hipLibraryOption*, void**, unsigned);
+hipError_t hipLibraryUnload(hipLibrary_t library);
+hipError_t hipLibraryGetKernel(hipKernel_t* kernel, hipLibrary_t library, const char* name);
+hipError_t hipLibraryGetKernelCount(unsigned* count, hipLibrary_t library);
+hipError_t hipLibraryEnumerateKernels(hipKernel_t* kernels, unsigned count, hipLibrary_t library);
+hipError_t hipLibraryGetModule(hipModule_t* module, hipLibrary_t library);
+hipError_t hipKernelGetLibrary(hipLibrary_t* library, hipKernel_t kernel);
+hipError_t hipKernelGetFunction(hipFunction_t* function, hipKernel_t kernel);
+hipError_t hipKernelGetName(const char** name, hipKernel_t kernel);
+hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offset, size_t* size);
+hipError_t hipKernelGetAttribute(int* value, hipFunction_attribute attr, hipKernel_t kernel,
+                                hipDevice_t device);
+hipError_t hipModuleLoadDataEx(hipModule_t* module, const void* image, unsigned count,
+                               hipJitOption* options, void** values);
 hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
 hipError_t hipModuleLoad(hipModule_t* module, const char* path);
 hipError_t hipModuleUnload(hipModule_t module);
@@ -364,11 +396,13 @@ struct KernelInfo {
     size_t staticBytes;
     bool dynamic, needsHalf;
     uint32_t maxThreads, halfMask, subgroupOps, minWarpSize, vec2Mask, vec4Mask;
+    const char* name;
 };
 struct KernelRegistration {
     const void* address;
     KernelInfo info;
     KernelRegistration* next;
+    hipFunction_t handle;
     KernelRegistration(const void* key, KernelInfo metadata);
     ~KernelRegistration();
     KernelRegistration(const KernelRegistration&) = delete;

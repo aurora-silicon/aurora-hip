@@ -4,28 +4,29 @@
 
 using Scalar = float;
 using Sample = Scalar;
-using Position = unsigned int;
+typedef unsigned int Position;
+typedef Sample Element;
 
 __device__ Sample add_position(Scalar value, Position lane) {
     return value + static_cast<Sample>(lane);
 }
 
-__global__ void add_indices(const Sample input[], Scalar* output, Position n) {
-    using Offset = Position;
+__global__ void add_indices(const Element input[], Scalar* output, Position n) {
+    typedef Position Offset;
     Offset i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n)
         output[i] = add_position(input[i], i);
 }
 
 template <class T> __device__ T adjust(T value, unsigned lane) {
-    using Number = T;
+    typedef T Number;
     using Result = Number;
     Number weight = static_cast<Number>(lane);
     return Result(value + weight);
 }
 
 template <class T> __global__ void alias_tile(const T* input, T* output) {
-    using Index = unsigned int;
+    typedef unsigned int Index;
     using Real = T;
     constexpr Index Width = 32u;
     __shared__ Real tile[Width];
@@ -33,7 +34,8 @@ template <class T> __global__ void alias_tile(const T* input, T* output) {
     Index i = blockIdx.x * Width + lane;
     tile[lane] = adjust<T>(input[i], lane);
     __syncthreads();
-    Real pair[2] = {tile[lane], tile[Width - 1u - lane]};
+    typedef Real PairElement;
+    PairElement pair[2] = {tile[lane], tile[Width - 1u - lane]};
     output[i] = pair[0] - pair[1] + Real(3);
 }
 
@@ -78,5 +80,5 @@ int main() {
     CHECK(hipFree(a) == hipSuccess);
     CHECK(hipFree(y) == hipSuccess);
     CHECK(hipFree(x) == hipSuccess);
-    std::puts("File and local scalar aliases in kernels and helpers passed");
+    std::puts("File and local using and typedef aliases passed");
 }

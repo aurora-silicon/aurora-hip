@@ -6,6 +6,14 @@
 
 namespace aurora {
 hipError_t recordError(hipError_t error);
+hipError_t decodeArguments(const char* layout, void** args, void** extra,
+                           std::vector<const void*>& pointers, std::vector<uint32_t>& scalars);
+hipError_t launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
+                        hipStream_t stream, void** args, void** extra);
+hipError_t symbolAttributes(hipFuncAttributes* attr, hipFunction_t handle);
+hipFunction_t libraryFunction(hipKernel_t kernel);
+const char* symbolName(hipFunction_t handle);
+hipError_t fillAttributes(hipFuncAttributes* out, unsigned bound, size_t bytes, bool dynamic);
 // The runtime holds its device mutex around all queue operations. Synchronize
 // before touching or freeing any mapped buffer that a dispatch might use.
 // Stream and event markers snapshot the last successful queue submission.

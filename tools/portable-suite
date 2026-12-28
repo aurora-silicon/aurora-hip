@@ -53,7 +53,7 @@ def pack(build, images, scratch, live_rtc=False):
 
     compiler = {}
     if live_rtc:
-        for name in ('rtc_headers', 'rtc_names'):
+        for name in ('rtc_headers', 'rtc_names', 'rtc_library'):
             probe('test_' + name, ROOT / 'tests' / (name + '.cpp'))
         compiler = {name: ROOT / 'tools' / name for name in ('hiprtc-compile', 'hipvk.py')}
 

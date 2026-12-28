@@ -152,6 +152,9 @@ class Frontend(unittest.TestCase):
             self.assertNotIn('using Real = T;', host)
             self.assertIn('using Scalar = float;', host)
             self.assertIn('using Sample = Scalar;', host)
+            self.assertIn('typedef unsigned int Position;', host)
+            self.assertIn('typedef Sample Element;', host)
+            self.assertNotIn('typedef Position Offset;', host)
             self.assertIn('const float* input, float* output, unsigned n', host)
             self.assertIn('x[i] + Sample(i)', host)
             self.assertEqual(host.count('128, false, true,'), 2)
@@ -163,10 +166,88 @@ class Frontend(unittest.TestCase):
             for kind, call in zip(('float', 'int'), compile_shader.call_args_list[1:]):
                 code = call.args[0]
                 self.assertNotIn('using ', code)
+                self.assertNotIn('typedef ', code)
                 self.assertIn(f'shared {kind} v_tile[32];', code)
                 self.assertIn(f'{kind} v_pair[2];', code)
                 self.assertIn(f'{kind} v_weight = {kind}(v_lane);', code)
                 self.assertIn(f'return {kind}(v_value + v_weight);', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_typedef_chains(self, compile_shader):
+        source = """
+            typedef int Word;
+            using Scalar = Word;
+            typedef Scalar Element;
+            typedef uint32_t x;
+            typedef const float *HostPointer;
+            void host() { typedef double Element; Element a = 0.0; }
+            __device__ Element convert(x lane) {
+                using Result = Scalar;
+                typedef Result Local;
+                return static_cast<Local>(lane);
+            }
+            __global__ void copy(const Element* src, Word* dst) {
+                typedef x Index;
+                constexpr Index Width = 8u;
+                typedef Scalar Value;
+                __shared__ Value tile[Width];
+                Index lane = threadIdx.x;
+                tile[lane] = src[lane] + convert(lane);
+                dst[lane] = tile[lane];
+            }
+        """
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('typedef const float *HostPointer;', host)
+            self.assertIn('typedef double Element; Element a = 0.0;', host)
+            self.assertIn('const int* src, int* dst', host)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('int hipvk_fn_convert(uint v_lane)', code)
+            self.assertIn('return int(v_lane)', code)
+            self.assertIn('shared int v_tile[8];', code)
+            self.assertIn('uint v_lane = gl_LocalInvocationID.x;', code)
+            self.assertNotIn('typedef', code)
+
+    def test_typedef_equivalence(self):
+        for kind in ['int', 'unsigned', 'unsigned int', 'uint32_t', 'float']:
+            with self.subTest(kind=kind):
+                args = hipvk.arguments(f'{kind}* data')
+                body = 'Value original = data[0]; data[0] = original + Value(1);'
+                self.assertEqual(hipvk.shader(args, f'typedef {kind} Value; ' + body),
+                                 hipvk.shader(args, f'using Value = {kind}; ' + body))
+                signature = '__global__ void f(Value* data) {}'
+                for declaration in (f'typedef {kind} Value;', f'using Value = {kind};'):
+                    source = declaration + signature
+                    expanded, _ = hipvk.file_aliases(source, hipvk.mask_source(source))
+                    concrete = hipvk.TEMPLATE_TYPES[kind]
+                    self.assertEqual(expanded, declaration + signature.replace('Value', concrete))
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_typedef_limits(self, compile_shader):
+        kernel = '__global__ void k(Real* a) { a[0] = Real(1); }'
+        decl = 'typedef float Real;'
+        for source in [
+            kernel + decl, 'namespace detail { ' + decl + ' }' + kernel,
+            'void host() { ' + decl + ' }' + kernel,
+            'typedef double Real;' + kernel, 'typedef const float Real;' + kernel,
+            'typedef float* Real;' + kernel, 'typedef float Real[4];' + kernel,
+            'typedef Later Real; typedef int Later;' + kernel,
+            'using Real = int;' + decl + kernel, decl + 'using Real = int;' + kernel,
+            '#ifdef FEATURE\n' + decl + '\n#endif\n' + kernel,
+            decl + '__global__ void k(float* a) { typedef int Real; }',
+        ]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                hipvk.translate(source)
+        for body in ['typedef float* Pointer;', 'typedef int A, B;', 'typedef double Real;',
+                     'typedef const int Value;', 'typedef int Values[4];', 'typedef int out;',
+                     'typedef int I; using I = float;', 'using I = int; typedef float I;',
+                     'typedef int I; { int I = 2; }', '{ typedef int I; } I lane = 0;',
+                     'typedef int (*Callback)(int);', 'typedef Missing Number;']:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, 'alias'):
+                hipvk.resolve_aliases(body, hipvk.arguments('int* out'))
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                hipvk.translate('__global__ void k(int* out) {' + body + '}')
+        compile_shader.assert_not_called()
 
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_file_alias_visibility(self, compile_shader):

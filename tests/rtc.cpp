@@ -87,9 +87,24 @@ int main(int argc, char** argv) {
         const auto path = "/proc/self/fd/" + std::to_string(fileno(file));
         CHECK(std::fwrite(code.data(), 1, size, file) == size && !std::fflush(file));
         CHECK(hipModuleLoad(&module, path.c_str()) == hipSuccess);
+        hipLibrary_t library{};
+        CHECK(!hipLibraryLoadFromFile(&library, path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
+        unsigned entries{};
+        CHECK(!hipLibraryGetKernelCount(&entries, library) && entries == 6);
+        hipKernel_t kernel{};
+        CHECK(!hipLibraryGetKernel(&kernel, library, "twice"));
+        int dynamic{};
+        CHECK(!hipKernelGetAttribute(&dynamic, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kernel, 0));
+        CHECK(dynamic >= 256);
+        CHECK(!hipLibraryUnload(library));
         hipModule_t bad;
         CHECK(std::fputc('x', file) != EOF && !std::fflush(file));
         CHECK(hipModuleLoad(&bad, path.c_str()) == hipErrorInvalidValue);
+        CHECK(hipLibraryLoadFromFile(&library, path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0)
+              == hipErrorInvalidValue);
+        CHECK(hipModuleLoadDataEx(&bad, code.data(), 1, nullptr, nullptr) == hipErrorNotSupported);
+        CHECK(!hipModuleLoadDataEx(&bad, code.data(), 0, nullptr, nullptr));
+        CHECK(!hipModuleUnload(bad));
         CHECK(!std::fclose(file));
     }
     hipFunction_t fn;

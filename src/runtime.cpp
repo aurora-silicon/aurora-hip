@@ -716,6 +716,7 @@ const char* hipGetErrorName(hipError_t e) {
         CASE(hipErrorNotFound);
         CASE(hipErrorNotReady);
         CASE(hipErrorInvalidResourceHandle);
+        CASE(hipErrorNotPermitted);
         CASE(hipErrorNotSupported);
         CASE(hipErrorStreamCaptureInvalidated);
         CASE(hipErrorGraphExecUpdateFailure);
@@ -741,7 +742,7 @@ KernelRegistry& registry() {
 } // namespace
 
 aurora::KernelRegistration::KernelRegistration(const void* key, KernelInfo metadata)
-    : address(key), info(metadata) {
+    : address(key), info(metadata), handle(newHandle<hipFunction_t>()) {
     auto& table = registry();
     std::lock_guard guard(table.mutex);
     next = table.head;
@@ -753,6 +754,73 @@ aurora::KernelRegistration::~KernelRegistration() {
     auto** at = &table.head;
     while (*at && *at != this) at = &(*at)->next;
     if (*at) *at = next;
+}
+
+hipError_t aurora::fillAttributes(hipFuncAttributes* out, unsigned bound, size_t bytes, bool dynamic) {
+    hipDeviceProp_t props{};
+    if (auto rc = hipGetDeviceProperties(&props, 0)) return rc;
+    *out = {};
+    out->maxThreadsPerBlock = bound ? std::min(bound, unsigned(props.maxThreadsPerBlock))
+                                    : props.maxThreadsPerBlock;
+    out->sharedSizeBytes = bytes;
+    if (dynamic && bytes < props.sharedMemPerBlock)
+        out->maxDynamicSharedSizeBytes = int(props.sharedMemPerBlock - bytes);
+    return hipSuccess;
+}
+
+namespace {
+// Never initialize the device while holding the registry mutex. Capture
+// acquires the device mutex before consulting the wrapper registry.
+hipError_t querySymbol(hipFuncAttributes* out, const void* address, hipFunction_t handle) {
+    aurora::KernelInfo info{};
+    {
+        auto& table = registry();
+        std::lock_guard guard(table.mutex);
+        auto* entry = table.head;
+        while (entry && (handle ? entry->handle != handle : entry->address != address))
+            entry = entry->next;
+        if (!entry) return address ? hipErrorInvalidDeviceFunction : hipErrorInvalidResourceHandle;
+        info = entry->info;
+    }
+    return aurora::fillAttributes(out, info.maxThreads, info.staticBytes, info.dynamic);
+}
+} // namespace
+
+hipError_t aurora::symbolAttributes(hipFuncAttributes* out, hipFunction_t handle) {
+    return querySymbol(out, nullptr, handle);
+}
+
+hipError_t hipFuncGetAttributes(hipFuncAttributes* out, const void* address) {
+    if (!out || !address) return record(hipErrorInvalidValue);
+    return record(querySymbol(out, address, nullptr));
+}
+
+hipError_t hipGetFuncBySymbol(hipFunction_t* out, const void* address) {
+    if (!out || !address) return record(hipErrorInvalidValue);
+    auto& table = registry();
+    std::lock_guard guard(table.mutex);
+    for (auto* entry = table.head; entry; entry = entry->next)
+        if (entry->address == address) {
+            *out = entry->handle;
+            return hipSuccess;
+        }
+    return record(hipErrorInvalidDeviceFunction);
+}
+
+const char* aurora::symbolName(hipFunction_t handle) {
+    auto& table = registry();
+    std::lock_guard guard(table.mutex);
+    for (auto* entry = table.head; entry; entry = entry->next)
+        if (entry->handle == handle) return entry->info.name;
+    return nullptr;
+}
+
+const char* hipKernelNameRefByPtr(const void* address, hipStream_t stream) {
+    if (stream && locked([&](Runtime& r) {
+            return r.valid(stream) ? hipSuccess : hipErrorInvalidResourceHandle;
+        })) return nullptr;
+    hipFunction_t handle{};
+    return hipGetFuncBySymbol(&handle, address) ? nullptr : aurora::symbolName(handle);
 }
 
 static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
@@ -867,37 +935,49 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
 
 namespace {
 hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid, dim3 block,
-                         void** args, size_t shared, hipStream_t stream) {
+                         void** args, size_t shared, hipStream_t stream,
+                         hipFunction_t handle = nullptr, void** extra = nullptr) {
     auto& table = registry();
     std::lock_guard guard(table.mutex);
     auto* entry = table.head;
-    while (entry && entry->address != key) entry = entry->next;
-    if (!entry) return hipErrorInvalidDeviceFunction;
+    while (entry && (handle ? entry->handle != handle : entry->address != key))
+        entry = entry->next;
+    if (!entry) return handle ? hipErrorInvalidResourceHandle : hipErrorInvalidDeviceFunction;
     const auto& k = entry->info;
     if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads))
         return hipErrorInvalidConfiguration;
     std::vector<const void*> pointers;
     std::vector<uint32_t> scalars;
-    for (size_t i = 0; k.layout[i]; ++i) {
-        if (!args || !args[i]) return hipErrorInvalidValue;
-        if (k.layout[i] == 'p') {
-            const void* ptr;
-            std::memcpy(&ptr, args[i], sizeof(ptr));
-            pointers.push_back(ptr);
-        } else {
-            uint32_t word;
-            std::memcpy(&word, args[i], sizeof(word));
-            scalars.push_back(word);
-        }
-    }
+    if (auto rc = aurora::decodeArguments(k.layout, args, extra, pointers, scalars)) return rc;
     return launchLocked(r, capture, grid, block, shared, stream, k.code, k.bytes, pointers,
                         std::move(scalars), k.staticBytes, k.dynamic, true, k.halfMask,
                         k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, entry);
 }
 } // namespace
 
+hipError_t aurora::launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
+                                hipStream_t stream, void** args, void** extra) {
+    if (!handle) return hipErrorInvalidResourceHandle;
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        return launchAddress(r, r.capture.get(), nullptr, grid, block, args, shared, stream, handle, extra);
+    });
+}
+
 hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
                            size_t shared, hipStream_t stream) {
+    // Library handles are generated integer keys. Avoid taking the module
+    // mutex on ordinary host addresses. Consult the module index before
+    // entering the device lock, matching hipModuleLaunchKernel lock order.
+    auto key = reinterpret_cast<uintptr_t>(address);
+    if (key && key < aurora::nextHandle.load(std::memory_order_relaxed)) {
+        if (auto fn = aurora::libraryFunction(reinterpret_cast<hipKernel_t>(key))) {
+            if (shared > UINT32_MAX) return record(hipErrorInvalidConfiguration);
+            return hipModuleLaunchKernel(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z,
+                                         unsigned(shared), stream, args, nullptr);
+        }
+    }
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
