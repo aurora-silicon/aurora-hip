@@ -216,9 +216,11 @@ __device__ int scale(int x) { return EVAL(x); }
 #include <compute.h>
 #include <compute.h>
 #define KERNEL __global__
-KERNEL void apply(int* out) {
+#define BOUNDED(n) __launch_bounds__(((n) + 1) * 4, 2)
+KERNEL void BOUNDED(FACTOR) apply(int* out) {
+    if (threadIdx.x != 0u) return;
 #if FACTOR > 1
-    out[0] = scale(6);
+    out[0] = __float2int_rd(__int2float_ru(scale(6)));
 #else
     out[0] = 0;
 #endif
@@ -226,7 +228,9 @@ KERNEL void apply(int* out) {
 int main() {
     int* result;
     if (hipMallocManaged(&result, sizeof(int))) return 1;
-    apply<<<1, 1>>>(result);
+    apply<<<1, 33>>>(result);
+    if (hipGetLastError() != hipErrorInvalidConfiguration) return 3;
+    apply<<<1, 32>>>(result);
     if (hipGetLastError() || hipDeviceSynchronize() || *result != 43) return 2;
     return hipFree(result);
 }

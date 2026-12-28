@@ -106,15 +106,20 @@ It checks every circular shift against a direct spatial calculation.
   Enable optional Clang HIP validation with `AURORA_HIP_VALIDATE_CLANG=1`.
   This checks the kernel's syntax and selected conversions. Lowering
   still uses the project's restricted expression translator.
+  [Integer conversions](tests/conversions.hip) exercise four rounding
+  directions between FP32 and signed or unsigned 32-bit integers.
 - [Runtime](docs/runtime.md) for memory, launches, streams, events and
   runtime compilation. The [HIPRTC library client](tests/rtc_library.cpp)
   compiles two kernels, discovers their argument layouts and launches
   through both a kernel handle and a packed parameter buffer.
+  [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
+  nested graphs and optional launch parameters.
   The [reduction](tests/reduce.hip) uses static
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
-- [hipBLAS](docs/blas.md) for real and complex FP32 vector operations, strided batched GEMV, symmetric rank-k and rank-2k updates,
+- [hipBLAS](docs/blas.md) for real and complex FP32 vector operations, banded products,
+  strided batched GEMV, symmetric rank-k and rank-2k updates,
   matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.
