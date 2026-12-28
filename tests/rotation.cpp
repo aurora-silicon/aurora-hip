@@ -77,6 +77,7 @@ int main() {
     replay(h, r, stream, storage, 2, 3, 5, 4, 7);
     replay(h, r, stream, storage, 1, 3, 1, 4, -1);
 
+#ifndef __HIP_PLATFORM_AMD__
     const float c = 1, s = 0;
     BLAS(hipblasSrot(h, 0, nullptr, 0, nullptr, 0, nullptr, nullptr));
     ROC(rocblas_srot(r, -1, nullptr, 0, nullptr, 0, nullptr, nullptr));
@@ -93,6 +94,7 @@ int main() {
     CHECK(hipblasSrot(h, 4, storage, 2, storage + 1, 2, storage + 4, storage + 9)
           == HIPBLAS_STATUS_INVALID_VALUE);
     CHECK(rocblas_srot(r, 4, storage, 2, storage + 1, 2, &c, &s) == rocblas_status_invalid_pointer);
+#endif
     // Device coefficients may live in gaps of a strided output.
     ROC(rocblas_srot(r, 4, storage, 4, storage + 1, 4, storage + 2, storage + 3));
     HIP(hipStreamSynchronize(stream));

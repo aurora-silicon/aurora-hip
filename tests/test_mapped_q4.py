@@ -52,6 +52,22 @@ class Projection(unittest.TestCase):
                 ref = .75 * (x.numpy().astype(np.float64) @ weight)
                 np.testing.assert_allclose(y.numpy(), ref, atol=2.e-5, rtol=1.e-5)
 
+    def test_wide_projection(self):
+        # Several thousand inputs exercise accumulation across a long row.
+        # Use powers of two and small integers so every partial is exact.
+        inner, cols = 4099, 1025
+        rng = np.random.default_rng(902)
+        src = rng.integers(-8, 9, (3, inner), dtype=np.int32).astype(np.float32)
+        weights = rng.integers(-7, 8, (inner, cols), dtype=np.int8).astype(np.float32)
+        weights[::32] = 7
+        weights *= np.exp2((np.arange(inner) // 32 % 4) - 3)[:, None]
+        words, scales = pack_q4(weights)
+        x, p, s = map(self.array, (src, words, scales))
+        y = self.array(np.full((3, cols), np.nan, np.float32))
+        linear_q4(x, p, s, y)
+        ar.synchronize()
+        np.testing.assert_array_equal(y.numpy(), src.astype(np.float64) @ weights)
+
     def test_invalid(self):
         x = self.array(np.ones((2, 33), np.float32))
         p, s = map(self.array, pack_q4(np.ones((33, 33), np.float32)))

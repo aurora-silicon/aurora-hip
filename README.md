@@ -120,7 +120,9 @@ It checks every circular shift against a direct spatial calculation.
   The [mapped decoder](docs/mapped_attention.md) trains a causal transformer
   block with rotary embeddings and grouped-query attention on the GPU.
   [Incremental inference](docs/mapped_attention.md#incremental-inference) reuses a sliding KV cache across graph replays.
-  It needs NumPy and the shared libraries.
+  Its [four-bit mode](docs/mapped_attention.md#four-bit-projections) consumes
+  packed weights directly for all projections. The examples need NumPy and
+  the shared libraries.
 
 ## Scope
 

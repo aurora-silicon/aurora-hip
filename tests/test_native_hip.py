@@ -24,7 +24,7 @@ def main():
                    'tests/rocrand.cpp', 'tests/layernorm.cpp',
                    'tests/op_tensor.cpp',
                    'tests/tensor_fill.cpp', 'tests/extrema.cpp',
-                   'tests/rotation.cpp', 'tests/transform_tensor.cpp',
+                   'tests/transform_tensor.cpp',
                    'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):
@@ -64,6 +64,7 @@ def main():
             ('tests/mixed_templates.hip', []),
             ('tests/typed_fill.cpp', []),
             ('tests/driver_memory.cpp', []),
+            ('tests/rotation.cpp', ['-lhipblas', '-lrocblas']),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),
