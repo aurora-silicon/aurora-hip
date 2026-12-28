@@ -210,6 +210,34 @@ class MappedArrays(unittest.TestCase):
                     np.testing.assert_array_equal(a.numpy(), stored)
                 graph.close()
 
+    def test_triangular_vector_long(self):
+        # Multiple pivots share each lane. Include a partial final group
+        # and use independent vectors for the product and the solve.
+        rng = np.random.default_rng(8221)
+        n = 513
+        with ar.Array((n, n)) as a, ar.Array(n) as x, ar.Array(n) as rhs:
+            for upper, unit, transpose in itertools.product((False, True), repeat=3):
+                raw = rng.normal(0, .08 / np.sqrt(n), a.shape).astype('f')
+                np.fill_diagonal(raw, rng.uniform(.6, 1.6, n))
+                mask = np.tri(n, k=-int(unit), dtype=bool)
+                a.numpy()[:] = np.where(mask.T if upper else mask, raw, np.nan)
+                tri = np.triu(raw) if upper else np.tril(raw)
+                if unit:
+                    np.fill_diagonal(tri, 1)
+                op = (tri.T if transpose else tri).astype('d')
+                u, v = rng.normal(size=(2, n)).astype('f')
+                x.numpy()[:] = u
+                rhs.numpy()[:] = op @ v
+                with ar.capture() as graph:
+                    ar.trmv(a, x, upper=upper, transpose=transpose, unit=unit)
+                    ar.trsv(a, rhs, upper=upper, transpose=transpose, unit=unit)
+                self.addCleanup(graph.close)
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_allclose(x.numpy(), op @ u, rtol=5e-6, atol=5e-6)
+                np.testing.assert_allclose(rhs.numpy(), v, rtol=5e-6, atol=5e-6)
+                graph.close()
+
     def test_triangular_vector_singleton(self):
         with ar.Array((1, 1)) as a, ar.Array(1) as x:
             a.numpy().fill(-2)
