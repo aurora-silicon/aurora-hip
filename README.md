@@ -33,6 +33,7 @@ ctest --test-dir build --output-on-failure
 ./build/pagerank
 ./build/intervals
 ./build/voxelize
+./build/buckets
 ./build/normalize
 ./build/channel_gate
 ./build/token_norm
@@ -79,6 +80,9 @@ queries with one pivoted LU factorization. The [interval example](examples/inter
 compresses a sampled trace, scans run lengths and counts mismatches using
 a block-wide vote. [Voxel grouping](examples/voxelize.hip) combines a
 stable key-value sort with run counts and FP32 atomic accumulation.
+[Bucket scatter](examples/buckets.hip) combines wrapping atomic counters,
+a rocPRIM exclusive scan and two configured launches in one replayable
+graph. It verifies each input appears exactly once in its assigned bin.
 [Channel calibration](examples/normalize.cpp) compares spatial batch
 normalization and inference with a double-precision CPU calculation.
 

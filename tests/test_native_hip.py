@@ -89,6 +89,7 @@ def main():
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),
             ('examples/voxelize.hip', []), ('tests/float_atomic.hip', []),
+            ('examples/buckets.hip', []),
             ('examples/noise.cpp', ['-lrocrand']),
             ('examples/token_norm.cpp', ['-lMIOpen']),
             ('examples/normalize.cpp', ['-lMIOpen']),
