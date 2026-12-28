@@ -7,6 +7,7 @@
 #define HIPBLAS_USE_HIP_HALF
 #include <hipblas/hipblas.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -221,6 +222,118 @@ void checkGemv(hipblasHandle_t h, hipblasOperation_t op, int m, int n, float bet
     }
 }
 
+void checkPointerBatches(hipblasHandle_t h, bool half) {
+    constexpr int n = 64, size = n * n;
+    constexpr auto normal = HIPBLAS_OP_N;
+    constexpr auto success = HIPBLAS_STATUS_SUCCESS;
+    constexpr auto invalid = HIPBLAS_STATUS_INVALID_VALUE;
+    hipStream_t stream{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    CHECK(hipblasSetStream(h, stream) == success);
+
+    // Reverse the input table, repeat B and leave a gap between outputs.
+    // Publish A via a queued device copy on a non-default stream.
+    DevBuf<float> a(2 * size), b(size), c(3 * size), factors(2);
+    std::vector<float> inputs(2 * size, 2.f);
+    std::fill_n(inputs.begin(), size, -1.f);
+    a.upload(inputs);
+    b.upload(std::vector<float>(size, 0.5f));
+    c.upload(std::vector<float>(3 * size, 7.f));
+    factors.upload({0.5f, -1.f});
+    DevBuf<const float*> src(2), aa(3), bb(2);
+    src.upload({a.ptr + size, a.ptr});
+    bb.upload({b.ptr, b.ptr});
+    float** cc{};
+    CHECK(hipMallocManaged(&cc, 2 * sizeof(float*)) == hipSuccess);
+    cc[0] = c.ptr;
+    cc[1] = c.ptr + 2 * size;
+    CHECK(hipMemcpyAsync(aa.ptr + 1, src.ptr, 2 * sizeof(float*),
+                         hipMemcpyDeviceToDevice, stream) == hipSuccess);
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_DEVICE) == success);
+    auto run = [&](int count) {
+        return hipblasSgemmBatched(h, HIPBLAS_OP_T, normal, n, n, n, factors.ptr,
+                                   aa.ptr + 1, n, bb.ptr, n, factors.ptr + 1, cc, n, count);
+    };
+    CHECK(run(2) == success);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    auto result = c.download();
+    for (int i = 0; i < size; ++i) {
+        CHECK(result[i] == 25 && result[size + i] == 7 && result[2 * size + i] == -23);
+    }
+    CHECK(run(0) == success);
+    CHECK(run(-1) == invalid);
+    CHECK(run(3) == invalid);
+    cc[1] = c.ptr + 1;
+    CHECK(run(2) == invalid);
+    cc[1] = nullptr;
+    CHECK(run(2) == invalid);
+    CHECK(c.download() == result); // Invalid second entry must not launch the first GEMM.
+    cc[1] = c.ptr + 2 * size;
+    hipGraph_t graph{};
+    CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
+    CHECK(run(2) == HIPBLAS_STATUS_NOT_SUPPORTED);
+    CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+    CHECK(hipGraphDestroy(graph) == hipSuccess);
+    CHECK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST) == success);
+    float alpha = 1, zero = 0;
+    CHECK(hipblasSgemmBatched(h, normal, normal, n, n, n, &zero, nullptr, n, nullptr, n,
+                              &zero, cc, n, 2) == success);
+    result = c.download();
+    CHECK(result.front() == 0 && result[size] == 7 && result.back() == 0);
+    CHECK(hipFree(cc) == hipSuccess);
+
+    DevBuf<hipComplex> ca(2 * size), cb(size), out(2 * size);
+    std::vector<hipComplex> values(2 * size, {2, -1});
+    std::fill_n(values.begin(), size, hipComplex{1, 2});
+    ca.upload(values);
+    cb.upload(std::vector<hipComplex>(size, {0, 1}));
+    DevBuf<const hipComplex*> x(2), y(2);
+    DevBuf<hipComplex*> z(2);
+    x.upload({ca.ptr, ca.ptr + size});
+    y.upload({cb.ptr, cb.ptr});
+    z.upload({out.ptr + size, out.ptr});
+    hipComplex oneC{1, 0}, zeroC{0, 0};
+    CHECK(hipblasCgemmBatched(h, HIPBLAS_OP_C, normal, n, n, n, &oneC, x.ptr, n,
+                              y.ptr, n, &zeroC, z.ptr, n, 2) == success);
+    auto complex = out.download();
+    for (int i = 0; i < size; ++i) {
+        CHECK(complex[i].x == -n && complex[i].y == 2 * n);
+        CHECK(complex[size + i].x == 2 * n && complex[size + i].y == n);
+    }
+
+    if (half) {
+        DevBuf<hipblasHalf> ha(2 * size), hb(size), hc(2 * size);
+        std::vector<hipblasHalf> data(2 * size, __float2half(0.5f));
+        std::fill_n(data.begin(), size, __float2half(2.f));
+        ha.upload(data);
+        hb.upload(std::vector<hipblasHalf>(size, __float2half(0.25f)));
+        DevBuf<const hipblasHalf*> pa(2), pb(2);
+        DevBuf<hipblasHalf*> pc(2);
+        pa.upload({ha.ptr, ha.ptr + size});
+        pb.upload({hb.ptr, hb.ptr});
+        pc.upload({hc.ptr, hc.ptr + size});
+        hipblasHalf oneH = __float2half(1.f), zeroH = __float2half(0.f);
+        CHECK(hipblasHgemmBatched(h, normal, normal, n, n, n, &oneH, pa.ptr, n,
+                                  pb.ptr, n, &zeroH, pc.ptr, n, 2) == success);
+        auto output = hc.download();
+        DevBuf<const void*> ea(2), eb(2);
+        DevBuf<void*> ec(2);
+        ea.upload({ha.ptr, ha.ptr + size});
+        eb.upload({hb.ptr, hb.ptr});
+        ec.upload({c.ptr, c.ptr + 2 * size});
+        CHECK(hipblasGemmBatchedEx(h, normal, normal, n, n, n, &alpha, ea.ptr, HIP_R_16F, n,
+                                   eb.ptr, HIP_R_16F, n, &zero, ec.ptr, HIP_R_32F, n, 2,
+                                   HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == success);
+        auto mixed = c.download();
+        for (int i = 0; i < size; ++i) {
+            CHECK(val(output[i]) == 32 && val(output[size + i]) == 8);
+            CHECK(mixed[i] == 32 && mixed[2 * size + i] == 8);
+        }
+    }
+    CHECK(hipblasSetStream(h, nullptr) == success);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
+
 void testQueryFlushAndBatchOverflow(hipblasHandle_t h) {
     // Polling hipEventQuery without calling hipDeviceSynchronize must flush
     // the open command buffer and reach hipSuccess instead of deadlocking.
@@ -365,6 +478,7 @@ int main() {
         }
     }
 
+    checkPointerBatches(h, props.hasHalf);
     testQueryFlushAndBatchOverflow(h);
 
     CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);

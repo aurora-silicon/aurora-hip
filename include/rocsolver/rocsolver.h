@@ -4,7 +4,16 @@
 #include <hipsolver/hipsolver.h>
 #include <rocblas/rocblas.h>
 
+enum rocblas_evect {
+    rocblas_evect_original = 211,
+    rocblas_evect_tridiagonal = 212,
+    rocblas_evect_none = 213
+};
+
 namespace aurora::rocsolver {
+hipsolverStatus_t syevd(hipsolverHandle_t h, hipsolverEigMode_t mode, hipsolverFillMode_t fill,
+                        int n, float* a, int lda, float* d, float* e, int* info);
+
 inline rocblas_status status(hipsolverStatus_t rc) {
     switch (rc) {
     case HIPSOLVER_STATUS_SUCCESS:
@@ -64,6 +73,25 @@ template <class Operation> inline rocblas_status submit(rocblas_handle h, int* i
     return status(result == HIPSOLVER_STATUS_SUCCESS ? release : result);
 }
 } // namespace aurora::rocsolver
+
+inline rocblas_status rocsolver_ssyevd(rocblas_handle h, rocblas_evect evect, rocblas_fill uplo,
+                                       rocblas_int n, float* a, rocblas_int lda, float* d, float* e,
+                                       rocblas_int* info) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasFillMode_t fill;
+    if (!aurora::rocsolver::triangle(uplo, fill) ||
+        (evect != rocblas_evect_none && evect != rocblas_evect_original))
+        return rocblas_status_invalid_value;
+    if (n < 0 || lda < n)
+        return rocblas_status_invalid_size;
+    if (!info || (n && (!a || !d || !e)))
+        return rocblas_status_invalid_pointer;
+    auto mode = evect == rocblas_evect_none ? HIPSOLVER_EIG_MODE_NOVECTOR : HIPSOLVER_EIG_MODE_VECTOR;
+    return aurora::rocsolver::submit(h, info, [&](hipsolverHandle_t solver, int* result) {
+        return aurora::rocsolver::syevd(solver, mode, fill, n, a, std::max(1, lda), d, e, result);
+    });
+}
 
 inline rocblas_status rocsolver_spotrf(rocblas_handle h, rocblas_fill uplo, rocblas_int n, float* a,
                                        rocblas_int lda, rocblas_int* info) {

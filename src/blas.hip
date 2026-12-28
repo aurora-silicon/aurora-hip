@@ -2,10 +2,20 @@
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <type_traits>
 
 namespace aurora {
+hipError_t syrkTiles(bool trans, bool upper, unsigned count, unsigned k, float alpha,
+                     const float* a, unsigned offA, unsigned lda,
+                     float beta, float* c, unsigned offC, unsigned ldc, hipStream_t stream);
+hipError_t blockUpdate(bool ta, bool tb, unsigned m, unsigned n, unsigned k,
+                       const float* a, unsigned offA, unsigned lda,
+                       const float* b, unsigned offB, unsigned ldb,
+                       float* c, unsigned offC, unsigned ldc,
+                       const float* alpha, unsigned offAlpha, const float* beta, unsigned offBeta,
+                       bool solve, bool scaleC, hipStream_t stream);
 hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     int m, int n, int k, uint32_t alpha,
                     const void* baseA, unsigned offA, int lda, long long strideA,
@@ -872,14 +882,79 @@ __global__ void strmm_kernel(unsigned order, unsigned systems, const float* a, u
     }
 }
 
+// Read four complete systems into shared memory before any in-place
+// stores. Adjacent rows reuse the same input vector on each step.
+__global__ void strmm_panel(const float* a, unsigned a0, unsigned ar, unsigned ac,
+                            const float* b, unsigned b0, unsigned br, unsigned bc,
+                            float* c, unsigned c0, unsigned cr, unsigned cc,
+                            unsigned lower, unsigned unit, float alpha) {
+    __shared__ float rhs[256];
+    unsigned row = threadIdx.x;
+    unsigned src = b0 + blockIdx.x * 4u * bc + row * br;
+    unsigned dst = c0 + blockIdx.x * 4u * cc + row * cr;
+    for (unsigned j = 0u; j < 4u; ++j) rhs[row + 64u * j] = b[src + j * bc];
+    __syncthreads();
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
+    unsigned start = lower != 0u ? 0u : row;
+    unsigned end = lower != 0u ? row + 1u : 64u;
+    for (unsigned k = start; k < end; ++k) {
+        float element = 1.0f;
+        if (unit == 0u || row != k) element = a[a0 + row * ar + k * ac];
+        x += element * rhs[k];
+        y += element * rhs[k + 64u];
+        z += element * rhs[k + 128u];
+        w += element * rhs[k + 192u];
+    }
+    c[dst] = alpha * x;
+    c[dst + cc] = alpha * y;
+    c[dst + 2u * cc] = alpha * z;
+    c[dst + 3u * cc] = alpha * w;
+}
+
+// A full panel keeps two residuals per lane. Publish each pivot once
+// and reuse the same triangular coefficient across both systems.
+__global__ void strsm_panel(const float* a, unsigned a0, unsigned ar, unsigned ac,
+                            float* b, unsigned b0, unsigned step, unsigned pitch,
+                            unsigned lower, unsigned unit, float alpha) {
+    __shared__ float pivots[128];
+    unsigned i = threadIdx.x;
+    unsigned row = lower != 0u ? i : 63u - i;
+    unsigned pos = b0 + blockIdx.x * 2u * pitch + row * step;
+    unsigned ai = a0 + row * ar;
+    float x = alpha * b[pos];
+    float y = alpha * b[pos + pitch];
+    float diagonal = 1.0f;
+    if (unit == 0u) diagonal = a[ai + row * ac];
+    for (unsigned j = 0u; j < 64u; ++j) {
+        unsigned col = lower != 0u ? j : 63u - j;
+        float element = 0.0f;
+        if (i > j) element = a[ai + col * ac];
+        if (i == j) {
+            x /= diagonal;
+            y /= diagonal;
+            pivots[j] = x;
+            pivots[j + 64u] = y;
+        }
+        __syncthreads();
+        if (i > j) {
+            x -= element * pivots[j];
+            y -= element * pivots[j + 64u];
+        }
+    }
+    b[pos] = x;
+    b[pos + pitch] = y;
+}
+
 // One invocation performs substitution for one independent right-hand
 // side. Previously solved components stay in B and have a single owner.
 // For right-side solves, the host passes strides for the transposed equation.
 __global__ void strsm_kernel(unsigned order, unsigned systems, const float* a, unsigned a0,
                              unsigned ar, unsigned ac, float* b, unsigned b0, unsigned step,
                              unsigned pitch, unsigned lower, unsigned unit, float hostAlpha,
-                             const float* coefficient, unsigned coeff0, unsigned device) {
+                             const float* coefficient, unsigned coeff0, unsigned device,
+                             unsigned scaled) {
     float alpha = device != 0u ? coefficient[coeff0] : hostAlpha;
+    if (scaled != 0u && alpha != 0.0f) alpha = 1.0f;
     for (unsigned rhs = blockIdx.x * blockDim.x + threadIdx.x; rhs < systems;
          rhs += blockDim.x * gridDim.x) {
         unsigned start = b0 + rhs * pitch;
@@ -1344,50 +1419,15 @@ __global__ void gemm_tile(unsigned k, float alpha, const T* a, unsigned baseA, u
 }
 
 template<class T, class Output, class Scale, class Kernel>
-hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA,
-                     hipblasOperation_t transB, int m, int n, int k,
-                     const Scale* alpha, const T* a, int lda, long long strideA,
-                     const T* b, int ldb, long long strideB, const Scale* beta,
-                     Output* c, int ldc, long long strideC, int batchCount,
-                     auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
-                     const float* bias = nullptr) {
-    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
-    if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
-    bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
-    if (m < 0 || n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, ta ? k : m) ||
-        ldb < std::max(1, tb ? n : k) || ldc < std::max(1, m))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
+hipblasStatus_t dispatch_gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA,
+                              hipblasOperation_t transB, int m, int n, int k,
+                              Scale scaleA, BufferView<T> va, int lda, long long strideA,
+                              BufferView<T> vb, int ldb, long long strideB, Scale scaleC,
+                              BufferView<Output> vc, int ldc, long long strideC, int batchCount,
+                              auroraGemmEpilogue_t epilogue, View biasView) {
     constexpr bool complex = std::is_same_v<Scale, hipComplex>;
     constexpr bool integer = std::is_same_v<T, int8_t>;
-    using Coefficient = std::conditional_t<complex || integer, Scale, float>;
-    View biasView{};
-    if ((epilogue & AURORA_EPILOGUE_BIAS) && !view(bias, m - 1, biasView))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    Coefficient scaleA{}, scaleC;
-    auto err = scalar(handle, beta, scaleC);
-    if (err != HIPBLAS_STATUS_SUCCESS) return err;
-    if (k) {
-        err = scalar(handle, alpha, scaleA);
-        if (err != HIPBLAS_STATUS_SUCCESS) return err;
-    }
-    if constexpr (complex) {
-        if (scaleA.x == 0 && scaleA.y == 0) k = 0;
-        if (!k && scaleC.x == 1 && scaleC.y == 0) return HIPBLAS_STATUS_SUCCESS;
-    } else {
-        if (scaleA == 0) k = 0;
-        if (!k && scaleC == 1 && epilogue == AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_SUCCESS;
-    }
-
-    BufferView<Output> vc;
-    if (!matrix_view(c, m, n, ldc, batchCount, strideC, true, vc))
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    // With no product, A and B need not exist. Supply valid descriptors for
-    // the unused shader arguments and let the empty reduction produce zero.
-    BufferView<T> va{reinterpret_cast<T*>(vc.base), 0}, vb = va;
-    if (k && (!matrix_view(a, ta ? k : m, ta ? m : k, lda, batchCount, strideA, false, va) ||
-              !matrix_view(b, tb ? n : k, tb ? k : n, ldb, batchCount, strideB, false, vb)))
-        return HIPBLAS_STATUS_INVALID_VALUE;
+    bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
     auto stream = static_cast<Context*>(handle)->stream;
     dim3 grid(groups(m, 16), groups(n, 8), groups(batchCount, 1));
     if constexpr (complex) {
@@ -1439,6 +1479,113 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
                 vb.base, vb.offset, tb ? ldb : 1, tb ? 1 : ldb,
                 scaleC, vc.base, vc.offset, 1, ldc, batchCount, strideA, strideB, strideC));
     }
+}
+
+struct GemmArrays {
+    const void* a;
+    const void* b;
+    const void* c;
+};
+
+template<class T, class Output, class Scale, class Kernel>
+hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA,
+                     hipblasOperation_t transB, int m, int n, int k,
+                     const Scale* alpha, const T* a, int lda, long long strideA,
+                     const T* b, int ldb, long long strideB, const Scale* beta,
+                     Output* c, int ldc, long long strideC, int batchCount,
+                     auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
+                     const float* bias = nullptr, const GemmArrays* arrays = nullptr) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
+    bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
+    if (m < 0 || n < 0 || k < 0 || batchCount < 0 || lda < std::max(1, ta ? k : m) ||
+        ldb < std::max(1, tb ? n : k) || ldc < std::max(1, m))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
+    constexpr bool complex = std::is_same_v<Scale, hipComplex>;
+    constexpr bool integer = std::is_same_v<T, int8_t>;
+    using Coefficient = std::conditional_t<complex || integer, Scale, float>;
+    View biasView{};
+    if ((epilogue & AURORA_EPILOGUE_BIAS) && !view(bias, m - 1, biasView))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    auto stream = static_cast<Context*>(handle)->stream;
+    if (arrays) {
+        // A host snapshot would silently freeze a device pointer table on
+        // replay. Reject it before even a device scalar copy can invalidate capture.
+        hipStreamCaptureStatus capture;
+        if (auto rc = hipStreamIsCapturing(stream, &capture)) return status(rc);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    }
+    Coefficient scaleA{}, scaleC;
+    auto err = scalar(handle, beta, scaleC);
+    if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    if (k) {
+        err = scalar(handle, alpha, scaleA);
+        if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    }
+    if constexpr (complex) {
+        if (scaleA.x == 0 && scaleA.y == 0) k = 0;
+        if (!k && scaleC.x == 1 && scaleC.y == 0) return HIPBLAS_STATUS_SUCCESS;
+    } else {
+        if (scaleA == 0) k = 0;
+        if (!k && scaleC == 1 && epilogue == AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_SUCCESS;
+    }
+
+    struct Matrices {
+        BufferView<T> a, b;
+        BufferView<Output> c;
+    };
+    auto validate = [&](Matrices& v, const T* pa, const T* pb, Output* pc, int count) {
+        if (!matrix_view(pc, m, n, ldc, count, strideC, true, v.c)) return false;
+        // Supply legal descriptors even when the reduction is empty.
+        v.a = v.b = {reinterpret_cast<T*>(v.c.base), 0};
+        return !k || (matrix_view(pa, ta ? k : m, ta ? m : k, lda, count, strideA, false, v.a) &&
+                      matrix_view(pb, tb ? n : k, tb ? k : n, ldb, count, strideB, false, v.b));
+    };
+    auto dispatch = [&](const Matrices& v, int count) {
+        return dispatch_gemm(kernel, handle, transA, transB, m, n, k, scaleA, v.a, lda, strideA,
+                             v.b, ldb, strideB, scaleC, v.c, ldc, strideC, count, epilogue, biasView);
+    };
+    if (!arrays) {
+        Matrices v;
+        if (!validate(v, a, b, c, batchCount)) return HIPBLAS_STATUS_INVALID_VALUE;
+        return dispatch(v, batchCount);
+    }
+
+    // Pageable copies complete in stream order before returning. Validate
+    // every matrix before submitting the first product, including subviews.
+    if (!arrays->c || (k && (!arrays->a || !arrays->b))) return HIPBLAS_STATUS_INVALID_VALUE;
+    std::unique_ptr<Matrices[]> views(new (std::nothrow) Matrices[batchCount]);
+    std::unique_ptr<void*[]> data(new (std::nothrow) void*[size_t(batchCount) * (k ? 3 : 1)]);
+    if (!views || !data) return HIPBLAS_STATUS_ALLOC_FAILED;
+    auto copy = [&](int slot, const void* table) {
+        return hipMemcpyAsync(data.get() + size_t(slot) * batchCount, table,
+                              sizeof(void*) * batchCount, hipMemcpyDefault, stream);
+    };
+    if (auto rc = copy(0, arrays->c)) return status(rc);
+    if (k) {
+        if (auto rc = copy(1, arrays->a)) return status(rc);
+        if (auto rc = copy(2, arrays->b)) return status(rc);
+    }
+    for (size_t i = 0; i < size_t(batchCount); ++i) {
+        auto pa = k ? static_cast<const T*>(data[i + batchCount]) : nullptr;
+        auto pb = k ? static_cast<const T*>(data[i + 2u * batchCount]) : nullptr;
+        if (!validate(views[i], pa, pb, static_cast<Output*>(data[i]), 1))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    // Match the disjoint spans required of strided outputs. Sort the
+    // snapshot only, preserving dispatch order and the caller's table.
+    const auto address = [](void* ptr) { return reinterpret_cast<uintptr_t>(ptr); };
+    std::sort(data.get(), data.get() + batchCount,
+              [&](void* lhs, void* rhs) { return address(lhs) < address(rhs); });
+    const auto span = (last_element(m, n, ldc) + 1) * sizeof(Output);
+    for (int i = 1; i < batchCount; ++i)
+        if (address(data[i]) - address(data[i - 1]) < span) return HIPBLAS_STATUS_INVALID_VALUE;
+    for (int i = 0; i < batchCount; ++i) {
+        auto rc = dispatch(views[i], 1);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+    }
+    return HIPBLAS_STATUS_SUCCESS;
 }
 } // namespace
 
@@ -2142,6 +2289,93 @@ hipblasStatus_t hipblasSdgmm(hipblasHandle_t handle, hipblasSideMode_t side, int
         vc.base, vc.offset, ldc));
 }
 
+namespace {
+// The outer routine has validated the complete spans, including any padding.
+// Keep offsets in elements so unaligned submatrices share their descriptors.
+View sub(View v, unsigned offset) {
+    return {v.base, v.offset + offset};
+}
+
+constexpr int panel = 64;
+int split(int n) {
+    // Keep the leading panels aligned, including when the final one is short.
+    return ((n + panel - 1) / (2 * panel)) * panel;
+}
+
+struct BlockProduct {
+    Context* ctx;
+    float alpha, beta;
+    View x, y;
+
+    hipblasStatus_t multiply(bool ta, bool tb, int m, int n, int k, View a, int lda,
+                             View b, int ldb, View c, int ldc, bool solve, bool scaleC) const {
+        if (ctx->mode == HIPBLAS_POINTER_MODE_DEVICE) {
+            // Either free dimension can be a very large number of systems.
+            // Split only when the guarded GEMM exceeds Vulkan's grid limit.
+            constexpr unsigned rows = 65535u * 64, cols = 65535u * 32;
+            for (unsigned j = 0; j < unsigned(n); j += cols)
+                for (unsigned i = 0; i < unsigned(m); i += rows) {
+                    auto err = aurora::blockUpdate(ta, tb, std::min(rows, m - i),
+                        std::min(cols, n - j), k, a.base, a.offset + (ta ? i * lda : i), lda,
+                        b.base, b.offset + (tb ? j : j * ldb), ldb,
+                        c.base, c.offset + i + j * ldc, ldc, x.base, x.offset,
+                        y.base, y.offset, solve, scaleC, ctx->stream);
+                    if (err != hipSuccess) return status(err);
+                }
+            return HIPBLAS_STATUS_SUCCESS;
+        }
+        const float factor = solve ? -1.f : alpha;
+        const float old = scaleC ? beta : 1.f;
+        return hipblasSgemm(ctx, ta ? HIPBLAS_OP_T : HIPBLAS_OP_N,
+                           tb ? HIPBLAS_OP_T : HIPBLAS_OP_N, m, n, k, &factor,
+                           a.base + a.offset, lda, b.base + b.offset, ldb,
+                           &old, c.base + c.offset, ldc);
+    }
+};
+
+enum class SideOp { Solve, Triangular, Symmetric };
+
+// Work in the left-sided equation. For a right-sided operation, transpose
+// the whole update when dispatching GEMM, leaving the physical strides intact.
+template<class Leaf>
+hipblasStatus_t side_blocks(SideOp op, const BlockProduct& product, const Leaf& leaf,
+                            bool right, bool lower, bool transpose, int order, int systems,
+                            View a, int lda, View b, int ldb, View c, int ldc, bool scaled = false) {
+    if (order <= panel) return leaf(order, a, b, c, scaled);
+    const int cut = split(order);
+    const int size[] = {cut, order - cut};
+    const unsigned step = cut;
+    const View source[] = {b, sub(b, right ? step * ldb : step)};
+    const View dest[] = {c, sub(c, right ? step * ldc : step)};
+    const View off = sub(a, (lower != transpose) ? step : step * lda);
+    const bool solve = op == SideOp::Solve;
+    auto diagonal = [&](int i, bool done) {
+        View block = i ? sub(a, step * (lda + 1u)) : a;
+        return side_blocks(op, product, leaf, right, lower, transpose, size[i], systems,
+                           block, lda, source[i], ldb, dest[i], ldc, done);
+    };
+    auto update = [&](int i, bool trans) {
+        int j = 1 - i;
+        if (right)
+            return product.multiply(false, !trans, systems, size[i], size[j], source[j], ldb,
+                                    off, lda, dest[i], ldc, solve, solve && !scaled);
+        return product.multiply(trans, false, size[i], systems, size[j], off, lda,
+                                source[j], ldb, dest[i], ldc, solve, solve && !scaled);
+    };
+    const int dst = lower ? 1 : 0;
+    // Solve the independent half first. For in-place multiplication reverse
+    // that order so the off-diagonal product still reads the original B.
+    const int first = solve ? 1 - dst : dst;
+    auto rc = diagonal(first, scaled);
+    if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+    rc = update(dst, transpose);
+    if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+    rc = diagonal(1 - first, solve);
+    if (rc != HIPBLAS_STATUS_SUCCESS || op != SideOp::Symmetric) return rc;
+    return update(1 - dst, !transpose);
+}
+} // namespace
+
 hipblasStatus_t hipblasSsymm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
                              int m, int n, const float* alpha, const float* a, int lda,
                              const float* b, int ldb, const float* beta, float* c, int ldc) {
@@ -2187,11 +2421,18 @@ hipblasStatus_t hipblasSsymm(hipblasHandle_t handle, hipblasSideMode_t side, hip
     }
     if (order && (!read_view(a, last_element(order, order, lda), va) ||
                   !read_view(b, last_element(m, n, ldb), vb))) return HIPBLAS_STATUS_INVALID_VALUE;
-    dim3 grid(groups(m, 16), groups(n, 8));
-    return status(hipLaunchKernelGGL(ssymm_kernel, grid, dim3(16, 8), 0, ctx->stream,
-        m, n, order, unsigned(right), unsigned(uplo == HIPBLAS_FILL_MODE_UPPER),
-        va.base, va.offset, lda, vb.base, vb.offset, ldb, vc.base, vc.offset, ldc,
-        scale, scaleC, p.base, p.offset, q.base, q.offset, unsigned(device)));
+    auto leaf = [&](int size, View av, View bv, View cv, bool) {
+        int rows = right ? m : size, cols = right ? size : n;
+        dim3 grid(groups(rows, 16), groups(cols, 8));
+        return status(hipLaunchKernelGGL(ssymm_kernel, grid, dim3(16, 8), 0, ctx->stream,
+            rows, cols, order ? size : 0, unsigned(right), unsigned(uplo == HIPBLAS_FILL_MODE_UPPER),
+            av.base, av.offset, lda, bv.base, bv.offset, ldb, cv.base, cv.offset, ldc,
+            scale, scaleC, p.base, p.offset, q.base, q.offset, unsigned(device)));
+    };
+    if (!order) return leaf(right ? n : m, va, vb, vc, false);
+    return side_blocks(SideOp::Symmetric, {ctx, scale, scaleC, p, q}, leaf, right,
+                       uplo == HIPBLAS_FILL_MODE_LOWER, false, order, right ? m : n,
+                       va, lda, vb, ldb, vc, ldc);
 }
 
 hipblasStatus_t hipblasSgeam(hipblasHandle_t handle, hipblasOperation_t transA,
@@ -2333,11 +2574,55 @@ hipblasStatus_t symmetric_rank_k(
             trans ? 1 : lda, vb.base, vb.offset, trans ? ldb : 1, trans ? 1 : ldb,
             vc.base, vc.offset, ldc, scaleA, scaleC, vx.base, vx.offset, vy.base, vy.offset,
             unsigned(device), batchCount, strideA, strideB, strideC));
-    return status(hipLaunchKernelGGL(ssyrk_kernel, grid, dim3(16, 8), 0, ctx->stream, n, k,
-                                     uplo == HIPBLAS_FILL_MODE_UPPER, va.base, va.offset,
-                                     trans ? lda : 1, trans ? 1 : lda, vc.base, vc.offset, ldc,
-                                     batchCount, strideA, strideC, scaleA, scaleC, vx.base,
-                                     vx.offset, vy.base, vy.offset, device));
+    const bool upper = uplo == HIPBLAS_FILL_MODE_UPPER;
+    // The portable aligned GEMM can dispatch every level together. Keep
+    // cooperative-matrix devices on their native off-diagonal kernels.
+    if (batchCount == 1 && !device && k && n % panel == 0 && k % 16 == 0 &&
+        (va.offset | lda) % 4 == 0) {
+        const auto caps = aurora::coopMatrixCaps();
+        if (caps.maxInvocations >= 256 && !(caps.mask & aurora::CoopMatFP32_8x8x8_F32))
+            return status(aurora::syrkTiles(trans, upper, n / panel, k, scaleA, va.base,
+                          va.offset, lda, scaleC, vc.base, vc.offset, ldc, ctx->stream));
+    }
+    // Equal halves give identical, independent GEMMs at each recursion
+    // depth. Dispatch the entire level in Z, including the diagonal leaves.
+    if (batchCount == 1 && !device && k && n >= panel && (n & (n - 1)) == 0) {
+        const unsigned row = trans ? lda : 1;
+        const unsigned diag = ldc + 1u;
+        for (int width = n; width > panel; width /= 2) {
+            unsigned half = width / 2;
+            auto rc = hipblasSgemmStridedBatched(handle, transA, trans ? HIPBLAS_OP_N : HIPBLAS_OP_T,
+                half, half, k, &scaleA, a + (upper ? 0 : half * row), lda, width * row,
+                a + (upper ? half * row : 0), lda, width * row, &scaleC,
+                c + (upper ? half * ldc : half), ldc, width * diag, n / width);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+        }
+        return status(hipLaunchKernelGGL(ssyrk_kernel, dim3(4, 8, n / panel), dim3(16, 8), 0,
+            ctx->stream, panel, k, upper, va.base, va.offset, row, trans ? 1 : lda,
+            vc.base, vc.offset, ldc, n / panel, panel * row, panel * diag, scaleA, scaleC,
+            vx.base, vx.offset, vy.base, vy.offset, device));
+    }
+    const BlockProduct product{ctx, scaleA, scaleC, vx, vy};
+    auto recurse = [&](auto&& self, int size, View av, View cv) -> hipblasStatus_t {
+        if (size <= panel || !k || batchCount != 1) {
+            dim3 tiles(groups(size, 16), groups(size, 8), groups(batchCount, 1));
+            return status(hipLaunchKernelGGL(ssyrk_kernel, tiles, dim3(16, 8), 0, ctx->stream,
+                size, k, upper, av.base, av.offset, trans ? lda : 1, trans ? 1 : lda,
+                cv.base, cv.offset, ldc, batchCount, strideA, strideC, scaleA, scaleC,
+                vx.base, vx.offset, vy.base, vy.offset, device));
+        }
+        unsigned cut = split(size);
+        View second = sub(av, trans ? cut * lda : cut);
+        auto rc = self(self, cut, av, cv);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+        rc = self(self, size - cut, second, sub(cv, cut * (ldc + 1u)));
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+        return product.multiply(trans, !trans, upper ? cut : size - cut,
+                                upper ? size - cut : cut, k, upper ? av : second, lda,
+                                upper ? second : av, lda, sub(cv, upper ? cut * ldc : cut),
+                                ldc, false, true);
+    };
+    return recurse(recurse, n, va, vc);
 }
 } // namespace
 
@@ -2486,14 +2771,25 @@ hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hip
     }
     const bool transpose = (transA != HIPBLAS_OP_N) != right;
     const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
-    dim3 block = inplace ? dim3(1, 128) : dim3(16, 8);
-    dim3 grid(inplace ? 1u : groups(order, 16), groups(systems, block.y));
-    return status(hipLaunchKernelGGL(strmm_kernel, grid, block, 0, ctx->stream,
-        order, systems, va.base, va.offset, transpose ? lda : 1, transpose ? 1 : lda,
-        vb.base, vb.offset, right ? ldb : 1, right ? 1 : ldb,
-        vc.base, vc.offset, right ? ldc : 1, right ? 1 : ldc, unsigned(lower),
-        unsigned(diag == HIPBLAS_DIAG_UNIT), scale, coeff.base, coeff.offset,
-        unsigned(device), unsigned(inplace)));
+    auto leaf = [&](int size, View av, View bv, View cv, bool) {
+        if (size == panel && !device && scale != 0 && systems % 4 == 0 && systems / 4 <= 65535)
+            return status(hipLaunchKernelGGL(strmm_panel, systems / 4, 64, 0, ctx->stream,
+                av.base, av.offset, transpose ? lda : 1, transpose ? 1 : lda,
+                bv.base, bv.offset, right ? ldb : 1, right ? 1 : ldb,
+                cv.base, cv.offset, right ? ldc : 1, right ? 1 : ldc, lower,
+                diag == HIPBLAS_DIAG_UNIT, scale));
+        dim3 block = inplace ? dim3(1, 128) : dim3(16, 8);
+        dim3 grid(inplace ? 1u : groups(size, 16), groups(systems, block.y));
+        return status(hipLaunchKernelGGL(strmm_kernel, grid, block, 0, ctx->stream,
+            size, systems, av.base, av.offset, transpose ? lda : 1, transpose ? 1 : lda,
+            bv.base, bv.offset, right ? ldb : 1, right ? 1 : ldb,
+            cv.base, cv.offset, right ? ldc : 1, right ? 1 : ldc, unsigned(lower),
+            unsigned(diag == HIPBLAS_DIAG_UNIT), scale, coeff.base, coeff.offset,
+            unsigned(device), unsigned(inplace)));
+    };
+    if (!device && scale == 0) return leaf(order, va, vb, vc, false);
+    return side_blocks(SideOp::Triangular, {ctx, scale, 1, coeff, coeff}, leaf,
+                       right, lower, transpose, order, systems, va, lda, vb, ldb, vc, ldc);
 }
 
 hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
@@ -2546,11 +2842,20 @@ hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hip
     // the coefficient matrix reverses the direction of substitution.
     const bool transpose = (transA != HIPBLAS_OP_N) != right;
     const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
-    return status(hipLaunchKernelGGL(strsm_kernel, groups(systems, 128), 128, 0, ctx->stream,
-                                     order, systems, va.base, va.offset, transpose ? lda : 1,
-                                     transpose ? 1 : lda, vb.base, vb.offset, right ? ldb : 1,
-                                     right ? 1 : ldb, lower, diag == HIPBLAS_DIAG_UNIT, scale,
-                                     coeff.base, coeff.offset, device));
+    auto leaf = [&](int size, View av, View bv, View, bool scaled) {
+        if (size == panel && !device && scale != 0 && systems % 2 == 0 && systems / 2 <= 65535)
+            return status(hipLaunchKernelGGL(strsm_panel, systems / 2, 64, 0, ctx->stream,
+                av.base, av.offset, transpose ? lda : 1, transpose ? 1 : lda,
+                bv.base, bv.offset, right ? ldb : 1, right ? 1 : ldb, lower,
+                diag == HIPBLAS_DIAG_UNIT, scaled ? 1.f : scale));
+        return status(hipLaunchKernelGGL(strsm_kernel, groups(systems, 128), 128, 0, ctx->stream,
+            size, systems, av.base, av.offset, transpose ? lda : 1, transpose ? 1 : lda,
+            bv.base, bv.offset, right ? ldb : 1, right ? 1 : ldb, lower,
+            diag == HIPBLAS_DIAG_UNIT, scale, coeff.base, coeff.offset, device, scaled));
+    };
+    if (!device && scale == 0) return leaf(order, va, vb, vb, false);
+    return side_blocks(SideOp::Solve, {ctx, scale, scale, coeff, coeff}, leaf,
+                       right, lower, transpose, order, systems, va, lda, vb, ldb, vb, ldb);
 }
 
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
@@ -2559,6 +2864,17 @@ hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              const float* b, int ldb, const float* beta, float* c, int ldc) {
     return hipblasSgemmStridedBatched(handle, transA, transB, m, n, k, alpha, a, lda, 0,
                                       b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+hipblasStatus_t hipblasSgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const float* alpha, const float* const a[], int lda,
+    const float* const b[], int ldb, const float* beta, float* const c[], int ldc,
+    int batchCount) {
+    const GemmArrays arrays{a, b, c};
+    return gemm<float, float>(sgemm_kernel, handle, transA, transB, m, n, k,
+                alpha, nullptr, lda, 0, nullptr, ldb, 0, beta, nullptr, ldc, 0, batchCount,
+                AURORA_EPILOGUE_NONE, nullptr, &arrays);
 }
 
 hipblasStatus_t hipblasSgemmStridedBatched(
@@ -2578,6 +2894,17 @@ hipblasStatus_t hipblasCgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                                       b, ldb, 0, beta, c, ldc, 0, 1);
 }
 
+hipblasStatus_t hipblasCgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipComplex* alpha, const hipComplex* const a[], int lda,
+    const hipComplex* const b[], int ldb, const hipComplex* beta, hipComplex* const c[], int ldc,
+    int batchCount) {
+    const GemmArrays arrays{a, b, c};
+    return gemm<hipComplex, hipComplex>(cgemm_kernel, handle, transA, transB, m, n, k,
+                alpha, nullptr, lda, 0, nullptr, ldb, 0, beta, nullptr, ldc, 0, batchCount,
+                AURORA_EPILOGUE_NONE, nullptr, &arrays);
+}
+
 hipblasStatus_t hipblasCgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const hipComplex* alpha, const hipComplex* a, int lda, long long strideA,
@@ -2593,6 +2920,17 @@ hipblasStatus_t hipblasHgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              const hipblasHalf* b, int ldb, const hipblasHalf* beta, hipblasHalf* c, int ldc) {
     return hipblasHgemmStridedBatched(handle, transA, transB, m, n, k, alpha, a, lda, 0,
                                       b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+hipblasStatus_t hipblasHgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* const a[], int lda,
+    const hipblasHalf* const b[], int ldb, const hipblasHalf* beta, hipblasHalf* const c[], int ldc,
+    int batchCount) {
+    const GemmArrays arrays{a, b, c};
+    return gemm<hipblasHalf, hipblasHalf>(hgemm_kernel, handle, transA, transB, m, n, k,
+                alpha, nullptr, lda, 0, nullptr, ldb, 0, beta, nullptr, ldc, 0, batchCount,
+                AURORA_EPILOGUE_NONE, nullptr, &arrays);
 }
 
 hipblasStatus_t hipblasHgemmStridedBatched(
@@ -2619,7 +2957,7 @@ static hipblasStatus_t gemmEx(
     hipblasStride strideA, const void* b, hipDataType bType, int ldb, hipblasStride strideB,
     const void* beta, void* c, hipDataType cType, int ldc, hipblasStride strideC,
     int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
-    auroraGemmEpilogue_t epilogue, const float* bias) {
+    auroraGemmEpilogue_t epilogue, const float* bias, const GemmArrays* arrays = nullptr) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (algo != HIPBLAS_GEMM_DEFAULT || aType != bType)
         return HIPBLAS_STATUS_NOT_SUPPORTED;
@@ -2628,7 +2966,7 @@ static hipblasStatus_t gemmEx(
         return gemm(nullptr, handle, transA, transB, m, n, k, static_cast<const int32_t*>(alpha),
                     static_cast<const int8_t*>(a), lda, strideA, static_cast<const int8_t*>(b),
                     ldb, strideB, static_cast<const int32_t*>(beta), static_cast<int32_t*>(c),
-                    ldc, strideC, batchCount, epilogue, bias);
+                    ldc, strideC, batchCount, epilogue, bias, arrays);
     if (computeType != HIPBLAS_COMPUTE_32F)
         return HIPBLAS_STATUS_NOT_SUPPORTED;
     auto x = static_cast<const float*>(alpha);
@@ -2637,23 +2975,36 @@ static hipblasStatus_t gemmEx(
         return gemm(sgemm_kernel, handle, transA, transB, m, n, k, x,
                     static_cast<const float*>(a), lda, strideA,
                     static_cast<const float*>(b), ldb, strideB, y,
-                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias, arrays);
     }
     if (aType == HIP_R_16BF && cType == HIP_R_32F)
         return gemm(bf16_gemm_kernel, handle, transA, transB, m, n, k, x,
                     static_cast<const __hip_bfloat16*>(a), lda, strideA,
                     static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
-                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+                    static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias, arrays);
     if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
     auto ha = static_cast<const hipblasHalf*>(a);
     auto hb = static_cast<const hipblasHalf*>(b);
     if (cType == HIP_R_16F)
         return gemm(hgemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
-                    hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount, epilogue, bias);
+                    hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount,
+                    epilogue, bias, arrays);
     if (cType == HIP_R_32F)
         return gemm(mixed_gemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
-                    hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias);
+                    hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias, arrays);
     return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+
+hipblasStatus_t hipblasGemmBatchedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* const a[], hipDataType aType, int lda,
+    const void* const b[], hipDataType bType, int ldb, const void* beta, void* const c[],
+    hipDataType cType, int ldc, int batchCount, hipblasComputeType_t computeType,
+    hipblasGemmAlgo_t algo) {
+    const GemmArrays arrays{a, b, c};
+    return gemmEx(handle, transA, transB, m, n, k, alpha, nullptr, aType, lda, 0,
+                  nullptr, bType, ldb, 0, beta, nullptr, cType, ldc, 0, batchCount,
+                  computeType, algo, AURORA_EPILOGUE_NONE, nullptr, &arrays);
 }
 
 hipblasStatus_t hipblasGemmStridedBatchedEx(

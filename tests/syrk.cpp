@@ -38,18 +38,21 @@ struct Buffer {
 };
 
 void product(hipblasHandle_t h, hipStream_t stream, hipblasFillMode_t triangle,
-             hipblasOperation_t op, bool batched, bool device) {
-    constexpr int n = 19, k = 11, ldc = n + 3;
+             hipblasOperation_t op, bool batched, bool device, int n = 19, int k = 11,
+             bool zeroBeta = false) {
+    const int ldc = n + 3;
+    const bool aligned = n % 64 == 0 && k % 16 == 0;
+    const int offset = aligned ? 4 : 1;
     const bool transpose = op != normal;
-    const int lda = (transpose ? k : n) + 2;
+    const int lda = (transpose ? k : n) + (aligned ? 4 : 2);
     const int batches = batched ? 3 : 1;
     const int span = lda * (transpose ? n : k);
     const int sa = batched && transpose ? 0 : span + 5;
     const int sc = ldc * n + 7;
-    std::vector<float> a(1 + span + (batches - 1) * sa + 1, guard);
+    std::vector<float> a(offset + span + (batches - 1) * sa + 1, guard);
     std::vector<float> expected(3 + sc * batches, guard);
     Buffer input(a.size()), output(expected.size()), scalars(3);
-    const float alpha = -0.75f, beta = device ? 0 : 0.375f;
+    const float alpha = -0.75f, beta = (device || zeroBeta) ? 0 : 0.375f;
     scalars.ptr[1] = alpha;
     scalars.ptr[2] = beta;
     auto matrix = [sa](int batch, int row, int p) {
@@ -59,8 +62,13 @@ void product(hipblasHandle_t h, hipStream_t stream, hipblasFillMode_t triangle,
     for (int b = 0; b < batches; ++b) {
         for (int row = 0; row < n; ++row)
             for (int p = 0; p < k; ++p)
-                a[1 + b * sa + (transpose ? p + row * lda : row + p * lda)] =
+                a[offset + b * sa + (transpose ? p + row * lda : row + p * lda)] =
                     float(matrix(b, row, p));
+        double dots[17][17]{};
+        for (int i = 0; i < 17; ++i)
+            for (int j = 0; j < 17; ++j)
+                for (int p = 0; p < k; ++p)
+                    dots[i][j] += matrix(b, i, p) * matrix(b, j, p);
         for (int col = 0; col < n; ++col)
             for (int row = 0; row < n; ++row) {
                 const int pos = 3 + b * sc + row + col * ldc;
@@ -71,9 +79,7 @@ void product(hipblasHandle_t h, hipStream_t stream, hipblasFillMode_t triangle,
                     continue;
                 if (beta == 0)
                     output.ptr[pos] = poison;
-                double sum = 0;
-                for (int p = 0; p < k; ++p)
-                    sum += matrix(b, row, p) * matrix(b, col, p);
+                double sum = dots[row % 17][col % 17];
                 expected[pos] = float(alpha * sum + beta * old);
             }
     }
@@ -81,12 +87,23 @@ void product(hipblasHandle_t h, hipStream_t stream, hipblasFillMode_t triangle,
     OK(hipblasSetPointerMode(h, device ? HIPBLAS_POINTER_MODE_DEVICE : HIPBLAS_POINTER_MODE_HOST));
     const float* x = device ? scalars.ptr + 1 : &alpha;
     const float* y = device ? scalars.ptr + 2 : &beta;
+    const bool capture = n >= 128;
+    if (capture) CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
     if (batched)
-        OK(hipblasSsyrkStridedBatched(h, triangle, op, n, k, x, input.ptr + 1, lda, sa, y,
+        OK(hipblasSsyrkStridedBatched(h, triangle, op, n, k, x, input.ptr + offset, lda, sa, y,
                                       output.ptr + 3, ldc, sc, batches));
     else
-        OK(hipblasSsyrk(h, triangle, op, n, k, x, input.ptr + 1, lda, y, output.ptr + 3, ldc));
+        OK(hipblasSsyrk(h, triangle, op, n, k, x, input.ptr + offset, lda, y, output.ptr + 3, ldc));
+    hipGraphExec_t exec{};
+    if (capture) {
+        hipGraph_t graph{};
+        CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+        CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+        CHECK(hipGraphDestroy(graph) == hipSuccess);
+        CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+    }
     CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    if (capture) CHECK(hipGraphExecDestroy(exec) == hipSuccess);
     CHECK(std::equal(a.begin(), a.end(), input.ptr));
     CHECK(std::equal(expected.begin(), expected.end(), output.ptr));
 }
@@ -195,6 +212,14 @@ int main() {
             for (bool batched : {false, true})
                 for (bool device : {false, true})
                     product(h, stream, fill, op, batched, device);
+    for (auto fill : {upper, lower})
+        for (auto op : {normal, HIPBLAS_OP_T}) {
+            for (int size : {128, 192, 257, 512, 1024})
+                for (bool zero : {true, false})
+                    product(h, stream, fill, op, false, false, size, size, zero);
+            product(h, stream, fill, op, false, false, 512, 93, true);
+            product(h, stream, fill, op, false, true, 257, 93);
+        }
     replay(h, stream, false);
     replay(h, stream, true);
     validation(h, stream);

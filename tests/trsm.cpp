@@ -38,7 +38,8 @@ struct Buffer {
 };
 
 void solve(hipblasHandle_t h, hipStream_t stream, hipblasSideMode_t side, hipblasFillMode_t uplo,
-           hipblasOperation_t trans, hipblasDiagType_t diag, int order, int systems, bool device) {
+           hipblasOperation_t trans, hipblasDiagType_t diag, int order, int systems, bool device,
+           bool capture = false) {
     const bool right = side == HIPBLAS_SIDE_RIGHT;
     const bool lower = uplo == HIPBLAS_FILL_MODE_LOWER;
     const bool unit = diag == HIPBLAS_DIAG_UNIT;
@@ -70,6 +71,11 @@ void solve(hipblasHandle_t h, hipStream_t stream, hipblasSideMode_t side, hipbla
                 matrix[1 + i + j * lda] = float(coefficient(i, j));
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < m; ++i) {
+            // The independent systems repeat every 23 columns (rows for right solves).
+            if ((right ? i : j) >= 23) {
+                rhs[3 + i + j * ldb] = rhs[3 + i + j * ldb - 23 * (right ? 1 : ldb)];
+                continue;
+            }
             double product = 0;
             for (int p = 0; p < order; ++p)
                 product += right ? solution(i, p) * op(p, j) : op(i, p) * solution(p, j);
@@ -79,8 +85,28 @@ void solve(hipblasHandle_t h, hipStream_t stream, hipblasSideMode_t side, hipbla
     std::copy(rhs.begin(), rhs.end(), b.ptr);
     OK(hipblasSetPointerMode(h, device ? HIPBLAS_POINTER_MODE_DEVICE : HIPBLAS_POINTER_MODE_HOST));
     const float* scale = device ? factor.ptr + 1 : &alpha;
+    if (capture) CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
     OK(hipblasStrsm(h, side, uplo, trans, diag, m, n, scale, a.ptr + 1, lda, b.ptr + 3, ldb));
+    hipGraphExec_t exec{};
+    if (capture) {
+        hipGraph_t graph{};
+        CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+        CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+        CHECK(hipGraphDestroy(graph) == hipSuccess);
+        if (device) {
+            factor.ptr[1] = 0;
+            std::fill_n(b.ptr, rhs.size(), poison);
+            CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+            CHECK(hipStreamSynchronize(stream) == hipSuccess);
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < m; ++i) CHECK(b.ptr[3 + i + j * ldb] == 0);
+            std::copy(rhs.begin(), rhs.end(), b.ptr);
+            factor.ptr[1] = alpha;
+        }
+        CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+    }
     CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    if (capture) CHECK(hipGraphExecDestroy(exec) == hipSuccess);
     CHECK(std::memcmp(matrix.data(), a.ptr, matrix.size() * sizeof(float)) == 0);
     for (int j = 0; j < n; ++j) {
         for (int i = 0; i < m; ++i)
@@ -90,6 +116,16 @@ void solve(hipblasHandle_t h, hipStream_t stream, hipblasSideMode_t side, hipbla
     }
     CHECK(b.ptr[0] == guard && b.ptr[1] == guard && b.ptr[2] == guard &&
           b.ptr[rhs.size() - 1] == guard);
+    // Reverse the solve with an in-place product. Each off-diagonal
+    // update must consume the other panel before overwriting its input.
+    if (order >= 64) {
+        const float inverse = 1.f / alpha;
+        OK(hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST));
+        OK(hipblasStrmm(h, side, uplo, trans, diag, m, n, &inverse,
+                        a.ptr + 1, lda, b.ptr + 3, ldb, b.ptr + 3, ldb));
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        for (size_t i = 0; i < rhs.size(); ++i) CHECK(std::abs(rhs[i] - b.ptr[i]) < 5e-5);
+    }
 }
 
 void replay(hipblasHandle_t h, hipStream_t stream, bool device) {
@@ -198,8 +234,15 @@ int main() {
     for (auto side : {HIPBLAS_SIDE_LEFT, HIPBLAS_SIDE_RIGHT})
         for (auto uplo : {HIPBLAS_FILL_MODE_UPPER, HIPBLAS_FILL_MODE_LOWER})
             for (auto op : {HIPBLAS_OP_N, HIPBLAS_OP_T, HIPBLAS_OP_C})
-                for (auto diag : {HIPBLAS_DIAG_NON_UNIT, HIPBLAS_DIAG_UNIT})
+                for (auto diag : {HIPBLAS_DIAG_NON_UNIT, HIPBLAS_DIAG_UNIT}) {
                     solve(h, stream, side, uplo, op, diag, 11, 131, diag == HIPBLAS_DIAG_UNIT);
+                    if (op != HIPBLAS_OP_C)
+                        for (int size : {128, 256, 512})
+                            solve(h, stream, side, uplo, op, diag, size, size, false, size == 256);
+                    bool right = side == HIPBLAS_SIDE_RIGHT;
+                    solve(h, stream, side, uplo, op, diag, right ? 93 : 137, right ? 137 : 93,
+                          op == HIPBLAS_OP_C, true);
+                }
     solve(h, stream, HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_T,
           HIPBLAS_DIAG_NON_UNIT, 133, 3, true);
     replay(h, stream, false);

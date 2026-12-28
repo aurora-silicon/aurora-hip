@@ -13,6 +13,17 @@ using hipsparseConstDnVecDescr_t = const void*;
 using hipsparseDnMatDescr_t = void*;
 using hipsparseConstDnMatDescr_t = const void*;
 
+using hipsparseMatDescr_t = struct hipsparseMatDescr_st*;
+using hipsparseSpGEMMDescr_t = struct hipsparseSpGEMMDescr_st*;
+enum hipsparseSpGEMMAlg_t { HIPSPARSE_SPGEMM_DEFAULT = 0 };
+enum hipsparseDirection_t { HIPSPARSE_DIRECTION_ROW = 0, HIPSPARSE_DIRECTION_COLUMN = 1 };
+enum hipsparseMatrixType_t {
+    HIPSPARSE_MATRIX_TYPE_GENERAL = 0,
+    HIPSPARSE_MATRIX_TYPE_SYMMETRIC = 1,
+    HIPSPARSE_MATRIX_TYPE_HERMITIAN = 2,
+    HIPSPARSE_MATRIX_TYPE_TRIANGULAR = 3
+};
+
 enum hipsparseOrder_t {
     HIPSPARSE_ORDER_COLUMN = 1,
     HIPSPARSE_ORDER_COL = 1,
@@ -69,6 +80,38 @@ hipsparseStatus_t hipsparseSetStream(hipsparseHandle_t handle, hipStream_t strea
 hipsparseStatus_t hipsparseGetStream(hipsparseHandle_t handle, hipStream_t* stream);
 hipsparseStatus_t hipsparseSetPointerMode(hipsparseHandle_t handle, hipsparsePointerMode_t mode);
 hipsparseStatus_t hipsparseGetPointerMode(hipsparseHandle_t handle, hipsparsePointerMode_t* mode);
+
+hipsparseStatus_t hipsparseCreateMatDescr(hipsparseMatDescr_t* descr);
+hipsparseStatus_t hipsparseDestroyMatDescr(hipsparseMatDescr_t descr);
+hipsparseStatus_t hipsparseSetMatIndexBase(hipsparseMatDescr_t descr, hipsparseIndexBase_t base);
+hipsparseIndexBase_t hipsparseGetMatIndexBase(hipsparseMatDescr_t descr);
+hipsparseStatus_t hipsparseSetMatType(hipsparseMatDescr_t descr, hipsparseMatrixType_t type);
+hipsparseMatrixType_t hipsparseGetMatType(hipsparseMatDescr_t descr);
+hipsparseStatus_t hipsparseSbsrmv(
+    hipsparseHandle_t handle, hipsparseDirection_t dir, hipsparseOperation_t op,
+    int mb, int nb, int nnzb, const float* alpha, hipsparseMatDescr_t descr, const float* values,
+    const int* offsets, const int* columns, int blockDim, const float* x, const float* beta, float* y);
+
+// FP32 CSR, non-transposed, beta zero. Query each buffer with a null workspace.
+// Compute reports nnz and writes C offsets if supplied. Retain the compute workspace through
+// copy and any graph replays. Rebind C storage with hipsparseCsrSetPointers.
+hipsparseStatus_t hipsparseSpGEMM_createDescr(hipsparseSpGEMMDescr_t* descr);
+hipsparseStatus_t hipsparseSpGEMM_destroyDescr(hipsparseSpGEMMDescr_t descr);
+hipsparseStatus_t hipsparseSpGEMM_workEstimation(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr, size_t* bytes, void* workspace);
+hipsparseStatus_t hipsparseSpGEMM_compute(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr, size_t* bytes, void* workspace);
+hipsparseStatus_t hipsparseSpGEMM_copy(
+    hipsparseHandle_t handle, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr);
 
 hipsparseStatus_t hipsparseCreateCsr(hipsparseSpMatDescr_t* mat, int64_t rows, int64_t cols,
                                      int64_t nnz, void* offsets, void* columns, void* values,

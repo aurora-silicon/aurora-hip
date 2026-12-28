@@ -191,6 +191,13 @@ hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,
                              const float* b, int ldb, const float* beta, float* c, int ldc);
+// Pointer tables may reside in device, managed or host memory. They are
+// read on the handle stream and cannot be snapshotted during graph capture.
+hipblasStatus_t hipblasSgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const float* alpha, const float* const a[], int lda,
+    const float* const b[], int ldb, const float* beta, float* const c[], int ldc,
+    int batchCount);
 hipblasStatus_t hipblasSgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const float* alpha, const float* a, int lda, long long strideA,
@@ -239,6 +246,11 @@ hipblasStatus_t hipblasCgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const hipComplex* alpha, const hipComplex* a, int lda,
                              const hipComplex* b, int ldb, const hipComplex* beta, hipComplex* c, int ldc);
+hipblasStatus_t hipblasCgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipComplex* alpha, const hipComplex* const a[], int lda,
+    const hipComplex* const b[], int ldb, const hipComplex* beta, hipComplex* const c[], int ldc,
+    int batchCount);
 hipblasStatus_t hipblasCgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const hipComplex* alpha, const hipComplex* a, int lda, long long strideA,
@@ -250,6 +262,11 @@ hipblasStatus_t hipblasHgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const hipblasHalf* alpha, const hipblasHalf* a, int lda,
                              const hipblasHalf* b, int ldb, const hipblasHalf* beta, hipblasHalf* c, int ldc);
+hipblasStatus_t hipblasHgemmBatched(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* const a[], int lda,
+    const hipblasHalf* const b[], int ldb, const hipblasHalf* beta, hipblasHalf* const c[], int ldc,
+    int batchCount);
 hipblasStatus_t hipblasHgemmStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* a, int lda, long long strideA,
@@ -274,6 +291,12 @@ hipblasStatus_t auroraGemmFusedEx(
     const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
     int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
     auroraGemmEpilogue_t epilogue, const float* bias);
+hipblasStatus_t hipblasGemmBatchedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* const a[], hipDataType aType, int lda,
+    const void* const b[], hipDataType bType, int ldb, const void* beta, void* const c[],
+    hipDataType cType, int ldc, int batchCount, hipblasComputeType_t computeType,
+    hipblasGemmAlgo_t algo);
 hipblasStatus_t hipblasGemmStridedBatchedEx(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,

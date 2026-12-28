@@ -727,7 +727,9 @@ layout(push_constant) uniform Params {
     float beta;
     uint tilesM;
     uint tilesN;
-#if FUSED
+#if SYRK
+    uint upper;
+#elif FUSED
     uint m, n, epilogue, baseBias;
 #endif
 };
@@ -745,8 +747,21 @@ void main() {
     uint b04 = (baseB + batch * strideB) >> 2;
     uint c0 = baseC + batch * strideC;
 
+#if SYRK
+    // Pair long and short columns so all independent GEMMs, including
+    // the masked diagonal panels, fit in a single rectangular launch.
+    uint x = gl_WorkGroupID.x, y = gl_WorkGroupID.y;
+    uint row = x + y, column = y;
+    if (row >= tilesM) {
+        row = x - (gl_NumWorkGroups.x - tilesM);
+        column = tilesM - y - (gl_NumWorkGroups.x - tilesM);
+    }
+    uint row0 = (upper != 0 ? column : row) * 64;
+    uint col0 = (upper != 0 ? row : column) * 64;
+#else
     uint row0 = gl_WorkGroupID.x * 64;
     uint col0 = gl_WorkGroupID.y * 64;
+#endif
     uint lda4 = lda >> 2;
     uint ldb4 = ldb >> 2;
 
@@ -801,6 +816,14 @@ void main() {
     for (uint j = 0; j < 4; ++j) {
         uint ci = c0 + (col + j) * ldc + r;
         vec4 v = outs[j] * alpha;
+#if SYRK
+        for (uint i = 0; i < 4; ++i) {
+            if (upper != 0 ? r + i <= col + j : r + i >= col + j) {
+                if (beta != 0.0) v[i] += beta * c[ci + i];
+                c[ci + i] = v[i];
+            }
+        }
+#else
         if (beta != 0.0) {
             v += beta * vec4(c[ci], c[ci + 1], c[ci + 2], c[ci + 3]);
         }
@@ -811,6 +834,7 @@ void main() {
         }
 #endif
         c[ci + 0] = v.x; c[ci + 1] = v.y; c[ci + 2] = v.z; c[ci + 3] = v.w;
+#endif
     }
 }
 '''
@@ -873,7 +897,7 @@ GUARDED = r'''#version 460
 
 #if TENSOR
 // A fixed size avoids the maintenance4 requirement for LocalSizeId in SPIR-V 1.6.
-layout(local_size_x=64) in;
+layout(local_size_x=2*BN) in;
 #else
 layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
 #endif
@@ -886,7 +910,9 @@ layout(push_constant) uniform Params {
     uint strideA, strideB, strideC;
     ACC alpha, beta;
     uint tilesM, tilesN, m, n;
-#if ROWS
+#if BLOCK_UPDATE
+    uint offAlpha, offBeta, solve, scaleC;
+#elif ROWS
     uint transA, transC;
 #elif FUSED
     uint epilogue, baseBias;
@@ -894,6 +920,11 @@ layout(push_constant) uniform Params {
     uint endA, lastA, endB, lastB;
 #endif
 };
+
+#if BLOCK_UPDATE
+layout(binding=3) readonly buffer Alpha { float factors[]; };
+layout(binding=4) readonly buffer Beta { float weights[]; };
+#endif
 
 #if I8 && !COOP
 // The last allocation word may contain fewer than four bytes. It is
@@ -918,8 +949,18 @@ void writeC(uint c0, uint r, uint col, ACC sum) {
 #if ROWS
         if (transC != 0) idx = c0 + r * ldc + col;
 #endif
+#if BLOCK_UPDATE
+        // A solve subtracts the solved panel and scales the untouched RHS
+        // once. Products accumulate into a diagonal result, except SYRK.
+        float x = factors[offAlpha];
+        float y = scaleC != 0 ? weights[offBeta] : 1.0;
+        if (x == 0.0 && y == 1.0) return;
+        float value = x == 0.0 ? 0.0 : (solve != 0 ? -sum : x * sum);
+        if (y != 0.0) value += y * c[idx];
+#else
         ACC value = alpha * sum;
         if (beta != ACC(0)) value += beta * ACC(c[idx]);
+#endif
 #if FUSED
         if ((epilogue & 4u) != 0u) value += bias[baseBias + r];
         value = activate(value);
@@ -1002,10 +1043,15 @@ void multiply(uint row, uint col) {
 }
 
 void main() {
-    // SPIR-V 1.6 permits a varying subgroup size. Cover exactly two
-    // 32-row tiles even when the driver selects a different wave size.
+    // Distribute the 32x32 fragments even if the driver varies subgroup size.
+#if BN == 64
+    for (uint i = gl_SubgroupID; i < 4u; i += gl_NumSubgroups)
+        multiply(gl_WorkGroupID.x * 64u + (i % 2u) * 32u,
+                 gl_WorkGroupID.y * 64u + (i / 2u) * 32u);
+#else
     for (uint i = gl_SubgroupID; i < 2u; i += gl_NumSubgroups)
         multiply(gl_WorkGroupID.x * 64u + i * 32u, gl_WorkGroupID.y * 32u);
+#endif
 }
 '''
 
@@ -1098,7 +1144,12 @@ void main() {
     for (int i = 0; i < 4; ++i) acc[i] = VEC(0);
 #endif
 
-    for (uint p = 0; p < k; p += BK) {
+#if BLOCK_UPDATE
+    uint depth = factors[offAlpha] == 0.0 ? 0u : k;
+#else
+    uint depth = k;
+#endif
+    for (uint p = 0; p < depth; p += BK) {
         for (uint i = tid; i < BM * BK; i += nt) {
 #if TA
             uint r = i / BK, q = i % BK;
@@ -1275,6 +1326,10 @@ def main() -> None:
             mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
             specs.append((f"s_port_sm_{mt}", S_PORT_SM, 'vulkan1.1', dict(TA=ta, TB=tb)))
 
+    for ta in (0, 1):
+        specs.append((f"s_syrk_{ta}", S_PORT_SM, 'vulkan1.1',
+                      dict(TA=ta, TB=1-ta, SYRK=1)))
+
     for tag in ('s', 'h', 'hf', 'bf'):
         types = dict(HALF=int(tag in ('h', 'hf')), BF=int(tag == 'bf'), C_F32=int(tag != 'h'))
         for rows, cols in ((1, 1), (8, 2), (16, 8)):
@@ -1289,7 +1344,9 @@ def main() -> None:
                     specs.append((f"{tag}_coop_edge_{mt}", H_COOP_DIR, 'vulkan1.2',
                                   dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, EDGE=1, PREFETCH=0)))
                     specs.append((f"{tag}_tensor_{mt}", TENSOR, 'vulkan1.3',
-                                  dict(mode, COOP=1, TENSOR=1)))
+                                  dict(mode, COOP=1, TENSOR=1, BN=32)))
+                    specs.append((f"{tag}_tensor64_{mt}", TENSOR, 'vulkan1.3',
+                                  dict(mode, COOP=1, TENSOR=1, BN=64)))
                 if tag == 'bf':
                     specs.append((f"bf_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
                                   dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))
@@ -1301,6 +1358,8 @@ def main() -> None:
                               dict(mode, COOP=0, BM=64, BN=64, BK=16, PAD=4)))
 
                 if tag == 's':
+                    specs.append((f"s_block_{mt}", TAIL, 'vulkan1.1',
+                                  dict(mode, BLOCK_UPDATE=1, COOP=0, BM=64, BN=32, BK=16, PAD=4)))
                     specs.append((f"s_fused_dir_{mt}", S_COOP_DIR, 'vulkan1.2',
                                   dict(mode, FUSED=1, SG_M=2, SG_N=2, RM=4, RN=2)))
                     specs.append((f"s_fused_sm_{mt}", S_PORT_SM, 'vulkan1.1',

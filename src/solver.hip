@@ -10,6 +10,8 @@ namespace {
 struct Context {
     hipStream_t stream{};
     hipblasHandle_t blas{};
+    bool shuffle{};
+    unsigned max_threads{};
     std::mutex submit;
     float* scratch{};
     uint64_t capacity{};
@@ -47,9 +49,10 @@ struct Span {
     }
 };
 
-// Rank-64 trailing updates amortize dispatch cost. Smaller blocks keep
-// single-workgroup panel updates and serial TRSM substitutions short.
+// Group 64-column diagonal solves into wider GEMM updates. LU and QR
+// first factor eight columns at a time in one workgroup.
 constexpr int nb = 64, inner = 16, subpanel = 8;
+constexpr int chol_width = 256, lu_width = 128, qr_width = 128;
 constexpr int rhs_batch = 1024;
 constexpr float one = 1, zero = 0, minus = -1;
 
@@ -143,60 +146,310 @@ hipsolverStatus_t dimensions(hipsolverHandle_t h, hipsolverFillMode_t uplo, int 
     return HIPSOLVER_STATUS_SUCCESS;
 }
 
-// Store only the live triangle in shared memory. Four lanes per row
-// share each rank-one update. Swapping strides treats U as Lᵀ.
+// Each lane holds a strip of one row. Double buffering the pivot
+// allows the next column to be published while other lanes still read
+// the previous one. Only one barrier is needed per rank-one update.
 __global__ void potrf(float* a, int* info, unsigned n, unsigned rs, unsigned cs, unsigned offset) {
-    __shared__ float tile[2080];
-    __shared__ float pivot[64];
+    __shared__ float pivot[128];
     __shared__ int failure[1];
     unsigned lane = threadIdx.x;
     unsigned i = lane % 64u;
-    unsigned start = i * (i + 1u) / 2u;
-    if (i < n) {
-        for (unsigned col = lane / 64u; col <= i; col += 4u)
-            tile[start + col] = a[i * rs + col * cs];
+    unsigned group = lane / 64u;
+    float tile[16];
+    for (unsigned c = 0u; c < 16u; ++c) {
+        unsigned col = 4u * c + group;
+        tile[c] = i < n && col <= i ? a[i * rs + col * cs] : 0.0f;
     }
+    if (lane < 64u) pivot[i] = tile[0];
     if (lane == 0u) failure[0] = offset == 0u ? 0 : info[0];
     __syncthreads();
-    for (unsigned j = 0u; j < n; ++j) {
-        if (lane == j && failure[0] == 0) {
-            float d = tile[start + j];
-            if (d > 0.0f) {
-                pivot[j] = sqrtf(d);
-                a[j * rs + j * cs] = pivot[j];
-            } else {
-                a[j * rs + j * cs] = d;
-                failure[0] = int(offset + j + 1u);
+    int failed = failure[0];
+    for (unsigned j = 0u; j < n && failed == 0; ++j) {
+        unsigned base = (j % 2u) * 64u;
+        float d = pivot[base + j];
+        if (!(d > 0.0f)) {
+            if (lane == 0u) a[j * (rs + cs)] = d;
+            failed = int(offset + j + 1u);
+            break;
+        }
+        float root = sqrtf(d);
+        float x = pivot[base + i] / root;
+        if (lane < n && i >= j) a[i * rs + j * cs] = i == j ? root : x;
+        float next = 0.0f;
+        for (unsigned c = 0u; c < 16u; ++c) {
+            unsigned col = c * 4u + group;
+            tile[c] -= x * (pivot[base + col] / root);
+            if (col == j + 1u) next = tile[c];
+        }
+        if (group == (j + 1u) % 4u) pivot[64u - base + i] = next;
+        __syncthreads();
+    }
+    if (lane == 0u) info[0] = failed;
+}
+
+// A left-looking update reads previous panels once per block column.
+// A separate product means neither triangle needs saving and restoring.
+__global__ void chol_update(float* a, const float* product, const int* info,
+                             unsigned r, unsigned rs, unsigned cs) {
+    unsigned j = blockIdx.y;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < r && i >= j && info[0] == 0) a[i * rs + j * cs] -= product[j * r + i];
+}
+
+// A logical 16-lane group holds one right hand side in registers.
+// Broadcast each solved entry once to all remaining equations. This
+// keeps even a failed Cholesky panel entirely untouched.
+__global__ void panel_solve(const float* l, float* x, const int* info, unsigned nrhs,
+                             unsigned rs, unsigned cs, unsigned stride, unsigned pitch,
+                             unsigned unit) {
+    unsigned i = threadIdx.x % 16u;
+    unsigned col = blockIdx.x * 16u + threadIdx.x / 16u;
+    if (unit == 0u && info[0] != 0) return;
+    unsigned pos = col * pitch + i * stride;
+    float y0 = col < nrhs ? x[pos] : 0.0f;
+    float y1 = col < nrhs ? x[pos + 16u * stride] : 0.0f;
+    float y2 = col < nrhs ? x[pos + 32u * stride] : 0.0f;
+    float y3 = col < nrhs ? x[pos + 48u * stride] : 0.0f;
+    __shared__ float coeff[4096];
+    for (unsigned k = threadIdx.x; k < 4096u; k += blockDim.x) {
+        unsigned r = k % 64u;
+        unsigned c = k / 64u;
+        float val = 0.0f;
+        if (r > c) val = l[r * rs + c * cs];
+        if (r == c) val = unit != 0u ? 1.0f : 1.0f / l[r * (rs + cs)];
+        coeff[k] = val;
+    }
+    __syncthreads();
+    for (unsigned j = 0u; j < 64u; ++j) {
+        unsigned base = j * 64u + i;
+        float y = j < 16u ? y0 : j < 32u ? y1 : j < 48u ? y2 : y3;
+        float v = __shfl(y, j % 16u, 16) * coeff[j * 65u];
+        y0 = i == j ? v : y0 - v * coeff[base];
+        y1 = i + 16u == j ? v : y1 - v * coeff[base + 16u];
+        y2 = i + 32u == j ? v : y2 - v * coeff[base + 32u];
+        y3 = i + 48u == j ? v : y3 - v * coeff[base + 48u];
+    }
+    if (col < nrhs) {
+        x[pos] = y0;
+        x[pos + 16u * stride] = y1;
+        x[pos + 32u * stride] = y2;
+        x[pos + 48u * stride] = y3;
+    }
+}
+
+// Devices without subgroup shuffles share the solved entry in LDS.
+__global__ void chol_solve_shared(const float* l, float* x, const int* info,
+                                   unsigned nrhs, unsigned rs, unsigned cs) {
+    __shared__ float pivot[4];
+    unsigned i = threadIdx.x % 64u;
+    unsigned group = threadIdx.x / 64u;
+    unsigned col = blockIdx.x * 4u + group;
+    if (info[0] != 0) return;
+    unsigned pos = col * rs + i * cs;
+    float y = col < nrhs ? x[pos] : 0.0f;
+    for (unsigned j = 0u; j < 64u; ++j) {
+        if (i == j) {
+            y /= l[j * (rs + cs)];
+            pivot[group] = y;
+        }
+        __syncthreads();
+        if (i > j) y -= pivot[group] * l[i * rs + j * cs];
+        __syncthreads();
+    }
+    if (col < nrhs) x[pos] = y;
+}
+
+uint64_t chol_size(int n) {
+    return n > nb ? uint64_t(n - nb) * std::min(n - nb, chol_width) : 0;
+}
+
+hipsolverStatus_t chol_update_block(Context* ctx, float* base, int n, int lda, int rs, int cs,
+                                    int k, int w, float* work, int* info) {
+    if (!k) return HIPSOLVER_STATUS_SUCCESS;
+    auto op = rs == 1 ? HIPBLAS_OP_N : HIPBLAS_OP_T;
+    auto tr = rs == 1 ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    auto panel = base + size_t(k) * rs;
+    TRY(status(hipblasSgemm(ctx->blas, op, tr, n - k, w, k, &one, panel, lda, panel, lda,
+                            &zero, work, n - k)));
+    return status(hipLaunchKernelGGL(chol_update, dim3(groups(n - k), w), 128, 0, ctx->stream,
+                                     base + size_t(k) * lda + k, work, info, n - k, rs, cs));
+}
+
+// Keep an eight-column panel in registers for up to 4096 rows. Each
+// 32-lane partition nominates a pivot, then all partitions independently
+// select the same winner. Equal magnitudes always select the first row.
+__device__ void pivot_reduce(float& mag, unsigned& row) {
+    for (unsigned s = 16u; s > 0u; s >>= 1u) {
+        float x = __shfl_xor(mag, s, 32);
+        unsigned p = __shfl_xor(row, s, 32);
+        if (x > mag || (x == mag && p < row)) {
+            row = p;
+            mag = x;
+        }
+    }
+}
+
+__global__ void lu_tile(float* a, int* pivots, int* info, unsigned m, unsigned lda, unsigned offset) {
+    __shared__ float mags[32];
+    __shared__ unsigned rows[32];
+    __shared__ float top[8];
+    unsigned lane = threadIdx.x;
+    unsigned part = lane % 32u;
+    float x[64];
+    unsigned index[8];
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned i = r * blockDim.x + lane;
+        index[r] = i;
+        for (unsigned c = 0u; c < 8u; ++c)
+            x[r * 8u + c] = i < m ? a[c * lda + i] : 0.0f;
+    }
+    for (unsigned j = 0u; j < 8u; ++j) {
+        float mag = -1.0f;
+        unsigned p = m;
+        for (unsigned r = 0u; r < 8u; ++r) {
+            unsigned i = index[r];
+            // A nonfinite column must still yield a valid permutation.
+            float v = fmaxf(0.0f, fabsf(x[r * 8u + j]));
+            if (i >= j && i < m && (v > mag || (v == mag && i < p))) {
+                mag = v;
+                p = i;
+            }
+        }
+        pivot_reduce(mag, p);
+        if (part == 0u) {
+            mags[lane / 32u] = mag;
+            rows[lane / 32u] = p;
+        }
+        __syncthreads();
+        mag = part < blockDim.x / 32u ? mags[part] : -1.0f;
+        p = part < blockDim.x / 32u ? rows[part] : m;
+        pivot_reduce(mag, p);
+        if (lane == 0u) {
+            pivots[j] = int(offset + p + 1u);
+            if (mag == 0.0f && info[0] == 0) info[0] = int(offset + j + 1u);
+        }
+        // Exchange logical row numbers instead of moving eight values.
+        for (unsigned r = 0u; r < 8u; ++r) {
+            if (index[r] == p) {
+                for (unsigned c = 0u; c < 8u; ++c) top[c] = x[r * 8u + c];
             }
         }
         __syncthreads();
-        if (failure[0] != 0) break;
-        if (lane < n && lane > j) {
-            pivot[i] = tile[start + j] / pivot[j];
-            a[i * rs + j * cs] = pivot[i];
-        }
-        __syncthreads();
-        if (i < n && i > j) {
-            for (unsigned col = j + 1u + lane / 64u; col <= i; col += 4u)
-                tile[start + col] -= pivot[i] * pivot[col];
+        float d = top[j];
+        for (unsigned r = 0u; r < 8u; ++r) {
+            unsigned i = index[r];
+            i = i == p ? j : i == j ? p : i;
+            index[r] = i;
+            float l = d == 0.0f ? 0.0f : x[r * 8u + j] / d;
+            for (unsigned c = 0u; c < 8u; ++c) {
+                if (i > j && c == j) x[r * 8u + c] = l;
+                if (i > j && c > j) x[r * 8u + c] -= l * top[c];
+            }
         }
         __syncthreads();
     }
-    if (lane == 0u) info[0] = failure[0];
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned i = index[r];
+        if (i < m) {
+            for (unsigned c = 0u; c < 8u; ++c) a[c * lda + i] = x[r * 8u + c];
+        }
+    }
 }
 
-// Pack both triangular layouts as an r x nb logical lower panel. This
-// avoids BLAS's conservative alias check between interleaved submatrices.
-// A failed diagonal block must neither commit the solve nor update A22.
-__global__ void chol_panel(float* a, float* work, const int* info, unsigned r,
-                           unsigned rs, unsigned cs, unsigned commit) {
-    unsigned j = blockIdx.y;
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < r; i += gridDim.x * blockDim.x) {
-        unsigned pos = i * rs + j * cs;
-        if (commit == 0u) work[j * r + i] = a[pos];
-        else if (info[0] == 0) a[pos] = work[j * r + i];
-        else work[j * r + i] = 0.0f;
+__device__ float wave_sum(float x) {
+    for (unsigned s = 16u; s > 0u; s >>= 1u) x += __shfl_xor(x, s, 32);
+    return x;
+}
+
+__device__ float wave_max(float x) {
+    for (unsigned s = 16u; s > 0u; s >>= 1u) x = fmaxf(x, __shfl_xor(x, s, 32));
+    return x;
+}
+
+// Parallelize across rows for every column, reducing the eight dot
+// products together. The norm stays scaled even for extreme inputs.
+__global__ void qr_tile(float* a, float* tau, unsigned m, unsigned lda) {
+    __shared__ float sums[256];
+    __shared__ float heads[8];
+    unsigned lane = threadIdx.x;
+    unsigned part = lane % 32u;
+    unsigned group = lane / 32u;
+    unsigned count = blockDim.x / 32u;
+    float x[64];
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned i = r * blockDim.x + lane;
+        for (unsigned c = 0u; c < 8u; ++c)
+            x[r * 8u + c] = i < m ? a[c * lda + i] : 0.0f;
     }
+    for (unsigned j = 0u; j < 8u; ++j) {
+        float tail = 0.0f;
+        for (unsigned r = 0u; r < 8u; ++r) {
+            if (r * blockDim.x + lane > j) tail = fmaxf(tail, fabsf(x[r * 8u + j]));
+        }
+        tail = wave_max(tail);
+        if (part == 0u) sums[group] = tail;
+        if (lane == j) heads[0] = x[j];
+        __syncthreads();
+        tail = wave_max(part < count ? sums[part] : 0.0f);
+        float head = heads[0];
+        __syncthreads();
+        if (tail == 0.0f) {
+            if (lane == 0u) tau[j] = 0.0f;
+            continue;
+        }
+        float scale = fmaxf(tail, fabsf(head));
+        float norm = 0.0f;
+        float v[8];
+        for (unsigned r = 0u; r < 8u; ++r) {
+            unsigned i = r * blockDim.x + lane;
+            float y = i >= j ? x[r * 8u + j] / scale : 0.0f;
+            norm += y * y;
+            v[r] = y;
+        }
+        norm = wave_sum(norm);
+        if (part == 0u) sums[group] = norm;
+        __syncthreads();
+        norm = wave_sum(part < count ? sums[part] : 0.0f);
+        float beta = head < 0.0f ? sqrtf(norm) : -sqrtf(norm);
+        float h = head / scale;
+        float coeff = 1.0f - h / beta;
+        if (lane == 0u) tau[j] = coeff;
+        __syncthreads();
+        for (unsigned r = 0u; r < 8u; ++r)
+            v[r] = r * blockDim.x + lane == j ? 1.0f : v[r] / (h - beta);
+        for (unsigned c = 0u; c < 8u; ++c) {
+            float dot = 0.0f;
+            for (unsigned r = 0u; r < 8u; ++r) dot += v[r] * x[r * 8u + c];
+            dot = wave_sum(dot);
+            if (part == 0u) sums[c * 32u + group] = dot;
+        }
+        __syncthreads();
+        for (unsigned c = group; c < 8u; c += count) {
+            float dot = wave_sum(part < count ? sums[c * 32u + part] : 0.0f);
+            if (part == 0u) heads[c] = coeff * dot;
+        }
+        __syncthreads();
+        for (unsigned r = 0u; r < 8u; ++r) {
+            unsigned i = r * blockDim.x + lane;
+            for (unsigned c = 0u; c < 8u; ++c) {
+                if (c == j && i >= j) x[r * 8u + c] = i == j ? scale * beta : v[r];
+                if (c > j) x[r * 8u + c] -= v[r] * heads[c];
+            }
+        }
+        __syncthreads();
+    }
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned i = r * blockDim.x + lane;
+        if (i < m) {
+            for (unsigned c = 0u; c < 8u; ++c) a[c * lda + i] = x[r * 8u + c];
+        }
+    }
+}
+
+unsigned tile_threads(Context* ctx, int m, int w) {
+    if (!ctx->shuffle || w != subpanel || m > 4096) return 0;
+    unsigned count = m > 2048 ? 512 : 256;
+    return count <= ctx->max_threads ? count : 0;
 }
 
 // Each lane owns a strided set of rows. Select the first maximum by
@@ -255,6 +508,32 @@ __global__ void lu_panel(float* a, int* pivots, int* info, unsigned m, unsigned 
         }
         __threadfence_block();
         __syncthreads();
+    }
+}
+
+// Pivot and solve the remaining columns of the block in one pass.
+// Each lane owns one column, including its full sequence of row swaps.
+__global__ void lu_block_row(float* a, const int* pivots, unsigned n, unsigned lda,
+                              unsigned start, unsigned offset) {
+    __shared__ float l[64];
+    unsigned c = threadIdx.x;
+    unsigned j = start + offset;
+    if (c < 64u)
+        l[c] = a[(start + c / 8u) * lda + j + c % 8u];
+    __syncthreads();
+    if (c < n && (c < start || c >= start + 8u)) {
+        unsigned base = c * lda;
+        float y[8];
+        for (unsigned k = 0u; k < 8u; ++k) {
+            unsigned ip = unsigned(pivots[j + k] - 1);
+            float v = a[base + ip];
+            if (ip != j + k) a[base + ip] = a[base + j + k];
+            if (c > start) {
+                for (unsigned r = 0u; r < k; ++r) v -= l[r * 8u + k] * y[r];
+            }
+            y[k] = v;
+            a[base + j + k] = v;
+        }
     }
 }
 
@@ -584,6 +863,54 @@ __global__ void unpack_v(const float* a, const float* tau, float* v, unsigned m,
     }
 }
 
+// A skinny WY block needs many long, independent dot products. Share
+// the launch for VᵀV and VᵀC so even eight reflectors occupy the GPU.
+__global__ void wy_dots(const float* v, const float* c, float* gram, float* x,
+                         unsigned order, unsigned ldc) {
+    __shared__ float sums[8];
+    unsigned lane = threadIdx.x;
+    unsigned row = blockIdx.x;
+    unsigned col = blockIdx.y;
+    float dot = 0.0f;
+    for (unsigned i = lane; i < order; i += blockDim.x) {
+        float y = col < 8u ? v[col * order + i] : c[(col - 8u) * ldc + i];
+        dot += v[row * order + i] * y;
+    }
+    dot = wave_sum(dot);
+    if (lane % 32u == 0u) sums[lane / 32u] = dot;
+    __syncthreads();
+    if (lane < 32u) {
+        dot = wave_sum(lane < 8u ? sums[lane] : 0.0f);
+        if (lane == 0u) {
+            if (col < 8u) gram[col * 8u + row] = dot;
+            else x[(col - 8u) * 8u + row] = dot;
+        }
+    }
+}
+
+// Solve one row of T per 32-lane group. Broadcast each result as
+// soon as it is ready so later columns can accumulate in registers.
+__global__ void form_t_wave(const float* gram, const float* tau, float* t, unsigned w) {
+    unsigned row = blockIdx.x * 4u + threadIdx.x / 32u;
+    unsigned col = threadIdx.x % 32u;
+    if (row >= w) return;
+    float a = row == col ? tau[row] : 0.0f;
+    float b = row == col + 32u ? tau[row] : 0.0f;
+    float c = row == col + 64u ? tau[row] : 0.0f;
+    float d = row == col + 96u ? tau[row] : 0.0f;
+    for (unsigned j = row; j < w; ++j) {
+        float x = __shfl(j < 32u ? a : j < 64u ? b : j < 96u ? c : d, j % 32u, 32);
+        if (col > j && col < w) a -= x * gram[col * w + j] * tau[col];
+        if (col + 32u > j && col + 32u < w) b -= x * gram[(col + 32u) * w + j] * tau[col + 32u];
+        if (col + 64u > j && col + 64u < w) c -= x * gram[(col + 64u) * w + j] * tau[col + 64u];
+        if (col + 96u > j && col + 96u < w) d -= x * gram[(col + 96u) * w + j] * tau[col + 96u];
+    }
+    if (col < w) t[col * w + row] = a;
+    if (col + 32u < w) t[(col + 32u) * w + row] = b;
+    if (col + 64u < w) t[(col + 64u) * w + row] = c;
+    if (col + 96u < w) t[(col + 96u) * w + row] = d;
+}
+
 // Forward, columnwise LARFT. Each lane owns one row of T. All required
 // inner products were computed together in G = VᵀV.
 __global__ void form_t(const float* gram, const float* tau, float* t, unsigned w) {
@@ -609,8 +936,8 @@ __global__ void identity(float* a, unsigned m, unsigned n, unsigned lda, unsigne
     }
 }
 
-uint64_t wy_size(int order, int other, int k) {
-    uint64_t w = std::min(k, nb);
+uint64_t wy_size(int order, int other, int k, int width = nb) {
+    uint64_t w = std::min(k, width);
     return w * (order + 2ull * other + 2 * w);
 }
 
@@ -630,12 +957,21 @@ hipsolverStatus_t apply_block(Context* ctx, int order, int other, int w, const f
         TRY(status(hipLaunchKernelGGL(identity, dim3(groups(identity_rows), w), 128, 0,
                                       ctx->stream, c - start, identity_rows, w, ldc, start)));
     }
-    TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, w, w, order,
-                            &one, v, order, v, order, &zero, gram, w)));
-    TRY(status(hipLaunchKernelGGL(form_t, 1, 64, 0, ctx->stream, gram, tau, t, w)));
+    bool narrow = ctx->shuffle && w == subpanel && !right && other <= qr_width;
+    if (narrow)
+        TRY(status(hipLaunchKernelGGL(wy_dots, dim3(w, other + w), 256, 0, ctx->stream,
+                                      v, c, gram, x, order, ldc)));
+    else
+        TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, w, w, order,
+                                &one, v, order, v, order, &zero, gram, w)));
+    if (ctx->shuffle)
+        TRY(status(hipLaunchKernelGGL(form_t_wave, (w + 3) / 4, 128, 0, ctx->stream, gram, tau, t, w)));
+    else
+        TRY(status(hipLaunchKernelGGL(form_t, 1, qr_width, 0, ctx->stream, gram, tau, t, w)));
     auto op = transpose != right ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_T, right ? HIPBLAS_OP_T : HIPBLAS_OP_N,
-                            w, other, order, &one, v, order, c, ldc, &zero, x, w)));
+    if (!narrow)
+        TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_T, right ? HIPBLAS_OP_T : HIPBLAS_OP_N,
+                                w, other, order, &one, v, order, c, ldc, &zero, x, w)));
     TRY(status(hipblasSgemm(ctx->blas, op, HIPBLAS_OP_N, w, other, w, &one, t, w,
                             x, w, &zero, y, w)));
     if (right)
@@ -648,9 +984,9 @@ hipsolverStatus_t apply_block(Context* ctx, int order, int other, int w, const f
 uint64_t qr_size(int m, int n, int k, bool generate) {
     if (m <= nb && n <= nb) return 0;
     if (generate) return wy_size(m, n, k);
-    int w = std::min(k, nb);
+    int w = std::min(k, qr_width);
     uint64_t panel = w > subpanel ? wy_size(m, w - subpanel, subpanel) : 0;
-    uint64_t trailing = n > w ? wy_size(m, n - w, w) : 0;
+    uint64_t trailing = n > w ? wy_size(m, n - w, w, qr_width) : 0;
     return std::max(panel, trailing);
 }
 
@@ -685,7 +1021,7 @@ hipsolverStatus_t qr(hipsolverHandle_t h, int m, int n, int k, float* a, int lda
                                       0, stream, a + size_t(k) * lda, m, n - k, lda, k)));
     for (int done = 0; done < k;) {
         int j = generate ? (k - done - 1) / nb * nb : done;
-        int w = std::min(nb, k - j);
+        int w = std::min(generate ? nb : qr_width, k - j);
         float* panel = a + size_t(j) * lda + j;
         if (!generate) {
             // Factor narrow subpanels, then combine their reflectors
@@ -693,7 +1029,10 @@ hipsolverStatus_t qr(hipsolverHandle_t h, int m, int n, int k, float* a, int lda
             for (int p = j; p < j + w; p += subpanel) {
                 int b = std::min(subpanel, j + w - p);
                 float* sub = a + size_t(p) * lda + p;
-                TRY(status(hipLaunchKernelGGL(qr_panel, 1, 256, 0, stream, sub, tau + p, m - p, b, lda)));
+                if (auto threads = tile_threads(ctx, m - p, b))
+                    TRY(status(hipLaunchKernelGGL(qr_tile, 1, threads, 0, stream, sub, tau + p, m - p, lda)));
+                else
+                    TRY(status(hipLaunchKernelGGL(qr_panel, 1, 256, 0, stream, sub, tau + p, m - p, b, lda)));
                 if (p + b < j + w)
                     TRY(apply_block(ctx, m - p, j + w - p - b, b, sub, lda, tau + p,
                                     sub + size_t(b) * lda, lda, work, false, true));
@@ -714,6 +1053,10 @@ hipsolverStatus_t hipsolverCreate(hipsolverHandle_t* h) {
     auto ctx = new (std::nothrow) Context;
     *h = nullptr;
     if (!ctx) return HIPSOLVER_STATUS_ALLOC_FAILED;
+    hipDeviceProp_t props{};
+    ctx->shuffle = hipGetDeviceProperties(&props, 0) == hipSuccess &&
+                   props.hasShuffle && props.warpSize >= 32;
+    ctx->max_threads = props.maxThreadsPerBlock;
     auto rc = status(hipblasCreate(&ctx->blas));
     if (rc == HIPSOLVER_STATUS_SUCCESS) *h = ctx;
     else delete ctx;
@@ -748,7 +1091,7 @@ hipsolverStatus_t hipsolverSpotrf_bufferSize(hipsolverHandle_t h, hipsolverFillM
     int n, float*, int lda, int* lwork) {
     auto rc = dimensions(h, uplo, n, lda);
     if (rc != HIPSOLVER_STATUS_SUCCESS) return rc;
-    return report(n > nb ? uint64_t(n - nb) * nb : 0, lwork);
+    return report(chol_size(n), lwork);
 }
 hipsolverStatus_t hipsolverSpotrf(hipsolverHandle_t h, hipsolverFillMode_t uplo,
     int n, float* a, int lda, float* work, int lwork, int* info) {
@@ -763,46 +1106,26 @@ hipsolverStatus_t hipsolverSpotrf(hipsolverHandle_t h, hipsolverFillMode_t uplo,
     bool lower = uplo == HIPSOLVER_FILL_MODE_LOWER;
     auto ctx = static_cast<Context*>(h);
     std::lock_guard lock(ctx->submit);
-    TRY(workspace(ctx, work, lwork, n > nb ? uint64_t(n - nb) * nb : 0, {matrix, result}));
+    TRY(workspace(ctx, work, lwork, chol_size(n), {matrix, result}));
     int rs = lower ? 1 : lda, cs = lower ? lda : 1;
-    for (int j = 0; j < n;) {
-        int w = std::min(nb, n - j);
-        float* d = a + size_t(j) * lda + j;
-        TRY(status(hipLaunchKernelGGL(potrf, 1, 256, 0, stream, d, info, w, rs, cs, j)));
-        j += w;
-        int r = n - j;
-        if (!r) break;
-        float* panel = d + size_t(w) * rs;
-        dim3 grid(groups(r), w);
-        TRY(status(hipLaunchKernelGGL(chol_panel, grid, 128, 0, stream, panel, work, info, r, rs, cs, 0)));
-        for (int col = 0; col < w; col += inner) {
-            auto block = d + size_t(col) * lda + col;
-            auto x = work + size_t(col) * r;
-            TRY(status(hipblasStrsm(ctx->blas, HIPBLAS_SIDE_RIGHT, uplo,
-                                    lower ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_DIAG_NON_UNIT,
-                                    r, inner, &one, block, lda, x, r)));
-            if (col + inner < w)
-                TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_N, lower ? HIPBLAS_OP_T : HIPBLAS_OP_N,
-                                        r, w - col - inner, inner, &minus, x, r,
-                                        block + size_t(inner) * rs, lda, &one, x + size_t(inner) * r, r)));
-        }
-        TRY(status(hipLaunchKernelGGL(chol_panel, grid, 128, 0, stream, panel, work, info, r, rs, cs, 1)));
-        // Off-diagonal rectangles use the tiled GEMM path. SYRK masks
-        // the diagonal blocks so the unused triangle is never touched.
-        float* trailing = a + size_t(j) * lda + j;
-        for (int p = 0; p < r;) {
-            int b = std::min(512, r - p);
-            float* block = trailing + size_t(p) * lda + p;
-            TRY(status(hipblasSsyrk(ctx->blas, uplo, HIPBLAS_OP_N, b, w, &minus, work + p, r,
-                                    &one, block, lda)));
-            if (p + b < r) {
-                int rest = r - p - b;
-                TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_N, HIPBLAS_OP_T,
-                                        lower ? rest : b, lower ? b : rest, w, &minus,
-                                        work + p + (lower ? b : 0), r, work + p + (lower ? 0 : b), r,
-                                        &one, block + size_t(b) * rs, lda)));
-            }
-            p += b;
+    for (int j = 0; j < n; j += chol_width) {
+        int width = std::min(chol_width, n - j);
+        TRY(chol_update_block(ctx, a, n, lda, rs, cs, j, width, work, info));
+        auto base = a + size_t(j) * lda + j;
+        for (int p = 0; p < width; p += nb) {
+            int w = std::min(nb, width - p);
+            TRY(chol_update_block(ctx, base, n - j, lda, rs, cs, p, w, work, info));
+            auto d = base + size_t(p) * lda + p;
+            TRY(status(hipLaunchKernelGGL(potrf, 1, 256, 0, stream, d, info, w, rs, cs, j + p)));
+            int r = n - j - p - w;
+            if (!r) break;
+            auto panel = d + size_t(w) * rs;
+            if (ctx->shuffle)
+                TRY(status(hipLaunchKernelGGL(panel_solve, (r + 15) / 16, 256, 0, stream,
+                                              d, panel, info, r, rs, cs, cs, rs, 0)));
+            else
+                TRY(status(hipLaunchKernelGGL(chol_solve_shared, (r + 3) / 4, 256, 0, stream,
+                                              d, panel, info, r, rs, cs)));
         }
     }
     return HIPSOLVER_STATUS_SUCCESS;
@@ -880,23 +1203,28 @@ hipsolverStatus_t hipsolverSgetrf(hipsolverHandle_t h, int m, int n,
     auto ctx = static_cast<Context*>(h);
     TRY(status(hipMemsetAsync(info, 0, sizeof(int), stream)));
     for (int j = 0; j < std::min(m, n);) {
-        int w = std::min(nb, std::min(m, n) - j);
+        int w = std::min(lu_width, std::min(m, n) - j);
         float* panel = a + size_t(j) * lda + j;
         // Pivot within the panel first. Columns outside it receive all
         // swaps together, in order, before the block row solve.
         for (int p = j; p < j + w; p += subpanel) {
             int b = std::min(subpanel, j + w - p);
             float* sub = a + size_t(p) * lda + p;
-            TRY(status(hipLaunchKernelGGL(lu_panel, 1, 256, 0, stream, sub, ipiv + p,
-                                          info, m - p, b, lda, p)));
-            if (w > b)
-                TRY(status(hipLaunchKernelGGL(swap_rows, 1, 64, 0, stream, a + size_t(j) * lda,
+            if (auto threads = tile_threads(ctx, m - p, b))
+                TRY(status(hipLaunchKernelGGL(lu_tile, 1, threads, 0, stream, sub, ipiv + p,
+                                              info, m - p, lda, p)));
+            else
+                TRY(status(hipLaunchKernelGGL(lu_panel, 1, 256, 0, stream, sub, ipiv + p,
+                                              info, m - p, b, lda, p)));
+            if (w > b && b == subpanel)
+                TRY(status(hipLaunchKernelGGL(lu_block_row, 1, lu_width, 0, stream, a + size_t(j) * lda,
+                                              ipiv, w, lda, p - j, j)));
+            else if (w > b)
+                TRY(status(hipLaunchKernelGGL(swap_rows, 1, lu_width, 0, stream, a + size_t(j) * lda,
                                               ipiv, w, lda, p - j, b, j)));
             int rest = j + w - p - b;
             if (rest) {
                 float* u = sub + size_t(b) * lda;
-                TRY(status(hipblasStrsm(ctx->blas, HIPBLAS_SIDE_LEFT, HIPBLAS_FILL_MODE_LOWER,
-                                        HIPBLAS_OP_N, HIPBLAS_DIAG_UNIT, b, rest, &one, sub, lda, u, lda)));
                 TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, m - p - b, rest,
                                         b, &minus, sub + b, lda, u, lda, &one, u + b, lda)));
             }
@@ -906,8 +1234,20 @@ hipsolverStatus_t hipsolverSgetrf(hipsolverHandle_t h, int m, int n,
         j += w;
         if (j == n) break;
         float* u = panel + size_t(w) * lda;
-        TRY(solve(ctx, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_N, HIPBLAS_DIAG_UNIT,
-                  w, n - j, panel, lda, u, lda));
+        if (ctx->shuffle && w % nb == 0 && n - j <= 65535 * 16) {
+            for (int p = 0; p < w; p += nb) {
+                auto l = panel + size_t(p) * lda + p;
+                TRY(status(hipLaunchKernelGGL(panel_solve, (n - j + 15) / 16, 256, 0, stream,
+                                              l, u + p, info, n - j, 1, lda, 1, lda, 1)));
+                if (p + nb < w)
+                    TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, w - p - nb,
+                                            n - j, nb, &minus, l + nb, lda, u + p, lda,
+                                            &one, u + p + nb, lda)));
+            }
+        } else {
+            TRY(solve(ctx, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_N, HIPBLAS_DIAG_UNIT,
+                      w, n - j, panel, lda, u, lda));
+        }
         if (j < m)
             TRY(status(hipblasSgemm(ctx->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, m - j, n - j,
                                     w, &minus, panel + w, lda, u, lda, &one, u + w, lda)));
@@ -1059,3 +1399,318 @@ hipsolverStatus_t hipsolverSormqr(hipsolverHandle_t h, hipblasSideMode_t side, h
     }
     return HIPSOLVER_STATUS_SUCCESS;
 }
+
+namespace {
+// Reduce A to a symmetric tridiagonal matrix by Householder similarity.
+// Each lane owns one row throughout. Store the reflector under the diagonal
+// of B and its coefficient in the corresponding diagonal slot for replay.
+__global__ void sytrd(const float* a, float* b, float* d, float* e,
+                       unsigned n, unsigned rs, unsigned cs) {
+    __shared__ float v[512];
+    __shared__ float u[512];
+    __shared__ float part[512];
+    unsigned i = threadIdx.x;
+    float largest = 0.0f;
+    if (i < n) {
+        for (unsigned j = 0u; j < n; ++j) {
+            float x = i >= j ? a[i * rs + j * cs] : a[j * rs + i * cs];
+            b[j * n + i] = x;
+            largest = fmaxf(largest, fabsf(x));
+        }
+    }
+    part[i] = largest;
+    __syncthreads();
+    for (unsigned s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+        if (i < s) part[i] = fmaxf(part[i], part[i + s]);
+        __syncthreads();
+    }
+    float scale = part[0] == 0.0f ? 1.0f : part[0];
+    if (i == 0u) b[n * n] = scale;
+    if (i < n) {
+        for (unsigned j = 0u; j < n; ++j) b[j * n + i] /= scale;
+    }
+    __syncthreads();
+    for (unsigned k = 0u; k < n; ++k) {
+        if (i == k) d[k] = b[k * n + k];
+        float x = i > k && i < n ? b[k * n + i] : 0.0f;
+        v[i] = x;
+        part[i] = x * x;
+        __syncthreads();
+        for (unsigned s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (i < s) part[i] += part[i + s];
+            __syncthreads();
+        }
+        float head = k + 1u < n ? v[k + 1u] : 0.0f;
+        float beta = head < 0.0f ? sqrtf(part[0]) : -sqrtf(part[0]);
+        __syncthreads();
+        float tau = beta == 0.0f ? 0.0f : 1.0f - head / beta;
+        if (i == k) {
+            e[k] = beta;
+            b[k * n + k] = tau;
+        }
+        if (tau != 0.0f) {
+            if (i > k && i < n) {
+                v[i] = i == k + 1u ? 1.0f : x / (head - beta);
+                b[k * n + i] = v[i];
+            }
+            __syncthreads();
+            float y = 0.0f;
+            if (i > k && i < n) {
+                float err = 0.0f;
+                for (unsigned j = k + 1u; j < n; ++j) {
+                    float value = __fsub_rn(b[j * n + i] * v[j], err);
+                    float next = __fsub_rn(y, -value);
+                    err = __fsub_rn(__fsub_rn(next, y), value);
+                    y = next;
+                }
+            }
+            y *= tau;
+            part[i] = y * v[i];
+            __syncthreads();
+            for (unsigned s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+                if (i < s) part[i] += part[i + s];
+                __syncthreads();
+            }
+            u[i] = y - (0.5f * tau * part[0]) * v[i];
+            __syncthreads();
+            if (i > k && i < n) {
+                for (unsigned j = k + 1u; j < n; ++j)
+                    b[j * n + i] -= v[i] * u[j] + u[i] * v[j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Implicit shifted QL. Only the tridiagonal recurrence is serial. Each
+// row of the eigenvector matrix follows the same sequence of rotations.
+__global__ void tridiag_ql(float* a, float* w, float* off, float* b, int* info,
+                            unsigned n, unsigned lda, unsigned vectors) {
+    __shared__ float d[512];
+    __shared__ float e[512];
+    __shared__ float sn[512];
+    __shared__ float cs[512];
+    __shared__ unsigned endcol[1];
+    __shared__ unsigned fail[1];
+    unsigned row = threadIdx.x;
+    if (row == 0u) fail[0] = 0u;
+    if (row < n) {
+        d[row] = w[row];
+        e[row] = off[row];
+        if (vectors != 0u) {
+            for (unsigned j = 0u; j < n; ++j) a[j * lda + row] = row == j ? 1.0f : 0.0f;
+        }
+    }
+    __syncthreads();
+    for (unsigned l = 0u; l < n; ++l) {
+        for (unsigned iter = 0u; iter <= 48u; ++iter) {
+            if (row == 0u) {
+                unsigned m = l;
+                while (m + 1u < n &&
+                       fabsf(e[m]) > fmaxf(1.0e-18f, 6.0e-8f * (fabsf(d[m]) + fabsf(d[m + 1u]))))
+                    ++m;
+                endcol[0] = m;
+                e[m] = 0.0f;
+                if (m > l && iter == 48u) {
+                    // LAPACK reports the failed submatrix in vector mode,
+                    // otherwise the number of remaining off-diagonals.
+                    if (vectors != 0u) fail[0] = (l + 1u) * (n + 1u) + m + 1u;
+                    else {
+                        for (unsigned i = l; i + 1u < n; ++i)
+                            if (e[i] != 0.0f) ++fail[0];
+                    }
+                } else if (m > l) {
+                    float h = 0.5f * (d[l + 1u] - d[l]);
+                    float r = sqrtf(h * h + e[l] * e[l]);
+                    float g = d[m] - d[l] + e[l] * (e[l] / (h < 0.0f ? h - r : h + r));
+                    float s = 1.0f;
+                    float c = 1.0f;
+                    float p = 0.0f;
+                    for (unsigned j = m; j > l; --j) {
+                        unsigned i = j - 1u;
+                        float f = s * e[i];
+                        float t = c * e[i];
+                        r = sqrtf(f * f + g * g);
+                        e[j] = r;
+                        s = r == 0.0f ? 0.0f : f / r;
+                        c = r == 0.0f ? 1.0f : g / r;
+                        // Correct drift in long chains of single-precision rotations.
+                        float corr = 0.5f * fmaf(-s, s, fmaf(-c, c, 1.0f));
+                        s = fmaf(corr, s, s);
+                        c = fmaf(corr, c, c);
+                        sn[i] = s;
+                        cs[i] = c;
+                        g = d[j] - p;
+                        r = (d[i] - g) * s + 2.0f * c * t;
+                        p = s * r;
+                        d[j] = g + p;
+                        g = c * r - t;
+                    }
+                    d[l] -= p;
+                    e[l] = g;
+                    e[m] = 0.0f;
+                }
+            }
+            __syncthreads();
+            unsigned last = endcol[0];
+            if (last == l || fail[0] != 0u) break;
+            if (vectors != 0u && row < n) {
+                float right = a[last * lda + row];
+                for (unsigned j = last; j > l; --j) {
+                    float left = a[(j - 1u) * lda + row];
+                    a[j * lda + row] = sn[j - 1u] * left + cs[j - 1u] * right;
+                    right = cs[j - 1u] * left - sn[j - 1u] * right;
+                }
+                a[l * lda + row] = right;
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+        if (fail[0] != 0u) break;
+    }
+    __syncthreads();
+    // Reject nonfinite results before sorting. A NaN would otherwise
+    // compare unordered and collide with another column at rank zero.
+    if (row == 0u && fail[0] == 0u) {
+        for (unsigned j = 0u; j < n; ++j) {
+            if (!isfinite(d[j])) fail[0] = j + 1u;
+        }
+    }
+    __syncthreads();
+    // Rank ties by original column so every lane has a unique destination.
+    if (row < n) {
+        unsigned rank = 0u;
+        for (unsigned j = 0u; j < n; ++j) {
+            if (d[j] < d[row] || (d[j] == d[row] && j < row)) ++rank;
+        }
+        if (fail[0] != 0u) rank = row;
+        float scale = b[n * n];
+        w[rank] = d[row] * scale;
+        off[row] = e[row] * scale;
+        b[n * n + 1u + row] = float(rank);
+    }
+    if (row == 0u) info[0] = int(fail[0]);
+}
+
+// Apply the stored Householder reflectors in reverse to each eigenvector.
+__global__ void eigen_backtransform(const float* a, const float* b, float* q, unsigned n, unsigned lda) {
+    __shared__ float part[512];
+    unsigned i = threadIdx.x;
+    unsigned base = blockIdx.x * lda;
+    float x = i < n ? a[base + i] : 0.0f;
+    for (unsigned k = n - 1u; k > 0u; --k) {
+        unsigned col = (k - 1u) * n;
+        float v = i >= k && i < n ? b[col + i] : 0.0f;
+        part[i] = v * x;
+        __syncthreads();
+        for (unsigned s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (i < s) part[i] += part[i + s];
+            __syncthreads();
+        }
+        x -= (b[col + k - 1u] * part[0]) * v;
+        __syncthreads();
+    }
+    if (i < n) q[unsigned(b[n * n + 1u + blockIdx.x]) * n + i] = x;
+}
+
+// One polar refinement Q <- Q + Q (I - QᵀQ)/2 removes roundoff from the
+// long product of single-precision rotations. Accumulate the small residual
+// separately so the final correction costs only one rounding of each entry.
+__global__ void eigen_gram(const float* q, float* g, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned j = blockIdx.y;
+    if (i <= j) {
+        float sum = 0.0f;
+        float err = 0.0f;
+        for (unsigned k = 0u; k < n; ++k) {
+            float value = __fsub_rn(q[i * n + k] * q[j * n + k], err);
+            float next = __fsub_rn(sum, -value);
+            err = __fsub_rn(__fsub_rn(next, sum), value);
+            sum = next;
+        }
+        float x = 0.5f * ((i == j ? 1.0f : 0.0f) - sum);
+        g[i * n + j] = x;
+        if (i != j) g[j * n + i] = x;
+    }
+}
+
+__global__ void eigen_refine(const float* q, const float* g, float* a, unsigned n, unsigned lda) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned j = blockIdx.y;
+    if (i < n) {
+        float x = 0.0f;
+        for (unsigned k = 0u; k < n; ++k) x += q[k * n + i] * g[j * n + k];
+        a[j * lda + i] = q[j * n + i] + x;
+    }
+}
+
+hipsolverStatus_t eigen_size(hipsolverHandle_t h, hipsolverEigMode_t mode,
+                             hipsolverFillMode_t uplo, int n, int lda, int* lwork) {
+    TRY(dimensions(h, uplo, n, lda));
+    if (mode != HIPSOLVER_EIG_MODE_VECTOR && mode != HIPSOLVER_EIG_MODE_NOVECTOR)
+        return HIPSOLVER_STATUS_INVALID_ENUM;
+    if (n > 512 || unsigned(n) > static_cast<Context*>(h)->max_threads)
+        return HIPSOLVER_STATUS_NOT_SUPPORTED;
+    return report(n ? (mode == HIPSOLVER_EIG_MODE_VECTOR ? 2 : 1) * n * n + 2 * n + 1 : 0, lwork);
+}
+
+hipsolverStatus_t eigen(hipsolverHandle_t h, hipsolverEigMode_t mode, hipsolverFillMode_t uplo,
+                        int n, float* a, int lda, float* d, float* e, float* work, int lwork, int* info) {
+    int required;
+    TRY(eigen_size(h, mode, uplo, n, lda, &required));
+    Span result{info, 1};
+    if (lwork < 0 || !result.valid()) return HIPSOLVER_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(h);
+    auto stream = ctx->stream;
+    if (!n) return status(hipMemsetAsync(info, 0, sizeof(int), stream));
+    Span matrix{a, uint64_t(n - 1) * lda + n}, values{d, uint64_t(n)}, off{e, e ? uint64_t(n) : 0};
+    if (!matrix.valid() || !values.valid() || matrix.overlaps(values) || matrix.overlaps(result) ||
+        values.overlaps(result) || (e && (!off.valid() || off.overlaps(matrix) ||
+        off.overlaps(values) || off.overlaps(result)))) return HIPSOLVER_STATUS_INVALID_VALUE;
+    std::lock_guard lock(ctx->submit);
+    TRY(workspace(ctx, work, lwork, required, {matrix, values, off, result}));
+    // B stores the tridiagonal reduction and then the Gram correction.
+    // Scale and permutation follow B, then E and the sorted basis Q.
+    if (!e) e = work + n * n + n + 1;
+    bool lower = uplo == HIPSOLVER_FILL_MODE_LOWER;
+    bool vectors = mode == HIPSOLVER_EIG_MODE_VECTOR;
+    unsigned threads = 32;
+    while (threads < unsigned(n)) threads *= 2;
+    TRY(status(hipLaunchKernelGGL(sytrd, 1, threads, 0, stream, a, work, d, e, n,
+                                  lower ? 1 : lda, lower ? lda : 1)));
+    TRY(status(hipLaunchKernelGGL(tridiag_ql, 1, threads, 0, stream, a, d, e, work, info,
+                                  n, lda, unsigned(vectors))));
+    if (vectors) {
+        auto q = work + n * n + 2 * n + 1;
+        TRY(status(hipLaunchKernelGGL(eigen_backtransform, n, threads, 0, stream, a, work, q, n, lda)));
+        dim3 grid(groups(n), n);
+        TRY(status(hipLaunchKernelGGL(eigen_gram, grid, 128, 0, stream, q, work, n)));
+        TRY(status(hipLaunchKernelGGL(eigen_refine, grid, 128, 0, stream, q, work, a, n, lda)));
+    }
+    return HIPSOLVER_STATUS_SUCCESS;
+}
+} // namespace
+
+hipsolverStatus_t hipsolverSsyevd_bufferSize(hipsolverHandle_t h, hipsolverEigMode_t mode,
+    hipsolverFillMode_t uplo, int n, float*, int lda, float*, int* lwork) {
+    return eigen_size(h, mode, uplo, n, lda, lwork);
+}
+hipsolverStatus_t hipsolverDnSsyevd_bufferSize(hipsolverHandle_t h, hipsolverEigMode_t mode,
+    hipblasFillMode_t uplo, int n, const float*, int lda, const float*, int* lwork) {
+    return eigen_size(h, mode, uplo, n, lda, lwork);
+}
+hipsolverStatus_t hipsolverSsyevd(hipsolverHandle_t h, hipsolverEigMode_t mode,
+    hipsolverFillMode_t uplo, int n, float* a, int lda, float* d, float* work, int lwork, int* info) {
+    return eigen(h, mode, uplo, n, a, lda, d, nullptr, work, lwork, info);
+}
+hipsolverStatus_t hipsolverDnSsyevd(hipsolverHandle_t h, hipsolverEigMode_t mode,
+    hipblasFillMode_t uplo, int n, float* a, int lda, float* d, float* work, int lwork, int* info) {
+    return hipsolverSsyevd(h, mode, uplo, n, a, lda, d, work, lwork, info);
+}
+
+namespace aurora::rocsolver {
+hipsolverStatus_t syevd(hipsolverHandle_t h, hipsolverEigMode_t mode, hipsolverFillMode_t fill,
+                        int n, float* a, int lda, float* d, float* e, int* info) {
+    return eigen(h, mode, fill, n, a, lda, d, e, nullptr, 0, info);
+}
+} // namespace aurora::rocsolver

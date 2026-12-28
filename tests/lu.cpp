@@ -229,6 +229,10 @@ int main() {
     run(h, stream, 256, 256, HIPSOLVER_OP_N, false);
     run(h, stream, 131, 131, HIPSOLVER_OP_T, true);
     run(h, stream, 65, 65, HIPSOLVER_OP_T, false);
+    // Cross from an unbounded panel to a register tile, then from 512
+    // lanes to 256. A short last subpanel also exercises the cleanup.
+    run(h, stream, 4097, 17, HIPSOLVER_OP_N, false);
+    run(h, stream, 2049, 15, HIPSOLVER_OP_N, true);
     run(h, stream, 600, 400, HIPSOLVER_OP_N, false);
     run(h, stream, 400, 600, HIPSOLVER_OP_N, true);
     run(h, stream, 300, 300, HIPSOLVER_OP_C, false);

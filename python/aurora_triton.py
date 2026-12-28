@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import operator
 import os
 from pathlib import Path
+import struct
 import subprocess
 import threading
 
@@ -48,6 +49,26 @@ def has_half():
     return _library().auroraHasHalf() == 1
 
 
+class _CoopMatrixCaps(c.Structure):
+    _fields_ = [('mask', _U), ('subgroupSize', _U), ('maxInvocations', _U)]
+
+
+def coop_subgroup():
+    """Return the lane count for FP16 16x16x16 with FP32 accumulation."""
+    if os.environ.get('AURORA_HIP_DISABLE_COOPMAT') == '1':
+        return 0
+    # aurora::coopMatrixCaps() has C++ linkage in the Linux shared runtime.
+    query = getattr(_library(), '_ZN6aurora14coopMatrixCapsEv', None)
+    if query is None:
+        return 0
+    query.argtypes = []
+    query.restype = _CoopMatrixCaps
+    caps = query()
+    if (caps.mask & 1 and caps.subgroupSize in (32, 64) and caps.maxInvocations >= 256):
+        return caps.subgroupSize
+    return 0
+
+
 def _scalar(kind, value):
     if kind == 'fp32':
         return c.c_float(value)
@@ -69,6 +90,18 @@ def _grid(grid):
 
 def compile_image(source):
     """Compile without loading a driver so bundles can be exported offline."""
+    if source.startswith('#version 460'):
+        # Keep the bundle's SPIR-V 1.3 encoding. The KHR extensions express
+        # the extra capabilities even with this older binary version.
+        result = subprocess.run(['glslc', '--target-env=vulkan1.2', '--target-spv=spv1.3',
+                                 '-fshader-stage=compute',
+                                 '-', '-o', '-'], input=source.encode(), capture_output=True)
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors='replace'))
+        metadata, = (line[3:] for line in source.splitlines()
+                     if line.startswith('// aurora_triton_kernel '))
+        code = ''.join(f'{word:08x}' for word, in struct.iter_unpack('<I', result.stdout))
+        return f'AURORA_HIP_6\n{metadata} {code}\n'.encode()
     helper = os.environ.get('AURORA_HIPRTC_COMPILER', _ROOT / 'tools/hiprtc-compile')
     result = subprocess.run([helper], input=source.encode(), capture_output=True)
     if result.returncode:
@@ -83,7 +116,7 @@ class Kernel:
         if list(signature) != list(fn.arg_names):
             raise ValueError('signature must be in function argument order')
         self._kinds = [kind for kind in signature.values() if kind != 'constexpr']
-        self.source, self.block = lower(fn, signature, constants)
+        self.source, self.block = lower(fn, signature, constants, subgroup=coop_subgroup())
         self.image = compile_image(self.source)
         self._lock = threading.Lock()
         self._lib = _library()

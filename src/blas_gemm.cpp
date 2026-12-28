@@ -6,9 +6,37 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace aurora {
+
+hipError_t syrkTiles(bool trans, bool upper, unsigned count, unsigned k, float alpha,
+                     const float* a, unsigned offA, unsigned lda,
+                     float beta, float* c, unsigned offC, unsigned ldc, hipStream_t stream) {
+    const auto& shader = trans ? gemm_spv::s_syrk_1 : gemm_spv::s_syrk_0;
+    dim3 grid(count + (count % 2 == 0), (count + 1) / 2);
+    return launch(grid, dim3(16, 16), 0, stream, shader.words, shader.bytes,
+                  {a, a, c}, {k, lda, lda, ldc, offA, offA, offC, 0, 0, 0,
+                              bits(alpha), bits(beta), count, count, upper}, 9472);
+}
+
+// The public GEMM API snapshots device coefficients on the host. Blocked
+// BLAS operations must instead observe their values on every graph replay.
+hipError_t blockUpdate(bool ta, bool tb, unsigned m, unsigned n, unsigned k,
+                       const float* a, unsigned offA, unsigned lda,
+                       const float* b, unsigned offB, unsigned ldb,
+                       float* c, unsigned offC, unsigned ldc,
+                       const float* alpha, unsigned offAlpha, const float* beta, unsigned offBeta,
+                       bool solve, bool scaleC, hipStream_t stream) {
+    const auto& shader = gemm_spv::s_block[2 * ta + tb];
+    dim3 grid((m + 63) / 64, (n + 31) / 32);
+    return launch(grid, dim3(16, 8), 0, stream, shader.words, shader.bytes,
+                  {a, b, c, alpha, beta},
+                  {k, lda, ldb, ldc, offA, offB, offC, 0, 0, 0, 0, 0, grid.x, grid.y, m, n,
+                   offAlpha, offBeta, solve, scaleC}, 6656, false, false, 0, false);
+}
 
 hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     int m, int n, int k, uint32_t alpha,
@@ -188,6 +216,11 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     }
 
     if (coop && !fp32 && (caps.mask & CoopMat2) && caps.maxInvocations >= 64) {
+        const char* tile = std::getenv("AURORA_HIP_CM2_TILE");
+        if (tile && std::strcmp(tile, "64") == 0 && caps.maxInvocations >= 128) {
+            const auto* wide = bf ? bf_tensor64 : isHalfOut ? h_tensor64 : hf_tensor64;
+            return launchTile(wide[mode], 64, 64, dim3(128), 0);
+        }
         const auto* tensor = bf ? bf_tensor : isHalfOut ? h_tensor : hf_tensor;
         return launchTile(tensor[mode], 64, 32, dim3(64), 0);
     }

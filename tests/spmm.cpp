@@ -4,8 +4,10 @@
 #include <hipsparse/hipsparse.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -46,9 +48,12 @@ struct Layout {
 };
 
 void product(hipsparseHandle_t h, hipStream_t stream, hipsparseOrder_t bOrder,
-             hipsparseOrder_t cOrder, bool transpose) {
-    constexpr int m = 5, k = 4, n = 39;
-    constexpr int offsets[] = {0, 3, 3, 5, 6, 8};
+             hipsparseOrder_t cOrder, bool transpose, int n) {
+    constexpr int m = 5, k = 4;
+    // Extend the last row with canceling duplicates to cross several warp
+    // loads, the four-entry unrolled loop, and a partial final group.
+    constexpr int nnz = 8 + 68;
+    constexpr int offsets[] = {0, 3, 3, 5, 6, nnz};
     constexpr int columns[] = {2, 0, 2, 3, 1, 2, 0, 3};
     constexpr float values[] = {1, 2, 3, -1, 2, 4, -2, 3};
     constexpr float dense[m][k] = {
@@ -57,18 +62,22 @@ void product(hipsparseHandle_t h, hipStream_t stream, hipsparseOrder_t bOrder,
     const auto opB = transpose ? trans : normal;
     Layout rhs{transpose ? n : k, transpose ? k : n, bOrder};
     Layout dst{m, n, cOrder};
-    Buffer<int> row(m + 1), col(8);
-    Buffer<float> data(8), input(rhs.size()), output(dst.size()), coeff(2);
+    Buffer<int> row(m + 1), col(nnz);
+    Buffer<float> data(nnz), input(rhs.size()), output(dst.size()), coeff(2);
     for (int i = 0; i <= m; ++i)
         row.ptr[i] = offsets[i] + base;
     for (int i = 0; i < 8; ++i) {
         col.ptr[i] = columns[i] + base;
         data.ptr[i] = values[i];
     }
+    for (int i = 8; i < nnz; ++i) {
+        col.ptr[i] = i / 2 % k + base;
+        data.ptr[i] = i % 2 ? -1.0f : 1.0f;
+    }
     hipsparseSpMatDescr_t a{};
     hipsparseConstDnMatDescr_t b{};
     hipsparseDnMatDescr_t c{};
-    OK(hipsparseCreateCsr(&a, m, k, 8, row.ptr, col.ptr, data.ptr, i32, i32, base, fp));
+    OK(hipsparseCreateCsr(&a, m, k, nnz, row.ptr, col.ptr, data.ptr, i32, i32, base, fp));
     OK(hipsparseCreateConstDnMat(&b, rhs.rows, rhs.cols, rhs.ld(), input.ptr + 1, fp, bOrder));
     CHECK(hipsparseCreateDnMat(&c, m, n, dst.ld() - 4, output.ptr + 1, fp, cOrder) == invalid);
     CHECK(hipsparseCreateDnMat(&c, m, n, dst.ld(), output.ptr + 1, HIP_R_64F, cOrder) ==
@@ -173,9 +182,69 @@ void emptyProduct(hipsparseHandle_t h, hipStream_t stream) {
 
     OK(hipsparseDestroySpMat(a));
 }
+
+// Opt in with --benchmark. The timed batches include submission and the
+// stream wait. Check the full product before timing either width.
+void benchmark(hipsparseHandle_t h, hipStream_t stream, int n) {
+    constexpr int m = 16384, degree = 32, nnz = m * degree;
+    Buffer<int> row(m + 1), col(nnz);
+    Buffer<float> val(nnz), rhs(m * n), dst(m * n);
+    for (int r = 0; r <= m; ++r)
+        row.ptr[r] = r * degree;
+    // Managed storage can be write-combined, so keep the CPU reference in host memory.
+    std::vector<int> indices(nnz);
+    std::vector<float> weights(nnz), input(m * n), output(m * n);
+    unsigned seed = 42;
+    for (int p = 0; p < nnz; ++p) {
+        seed = 1664525u * seed + 1013904223u;
+        indices[p] = seed >> 18;
+        weights[p] = float(p % 13 - 6) / 8;
+    }
+    for (int i = 0; i < m * n; ++i)
+        input[i] = float(i % 37 - 18) / 16;
+    std::copy(indices.begin(), indices.end(), col.ptr);
+    std::copy(weights.begin(), weights.end(), val.ptr);
+    std::copy(input.begin(), input.end(), rhs.ptr);
+    hipsparseSpMatDescr_t a{};
+    hipsparseDnMatDescr_t b{}, c{};
+    OK(hipsparseCreateCsr(&a, m, m, nnz, row.ptr, col.ptr, val.ptr, i32, i32,
+                          HIPSPARSE_INDEX_BASE_ZERO, fp));
+    OK(hipsparseCreateDnMat(&b, m, n, n, rhs.ptr, fp, HIPSPARSE_ORDER_ROW));
+    OK(hipsparseCreateDnMat(&c, m, n, n, dst.ptr, fp, HIPSPARSE_ORDER_ROW));
+    const float alpha = 1, beta = 0;
+    auto run = [&](int count) {
+        auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < count; ++i)
+            OK(hipsparseSpMM(h, normal, normal, &alpha, a, b, &beta, c, fp, alg, nullptr));
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
+                   .count() /
+               count;
+    };
+    run(1);
+    std::copy_n(dst.ptr, m * n, output.begin());
+    for (int r = 0; r < m; ++r) {
+        for (int j = 0; j < n; ++j) {
+            double sum = 0;
+            for (int p = r * degree; p < (r + 1) * degree; ++p)
+                sum += double(weights[p]) * input[indices[p] * n + j];
+            CHECK(output[r * n + j] == sum);
+        }
+    }
+    run(10);
+    std::vector<double> times;
+    for (int i = 0; i < 7; ++i)
+        times.push_back(run(30));
+    std::sort(times.begin(), times.end());
+    std::printf("SpMM M=K=%d degree=%d N=%d median %.2f us (%.2f..%.2f)\n", m, degree, n, times[3],
+                times.front(), times.back());
+    OK(hipsparseDestroyDnMat(b));
+    OK(hipsparseDestroyDnMat(c));
+    OK(hipsparseDestroySpMat(a));
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream) == hipSuccess);
     hipsparseHandle_t h{};
@@ -184,7 +253,15 @@ int main() {
     for (auto b : {HIPSPARSE_ORDER_ROW, HIPSPARSE_ORDER_COL})
         for (auto c : {HIPSPARSE_ORDER_ROW, HIPSPARSE_ORDER_COL})
             for (bool transpose : {false, true})
-                product(h, stream, b, c, transpose);
+                for (int n : {7, 8, 15, 16, 31, 32, 39, 64, 65, 129})
+                    product(h, stream, b, c, transpose, n);
+    if (argc == 2 && std::strcmp(argv[1], "--benchmark") == 0) {
+        hipDeviceProp_t props{};
+        CHECK(hipGetDeviceProperties(&props, 0) == hipSuccess);
+        std::printf("%s warp=%d shuffle=%d\n", props.name, props.warpSize, props.hasShuffle);
+        for (int n : {32, 128})
+            benchmark(h, stream, n);
+    }
     emptyProduct(h, stream);
     OK(hipsparseDestroy(h));
     CHECK(hipStreamDestroy(stream) == hipSuccess);

@@ -1,4 +1,4 @@
-#include <hipsparse/hipsparse.h>
+#include <rocsparse/rocsparse.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +15,9 @@ struct hipsparseSpMatDescr_st {
     int* columns;
     float* values;
     uint64_t structure = nextStructure.fetch_add(1, std::memory_order_relaxed);
+    // SpGEMM binds the input structures, but C may rebind all three arrays.
+    uint64_t product = 0, left = 0, right = 0;
+    int* prefix = nullptr;
 };
 
 namespace {
@@ -230,6 +233,66 @@ __global__ void csr_spmm_narrow(const int* offsets, const int* columns, const fl
     }
 }
 
+// A logical warp loads consecutive CSR entries once, then broadcasts them
+// in storage order. Keep two accumulators for the second half of widths
+// 33..64. All lanes participate in the shuffles, including column tails.
+template <unsigned Team>
+__global__ void csr_spmm_warp(const int* offsets, const int* columns, const float* values,
+                              const float* rhs, float* dst, unsigned rows, unsigned width,
+                              unsigned inner, unsigned nnz, int base, unsigned br, unsigned bc,
+                              unsigned cr, unsigned cc, float alpha, float beta) {
+    unsigned lane = threadIdx.x & (Team - 1u);
+    for (unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / Team; row < rows;
+         row += gridDim.x * (blockDim.x / Team)) {
+        int first = offsets[row];
+        int last = offsets[row + 1u];
+        if (first >= base && first <= last && last <= int(nnz) + base) {
+            float sum = 0.0f;
+            float sum2 = 0.0f;
+            unsigned end = unsigned(last - base);
+            for (unsigned start = unsigned(first - base); start < end; start += Team) {
+                unsigned p = start + lane;
+                unsigned offset = ~0u;
+                float weight = 0.0f;
+                if (p < end) {
+                    int k = columns[p];
+                    if (k >= base && unsigned(k) < inner + unsigned(base))
+                        offset = unsigned(k - base) * br;
+                    weight = values[p];
+                }
+                // Independent RHS loads can overlap for complete groups of four.
+                unsigned j = 0u;
+                for (; j < Team && start + j + 3u < end; j += 4u) {
+                    for (unsigned t = 0u; t < 4u; ++t) {
+                        unsigned src = __shfl(offset, j + t, Team);
+                        float val = __shfl(weight, j + t, Team);
+                        if (src != ~0u && lane < width) {
+                            sum += val * rhs[src + lane * bc];
+                            if (lane + Team < width) sum2 += val * rhs[src + (lane + Team) * bc];
+                        }
+                    }
+                }
+                for (; j < Team && start + j < end; ++j) {
+                    unsigned src = __shfl(offset, j, Team);
+                    float val = __shfl(weight, j, Team);
+                    if (src != ~0u && lane < width) {
+                        sum += val * rhs[src + lane * bc];
+                        if (lane + Team < width) sum2 += val * rhs[src + (lane + Team) * bc];
+                    }
+                }
+            }
+            if (lane < width) {
+                unsigned pos = row * cr + lane * cc;
+                dst[pos] = alpha * sum + (beta == 0.0f ? 0.0f : beta * dst[pos]);
+            }
+            if (lane + Team < width) {
+                unsigned pos = row * cr + (lane + Team) * cc;
+                dst[pos] = alpha * sum2 + (beta == 0.0f ? 0.0f : beta * dst[pos]);
+            }
+        }
+    }
+}
+
 // Each block shares a row of CSR entries across two adjacent column
 // tiles. Effective strides fold a transpose of B into the addressing.
 __global__ void csr_spmm(const int* offsets, const int* columns, const float* values,
@@ -386,7 +449,8 @@ hipsparseStatus_t hipsparseCreateCsr(hipsparseSpMatDescr_t* mat, int64_t rows, i
                                      hipsparseIndexBase_t base, hipDataType type) {
     if (!mat || rows < 0 || cols < 0 || nnz < 0 || (nnz && (!rows || !cols)) ||
         (base != HIPSPARSE_INDEX_BASE_ZERO && base != HIPSPARSE_INDEX_BASE_ONE) ||
-        (rows && !offsets) || (nnz && (!columns || !values)))
+        // A new SpGEMM output can defer all three allocations until nnz is known.
+        (rows && !offsets && (nnz || columns || values)) || (nnz && (!columns || !values)))
         return HIPSPARSE_STATUS_INVALID_VALUE;
     if (type != HIP_R_32F || offsetType != HIPSPARSE_INDEX_32I || columnType != HIPSPARSE_INDEX_32I ||
         rows > INT32_MAX || cols > INT32_MAX || nnz > INT32_MAX - int(base))
@@ -620,6 +684,29 @@ hipsparseStatus_t hipsparseSpMM(
     const bool trans = opB == HIPSPARSE_OPERATION_TRANSPOSE;
     const unsigned br = trans ? b->colStride() : b->rowStride();
     const unsigned bc = trans ? b->rowStride() : b->colStride();
+    if (c->cols >= 8 && c->cols <= 64) {
+        hipDeviceProp_t props{};
+        if (hipGetDeviceProperties(&props, 0) == hipSuccess && props.hasShuffle && props.warpSize >= 32) {
+            // Use the smallest logical warp that covers a row up to 32 columns.
+            const unsigned team = c->cols == 8 ? 8 : c->cols <= 16 ? 16 : 32;
+            const unsigned perBlock = 128 / team;
+            const unsigned blocks = std::min(65535u, (c->rows + perBlock - 1) / perBlock);
+            if (team == 8)
+                return status(hipLaunchKernelGGL(csr_spmm_warp<8>, blocks, 128, 0, ctx.stream,
+                    matA->offsets, matA->columns, matA->values, b->values, c->values,
+                    c->rows, c->cols, matA->cols, matA->nnz, matA->base, br, bc,
+                    c->rowStride(), c->colStride(), scaleA, scaleC));
+            if (team == 16)
+                return status(hipLaunchKernelGGL(csr_spmm_warp<16>, blocks, 128, 0, ctx.stream,
+                    matA->offsets, matA->columns, matA->values, b->values, c->values,
+                    c->rows, c->cols, matA->cols, matA->nnz, matA->base, br, bc,
+                    c->rowStride(), c->colStride(), scaleA, scaleC));
+            return status(hipLaunchKernelGGL(csr_spmm_warp<32>, blocks, 128, 0, ctx.stream,
+                    matA->offsets, matA->columns, matA->values, b->values, c->values,
+                    c->rows, c->cols, matA->cols, matA->nnz, matA->base, br, bc,
+                    c->rowStride(), c->colStride(), scaleA, scaleC));
+        }
+    }
     if (c->cols <= 64)
         return status(hipLaunchKernelGGL(csr_spmm_narrow, grid, 128, 0, ctx.stream,
                                          matA->offsets, matA->columns, matA->values, b->values, c->values,
@@ -749,4 +836,427 @@ hipsparseStatus_t hipsparseSDDMM(
                                      ta ? a->rowStride() : a->colStride(),
                                      tb ? b->colStride() : b->rowStride(),
                                      tb ? b->rowStride() : b->colStride(), scale, bias));
+}
+
+struct hipsparseMatDescr_st {
+    hipsparseIndexBase_t base = HIPSPARSE_INDEX_BASE_ZERO;
+    hipsparseMatrixType_t type = HIPSPARSE_MATRIX_TYPE_GENERAL;
+};
+
+hipsparseStatus_t hipsparseCreateMatDescr(hipsparseMatDescr_t* descr) {
+    if (!descr) return HIPSPARSE_STATUS_INVALID_VALUE;
+    *descr = new (std::nothrow) hipsparseMatDescr_st;
+    return *descr ? HIPSPARSE_STATUS_SUCCESS : HIPSPARSE_STATUS_ALLOC_FAILED;
+}
+hipsparseStatus_t hipsparseDestroyMatDescr(hipsparseMatDescr_t descr) {
+    if (!descr) return HIPSPARSE_STATUS_INVALID_VALUE;
+    delete descr;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+hipsparseStatus_t hipsparseSetMatIndexBase(hipsparseMatDescr_t descr, hipsparseIndexBase_t base) {
+    if (!descr || (base != HIPSPARSE_INDEX_BASE_ZERO && base != HIPSPARSE_INDEX_BASE_ONE))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    descr->base = base;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+hipsparseIndexBase_t hipsparseGetMatIndexBase(hipsparseMatDescr_t descr) {
+    return descr ? descr->base : HIPSPARSE_INDEX_BASE_ZERO;
+}
+hipsparseStatus_t hipsparseSetMatType(hipsparseMatDescr_t descr, hipsparseMatrixType_t type) {
+    if (!descr || type < HIPSPARSE_MATRIX_TYPE_GENERAL || type > HIPSPARSE_MATRIX_TYPE_TRIANGULAR)
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    descr->type = type;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+hipsparseMatrixType_t hipsparseGetMatType(hipsparseMatDescr_t descr) {
+    return descr ? descr->type : HIPSPARSE_MATRIX_TYPE_GENERAL;
+}
+
+namespace {
+// A logical warp handles a block row. Each group of 32 / dim lanes
+// reduces one scalar row across both block columns and in-block columns.
+__global__ void bsr_spmv(const int* offsets, const int* columns, const float* values,
+                         const float* x, float* y, unsigned mb, unsigned nb, unsigned nnzb,
+                         unsigned dim, unsigned rs, unsigned cs, int base, float alpha, float beta) {
+    unsigned team = 32u / dim;
+    unsigned lane = threadIdx.x & (team - 1u);
+    unsigned r = (threadIdx.x & 31u) / team;
+    for (unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32u; row < mb;
+         row += gridDim.x * (blockDim.x / 32u)) {
+        int first = offsets[row];
+        int last = offsets[row + 1u];
+        float sum = 0.0f;
+        if (first >= base && first <= last && last <= int(nnzb) + base) {
+            for (unsigned i = unsigned(first - base) * dim + lane;
+                 i < unsigned(last - base) * dim; i += team) {
+                unsigned p = i / dim;
+                unsigned c = i % dim;
+                int k = columns[p];
+                if (k >= base && unsigned(k) < nb + unsigned(base))
+                    sum += values[p * dim * dim + r * rs + c * cs] * x[unsigned(k - base) * dim + c];
+            }
+        }
+        for (unsigned step = team / 2u; step != 0u; step >>= 1u)
+            sum += __shfl_xor(sum, step, 32);
+        if (lane == 0u) {
+            unsigned pos = row * dim + r;
+            y[pos] = alpha * sum + (beta == 0.0f ? 0.0f : beta * y[pos]);
+        }
+    }
+}
+} // namespace
+
+hipsparseStatus_t hipsparseSbsrmv(
+    hipsparseHandle_t h, hipsparseDirection_t dir, hipsparseOperation_t op, int mb, int nb, int nnzb,
+    const float* alpha, hipsparseMatDescr_t descr, const float* values, const int* offsets,
+    const int* columns, int dim, const float* x, const float* beta, float* y) {
+    if (!h) return HIPSPARSE_STATUS_NOT_INITIALIZED;
+    if (!descr || !alpha || !beta || mb < 0 || nb < 0 || nnzb < 0 || dim <= 0 ||
+        (nnzb && (!mb || !nb)) || (dir != HIPSPARSE_DIRECTION_ROW && dir != HIPSPARSE_DIRECTION_COLUMN))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (op != HIPSPARSE_OPERATION_NON_TRANSPOSE || descr->type != HIPSPARSE_MATRIX_TYPE_GENERAL ||
+        (dim != 2 && dim != 4 && dim != 8) || std::max(mb, nb) > INT32_MAX / dim ||
+        nnzb > INT32_MAX / (dim * dim))
+        return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    if (!mb) return HIPSPARSE_STATUS_SUCCESS;
+    auto& ctx = *static_cast<Context*>(h);
+    const bool device = ctx.mode == HIPSPARSE_POINTER_MODE_DEVICE;
+    Span out{y, size_t(mb) * dim};
+    if (!out.valid()) return HIPSPARSE_STATUS_INVALID_VALUE;
+    for (Span s : {Span{const_cast<int*>(offsets), size_t(mb) + 1},
+                   Span{const_cast<int*>(columns), size_t(nnzb)},
+                   Span{const_cast<float*>(values), size_t(nnzb) * dim * dim},
+                   Span{const_cast<float*>(x), nnzb ? size_t(nb) * dim : 0},
+                   Span{const_cast<float*>(alpha), size_t(device)},
+                   Span{const_cast<float*>(beta), size_t(device)}})
+        if (!s.valid() || out.overlaps(s)) return HIPSPARSE_STATUS_INVALID_VALUE;
+    float a, b;
+    auto result = coefficients(ctx, alpha, beta, a, b);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    if (!nnzb || a == 0.0f)
+        return status(hipLaunchKernelGGL(scale_output, groups(mb * dim), 128, 0, ctx.stream,
+                                         y, mb * dim, b));
+    const bool row = dir == HIPSPARSE_DIRECTION_ROW;
+    const unsigned grid = std::min(65535u, (unsigned(mb) + 3u) / 4u);
+    return status(hipLaunchKernelGGL(bsr_spmv, grid, 128, 0, ctx.stream, offsets, columns, values,
+                                     x, y, mb, nb, nnzb, dim, row ? dim : 1, row ? 1 : dim,
+                                     descr->base, a, b));
+}
+
+namespace {
+// One block visits the nonempty 1024-column tiles of a row in order.
+// Four teams traverse four contributing B rows at once. Repeated or
+// unsorted indices share a bit and a sum, including sums that cancel.
+// The first pass only counts bits. The second emits them at scanned
+// offsets, with no device allocations or host readback during replay.
+template <unsigned Pass>
+__global__ void csr_product(const int* ar, const int* ac, const float* av,
+                            const int* br, const int* bc, const float* bv,
+                            int* offsets, int* columns, float* values,
+                            unsigned m, unsigned k, unsigned n, unsigned na, unsigned nb,
+                            unsigned nc, int ab, int bb, int cb, float alpha,
+                            unsigned writeCols, unsigned writeVals) {
+    __shared__ unsigned bits[32];
+    __shared__ unsigned nextTile[1];
+    __shared__ float sums[1024];
+    unsigned lane = threadIdx.x;
+    for (unsigned row = blockIdx.x; row < m; row += gridDim.x) {
+        int first = ar[row];
+        int last = ar[row + 1u];
+        unsigned pos = 0u;
+        unsigned limit = 0u;
+        if (Pass == 2u) {
+            pos = unsigned(offsets[row]) - unsigned(cb);
+            limit = unsigned(offsets[row + 1u]) - unsigned(cb);
+            if (pos > limit || limit > nc) return;
+        }
+        for (unsigned tile = 0u; tile < n;) {
+            bits[lane] = 0u;
+            if (lane == 0u) nextTile[0] = n;
+            if (Pass == 2u && writeVals != 0u) {
+                for (unsigned i = lane; i < 1024u && tile + i < n; i += 32u)
+                    sums[i] = 0.0f;
+            }
+            __syncthreads();
+            unsigned next = n;
+            if (first >= ab && last <= int(na) + ab && first < last) {
+                for (unsigned p = unsigned(first - ab) + lane / 8u;
+                     p < unsigned(last - ab); p += 4u) {
+                    unsigned r = unsigned(ac[p]) - unsigned(ab);
+                    if (r < k) {
+                        int lo = br[r];
+                        int hi = br[r + 1u];
+                        if (lo >= bb && hi <= int(nb) + bb && lo < hi) {
+                            for (unsigned q = unsigned(lo - bb) + (lane & 7u);
+                                 q < unsigned(hi - bb); q += 8u) {
+                                unsigned col = unsigned(bc[q]) - unsigned(bb);
+                                unsigned local = col - tile;
+                                if (local < 1024u && col < n) {
+                                    atomicOr(&bits[local >> 5u], 1u << (local & 31u));
+                                    if (Pass == 2u && writeVals != 0u)
+                                        atomicAdd(&sums[local], av[p] * bv[q]);
+                                } else if (col >= tile + 1024u && col < next) {
+                                    next = col;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (next < n) atomicMin(&nextTile[0], next);
+            __syncthreads();
+            unsigned word = bits[lane];
+            unsigned count = __popc(word);
+            unsigned prefix = count;
+            for (unsigned delta = 1u; delta < 32u; delta <<= 1u) {
+                unsigned left = __shfl_up(prefix, delta, 32);
+                if (lane >= delta) prefix += left;
+            }
+            if (Pass == 2u) {
+                unsigned slot = pos + prefix - count;
+                while (word != 0u && slot < limit) {
+                    unsigned i = lane * 32u + unsigned(__ffs(word) - 1);
+                    if (writeCols != 0u) columns[slot] = int(tile + i) + cb;
+                    if (writeVals != 0u) values[slot] = alpha == 0.0f ? 0.0f : alpha * sums[i];
+                    word &= word - 1u;
+                    ++slot;
+                }
+            }
+            pos += __shfl(prefix, 31u, 32);
+            tile = nextTile[0];
+            __syncthreads();
+        }
+        if (Pass == 1u && lane == 0u) offsets[row + 1u] = int(pos);
+    }
+}
+
+// Saturation makes an unrepresentable 32-bit final offset observable
+// in the same readback that reports nnz. All inputs are at most 2^31.
+__device__ unsigned offset_sum(unsigned a, unsigned b) {
+    return b > 2147483648u - a ? 2147483648u : a + b;
+}
+
+__global__ void product_scan(int* counts, unsigned rows, unsigned base, unsigned empty) {
+    __shared__ unsigned totals[4];
+    unsigned lane = threadIdx.x & 31u;
+    unsigned warp = threadIdx.x / 32u;
+    unsigned carry = base;
+    if (threadIdx.x == 0u) counts[0] = int(base);
+    for (unsigned tile = 0u; tile < rows; tile += 128u) {
+        unsigned row = tile + threadIdx.x;
+        unsigned sum = row < rows && empty == 0u ? unsigned(counts[row + 1u]) : 0u;
+        for (unsigned d = 1u; d < 32u; d <<= 1u) {
+            unsigned left = __shfl_up(sum, d, 32);
+            if (lane >= d) sum = offset_sum(sum, left);
+        }
+        if (lane == 31u) totals[warp] = sum;
+        __syncthreads();
+        for (unsigned w = 0u; w < 4u; ++w) {
+            if (w == warp && row < rows)
+                counts[row + 1u] = int(offset_sum(carry, sum));
+            carry = offset_sum(carry, totals[w]);
+        }
+        __syncthreads();
+    }
+}
+} // namespace
+
+struct hipsparseSpGEMMDescr_st {
+    uint64_t product = 0;
+};
+
+hipsparseStatus_t hipsparseSpGEMM_createDescr(hipsparseSpGEMMDescr_t* descr) {
+    if (!descr) return HIPSPARSE_STATUS_INVALID_VALUE;
+    *descr = new (std::nothrow) hipsparseSpGEMMDescr_st;
+    return *descr ? HIPSPARSE_STATUS_SUCCESS : HIPSPARSE_STATUS_ALLOC_FAILED;
+}
+hipsparseStatus_t hipsparseSpGEMM_destroyDescr(hipsparseSpGEMMDescr_t descr) {
+    if (!descr) return HIPSPARSE_STATUS_INVALID_VALUE;
+    delete descr;
+    return HIPSPARSE_STATUS_SUCCESS;
+}
+
+namespace {
+enum class ProductStage { Estimate, Count, Materialize, Columns, Values };
+
+hipsparseStatus_t product(hipsparseHandle_t h, const void* alpha, hipsparseConstSpMatDescr_t a,
+                          hipsparseConstSpMatDescr_t b, const void* beta, hipsparseSpMatDescr_t c,
+                          ProductStage stage, size_t* bytes, void* workspace) {
+    if (!h) return HIPSPARSE_STATUS_NOT_INITIALIZED;
+    if (!alpha || !a || !b || !c || a == c || b == c || a->cols != b->rows ||
+        c->rows != a->rows || c->cols != b->cols)
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    const bool estimate = stage == ProductStage::Estimate;
+    const bool count = stage == ProductStage::Count;
+    const bool emit = !estimate && !count;
+    const size_t length = size_t(c->rows) + 1;
+    const size_t need = (estimate ? 1 : length) * sizeof(int);
+    if (!workspace) {
+        if (emit || !bytes) return HIPSPARSE_STATUS_INVALID_VALUE;
+        *bytes = need;
+        return HIPSPARSE_STATUS_SUCCESS;
+    }
+    if (bytes && *bytes < need) return HIPSPARSE_STATUS_INSUFFICIENT_RESOURCES;
+    if (emit && (!c->product || c->left != a->structure || c->right != b->structure ||
+                 c->prefix != workspace))
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    auto& ctx = *static_cast<Context*>(h);
+    const bool device = ctx.mode == HIPSPARSE_POINTER_MODE_DEVICE;
+    const Span outputs[] = {{workspace, need / sizeof(int)},
+                            {c->offsets, c->offsets || (emit && c->rows) ? length : 0},
+                            {c->columns, emit ? c->nnz : 0},
+                            {c->values, emit ? c->nnz : 0}};
+    for (const auto& out : outputs) {
+        if (!out.valid()) return HIPSPARSE_STATUS_INVALID_VALUE;
+        for (const auto& other : outputs)
+            if (&other != &out && out.overlaps(other)) return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    for (Span input : {Span{a->offsets, a->rows ? size_t(a->rows) + 1 : 0},
+                       Span{a->columns, a->nnz}, Span{a->values, a->nnz},
+                       Span{b->offsets, b->rows ? size_t(b->rows) + 1 : 0},
+                       Span{b->columns, b->nnz}, Span{b->values, b->nnz},
+                       Span{const_cast<void*>(alpha), size_t(device)},
+                       Span{const_cast<void*>(beta), size_t(device && beta)}}) {
+        if (!input.valid()) return HIPSPARSE_STATUS_INVALID_VALUE;
+        for (auto out : outputs)
+            if (out.overlaps(input)) return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    if (!emit || device) {
+        auto result = require_uncaptured(ctx.stream);
+        if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    }
+    float scale, bias = 0;
+    auto result = read_scalar(ctx, alpha, scale);
+    if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+    if (beta) {
+        result = read_scalar(ctx, beta, bias);
+        if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+        if (bias != 0.0f) return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    }
+    if (estimate) {
+        for (auto mat : {a, b}) {
+            if (!mat->rows) continue;
+            result = preprocess(ctx.stream, mat, workspace);
+            if (result != HIPSPARSE_STATUS_SUCCESS) return result;
+        }
+        return HIPSPARSE_STATUS_SUCCESS;
+    }
+    auto prefix = static_cast<int*>(workspace);
+    const unsigned grid = std::min(65535u, c->rows);
+    if (count) {
+        c->product = 0;
+        const bool empty = !a->nnz || !b->nnz;
+        if (!empty) {
+            // Unused output bindings need valid device addresses even though
+            // the count specialization never accesses them.
+            auto err = hipLaunchKernelGGL(csr_product<1>, grid, 32, 0, ctx.stream,
+                a->offsets, a->columns, a->values, b->offsets, b->columns, b->values,
+                prefix, prefix, a->values, a->rows, a->cols, b->cols, a->nnz, b->nnz, 0,
+                a->base, b->base, c->base, scale, 0, 0);
+            if (err != hipSuccess) return status(err);
+        }
+        auto err = hipLaunchKernelGGL(product_scan, 1, 128, 0, ctx.stream, prefix, c->rows,
+                                      c->base, empty);
+        if (err != hipSuccess) return status(err);
+        if (c->offsets) {
+            err = hipMemcpyAsync(c->offsets, prefix, need, hipMemcpyDeviceToDevice, ctx.stream);
+            if (err != hipSuccess) return status(err);
+        }
+        int end;
+        err = hipMemcpyAsync(&end, prefix + c->rows, sizeof(end), hipMemcpyDeviceToHost, ctx.stream);
+        if (err == hipSuccess) err = hipStreamSynchronize(ctx.stream);
+        if (err != hipSuccess) return status(err);
+        if (end < c->base) return HIPSPARSE_STATUS_NOT_SUPPORTED;
+        c->nnz = unsigned(end - c->base);
+        c->left = a->structure;
+        c->right = b->structure;
+        c->prefix = prefix;
+        c->product = c->structure = nextStructure.fetch_add(1, std::memory_order_relaxed);
+        return HIPSPARSE_STATUS_SUCCESS;
+    }
+    if (c->offsets) {
+        auto err = hipMemcpyAsync(c->offsets, prefix, need, hipMemcpyDeviceToDevice, ctx.stream);
+        if (err != hipSuccess) return status(err);
+    }
+    if (!c->nnz) return HIPSPARSE_STATUS_SUCCESS;
+    return status(hipLaunchKernelGGL(csr_product<2>, grid, 32, 0, ctx.stream,
+        a->offsets, a->columns, a->values, b->offsets, b->columns, b->values,
+        prefix, c->columns, c->values, a->rows, a->cols, b->cols, a->nnz, b->nnz, c->nnz,
+        a->base, b->base, c->base, scale, stage != ProductStage::Values,
+        stage != ProductStage::Columns));
+}
+
+hipsparseStatus_t hipProduct(
+    hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr, ProductStage stage, size_t* bytes, void* workspace) {
+    if (!h) return HIPSPARSE_STATUS_NOT_INITIALIZED;
+    if (opA != HIPSPARSE_OPERATION_NON_TRANSPOSE || opB != HIPSPARSE_OPERATION_NON_TRANSPOSE ||
+        compute != HIP_R_32F || alg != HIPSPARSE_SPGEMM_DEFAULT)
+        return HIPSPARSE_STATUS_NOT_SUPPORTED;
+    if (!descr || !beta || !c) return HIPSPARSE_STATUS_INVALID_VALUE;
+    if (stage == ProductStage::Materialize) {
+        if (!descr->product || descr->product != c->product) return HIPSPARSE_STATUS_INVALID_VALUE;
+        workspace = c->prefix;
+    } else if (!bytes) return HIPSPARSE_STATUS_INVALID_VALUE;
+    auto result = product(h, alpha, a, b, beta, c, stage, bytes, workspace);
+    if (result == HIPSPARSE_STATUS_SUCCESS && stage == ProductStage::Count && workspace)
+        descr->product = c->product;
+    return result;
+}
+} // namespace
+
+hipsparseStatus_t hipsparseSpGEMM_workEstimation(
+    hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr, size_t* bytes, void* workspace) {
+    return hipProduct(h, opA, opB, alpha, a, b, beta, c, compute, alg, descr,
+                      ProductStage::Estimate, bytes, workspace);
+}
+hipsparseStatus_t hipsparseSpGEMM_compute(
+    hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr, size_t* bytes, void* workspace) {
+    return hipProduct(h, opA, opB, alpha, a, b, beta, c, compute, alg, descr,
+                      ProductStage::Count, bytes, workspace);
+}
+hipsparseStatus_t hipsparseSpGEMM_copy(
+    hipsparseHandle_t h, hipsparseOperation_t opA, hipsparseOperation_t opB, const void* alpha,
+    hipsparseConstSpMatDescr_t a, hipsparseConstSpMatDescr_t b, const void* beta,
+    hipsparseSpMatDescr_t c, hipDataType compute, hipsparseSpGEMMAlg_t alg,
+    hipsparseSpGEMMDescr_t descr) {
+    return hipProduct(h, opA, opB, alpha, a, b, beta, c, compute, alg, descr,
+                      ProductStage::Materialize, nullptr, nullptr);
+}
+
+rocsparse_status rocsparse_spgemm(
+    rocsparse_handle h, rocsparse_operation opA, rocsparse_operation opB, const void* alpha,
+    rocsparse_const_spmat_descr a, rocsparse_const_spmat_descr b, const void* beta,
+    rocsparse_const_spmat_descr, rocsparse_spmat_descr c, rocsparse_datatype type,
+    rocsparse_spgemm_alg alg, rocsparse_spgemm_stage stage, size_t* bytes, void* workspace) {
+    if (!h) return rocsparse_status_invalid_handle;
+    if (!alpha || !a || !b || !c) return rocsparse_status_invalid_pointer;
+    if (opA < rocsparse_operation_none || opA > rocsparse_operation_conjugate_transpose ||
+        opB < rocsparse_operation_none || opB > rocsparse_operation_conjugate_transpose ||
+        alg != rocsparse_spgemm_alg_default || stage < rocsparse_spgemm_stage_buffer_size ||
+        stage > rocsparse_spgemm_stage_numeric)
+        return rocsparse_status_invalid_value;
+    if (opA != rocsparse_operation_none || opB != rocsparse_operation_none)
+        return rocsparse_status_not_implemented;
+    if (type != rocsparse_datatype_f32_r) return aurora::rocsparse::typeStatus(type);
+    if (a->cols != b->rows || c->rows != a->rows || c->cols != b->cols)
+        return rocsparse_status_invalid_size;
+    const bool query = stage == rocsparse_spgemm_stage_buffer_size;
+    if (query ? !bytes : !workspace) return rocsparse_status_invalid_pointer;
+    if (!query && bytes && *bytes < (size_t(c->rows) + 1) * sizeof(int))
+        return rocsparse_status_invalid_size;
+    ProductStage action = ProductStage::Count;
+    if (stage == rocsparse_spgemm_stage_compute) action = ProductStage::Materialize;
+    if (stage == rocsparse_spgemm_stage_symbolic) action = ProductStage::Columns;
+    if (stage == rocsparse_spgemm_stage_numeric) action = ProductStage::Values;
+    return aurora::rocsparse::status(product(h, alpha, a, b, beta, c, action, bytes,
+                                            query ? nullptr : workspace));
 }

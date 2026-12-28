@@ -2,8 +2,8 @@
 
 The experimental adapter accepts a Triton JIT function and an explicit
 signature. It asks Triton for its typed intermediate representation,
-translates supported instructions into an Aurora HIP kernel and compiles
-the result to SPIR-V. Each program maps to one Vulkan workgroup. Vector
+lowers supported instructions to portable HIP or cooperative-matrix GLSL
+and compiles the result to SPIR-V. Each program maps to one Vulkan workgroup. Vector
 kernels use one invocation per element. Matrix kernels distribute a tile
 across up to 256 invocations. The compiler works offline and execution
 uses the Vulkan driver.
@@ -133,49 +133,125 @@ python3 tests/test_spirv.py spirv-val build-shared/mm.bundle build-shared/mm16.b
 ```
 
 Export needs no device. The default bundle uses FP32 inputs and no activation.
-Both modules take three pointers followed by signed 32-bit M, N and K.
-Launch 256 threads along x per workgroup with grid
-`(triton.cdiv(M, 32), triton.cdiv(N, 32))`. The vector-add native loader
-has a different argument layout.
+Portable bundles take three pointers followed by signed 32-bit M, N and K.
+Launch 256 threads along x with grid
+`(triton.cdiv(M, 32), triton.cdiv(N, 32))`. Each lane owns the row-major
+positions `t + p * block`. Masks zero-fill partial input tiles and guard
+the final store. The output accumulator stays FP32 across the K loop.
 
-Each workgroup computes a 32×32 output tile. The K loop advances by 16
-and carries the accumulator in registers. The compiler flattens each
-tile in row-major order. Lane `t` owns positions `t + p * block`, so a lane
-in this example computes four output elements. Row and column offsets
-broadcast into independent 2D addresses and masks. Loads substitute zero
-outside A and B, and the final store masks both output dimensions.
+### Selecting the dot implementation
 
-For each `tl.dot`, lanes stage A and B in shared FP32 arrays, widening
-FP16 inputs first. A barrier makes both tiles visible, then each lane
-uses FP32 fused multiply-adds for its output elements. A second barrier
-protects readers before the next iteration overwrites the tiles.
-The dot uses `4 * BLOCK_K * (BLOCK_M + BLOCK_N)` bytes of shared memory,
-4 KiB here. This path uses scalar arithmetic and IEEE input precision.
-It does not require matrix instructions or call a BLAS library.
+`Kernel` queries the selected device through `aurora::coopMatrixCaps()`.
+On devices with 32- or 64-lane subgroups and the FP16×FP16→FP32 subgroup
+shape, the compiler lowers eligible `tt.dot` operations to 16×16×16
+cooperative fragments. M, N and K **tile dimensions** must all be
+multiples of 16. The runtime matrix dimensions may be odd. The generated
+GLSL uses `GL_KHR_cooperative_matrix` and the Vulkan memory model.
+`glslc` targets Vulkan 1.2 with SPIR-V 1.3 and the KHR extensions.
 
-### Radeon 8060S measurement
+For a general cooperative dot, lanes stage both inputs in shared FP16
+arrays. A shared FP32 tile connects the subgroup accumulator to scalar
+Triton operations. This costs `2*K*(M+N) + 4*M*N` bytes per dot for
+tile sizes M, N, K. The compiler also recognizes the masked row-major
+matrix product with a zero-initialized `tl.dot(a, b, acc)` loop and a
+direct output store. When the whole grid covers complete tiles and
+buffer offsets and row strides are 16-byte aligned, subgroups load and
+store fragments directly and keep accumulators in registers. Otherwise
+the shader uses the masked shared path. The local FP16 example uses
+32×64×16 tiles for this product. Fused activations use 32×32×16.
 
-On 2026-12-28, Framework with RADV Mesa 26.3.2 and Triton 3.8.0 ran the
-512×512×512 case with no activation and FP32 output. Each row summarizes
-seven batches of 20 mapped launches after a correctness warmup.
+FP32, unsupported devices and unsupported shapes use the portable
+implementation. It stages both inputs in FP32 and uses scalar FP32
+fused multiply-adds. It needs `4*K*(M+N)` bytes per dot. Set
+`AURORA_HIP_DISABLE_COOPMAT=1` before launching Python to force this path.
 
-| Input | Median per launch | Range of batch means | TFLOP/s |
+### FlashAttention-2 forward
+
+[The Triton kernel](../examples/triton_flash_attn.py) computes one
+self-attention head with Q, K and V of shape `[S, 64]`. A program loads
+16 queries once and streams 32 keys and values per iteration. It uses
+`tl.dot(q, tl.trans(k))`, masks invalid and optional future positions,
+and updates the maximum and denominator for each row. The previous output
+accumulator is rescaled before `tl.dot(p.to(v.dtype), v, acc)`. The
+final division writes FP32 output. The kernel never stores an S×S
+matrix in device memory. Both mask modes visit every key block.
+
+The compiler folds a transpose used only as a dot's right operand into
+the shared load layout. Other 2D transposes exchange elements through
+shared memory. Axis-1 reductions stage columns together and fold each row
+in FP32 for the attention maximum and sum. Total static shared storage is
+21,696 bytes for the cooperative kernel and 26,816 bytes for the portable
+one. FP16 rounds probabilities before the second dot. The example checks
+both masks and both input types at S=137, 512 and 1024 against FP64 NumPy.
+
+```sh
+python3 examples/triton_flash_attn.py --benchmark
+AURORA_HIP_DISABLE_COOPMAT=1 python3 examples/triton_flash_attn.py --benchmark --dtype fp16
+python3 examples/triton_flash_attn.py --export build-shared/attention.bundle
+python3 examples/triton_flash_attn.py --causal --dtype fp16 --subgroup 64 --export build-shared/causal64.bundle
+python3 tests/test_spirv.py spirv-val build-shared/attention.bundle build-shared/causal64.bundle
+```
+
+The launch arguments are Q, K, V, Out, signed 32-bit S and FP32 scale
+(normally 0.125). Use `triton.cdiv(S, 16)` groups along x. Pass
+`--causal` or `--no-causal` to select one mask. Export defaults to
+non-causal FP32 with 256 threads per workgroup.
+
+### Device-specific exports
+
+Both examples export portable bundles by default. Add `--dtype fp16`
+and `--subgroup 32` or `--subgroup 64` to target a known cooperative
+device offline. Use the exact workgroup size printed by the exporter.
+Matmul exports keep the 32×32 grid tile for both paths. The bundle
+metadata records half support and a minimum subgroup size. It cannot
+enforce the exact subgroup width or matrix shape, so only launch a
+specialized bundle on a matching device. The integration tests also
+validate the cooperative binaries for Vulkan 1.2 and check the
+disassembly for `OpCooperativeMatrixMulAddKHR`.
+
+## Radeon 8060S measurements
+
+On 2026-12-28, Framework ran RADV Mesa 26.3.2, Triton 3.8.0 and NumPy
+2.3.5 with 64-lane subgroups. Each FP16 cell is the median of three
+runs in the order enabled, disabled, disabled, enabled, enabled,
+disabled. Each FP32 cell comes from one run. Each run reports the
+median of seven batch means. Wall time includes Python submission and
+one synchronization per batch. Compilation, allocation and NumPy
+checks are outside the timer.
+
+Matmul used no activation, FP32 output and one full warmup batch before
+timing 100 mapped launches per batch. Rates count `2*M*N*K` operations.
+
+| Matmul | FP16 cooperative | FP16 portable | FP32 portable |
 | --- | ---: | ---: | ---: |
-| FP32 | 72.8 µs | 71.6–127.6 µs | 3.687 |
-| FP16 | 79.5 µs | 78.3–134.3 µs | 3.378 |
+| 512³ | 22.8 µs / 11.76 TFLOP/s | 70.7 µs / 3.80 TFLOP/s | 70.2 µs / 3.82 TFLOP/s |
+| 1024³ | 105.5 µs / 20.36 TFLOP/s | 537.5 µs / 4.00 TFLOP/s | 542.2 µs / 3.96 TFLOP/s |
 
-The example divides `2 * M * N * K` by the median seconds per launch and
-10¹². Wall time includes Python submission and one synchronization per
-batch. Compilation, allocation and NumPy checks are outside the timer.
-These are observations from one run on a shared host. FP16 changes input
-storage while the arithmetic and shared tiles stay FP32.
+Batch length matters, especially at 512³. With the previous one-launch
+warmup and 20 launches per batch, the same FP16 cooperative shader
+measured 30.4 µs (8.82 TFLOP/s) at 512³ and 112.6 µs (19.06 TFLOP/s)
+at 1024³. The corresponding portable medians were 73.8 and 550.7 µs.
+
+Attention used one correctness warmup and 20 launches per batch.
+Reported rates in the example count both full dot products
+(`4*S*S*D` operations), including masked positions.
+
+| Attention, D=64 | FP16 cooperative | FP16 portable | FP32 portable |
+| --- | ---: | ---: | ---: |
+| S=512 | 69.1 µs | 92.1 µs | 96.6 µs |
+| S=512 causal | 74.8 µs | 96.5 µs | 96.6 µs |
+| S=1024 | 189.4 µs | 304.5 µs | 305.4 µs |
+| S=1024 causal | 189.8 µs | 307.8 µs | 301.9 µs |
+
+These measurements cover one shared host. The 32-lane variants were
+compiled and validated offline. Apple Silicon performance is unmeasured.
 
 ## Limits
 
 Use `aurora_triton.Kernel` explicitly. The adapter does not install a
 Triton driver or replace the default `kernel[grid]` launcher. The adapter
 supports masked FP16 and FP32 arithmetic, a subset of 32-bit integer
-operations, the vector reductions above and 2D tiles with power-of-two
+operations, vector and row reductions and 2D tiles with power-of-two
 dimensions. A matrix kernel can hold up to 64 elements per lane per
 tensor. The compiler rejects kernels exceeding 32 KiB of total static
 shared memory, including reductions and broadcasts of loaded vectors.

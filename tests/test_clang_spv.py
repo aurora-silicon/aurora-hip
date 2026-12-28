@@ -1,5 +1,6 @@
 """Build and run Clang-generated Vulkan kernels and their host reference checks."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +16,8 @@ def check(build, validator):
     env = dict(os.environ, AURORA_HIP_BUILD_DIR=str(build.resolve()),
                AURORA_HIP_SPIRV_VAL=validator)
     env.pop('AURORA_HIP_CLANG_SPV', None)
-    env.pop('AURORA_HIP_DISABLE_FP16', None)
+    for feature in ('FP16', 'VOTE', 'BALLOT'):
+        env.pop('AURORA_HIP_DISABLE_' + feature, None)
 
     def run(*args, **extra):
         subprocess.run(args, check=True, env={**env, **extra})
@@ -23,17 +25,31 @@ def check(build, validator):
     with tempfile.TemporaryDirectory(prefix='clang spv ') as tmp:
         work = Path(tmp)
         fp16 = CASES / 'clang_spv_fp16_structs.hip'
-        sources = [CASES / name for name in ('clang_spv_test.hip', 'clang_spv_loops_atomics.hip',
-                                              'clang_spv_math.hip')] + [fp16]
+        cpp17 = CASES / 'clang_spv_cpp17_vote.hip'
+        vote = ROOT / 'tests/vote.hip'
+        sources = [CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
+                   CASES / 'clang_spv_math.hip', fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
+                   ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
         sources.extend(ROOT / 'examples' / name for name in
-                       ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip'))
+                       ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
+                        'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))
+
+        def build_case(source):
+            run(DRIVER, '--clang-spv', '-O3', source, '-o', work / source.stem)
+
+        # Overlap independent compiler invocations. Keep GPU runs serial.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(build_case, sources))
         for source in sources:
             print(f'Checking {source.name}', flush=True)
             exe = work / source.stem
-            run(DRIVER, '--clang-spv', '-O3', source, '-o', exe)
             run(exe)
+            if source == vote:
+                run(exe, AURORA_HIP_DISABLE_VOTE='1')
+                run(exe, AURORA_HIP_DISABLE_BALLOT='1')
             if source == fp16:
                 run(exe, AURORA_HIP_DISABLE_FP16='1')
+            if source in (fp16, cpp17):
                 native = Path('/opt/rocm/bin/hipcc')
                 if native.is_file():
                     run(native, '-std=c++17', '-O2', '--offload-arch=gfx1151', source,

@@ -243,6 +243,8 @@ int main() {
     run(h, stream, 7, 13, false, true);
     run(h, stream, 19, 7, false, false);
     run(h, stream, 19, 7, true, true);
+    run(h, stream, 4097, 17, false, false);
+    run(h, stream, 2049, 15, false, true);
     run(h, stream, 256, 13, true, false);
     run(h, stream, 256, 256, false, true);
     run(h, stream, 19, 300, false, false);

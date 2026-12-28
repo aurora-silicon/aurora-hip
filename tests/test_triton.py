@@ -1,18 +1,22 @@
 """Execute actual Triton JIT functions with the Aurora backend."""
+import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import triton
 import triton.language as tl
-from aurora_triton import Kernel, compile_image, has_half
+from aurora_triton import Kernel, compile_image, coop_subgroup, has_half
 from aurora_ttir import lower
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+import triton_flash_attn as flash
 from triton_matmul import matmul_kernel, signature as matmul_signature, TILE
 from triton_rmsnorm import rms_relu
 
@@ -132,6 +136,16 @@ def masked_tile(x, bias, out, m, n, BM: tl.constexpr, BN: tl.constexpr):
     tile = tl.load(x + offsets, valid & (cols[None, :] > 0), other=-3.5)
     shift = tl.load(bias + rows, rows < m, other=0.0)
     tl.store(out + offsets, tile.to(tl.float32) + shift[:, None], valid)
+
+
+@triton.jit
+def transpose_sum(x, out, sums, M: tl.constexpr, N: tl.constexpr):
+    rows = tl.arange(0, M)
+    cols = tl.arange(0, N)
+    a = tl.load(x + rows[:, None] * N + cols[None, :])
+    b = tl.trans(a)
+    tl.store(out + cols[:, None] * M + rows[None, :], b)
+    tl.store(sums + cols, tl.sum(b, axis=1))
 
 
 SIGNATURE = dict(x='*fp32', y='*fp32', out='*fp32', n='i32', BLOCK='constexpr')
@@ -396,6 +410,98 @@ class TestTriton(unittest.TestCase):
                                 ref /= 1.0 + np.exp(-ref)
                             np.testing.assert_allclose(out[:-7], ref.ravel(), atol=5e-6, rtol=3e-6)
                             np.testing.assert_array_equal(out[-7:], -101)
+
+    def test_transpose_row_reduce(self):
+        sig = dict(x='*fp32', out='*fp32', sums='*fp32', M='constexpr', N='constexpr')
+        for m, n in ((4, 16), (32, 16)):
+            x = np.arange(m * n, dtype=np.float32).reshape(m, n)
+            out = np.full((n, m), np.nan, np.float32)
+            sums = np.full(n, np.nan, np.float32)
+            with Kernel(transpose_sum, sig, dict(M=m, N=n)) as kernel:
+                kernel.run(1, x, out, sums)
+            np.testing.assert_array_equal(out, x.T)
+            np.testing.assert_array_equal(sums, x.sum(axis=0))
+
+    def test_cooperative_selection(self):
+        sig = matmul_signature('fp16')
+        for subgroup in (32, 64):
+            source, block = lower(matmul_kernel, sig, dict(TILE, ACTIVATION='none'),
+                                  subgroup=subgroup)
+            self.assertIn('coopMatMulAdd', source)
+            self.assertIn('coopMatStore(acc[', source)
+            self.assertEqual(block % subgroup, 0)
+            source, _ = lower(matmul_kernel, sig, dict(TILE, ACTIVATION='relu'),
+                              subgroup=subgroup)
+            self.assertIn('coopMatMulAdd', source)
+            self.assertNotIn('coopMatStore(acc[', source)
+            source, _ = lower(matmul_kernel, sig, dict(TILE, BLOCK_K=8, ACTIVATION='none'),
+                              subgroup=subgroup)
+            self.assertNotIn('coopMatMulAdd', source)
+        with patch.dict(os.environ, AURORA_HIP_DISABLE_COOPMAT='1'):
+            self.assertEqual(coop_subgroup(), 0)
+
+    def test_cooperative_matmul(self):
+        if not has_half():
+            self.skipTest('Vulkan FP16 unavailable')
+        rng = np.random.default_rng(378)
+        for activation in ('none', 'relu'):
+            constants = dict(TILE, BLOCK_N=64, ACTIVATION=activation)
+            with Kernel(matmul_kernel, matmul_signature('fp16'), constants) as kernel:
+                self.assertEqual('coopMatMulAdd' in kernel.source, bool(coop_subgroup()))
+                # A complete non-square grid exercises direct descriptor loads
+                # and the workgroup permutation. The tails need shared storage.
+                for m, n, k in ((96, 128, 48), (65, 83, 37), (1, 1, 1)):
+                    a = rng.integers(-3, 4, size=(m, k)).astype(np.float16)
+                    b = rng.integers(-3, 4, size=(k, n)).astype(np.float16)
+                    out = np.full(m * n + 7, -91, np.float32)
+                    kernel.run((triton.cdiv(m, 32), triton.cdiv(n, 64)), a, b, out, m, n, k)
+                    expected = a.astype(np.float64) @ b.astype(np.float64)
+                    if activation == 'relu':
+                        expected = np.maximum(expected, 0)
+                    np.testing.assert_allclose(out[:-7], expected.ravel(), atol=1.e-5, rtol=1.e-6)
+                    np.testing.assert_array_equal(out[-7:], -91)
+
+    def test_flash_attention(self):
+        rng = np.random.default_rng(96)
+        d = flash.TILE['D']
+        for kind, dtype in [('fp32', np.float32), ('fp16', np.float16)]:
+            if kind == 'fp16' and not has_half():
+                continue
+            for causal in (False, True):
+                with Kernel(flash.flash_attn, flash.signature(kind),
+                            dict(flash.TILE, CAUSAL=causal)) as kernel:
+                    self.assertEqual('coopMatMulAdd' in kernel.source,
+                                     kind == 'fp16' and bool(coop_subgroup()))
+                    for size in (1, 33, 137):
+                        q, k, v = rng.normal(size=(3, size, d)).astype(dtype)
+                        expected = flash.reference(q, k, v, causal)
+                        out = np.full((size + 1, d), -79, np.float32)
+                        kernel.run(triton.cdiv(size, flash.TILE['BLOCK_M']),
+                                   q, k, v, out, size, 1 / np.sqrt(d))
+                        tol = 6e-4 if kind == 'fp16' else 3e-6
+                        np.testing.assert_allclose(out[:-1], expected, atol=tol, rtol=tol)
+                        np.testing.assert_array_equal(out[-1], -79)
+
+    @unittest.skipUnless(shutil.which('spirv-val') and shutil.which('spirv-dis'),
+                         'SPIR-V tools unavailable')
+    def test_cooperative_spirv(self):
+        for subgroup in (32, 64):
+            for fn, sig, constants in (
+                    (matmul_kernel, matmul_signature('fp16'), dict(TILE, ACTIVATION='none')),
+                    (flash.flash_attn, flash.signature('fp16'), dict(flash.TILE, CAUSAL=True))):
+                source, block = lower(fn, sig, constants, subgroup=subgroup)
+                self.assertEqual(block % subgroup, 0)
+                fields = compile_image(source).splitlines()[1].split()
+                self.assertLessEqual(int(fields[2]), 32 * 1024)
+                self.assertEqual(list(map(int, fields[5:8])), [1, 1, subgroup])
+                code = fields[-1]
+                binary = b''.join(struct.pack('<I', int(code[i:i + 8], 16))
+                                  for i in range(0, len(code), 8))
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'],
+                               input=binary, check=True)
+                asm = subprocess.check_output(['spirv-dis', '-'], input=binary)
+                self.assertIn(b'OpMemoryModel Logical Vulkan', asm)
+                self.assertGreaterEqual(asm.count(b'OpCooperativeMatrixMulAddKHR'), 2)
 
     def test_dot_pointer_loop(self):
         sig = dict(x='*fp32', y='*fp32', out='*fp32', count='i32')

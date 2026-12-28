@@ -2,7 +2,7 @@
 
 #include <hipblas/hipblas.h>
 
-// Column-major, single-precision dense Cholesky, LU and QR subset.
+// Column-major, single-precision dense Cholesky, LU, QR and symmetric eigenproblems.
 using hipsolverHandle_t = void*;
 using hipsolverDnHandle_t = hipsolverHandle_t;
 using hipsolverOperation_t = hipblasOperation_t;
@@ -12,6 +12,11 @@ using hipsolverOperation_t = hipblasOperation_t;
 using hipsolverFillMode_t = hipblasFillMode_t;
 #define HIPSOLVER_FILL_MODE_UPPER HIPBLAS_FILL_MODE_UPPER
 #define HIPSOLVER_FILL_MODE_LOWER HIPBLAS_FILL_MODE_LOWER
+
+enum hipsolverEigMode_t {
+    HIPSOLVER_EIG_MODE_NOVECTOR = 201,
+    HIPSOLVER_EIG_MODE_VECTOR = 202
+};
 
 enum hipsolverStatus_t {
     HIPSOLVER_STATUS_SUCCESS = 0,
@@ -35,6 +40,17 @@ hipsolverStatus_t hipsolverCreate(hipsolverHandle_t* handle);
 hipsolverStatus_t hipsolverDestroy(hipsolverHandle_t handle);
 hipsolverStatus_t hipsolverSetStream(hipsolverHandle_t handle, hipStream_t stream);
 hipsolverStatus_t hipsolverGetStream(hipsolverHandle_t handle, hipStream_t* stream);
+
+// Symmetric eigensolver for n <= 512. W is ascending. In vector mode
+// column j of A contains the normalized eigenvector associated with W[j].
+hipsolverStatus_t hipsolverSsyevd_bufferSize(hipsolverHandle_t handle, hipsolverEigMode_t jobz,
+    hipsolverFillMode_t uplo, int n, float* A, int lda, float* W, int* lwork);
+hipsolverStatus_t hipsolverSsyevd(hipsolverHandle_t handle, hipsolverEigMode_t jobz,
+    hipsolverFillMode_t uplo, int n, float* A, int lda, float* W, float* work, int lwork, int* devInfo);
+hipsolverStatus_t hipsolverDnSsyevd_bufferSize(hipsolverHandle_t handle, hipsolverEigMode_t jobz,
+    hipblasFillMode_t uplo, int n, const float* A, int lda, const float* W, int* lwork);
+hipsolverStatus_t hipsolverDnSsyevd(hipsolverHandle_t handle, hipsolverEigMode_t jobz,
+    hipblasFillMode_t uplo, int n, float* A, int lda, float* W, float* work, int lwork, int* devInfo);
 
 hipsolverStatus_t hipsolverSpotrf_bufferSize(hipsolverHandle_t handle, hipsolverFillMode_t uplo,
     int n, float* A, int lda, int* lwork);

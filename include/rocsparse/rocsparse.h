@@ -242,7 +242,7 @@ rocsparse_create_csr_descr(rocsparse_spmat_descr* desc, int64_t rows, int64_t co
         return rocsparse_status_not_implemented;
     if (type != rocsparse_datatype_f32_r)
         return aurora::rocsparse::typeStatus(type);
-    if ((rows && !offsets) || (nnz && (!columns || !values)))
+    if ((rows && !offsets && (nnz || columns || values)) || (nnz && (!columns || !values)))
         return rocsparse_status_invalid_pointer;
     return aurora::rocsparse::status(hipsparseCreateCsr(
         desc, rows, cols, nnz, offsets, columns, values, HIPSPARSE_INDEX_32I, HIPSPARSE_INDEX_32I,
@@ -511,3 +511,74 @@ inline rocsparse_status rocsparse_spmm(rocsparse_handle h, rocsparse_operation o
         alpha, a, x, beta, y, HIP_R_32F, HIPSPARSE_SPMM_ALG_DEFAULT, scratch));
 }
 #include <rocsparse/aurora_spmv_v2.hpp>
+
+using rocsparse_mat_descr = hipsparseMatDescr_t;
+using rocsparse_mat_info = struct _rocsparse_mat_info*;
+enum rocsparse_direction : int { rocsparse_direction_row = 0, rocsparse_direction_column = 1 };
+enum rocsparse_matrix_type : int {
+    rocsparse_matrix_type_general = 0,
+    rocsparse_matrix_type_symmetric = 1,
+    rocsparse_matrix_type_hermitian = 2,
+    rocsparse_matrix_type_triangular = 3
+};
+inline rocsparse_status rocsparse_create_mat_descr(rocsparse_mat_descr* d) {
+    if (!d) return rocsparse_status_invalid_pointer;
+    return aurora::rocsparse::status(hipsparseCreateMatDescr(d));
+}
+inline rocsparse_status rocsparse_destroy_mat_descr(rocsparse_mat_descr d) {
+    if (!d) return rocsparse_status_invalid_pointer;
+    return aurora::rocsparse::status(hipsparseDestroyMatDescr(d));
+}
+inline rocsparse_status rocsparse_set_mat_index_base(rocsparse_mat_descr d, rocsparse_index_base base) {
+    if (!d) return rocsparse_status_invalid_pointer;
+    if (base != rocsparse_index_base_zero && base != rocsparse_index_base_one)
+        return rocsparse_status_invalid_value;
+    return aurora::rocsparse::status(hipsparseSetMatIndexBase(d, hipsparseIndexBase_t(base)));
+}
+inline rocsparse_index_base rocsparse_get_mat_index_base(rocsparse_mat_descr d) {
+    return rocsparse_index_base(hipsparseGetMatIndexBase(d));
+}
+inline rocsparse_status rocsparse_set_mat_type(rocsparse_mat_descr d, rocsparse_matrix_type type) {
+    if (!d) return rocsparse_status_invalid_pointer;
+    if (type < rocsparse_matrix_type_general || type > rocsparse_matrix_type_triangular)
+        return rocsparse_status_invalid_value;
+    return aurora::rocsparse::status(hipsparseSetMatType(d, hipsparseMatrixType_t(type)));
+}
+inline rocsparse_matrix_type rocsparse_get_mat_type(rocsparse_mat_descr d) {
+    return rocsparse_matrix_type(hipsparseGetMatType(d));
+}
+inline rocsparse_status rocsparse_sbsrmv(
+    rocsparse_handle h, rocsparse_direction dir, rocsparse_operation op, rocsparse_int mb,
+    rocsparse_int nb, rocsparse_int nnzb, const float* alpha, rocsparse_mat_descr descr,
+    const float* values, const rocsparse_int* offsets, const rocsparse_int* columns,
+    rocsparse_int blockDim, rocsparse_mat_info info, const float* x, const float* beta, float* y) {
+    if (!h) return rocsparse_status_invalid_handle;
+    if (mb < 0 || nb < 0 || nnzb < 0 || blockDim <= 0 || (nnzb && (!mb || !nb)))
+        return rocsparse_status_invalid_size;
+    if (!descr || !alpha || !beta || (mb && (!offsets || !y)) ||
+        (nnzb && (!values || !columns || !x)))
+        return rocsparse_status_invalid_pointer;
+    if ((dir != rocsparse_direction_row && dir != rocsparse_direction_column) ||
+        op < rocsparse_operation_none || op > rocsparse_operation_conjugate_transpose)
+        return rocsparse_status_invalid_value;
+    if (info || op != rocsparse_operation_none) return rocsparse_status_not_implemented;
+    return aurora::rocsparse::status(hipsparseSbsrmv(
+        h, hipsparseDirection_t(dir), HIPSPARSE_OPERATION_NON_TRANSPOSE, mb, nb, nnzb, alpha,
+        descr, values, offsets, columns, blockDim, x, beta, y));
+}
+
+enum rocsparse_spgemm_alg : int { rocsparse_spgemm_alg_default = 0 };
+enum rocsparse_spgemm_stage : int {
+    rocsparse_spgemm_stage_buffer_size = 1,
+    rocsparse_spgemm_stage_nnz = 2,
+    rocsparse_spgemm_stage_compute = 3,
+    rocsparse_spgemm_stage_symbolic = 4,
+    rocsparse_spgemm_stage_numeric = 5
+};
+// D is unused for the supported beta == 0 product. Keep the nnz workspace
+// live and unchanged for subsequent compute or symbolic/numeric calls.
+extern "C" rocsparse_status rocsparse_spgemm(
+    rocsparse_handle h, rocsparse_operation opA, rocsparse_operation opB, const void* alpha,
+    rocsparse_const_spmat_descr a, rocsparse_const_spmat_descr b, const void* beta,
+    rocsparse_const_spmat_descr d, rocsparse_spmat_descr c, rocsparse_datatype type,
+    rocsparse_spgemm_alg alg, rocsparse_spgemm_stage stage, size_t* bytes, void* workspace);

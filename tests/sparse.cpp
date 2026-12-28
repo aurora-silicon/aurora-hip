@@ -178,6 +178,36 @@ void capture_and_rebind(hipsparseHandle_t h, hipStream_t stream) {
     next.check({14, 12});
 }
 
+void bsr_edges(hipsparseHandle_t h) {
+    hipsparseMatDescr_t desc{};
+    OK(hipsparseCreateMatDescr(&desc));
+    CHECK(hipsparseGetMatType(desc) == HIPSPARSE_MATRIX_TYPE_GENERAL);
+    CHECK(hipsparseGetMatIndexBase(desc) == HIPSPARSE_INDEX_BASE_ZERO);
+    Buffer<int> offsets({0, 1, 1}), col({0});
+    Buffer<float> values({1, 2, 3, 4}), x({1, -1}), y({1, 2, 3, 4});
+    const float alpha = 2, beta = -1;
+    auto call = [&](int dim, const float* a, const float* b, float* out) {
+        return hipsparseSbsrmv(h, HIPSPARSE_DIRECTION_ROW, op, 2, 1, 1, a, desc, values.ptr,
+                               offsets.ptr, col.ptr, dim, x.ptr, b, out);
+    };
+    CHECK(call(3, &alpha, &beta, y.ptr) == unsupported);
+    CHECK(call(2, &alpha, &beta, values.ptr) == invalid);
+    CHECK(call(2, &alpha, &beta, y.ptr + 1) == invalid);
+    OK(hipsparseSetMatType(desc, HIPSPARSE_MATRIX_TYPE_SYMMETRIC));
+    CHECK(call(2, &alpha, &beta, y.ptr) == unsupported);
+    OK(hipsparseSetMatType(desc, HIPSPARSE_MATRIX_TYPE_GENERAL));
+    Buffer<float> coeff({alpha, beta});
+    OK(hipsparseSetPointerMode(h, HIPSPARSE_POINTER_MODE_DEVICE));
+    OK(call(2, coeff.ptr, coeff.ptr + 1, y.ptr));
+    OK(hipsparseSetPointerMode(h, HIPSPARSE_POINTER_MODE_HOST));
+    y.check({-3, -4, -3, -4});
+    offsets.write({0, 0, 0});
+    OK(hipsparseSbsrmv(h, HIPSPARSE_DIRECTION_COLUMN, op, 2, 0, 0, &alpha, desc, nullptr,
+                       offsets.ptr, nullptr, 2, nullptr, &beta, y.ptr));
+    y.check({3, 4, 3, 4});
+    OK(hipsparseDestroyMatDescr(desc));
+}
+
 void empty_matrix(hipsparseHandle_t h) {
     Buffer<int> offsets({0, 0, 0, 0});
     Buffer<float> y({1, -2, 3});
@@ -215,6 +245,7 @@ int main() {
     product(h, HIPSPARSE_INDEX_BASE_ZERO, false);
     product(h, HIPSPARSE_INDEX_BASE_ONE, true);
     empty_matrix(h);
+    bsr_edges(h);
     capture_and_rebind(h, stream);
     OK(hipsparseDestroy(h));
     CHECK(hipStreamDestroy(stream) == hipSuccess);
