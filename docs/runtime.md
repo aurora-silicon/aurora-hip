@@ -301,6 +301,13 @@ local temporaries. The module loader continues to accept versions 1–3.
 
 ## Device queries
 
+`hipDeviceGetUuid` and the `uuid` member of `hipDeviceProp_t` return the
+same 16 bytes from Vulkan's physical device ID. Compare the bytes directly
+when matching APIs. The older property query symbol still writes just the
+original structure prefix, so existing shared clients keep their layout.
+The Linux implementation of `hipDeviceGetLuid` returns
+`hipErrorNotSupported` without modifying either output.
+
 `hipDeviceGetAttribute` reports workgroup limits, dispatch counts, shared
 memory, subgroup width and the implemented memory capabilities. The warp
 size is the Vulkan device's reported default subgroup size. It does not

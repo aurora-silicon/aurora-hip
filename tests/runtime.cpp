@@ -8,6 +8,7 @@
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
+static int checkLegacyProperties(const hipDeviceProp_t& props);
 int main() {
     int count = 0;
     REQUIRE(hipGetDeviceCount(&count) == hipSuccess && count == 1);
@@ -15,6 +16,12 @@ int main() {
     REQUIRE(hipDeviceGet(&device, 0) == hipSuccess && device == 0);
     hipDeviceProp_t props{};
     REQUIRE(!hipGetDeviceProperties(&props, device));
+    REQUIRE(!checkLegacyProperties(props));
+    hipUUID uuid{};
+    REQUIRE(hipDeviceGetUuid(nullptr, 0) == hipErrorInvalidValue);
+    REQUIRE(hipDeviceGetUuid(&uuid, 1) == hipErrorInvalidDevice);
+    REQUIRE(!hipDeviceGetUuid(&uuid, device));
+    REQUIRE(!std::memcmp(&uuid, &props.uuid, sizeof(uuid)));
     int value;
     REQUIRE(!hipDeviceGetAttribute(&value, hipDeviceAttributeWarpSize, device));
     REQUIRE(value == props.warpSize && value > 0);
@@ -80,4 +87,16 @@ int main() {
     REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
     REQUIRE(!hipStreamDestroy(nextStream));
     std::puts("allocation bounds, errors and handles passed");
+}
+
+#undef hipGetDeviceProperties
+extern "C" hipError_t hipGetDeviceProperties(void*, int);
+static int checkLegacyProperties(const hipDeviceProp_t& props) {
+    hipDeviceProp_t legacy{};
+    std::memset(legacy.uuid.bytes, 91, sizeof(legacy.uuid.bytes));
+    REQUIRE(!hipGetDeviceProperties(&legacy, 0));
+    REQUIRE(!std::strcmp(legacy.name, props.name));
+    REQUIRE(legacy.sharedMemPerBlock == props.sharedMemPerBlock);
+    for (char value : legacy.uuid.bytes) REQUIRE(value == 91);
+    return 0;
 }

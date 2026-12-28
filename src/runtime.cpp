@@ -133,6 +133,7 @@ struct Runtime {
     uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{};
     size_t totalGlobalMem{};
     VkPhysicalDevice physical{};
+    hipUUID uuid{};
     uint32_t coherentHeaps{};
     bool hasBudget{};
     bool hasHalf{};
@@ -278,8 +279,12 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
                 VkPhysicalDeviceProperties2 properties{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                subgroups.pNext = &ids;
                 properties.pNext = &subgroups;
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
+                static_assert(sizeof(uuid.bytes) == VK_UUID_SIZE);
+                std::memcpy(uuid.bytes, ids.deviceUUID, VK_UUID_SIZE);
                 subgroupSize = subgroups.subgroupSize;
                 if (subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
                     subgroupOps = subgroups.supportedOperations;
@@ -421,6 +426,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->hasVote = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0;
     p->hasBallot = (runtime().subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     p->totalGlobalMem = runtime().totalGlobalMem;
+    p->uuid = runtime().uuid;
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
@@ -2314,4 +2320,15 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
         const auto& instance = it->second;
         return submitGraph(r, stream, *instance.data, instance.disabled);
     });
+}
+
+// Old clients allocate the shorter version of the structure. Never
+// write the appended UUID through a handle to the original ABI.
+#undef hipGetDeviceProperties
+extern "C" hipError_t hipGetDeviceProperties(void* out, int device) {
+    if (!out) return record(hipErrorInvalidValue);
+    hipDeviceProp_t current{};
+    if (auto rc = auroraHipGetDevicePropertiesV2(&current, device)) return rc;
+    std::memcpy(out, &current, offsetof(hipDeviceProp_t, uuid));
+    return hipSuccess;
 }

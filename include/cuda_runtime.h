@@ -6,6 +6,7 @@
 
 using cudaError_t = hipError_t;
 using cudaMemcpyKind = hipMemcpyKind;
+using cudaUUID_t = hipUUID;
 using cudaDeviceProp = hipDeviceProp_t;
 using cudaDeviceAttr = hipDeviceAttribute_t;
 #define cudaDeviceGetAttribute hipDeviceGetAttribute

@@ -1,5 +1,7 @@
 // Inspect suballocations through the public driver and runtime APIs.
 #include <hip/hip_runtime.h>
+#include <hip/driver_types.h>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 
@@ -7,6 +9,15 @@
 #define OK(x) do { auto rc = (x); if (rc) { std::fprintf(stderr, "line %d %s: %s\n", __LINE__, #x, hipGetErrorName(rc)); return 1; } } while (false)
 
 int main() {
+    hipUUID uuid{};
+    hipDeviceProp_t props{};
+    OK(hipDeviceGetUuid(&uuid, 0));
+    OK(hipGetDeviceProperties(&props, 0));
+    CHECK(!std::memcmp(uuid.bytes, props.uuid.bytes, sizeof(uuid.bytes)));
+    char luid[8] = {17};
+    unsigned mask = 91;
+    CHECK(hipDeviceGetLuid(luid, &mask, 0) == hipErrorNotSupported);
+    CHECK(luid[0] == 17 && mask == 91);
     constexpr size_t bytes = 1024 * 1024 + 19;
     size_t initial{}, total{}, available{}, capacity{};
     OK(hipMemGetInfo(&initial, &total));

@@ -251,6 +251,8 @@ enum hipDeviceAttribute_t {
     hipDeviceAttributeUnifiedAddressing = 86,
     hipDeviceAttributeWarpSize = 88
 };
+struct hipUUID_t { char bytes[16]; };
+using hipUUID = hipUUID_t;
 struct hipDeviceProp_t {
     int integrated, warpSize;
     size_t totalGlobalMem;
@@ -260,6 +262,7 @@ struct hipDeviceProp_t {
     char name[256];
     int maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
     size_t sharedMemPerBlock;
+    hipUUID uuid;
 };
 
 extern "C" {
@@ -388,11 +391,15 @@ hipError_t hipInit(unsigned flags);
 int auroraHasHalf();
 hipError_t hipGetDeviceCount(int* count);
 hipError_t hipDeviceGet(hipDevice_t* device, int ordinal);
+hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device);
+hipError_t hipDeviceGetLuid(char* luid, unsigned* deviceNodeMask, hipDevice_t device);
 hipError_t hipDeviceGetName(char* name, int len, hipDevice_t device);
 hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t device);
 hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device);
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
+// The original exported entry point only writes the pre-UUID prefix.
+#define hipGetDeviceProperties auroraHipGetDevicePropertiesV2
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int device);
 hipError_t hipMalloc(void** ptr, size_t bytes);
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags = hipHostMallocDefault);

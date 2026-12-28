@@ -12,6 +12,21 @@ hipError_t hipDeviceGet(hipDevice_t* device, int ordinal) {
     return hipSuccess;
 }
 
+hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device) {
+    if (!uuid) return aurora::recordError(hipErrorInvalidValue);
+    hipDeviceProp_t props;
+    if (auto rc = hipGetDeviceProperties(&props, device)) return rc;
+    *uuid = props.uuid;
+    return hipSuccess;
+}
+
+hipError_t hipDeviceGetLuid(char* luid, unsigned* mask, hipDevice_t device) {
+    if (!luid || !mask) return aurora::recordError(hipErrorInvalidValue);
+    if (auto rc = hipSetDevice(device)) return rc;
+    // HIP reserves adapter LUIDs for Windows. Linux callers use UUIDs.
+    return aurora::recordError(hipErrorNotSupported);
+}
+
 hipError_t hipDeviceGetName(char* name, int len, hipDevice_t device) {
     if (!name || len <= 0)
         return aurora::recordError(hipErrorInvalidValue);
