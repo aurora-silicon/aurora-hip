@@ -460,3 +460,27 @@ The extended spectral tests at `3378b90` checked six Hermitian wrappers
 and 192 batched volume transforms with gradients. Maximum absolute error
 in the volume sweep was 1.19e-6. All nine targeted checks passed after
 the Hermitian additions. Python runs used Radeon Vulkan.
+
+## 2026-12-28, sampled products and ROCm solver clients
+
+At `33edddf` M4 and M5 Max each passed 101 ARM64 programs and four
+capability overrides on daily41 with Borealis `2084903cff9`. The portable
+suite used four bundles with nine validated shaders. Both machines
+matched 8,245 sampled recommendation scores. The staged sparse and
+Cholesky client recovered five signals with maximum absolute error
+3.58e-7 and residual 1.64e-6. Both passed the device helper template,
+SpMV v2 structure rebinding, padded SDDMM and captured solver tests.
+The same two example sources also ran with AMD hipcc on gfx1151.
+
+On Radeon Vulkan at `c46ff90`, the sampled recommendation fit issued 24
+SDDMM calls and 48 sparse matrix products. Training RMSE on 2,330
+observed ratings fell from 1.38681 to 0.13693. CPU reference checks
+covered both factor gradients and every update. Separate PyTorch checks
+covered second derivatives and sparse CSR output with stored NaNs.
+
+Framework passed all 101 static Clang checks. All 147 shared checks
+passed across runs, including the corrected CSR NaN case and the
+downstream package test after adding the missing example header to its
+fixture. Native AMD validation ran 36 programs and checked 26 additional
+sources against the installed headers. The M1 and M5 Ultra were in use
+elsewhere during this checkpoint.

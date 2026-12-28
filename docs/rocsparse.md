@@ -34,7 +34,12 @@ For v2 SpMV, create an operation descriptor and set the algorithm,
 operation, scalar type and compute type with `rocsparse_spmv_set_input`.
 Query each stage with `rocsparse_v2_spmv_buffer_size`. Run analysis before
 compute and repeat analysis after changing the CSR structure. Destroy any
-returned error object with `rocsparse_destroy_error`.
+returned error object with `rocsparse_destroy_error`. Aurora tracks the
+matrix descriptor and its row and column pointers. Changing just the
+values pointer preserves the analysis. Rebinding either index pointer
+invalidates it. For in-place edits to index contents, explicitly repeat
+analysis before computing. A captured graph retains the original buffer
+bindings, so capture again after changing pointers.
 
 See [the underlying hipSPARSE implementation](sparse.md) for allocation
 and capture rules. [The adapter test](../tests/rocsparse.cpp) exercises
