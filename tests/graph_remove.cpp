@@ -2,11 +2,73 @@
 // keep their work and surviving node handles still address the same work.
 #include <hip/hip_runtime.h>
 #include <cstdio>
+#include <algorithm>
+#include <random>
+#include <set>
+#include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d failed %s\n", __LINE__, #x); return 1; } } while (false)
 #define OK(x) CHECK((x) == hipSuccess)
 
+// Assign a random topological order independently of node creation order.
+// An edge survives exactly while both endpoint handles remain in the graph.
+static int shuffled() {
+    using Node = hipGraphNode_t;
+    using Edges = std::set<std::pair<Node, Node>>;
+    std::mt19937 rng(701);
+    for (int trial = 0; trial < 12; ++trial) {
+        hipGraph_t g{};
+        OK(hipGraphCreate(&g, 0));
+        std::vector<Node> nodes(23);
+        for (auto& node : nodes) OK(hipGraphAddEmptyNode(&node, g, nullptr, 0));
+        std::shuffle(nodes.begin(), nodes.end(), rng);
+        Edges edges;
+        std::vector<Node> from, to;
+        for (size_t i = 0; i < nodes.size(); ++i)
+            for (size_t j = i + 1; j < nodes.size(); ++j) {
+                if (rng() % 5) continue;
+                edges.emplace(nodes[i], nodes[j]);
+                from.push_back(nodes[i]);
+                to.push_back(nodes[j]);
+            }
+        OK(hipGraphAddDependencies(g, from.data(), to.data(), from.size()));
+        std::shuffle(nodes.begin(), nodes.end(), rng);
+        while (!nodes.empty()) {
+            auto victim = nodes.back();
+            nodes.pop_back();
+            OK(hipGraphDestroyNode(victim));
+            std::set<Node> roots(nodes.begin(), nodes.end());
+            for (auto it = edges.begin(); it != edges.end();) {
+                if (it->first == victim || it->second == victim) it = edges.erase(it);
+                else {
+                    roots.erase(it->second);
+                    ++it;
+                }
+            }
+            size_t count = 0;
+            OK(hipGraphGetEdges(g, nullptr, nullptr, &count));
+            CHECK(count == edges.size());
+            if (count) {
+                OK(hipGraphGetEdges(g, from.data(), to.data(), &count));
+                Edges actual;
+                for (size_t i = 0; i < count; ++i) actual.emplace(from[i], to[i]);
+                CHECK(actual == edges);
+            }
+            OK(hipGraphGetRootNodes(g, nullptr, &count));
+            CHECK(count == roots.size());
+            if (count) {
+                std::vector<Node> actual(count);
+                OK(hipGraphGetRootNodes(g, actual.data(), &count));
+                CHECK(std::set<Node>(actual.begin(), actual.end()) == roots);
+            }
+        }
+        OK(hipGraphDestroy(g));
+    }
+    return 0;
+}
+
 int main() {
+    CHECK(!shuffled());
     unsigned *data;
     OK(hipMalloc(&data, 3 * sizeof(unsigned)));
     hipGraph_t graph{}, clone{};
