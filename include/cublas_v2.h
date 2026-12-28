@@ -93,6 +93,16 @@ inline cublasStatus_t cublasSspr2(cublasHandle_t h, cublasFillMode_t uplo, int n
     return aurora::cublas::status(hipblasSspr2(h, fill, n, alpha, x, incx, y, incy, ap));
 }
 
+inline cublasStatus_t cublasChemv(cublasHandle_t h, cublasFillMode_t uplo, int n,
+                                  const cuComplex* alpha, const cuComplex* a, int lda,
+                                  const cuComplex* x, int incx, const cuComplex* beta,
+                                  cuComplex* y, int incy) {
+    if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    auto fill = uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::cublas::status(hipblasChemv(h, fill, n, alpha, a, lda, x, incx, beta, y, incy));
+}
+
 inline cublasStatus_t cublasCher(cublasHandle_t h, cublasFillMode_t uplo, int n,
                                  const float* alpha, const cuComplex* x, int incx,
                                  cuComplex* a, int lda) {

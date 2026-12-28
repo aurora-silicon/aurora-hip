@@ -123,7 +123,10 @@ updates to recover a simulated link from 48 pilot signals.
 [INT8 convolution](examples/int8_conv.hip) uploads images and filters in
 one batch, packs 13 channels into four words and checks every output.
 [Complex covariance](examples/complex_covariance.py) estimates the
-arrival angle of a wave from 64 snapshots of a 33-sensor array.
+arrival angle of a wave from 64 snapshots of a 33-sensor array. It
+evaluates 121 directions in a single graph replay.
+[Power iteration](examples/power_iteration.cpp) recovers the strongest
+of three Fourier modes from a Hermitian matrix stored by triangle.
 
 ## Supported paths
 

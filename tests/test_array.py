@@ -979,6 +979,100 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.ger(x, y, out)
 
+    def test_hemv_graph(self):
+        rng = np.random.default_rng(306)
+        ctx = ar._context()
+        alpha, beta = -.5 + .25j, .25 - .125j
+        for upper, n in itertools.product((False, True), (1, 137)):
+            selected = np.triu_indices(n) if upper else np.tril_indices(n)
+            with (self.subTest(upper=upper, n=n), ar.Array((n, n), np.complex64) as a,
+                  ar.Array(n, np.complex64) as x, ar.Array(n, np.complex64) as out):
+                with (patch.object(ctx, 'hemv', wraps=ctx.hemv) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.hemv(a, x, out, upper=upper, alpha=alpha, beta=beta), out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for _ in range(2):
+                    raw = rng.integers(-3, 4, a.shape) + 1j * rng.integers(-3, 4, a.shape)
+                    matrix = raw + raw.conj().T
+                    stored = np.full(a.shape, complex(np.nan, np.nan), dtype=np.complex64)
+                    stored[selected] = matrix[selected]
+                    stored.imag[np.diag_indices(n)] = np.nan
+                    a.numpy()[:] = stored
+                    source = rng.integers(-4, 5, n) + 1j * rng.integers(-4, 5, n)
+                    x.numpy()[:] = source
+                    out.numpy()[:] = rng.integers(-3, 4, n) + 1j * rng.integers(-3, 4, n)
+                    product = matrix @ source
+                    expected = alpha * product + beta * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(x.numpy(), source)
+                    np.testing.assert_array_equal(a.numpy(), stored)
+                graph.close()
+                out.numpy().fill(complex(np.nan, np.nan))
+                ar.hemv(a, x, out, upper=upper)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), product)
+
+    def test_hemv_batches(self):
+        rng = np.random.default_rng(173)
+        n, count = 19, 5
+        for matrices, vectors in ((True, False), (False, True), (True, True)):
+            ashape = (count, n, n) if matrices else (n, n)
+            xshape = (count, n) if vectors else (n,)
+            with (ar.Array(ashape, np.complex64) as a, ar.Array(xshape, np.complex64) as x,
+                  ar.Array((count, n), np.complex64) as y):
+                raw = rng.integers(-3, 4, ashape) + 1j * rng.integers(-3, 4, ashape)
+                full = raw + raw.swapaxes(-1, -2).conj()
+                a.numpy()[:] = np.where(np.triu(np.ones((n, n))), full, np.nan)
+                x.numpy()[:] = rng.integers(-5, 6, xshape) + 1j * rng.integers(-4, 5, xshape)
+                y.numpy().fill(2j)
+                ar.hemv(a, x, y, upper=True, alpha=1j, beta=-1)
+                ar.synchronize()
+                expected = np.matmul(full, x.numpy()[..., None])[..., 0]
+                np.testing.assert_array_equal(y.numpy(), 1j * expected - 2j)
+                if matrices:
+                    with self.assertRaises(ValueError):
+                        ar.hemv(a, x, x)
+
+    def test_row_dot_graph(self):
+        for dtype in (np.complex64, np.float32):
+            with (ar.Array((7, 33), dtype) as a, ar.Array(a.shape, dtype) as b,
+                  ar.Array(7, dtype) as out, ar.Array(6, dtype) as short):
+                with self.assertRaises(ValueError):
+                    ar.row_dot(a, b, short)
+                for conjugate in (False, True):
+                    with ar.capture() as graph:
+                        ar.row_dot(a, b, out, conjugate=conjugate)
+                    self.addCleanup(graph.close)
+                    for k in (1, 3):
+                        a.numpy()[:] = np.arange(np.prod(a.shape)).reshape(a.shape) % 11 - k
+                        b.numpy()[:] = np.arange(np.prod(a.shape)).reshape(a.shape) % 5 + k
+                        if dtype == np.complex64:
+                            a.numpy()[:] += 1j * k
+                            b.numpy()[:] -= 2j
+                        graph.replay()
+                        ar.synchronize()
+                        left = a.numpy().conj() if conjugate else a.numpy()
+                        np.testing.assert_array_equal(out.numpy(), (left * b.numpy()).sum(axis=1))
+                    graph.close()
+
+    def test_hemv_invalid(self):
+        with (ar.Array((3, 3), np.complex64) as a, ar.Array((3, 2), np.complex64) as rect,
+              ar.Array(3, np.complex64) as x, ar.Array(3, np.complex64) as out,
+              ar.Array(2, np.complex64) as short, ar.Array((3, 3)) as real, ar.Array(3) as v):
+            for args in ((rect, x, out), (a, x, x), (a, x, a), (a, short, out), (a, x, short)):
+                with self.assertRaises(ValueError):
+                    ar.hemv(*args)
+            for args in ((a, v, out), (a, x, v), (real, x, out), (real, v, v)):
+                with self.assertRaises(TypeError):
+                    ar.hemv(*args)
+            out.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.hemv(a, x, out)
+
     def test_her_graph(self):
         rng = np.random.default_rng(714)
         ctx = ar._context()

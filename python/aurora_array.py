@@ -139,6 +139,10 @@ class _Context:
         self.ger = _bind(blas, 'hipblasSger', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
         self.cgeru = _bind(blas, 'hipblasCgeru', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
         self.cgerc = _bind(blas, 'hipblasCgerc', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
+        self.hemv = _bind(blas, 'auroraChemvRowMajor', _P, _I, _I, cp, _P, _I,
+                          _P, _I, cp, _P, _I)
+        self.hemv_batch = _bind(blas, 'auroraChemvRowMajorStridedBatched', _P, _I, _I,
+                                cp, _P, _I, stride, _P, _I, stride, cp, _P, _I, stride, _I)
         self.her = _bind(blas, 'hipblasCher', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr2 = _bind(blas, 'hipblasSsyr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
@@ -316,6 +320,25 @@ def dot(x, y, *, conjugate=False):
     result = _F()
     ctx.dot(ctx.handle, a.size, a.ptr, 1, b.ptr, 1, c.byref(result))
     return result.value
+
+
+def row_dot(x, y, out, *, conjugate=False):
+    """Queue a dot product per row, keeping the result vector on the device."""
+    a, b = _vectors(x, y, allow_complex=True)
+    dst = _storage(out)
+    if dst.dtype != a.dtype:
+        raise TypeError('row_dot output must match input dtype')
+    if len(a.shape) != 2 or dst.shape != a.shape[:1] or dst is a or dst is b:
+        raise ValueError('expected two matrices and a distinct result vector')
+    rows, n = a.shape
+    ctx = _context()
+    # Each contiguous row is a column of length n in the BLAS view.
+    complex_input = a.dtype == np.complex64
+    product, scalar = (ctx.cbatch, _Complex) if complex_input else (ctx.sbatch, _F)
+    product(ctx.handle, 113 if complex_input and conjugate else 112, 111, 1, 1, n,
+            c.byref(scalar(1)), a.ptr, n, n, b.ptr, n, n, c.byref(scalar(0)),
+            dst.ptr, 1, 1, rows)
+    return out
 
 
 def _reduce(fn, a):
@@ -725,6 +748,32 @@ def ger(x, y, out, *, alpha=1, conjugate=False):
         update, scalar = ctx.ger, _F
     # BLAS updates out.T, so its second operand (conjugated by Cgerc) is x.
     update(ctx.handle, n, m, c.byref(scalar(alpha)), b.ptr, 1, a.ptr, 1, matrix.ptr, n)
+    return out
+
+
+def hemv(a, x, out, *, upper=False, alpha=1, beta=0):
+    """Apply one triangle of a row-major Hermitian matrix to a complex64 vector."""
+    matrix, src, dst = map(_storage, (a, x, out))
+    if any(buf.dtype != np.complex64 for buf in (matrix, src, dst)):
+        raise TypeError('hemv requires complex64 arrays')
+    if dst is src or dst is matrix:
+        raise ValueError('hemv output must be distinct from inputs')
+    if len(matrix.shape) not in (2, 3) or len(src.shape) not in (1, 2):
+        raise ValueError('expected a matrix and a vector with optional batch dimensions')
+    n = src.shape[-1]
+    matrices, vectors = matrix.shape[:-2], src.shape[:-1]
+    batch = matrices or vectors
+    if ((matrices and vectors and matrices != vectors) or matrix.shape[-2:] != (n, n)
+            or dst.shape != batch + (n,)):
+        raise ValueError('incompatible hemv shapes')
+    ctx = _context()
+    args = (ctx.handle, 121 if upper else 122, n, c.byref(_Complex(alpha)), matrix.ptr, n)
+    prior = c.byref(_Complex(beta))
+    if batch:
+        ctx.hemv_batch(*args, n * n if matrices else 0, src.ptr, 1, n if vectors else 0,
+                       prior, dst.ptr, 1, n, batch[0])
+    else:
+        ctx.hemv(*args, src.ptr, 1, prior, dst.ptr, 1)
     return out
 
 

@@ -219,26 +219,38 @@ uint hipvk_mixed_dot(uint a, uint b, uint acc, bool saturate) {
         delta += bitfieldExtract(a, bit, 4) * bitfieldExtract(b, bit, 4);
     return hipvk_dot_sum(delta, acc, saturate);
 }"""
-# Distinct local types keep the four-byte overloads separate from int4
-# and from the scalar overloads, with no shaderInt8 feature requirement.
-BYTE_TYPES = {'char4': 'int', 'uchar4': 'unsigned'}
-BYTE_DOT = """
-struct hipvk_char4 { ivec4 lanes; };
-struct hipvk_uchar4 { uvec4 lanes; };
-hipvk_char4 hipvk_make_char4(ivec4 v) {
-    return hipvk_char4(bitfieldExtract(v, 0, 8));
+# Distinct local types keep the packed vector overloads separate from
+# ordinary int2/int4 vectors without requiring shaderInt8 or shaderInt16.
+DOT_VECTORS = {
+    'char4': ('signed char', 'int', 'ivec4', 8),
+    'uchar4': ('unsigned char', 'unsigned', 'uvec4', 8),
+    'short2': ('short', 'int', 'ivec2', 16),
+    'ushort2': ('unsigned short', 'unsigned', 'uvec2', 16),
 }
-hipvk_uchar4 hipvk_make_uchar4(uvec4 v) {
-    return hipvk_uchar4(bitfieldExtract(v, 0, 8));
-}
-int hipvk_mixed_dot(hipvk_char4 a, hipvk_char4 b, int acc, bool saturate) {
-    ivec4 p = a.lanes * b.lanes;
-    return hipvk_dot_sum(p.x + p.y + p.z + p.w, acc, saturate);
-}
-uint hipvk_mixed_dot(hipvk_uchar4 a, hipvk_uchar4 b, uint acc, bool saturate) {
-    uvec4 p = a.lanes * b.lanes;
-    return hipvk_dot_sum(p.x + p.y + p.z + p.w, acc, saturate);
-}"""
+
+
+def dot_vector_glsl(name):
+    _, kind, vec, bits = DOT_VECTORS[name]
+    result = shader_type(kind)
+    # The gfx11 OCKL implementation adds the two products as a 32-bit
+    # word before applying saturation to the accumulator addition.
+    if name == 'short2':
+        delta = 'int(uint(p.x) + uint(p.y))'
+    elif name == 'ushort2':
+        delta = 'p.x + p.y'
+    else:
+        delta = 'p.x + p.y + p.z + p.w'
+    return f"""
+struct hipvk_{name} {{ {vec} lanes; }};
+hipvk_{name} hipvk_make_{name}({vec} v) {{
+    return hipvk_{name}(bitfieldExtract(v, 0, {bits}));
+}}
+{result} hipvk_mixed_dot(hipvk_{name} a, hipvk_{name} b, {result} acc, bool saturate) {{
+    {vec} p = a.lanes * b.lanes;
+    return hipvk_dot_sum({delta}, acc, saturate);
+}}"""
+
+
 # Average identities avoid both overflowing the sum and requiring Int64.
 # Compare signed SAD operands before computing their distance modulo 2^32.
 INTEGER_INTRINSICS = {
@@ -651,10 +663,10 @@ def clang_preamble():
                   '#define half2(...) make_half2(__VA_ARGS__)'])
     for name, (result, params, _) in PACKED_OPS.items():
         lines.append(f'__device__ {result} {name}({", ".join(params)});')
-    for name, kind in BYTE_TYPES.items():
-        byte = 'signed char' if name == 'char4' else 'unsigned char'
-        lines.append(f'typedef {byte} {name} __attribute__((ext_vector_type(4)));')
-        lines.append(f'__device__ {name} make_{name}({", ".join([kind] * 4)});')
+    for name, (lane, kind, _, bits) in DOT_VECTORS.items():
+        count = 32 // bits
+        lines.append(f'typedef {lane} {name} __attribute__((ext_vector_type({count})));')
+        lines.append(f'__device__ {name} make_{name}({", ".join([kind] * count)});')
         lines.append(f'__device__ {kind} amd_mixed_dot({name}, {name}, {kind}, bool);')
     lines.append('__device__ float amd_mixed_dot(half2, half2, float, bool);')
     for kind in ('int', 'unsigned'):
@@ -1620,13 +1632,14 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             if len(args) != arity or not all(args):
                 raise ValueError(f'{value} expects {arity} complex operand(s)')
             value = 'hipvk_complex_' + value
-        elif value in BYTE_TYPES:
+        elif value in DOT_VECTORS:
             value = 'hipvk_' + value
-        elif value.startswith('make_') and value[5:] in BYTE_TYPES:
+        elif value.startswith('make_') and value[5:] in DOT_VECTORS:
             args, pos = call_arguments(body, match.end(), value)
-            if len(args) != 4 or not all(args):
-                raise ValueError(f'{value} requires four byte components')
-            vec = 'ivec4' if value == 'make_char4' else 'uvec4'
+            _, _, vec, bits = DOT_VECTORS[value[5:]]
+            if len(args) != 32 // bits or not all(args):
+                expected = 'four byte' if bits == 8 else 'two short'
+                raise ValueError(f'{value} requires {expected} components')
             fields = [lower_body(arg, storage, helpers, masks) for arg in args]
             output.append(f'hipvk_{value}({vec}({", ".join(fields)}))')
             continue
@@ -1826,10 +1839,10 @@ def shader(args, body, helpers=None):
         # Preserve ordinary float constructors in mixed expressions via overloads.
         lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
         lines.insert(2, BFLOAT_GLSL)
-    if any(re.search(r'\bhipvk_(?:make_)?u?char4\b', line) for line in lines):
-        lines.insert(2, MIXED_DOT + BYTE_DOT)
-    elif any('hipvk_mixed_dot(' in line for line in lines):
-        lines.insert(2, MIXED_DOT)
+    dot_vectors = {name for line in lines
+                   for name in re.findall(r'\bhipvk_(?:make_)?(u?char4|u?short2)\b', line)}
+    if dot_vectors or any('hipvk_mixed_dot(' in line for line in lines):
+        lines.insert(2, MIXED_DOT + ''.join(dot_vector_glsl(name) for name in sorted(dot_vectors)))
     if any('hipvk_integer_float(' in line for line in lines):
         lines.insert(2, INTEGER_TO_FLOAT)
     for name, (result, params, expr) in INTEGER_INTRINSICS.items():

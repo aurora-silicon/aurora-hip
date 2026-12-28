@@ -49,6 +49,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasChemv`, `hipblasChemvStridedBatched` | Complex FP32 y = αAx + βy for a Hermitian matrix | Signed, nonzero |
 | `hipblasCher` | Complex FP32 A += αxxᴴ for a Hermitian matrix and real α | Signed, nonzero |
 | `hipblasCgeru` | Complex FP32 A += αxyᵀ | Signed, nonzero |
 | `hipblasCgerc` | Complex FP32 A += αxyᴴ | Signed, nonzero |
@@ -85,7 +86,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GBMV, GEAM,
   TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, SBMV, SPMV, SPR, SPR2,
-  CSCAL, CAXPY, CGEMV, CGERU, CGERC, CHER and SROT can read device coefficients
+  CSCAL, CAXPY, CGEMV, CGERU, CGERC, CHEMV, CHER and SROT can read device coefficients
   directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -696,6 +697,47 @@ The CUDA adapter exposes `cublasCscal`, `cublasCaxpy`, `cublasCdotu`,
 `cublasCdotc` and `cublasScnrm2`. [The vector tests](../tests/cvector.cpp)
 use double-precision CPU references, signed increments, padded storage,
 large and small norms, and graph replay with changing coefficients.
+
+## Hermitian FP32 matrix–vector products
+
+`hipblasChemv` computes **y = αAx + βy** with complex FP32 coefficients
+and vectors. Supply the selected triangle of a column-major n × n
+Hermitian matrix with `lda >= max(1, n)`. The kernel conjugates reflected
+entries and ignores the imaginary diagonal. For example, an upper
+entry A(0,1) = 2 + 3i implies A(1,0) = 2 − 3i.
+
+```cpp
+const hipComplex alpha = make_hipComplex(1, 0);
+const hipComplex beta = make_hipComplex(0, 0);
+auto status = hipblasChemv(handle, HIPBLAS_FILL_MODE_UPPER, n,
+                           &alpha, a, lda, x, -1, &beta, y, 1);
+```
+
+Increments count complex elements and must be nonzero. Keep y separate
+from x, the matrix span and device coefficients. A zero β skips reading
+y. A zero α skips the matrix product. Supply valid A and x pointers
+during device-mode capture because coefficients are read on each replay.
+Host coefficients are captured by value.
+
+The Aurora extension `auroraChemvRowMajor` takes the same arguments for
+a row-major matrix. Specify the stored triangle directly and use the
+row stride as `lda`. The [Hermitian product tests](../tests/hemv.cpp)
+compare both layouts with dense complex products, leaving the unused
+triangle, imaginary diagonal and padding filled with NaNs.
+
+`hipblasChemvStridedBatched` takes element strides after the leading
+dimension and each increment, followed by the batch count. Use zero
+input strides to share a matrix or vector. Each output needs its own
+non-overlapping span. The [batch test](../tests/hemv_batch.cpp) checks
+seven independent matrices, a broadcast matrix, reversed inputs and
+output padding. The equivalent row-major extension is
+`auroraChemvRowMajorStridedBatched`.
+
+The [power iteration example](../examples/power_iteration.cpp) constructs
+a covariance matrix from three orthogonal Fourier modes using `hipblasCher`.
+It repeatedly applies `hipblasChemv` and normalizes the result, then checks
+the Rayleigh quotient, residual norm and phase-independent overlap with
+the known dominant mode.
 
 ## Hermitian FP32 rank-one updates
 

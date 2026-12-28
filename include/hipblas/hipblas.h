@@ -184,6 +184,25 @@ hipblasStatus_t hipblasSgemmStridedBatched(
     long long strideC, int batchCount);
 
 // Interleaved complex FP32 storage and coefficients.
+hipblasStatus_t hipblasChemvStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount);
+hipblasStatus_t hipblasChemv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy);
+// Aurora extension. Select uplo from the caller's row-major view.
+hipblasStatus_t auroraChemvRowMajorStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount);
+hipblasStatus_t auroraChemvRowMajor(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy);
 hipblasStatus_t hipblasCher(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                             const float* alpha, const hipComplex* x, int incx,
                             hipComplex* a, int lda);

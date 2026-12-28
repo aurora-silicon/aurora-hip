@@ -38,13 +38,22 @@ def main():
             np.testing.assert_allclose(covariance.numpy()[lower], expected[lower],
                                        atol=2.e-6, rtol=3.e-6)
 
-        # Reflect the stored triangle on the host for a spatial power scan.
-        triangle = np.tril(covariance.numpy().astype(np.complex128))
-        matrix = triangle + np.tril(triangle, -1).conj().T
+        # Apply the covariance directly from its lower triangle on the GPU.
+        # The upper triangle still holds NaNs, so any accidental read is visible.
         angles = np.arange(-60, 61)
         shifts = np.pi * np.sin(np.deg2rad(angles))
         weights = np.exp(-1j * np.outer(positions, shifts)) / sensors
-        power = np.sum(weights.conj() * (matrix @ weights), axis=0)
+        probe = stack.enter_context(ar.Array((angles.size, sensors), np.complex64))
+        response = stack.enter_context(ar.Array(probe.shape, np.complex64))
+        spectrum = stack.enter_context(ar.Array(angles.size, np.complex64))
+        with ar.capture() as scan:
+            ar.hemv(covariance, probe, response)
+            ar.row_dot(probe, response, spectrum, conjugate=True)
+        stack.callback(scan.close)
+        probe.numpy()[:] = weights.T
+        scan.replay()
+        ar.synchronize()
+        power = spectrum.numpy()
         # Independent check using the uncentered time series, without forming a covariance.
         reference = np.var(readings @ weights, axis=0, ddof=1)
         np.testing.assert_allclose(power, reference, atol=2.e-6, rtol=3.e-6)

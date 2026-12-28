@@ -959,6 +959,54 @@ __global__ void cger_kernel(unsigned m, unsigned n, float ax, float ay,
     }
 }
 
+// Only the selected triangle is defined. The reflected entry is its
+// complex conjugate, and a diagonal entry contributes only its real part.
+__global__ void chemv_kernel(unsigned n, unsigned upper, unsigned rowMajor, const float2* a, unsigned a0,
+    unsigned lda, const float2* x, unsigned x0, unsigned incx, float2* y, unsigned y0,
+    unsigned incy, float ax, float ay, float bx, float by, const float2* alphaPtr,
+    unsigned p0, const float2* betaPtr, unsigned q0, unsigned device,
+    unsigned batches, unsigned sa, unsigned sx, unsigned sy) {
+    float2 alpha = make_float2(ax, ay);
+    float2 beta = make_float2(bx, by);
+    if (device != 0u) {
+        alpha = alphaPtr[p0];
+        beta = betaPtr[q0];
+    }
+    bool product = alpha.x != 0.0f || alpha.y != 0.0f;
+    if (!product && beta.x == 1.0f && beta.y == 0.0f) return;
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+            float real = 0.0f;
+            float imag = 0.0f;
+            if (product) {
+                float rx = 0.0f;
+                float ry = 0.0f;
+                for (unsigned j = 0u; j < n; ++j) {
+                    bool stored = upper != 0u ? i <= j : i >= j;
+                    unsigned index = stored ? i + j * lda : j + i * lda;
+                    float2 u = a[a0 + batch * sa + index];
+                    float2 v = x[x0 + batch * sx + j * incx];
+                    // A row-major view transposes the stored triangle, which
+                    // reverses which half requires conjugation.
+                    bool conjugate = rowMajor != 0u ? stored : !stored;
+                    float ui = i == j ? 0.0f : (conjugate ? -u.y : u.y);
+                    rx += u.x * v.x - ui * v.y;
+                    ry += u.x * v.y + ui * v.x;
+                }
+                real = alpha.x * rx - alpha.y * ry;
+                imag = alpha.x * ry + alpha.y * rx;
+            }
+            unsigned pos = y0 + batch * sy + i * incy;
+            if (beta.x != 0.0f || beta.y != 0.0f) {
+                float2 old = y[pos];
+                real += beta.x * old.x - beta.y * old.y;
+                imag += beta.x * old.y + beta.y * old.x;
+            }
+            y[pos] = make_float2(real, imag);
+        }
+    }
+}
+
 // The matrix strides describe op(A). Only the matrix's imaginary
 // component changes sign for conjugate transpose.
 __global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, unsigned a0,
@@ -1528,11 +1576,14 @@ hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
                                       beta, y, incy, 0, 1);
 }
 
-hipblasStatus_t hipblasCgemvStridedBatched(
+namespace {
+enum class ComplexMatrix { General, HermitianLower, HermitianUpper };
+
+hipblasStatus_t complex_mv(
     hipblasHandle_t handle, hipblasOperation_t trans, int m, int n, const hipComplex* alpha,
     const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
     hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
-    hipblasStride strideY, int batchCount) {
+    hipblasStride strideY, int batchCount, ComplexMatrix matrix, bool rowMajor = false) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(trans)) return HIPBLAS_STATUS_INVALID_ENUM;
     if (m < 0 || n < 0 || batchCount < 0 || lda < std::max(1, m) || !incx || !incy)
@@ -1589,11 +1640,77 @@ hipblasStatus_t hipblasCgemvStridedBatched(
             return HIPBLAS_STATUS_INVALID_VALUE;
     }
     dim3 grid(groups(rows, 128), 1, groups(batchCount, 1));
+    if (matrix != ComplexMatrix::General) {
+        return status(hipLaunchKernelGGL(chemv_kernel, grid, 128, 0, ctx->stream,
+            n, unsigned((matrix == ComplexMatrix::HermitianUpper) != rowMajor), unsigned(rowMajor),
+            va.base, va.offset, lda,
+            vx.base, vx.offset, incx, vy.base, vy.offset, incy, scaleA.x, scaleA.y,
+            scaleY.x, scaleY.y, p.base, p.offset, q.base, q.offset, unsigned(device),
+            batchCount, strideA, strideX, strideY));
+    }
     return status(hipLaunchKernelGGL(cgemv_kernel, grid, 128, 0, ctx->stream,
         rows, product ? inner : 0, va.base, va.offset, transpose ? lda : 1, transpose ? 1 : lda,
         trans == HIPBLAS_OP_C ? -1.f : 1.f, vx.base, vx.offset, incx, vy.base, vy.offset, incy,
         scaleA.x, scaleA.y, scaleY.x, scaleY.y, p.base, p.offset, q.base, q.offset, unsigned(device),
         batchCount, strideA, strideX, strideY));
+}
+} // namespace
+
+hipblasStatus_t hipblasCgemvStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t trans, int m, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount) {
+    return complex_mv(handle, trans, m, n, alpha, a, lda, strideA, x, incx, strideX, beta,
+                      y, incy, strideY, batchCount, ComplexMatrix::General);
+}
+
+namespace {
+hipblasStatus_t hermitian_mv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+    const hipComplex* alpha, const hipComplex* a, int lda, const hipComplex* x, int incx,
+    const hipComplex* beta, hipComplex* y, int incy, bool rowMajor,
+    hipblasStride strideA = 0, hipblasStride strideX = 0, hipblasStride strideY = 0,
+    int batchCount = 1) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (uplo != HIPBLAS_FILL_MODE_LOWER && uplo != HIPBLAS_FILL_MODE_UPPER)
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    const auto matrix = uplo == HIPBLAS_FILL_MODE_UPPER ? ComplexMatrix::HermitianUpper
+                                                        : ComplexMatrix::HermitianLower;
+    return complex_mv(handle, HIPBLAS_OP_N, n, n, alpha, a, lda, strideA, x, incx, strideX,
+                      beta, y, incy, strideY, batchCount, matrix, rowMajor);
+}
+} // namespace
+
+hipblasStatus_t hipblasChemvStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount) {
+    return hermitian_mv(handle, uplo, n, alpha, a, lda, x, incx, beta, y, incy, false,
+                        strideA, strideX, strideY, batchCount);
+}
+
+hipblasStatus_t hipblasChemv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy) {
+    return hermitian_mv(handle, uplo, n, alpha, a, lda, x, incx, beta, y, incy, false);
+}
+
+hipblasStatus_t auroraChemvRowMajorStridedBatched(
+    hipblasHandle_t handle, hipblasFillMode_t uplo, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount) {
+    return hermitian_mv(handle, uplo, n, alpha, a, lda, x, incx, beta, y, incy, true,
+                        strideA, strideX, strideY, batchCount);
+}
+
+hipblasStatus_t auroraChemvRowMajor(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy) {
+    return hermitian_mv(handle, uplo, n, alpha, a, lda, x, incx, beta, y, incy, true);
 }
 
 hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,

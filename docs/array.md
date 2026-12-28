@@ -171,12 +171,33 @@ writes the opposite triangle in that view. To accumulate
 mapped input vector. Graph replay uses the current vector and adds to the
 existing matrix without allocating a conjugated copy.
 
+`ar.hemv(a, x, out, *, upper=False, alpha=1, beta=0)` computes
+`out = alpha * A @ x + beta * out` and returns `out`. Use a square
+row-major `complex64` matrix, two matching `complex64` vectors and a
+distinct output. The coefficients may be complex. Use the same `upper`
+flag as `ar.her`. The kernel reads the selected triangle, ignores imaginary
+diagonal entries and reconstructs the opposite triangle by conjugation.
+With zero beta the output can be uninitialized. To batch products,
+add a leading batch dimension to either input or both. The unbatched
+input is shared across all products. The output shape is then
+`(batch, n)`, and two batched inputs must have the same batch size.
+
+`ar.row_dot(x, y, out, conjugate=False)` reduces each pair of rows of
+two equally shaped `float32` or `complex64` matrices into a vector of
+the same dtype. Set `conjugate=True` to conjugate the first matrix.
+The operation keeps results on the device and supports graph capture.
+
+The row-major entry point of the `hipblasChemv` kernel handles both the
+triangle swap and the off-diagonal conjugation. This computes the logical
+matrix product without expanding the matrix or modifying the input vector.
+
 Run `PYTHONPATH=python python3 -B examples/complex_covariance.py` to
 accumulate 64 centered observations from 33 sensors in eight graph replays.
-NumPy checks each partial covariance in complex128, reflects the lower
-triangle and scans 121 directions. A separate variance calculation on the
-original projected signals checks the power spectrum and the example
-verifies the simulated source angle.
+A second graph broadcasts the stored lower triangle across 121 steering
+vectors with one `ar.hemv` call. A single `ar.row_dot` call computes
+all powers before the host reads the spectrum. NumPy checks the partial covariances
+in complex128 and verifies the spectrum independently from the variance
+of the projected original signals.
 
 ### Banded matrix-vector products
 

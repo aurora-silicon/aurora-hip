@@ -1750,6 +1750,11 @@ class Frontend(unittest.TestCase):
             self.assertIn('hipvk_make_uchar4(uvec4 v)', code)
             self.assertEqual(code.count('bitfieldExtract(v, 0, 8)'), 2)
             self.assertEqual(code.count('hipvk_dot_sum(p.x + p.y + p.z + p.w'), 2)
+            self.assertIn('hipvk_make_short2(ivec2 v)', code)
+            self.assertIn('hipvk_make_ushort2(uvec2 v)', code)
+            self.assertEqual(code.count('bitfieldExtract(v, 0, 16)'), 2)
+            self.assertIn('hipvk_dot_sum(int(uint(p.x) + uint(p.y)), acc, saturate)', code)
+            self.assertIn('hipvk_dot_sum(p.x + p.y, acc, saturate)', code)
             self.assertNotIn('f16vec2', code)
             self.assertNotIn('#extension', code)
         args = hipvk.arguments('int* out')
@@ -1766,6 +1771,28 @@ class Frontend(unittest.TestCase):
                 hipvk.arguments(f'{name}* input')
             for params in ('1, 2, 3', '1, 2, 3,', '1, 2, 3, 4, 5'):
                 with self.assertRaisesRegex(ValueError, 'four byte components'):
+                    hipvk.shader(args, f'{name} a = make_{name}({params});')
+
+    def test_short_dot(self):
+        args = hipvk.arguments('int* out')
+        code, info = hipvk.shader(args, """
+            int i = -32768;
+            int j = 32767;
+            short2 x = make_short2(i++, j--);
+            out[0] = amd_mixed_dot(x, make_short2(1, -1), 0, true);
+        """)
+        self.assertEqual((info.vec2_mask, info.vec4_mask, info.needs_half), (0, 0, False))
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertEqual(code.count('v_j--'), 1)
+        self.assertIn('hipvk_short2 v_x = hipvk_make_short2(ivec2(v_i++, v_j--))', code)
+        self.assertNotIn('hipvk_ushort2', code)
+        self.assertNotIn('hipvk_char4', code)
+        self.assertNotIn('int64', code)
+        for name in ('short2', 'ushort2'):
+            with self.assertRaisesRegex(ValueError, 'unsupported kernel argument'):
+                hipvk.arguments(f'{name}* input')
+            for params in ('', '1', '1,', '1, 2, 3'):
+                with self.subTest(params=params), self.assertRaisesRegex(ValueError, 'two short components'):
                     hipvk.shader(args, f'{name} a = make_{name}({params});')
 
     def test_mixed_dot_half_features(self):

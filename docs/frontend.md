@@ -1177,17 +1177,36 @@ char4 b = make_char4(1, 2, 3, 4);
 int result = amd_mixed_dot(a, b, 0, false);  // 388
 ```
 
-These byte types are local dot operands only. Component access, general
-vector operators and byte-vector buffer parameters are unsupported.
-The [byte dot test](../tests/device_ops.hip) covers negative lanes,
-truncation and both accumulator limits.
+For two 16-bit lanes, use `make_short2(x, y)` with an `int` accumulator
+or `make_ushort2(x, y)` with an `unsigned` accumulator. Each constructor
+takes the low 16 bits of each argument. The signed form interprets the
+lanes as two’s-complement values.
+
+```cpp
+short2 a = make_short2(-32768, 32767);
+short2 b = make_short2(1, -1);
+int result = amd_mixed_dot(a, b, 10, true);  // -65525
+```
+
+For short pairs, Aurora retains the low 32 bits of the sum of the two
+products before adding the accumulator. Saturation applies to the
+accumulator addition. The unsigned cases, including intermediate sums
+that wrap, matched native HIP on gfx1151. For portability, keep the
+intermediate sum within the 32-bit range of the chosen signedness.
+In particular, avoid a signed dot of two pairs whose four components
+are all −32768.
+
+Byte and short vectors are local dot operands only. Component access,
+general vector operators and buffer parameters for these types are
+unsupported. The [packed vector test](../tests/device_ops.hip) covers
+negative lanes, truncated inputs, unsigned partial sums above 2³²−1
+and both accumulator limits.
 
 Integer shaders use 32-bit bitfield extraction and arithmetic. On FP16
 devices, `amd_mixed_dot(half2, half2, float, bool)` widens the lanes to
 FP32 for the dot product and addition. Both flag values preserve finite
 out-of-unit-range results on the tested gfx1151 device. Aurora follows
-that behavior. Nonfinite inputs and overflow are unverified. Short-pair
-overloads are unsupported.
+that behavior. Nonfinite inputs and FP16 overflow are unverified.
 The [packed dot test](../tests/intrinsics.hip) checks both signednesses
 and both saturation modes against a CPU reference with wide accumulators.
 

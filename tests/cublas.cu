@@ -134,6 +134,10 @@ int main() {
           == CUBLAS_STATUS_SUCCESS);
     CHECK(cudaMemcpy(&z, a + 2, sizeof(z), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(z.x == 8 && z.y == 0);
+    CHECK(cublasChemv(handle, CUBLAS_FILL_MODE_UPPER, 1, &unit, a + 2, 1, b, 1,
+                      &unit, a, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(&z, a, sizeof(z), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(z.x == 17 && z.y == 10);
 
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);

@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Complex FP32 | `rocblas_cgemv`, `rocblas_cgemv_strided_batched`, `rocblas_cgeru`, `rocblas_cgerc`, `rocblas_cher` |
+| Complex FP32 | `rocblas_cgemv`, `rocblas_cgemv_strided_batched`, `rocblas_cgeru`, `rocblas_cgerc`, `rocblas_cher`, `rocblas_chemv`, `rocblas_chemv_strided_batched` |
 | Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_sspr2`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_stpmv`, `rocblas_stpsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
@@ -44,6 +44,13 @@ that shares HIP and rocBLAS pointers with the AMD SDK, define
 `ROCM_MATHLIBS_API_USE_HIP_COMPLEX` before including its headers.
 See [complex GEMV](blas.md#complex-fp32-matrixvector-products) for the
 transpose, signed increment and graph capture rules.
+
+`rocblas_chemv` computes a [Hermitian matrix–vector product](blas.md#hermitian-fp32-matrixvector-products)
+with complex coefficients. Select the stored triangle with `rocblas_fill_upper`
+or `rocblas_fill_lower`. The imaginary diagonal is ignored. Both pointer
+modes and signed vector increments support graph replay.
+`rocblas_chemv_strided_batched` uses complex-element strides, including
+zero for shared inputs. Output batches must be disjoint.
 
 `rocblas_cher` takes a real FP32 coefficient and adds **αxxᴴ** to the
 selected triangle of a complex Hermitian matrix. Both pointer modes

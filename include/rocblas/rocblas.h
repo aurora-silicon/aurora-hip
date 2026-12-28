@@ -348,6 +348,37 @@ inline rocblas_status rocblas_ssymv(rocblas_handle h, rocblas_fill uplo, rocblas
     return aurora::rocblas::status(
         hipblasSsymv(aurora::rocblas::native(h), fill, n, alpha, a, lda, x, ix, beta, y, iy));
 }
+inline rocblas_status rocblas_chemv_strided_batched(
+    rocblas_handle h, rocblas_fill uplo, rocblas_int n, const rocblas_float_complex* alpha,
+    const rocblas_float_complex* a, rocblas_int lda, rocblas_stride strideA,
+    const rocblas_float_complex* x, rocblas_int ix, rocblas_stride strideX,
+    const rocblas_float_complex* beta, rocblas_float_complex* y, rocblas_int iy,
+    rocblas_stride strideY, rocblas_int batchCount) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper)
+        return rocblas_status_invalid_value;
+    if (n < 0 || batchCount < 0 || !ix || !iy || !validLd(lda, n))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return status(hipblasChemvStridedBatched(native(h), fill, n, alpha, a, lda, strideA,
+                                             x, ix, strideX, beta, y, iy, strideY, batchCount));
+}
+inline rocblas_status rocblas_chemv(
+    rocblas_handle h, rocblas_fill uplo, rocblas_int n, const rocblas_float_complex* alpha,
+    const rocblas_float_complex* a, rocblas_int lda, const rocblas_float_complex* x,
+    rocblas_int ix, const rocblas_float_complex* beta, rocblas_float_complex* y, rocblas_int iy) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper)
+        return rocblas_status_invalid_value;
+    if (n < 0 || !ix || !iy || !aurora::rocblas::validLd(lda, n))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::rocblas::status(
+        hipblasChemv(aurora::rocblas::native(h), fill, n, alpha, a, lda, x, ix, beta, y, iy));
+}
 inline rocblas_status rocblas_cher(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
                                    const float* alpha, const rocblas_float_complex* x,
                                    rocblas_int ix, rocblas_float_complex* a, rocblas_int lda) {
