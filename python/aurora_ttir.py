@@ -121,6 +121,9 @@ def _emit(module, runtime):
             value = _literal(next(literals, ''), kind)
         elif name == 'tt.splat':
             value = args[0]
+        elif name == 'arith.bitcast' and str(operands[0].get_type()) == str(result.get_type()):
+            # Triton represents a change of integer signedness this way.
+            value = args[0]
         elif name == 'tt.addptr':
             base, offset = args
             index = f'({base.index}) + ({offset})' if base.index else offset

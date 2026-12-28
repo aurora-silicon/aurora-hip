@@ -23,6 +23,19 @@ def saxpy(x, alpha, y, n, BLOCK: tl.constexpr):
     tl.store(y + i, a * alpha + b, i < n)
 
 
+@triton.jit
+def increment(x, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(x + i, i < n, other=0)
+    tl.store(x + i, a + 1, i < n)
+
+
+@triton.jit
+def unsupported_axis(x, BLOCK: tl.constexpr):
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(x + i, i)
+
+
 SIGNATURE = dict(x='*fp32', y='*fp32', out='*fp32', n='i32', BLOCK='constexpr')
 
 
@@ -42,6 +55,18 @@ class TestTriton(unittest.TestCase):
                 compiled.run(1, x, y, x[1:], 64)
         with self.assertRaises(RuntimeError):
             compiled.run(1, x, y, result, n)
+
+    def test_integer(self):
+        sig = dict(x='*u32', n='i32', BLOCK='constexpr')
+        with Kernel(increment, sig, {'BLOCK': 32}) as compiled:
+            x = np.array([0, 2**31 - 1, 2**31, 2**32 - 1, 42], dtype=np.uint32)
+            compiled.run(1, x, 4)
+            np.testing.assert_array_equal(x, [1, 2**31, 2**31 + 1, 0, 42])
+
+    def test_unsupported_axis(self):
+        sig = dict(x='*i32', BLOCK='constexpr')
+        with self.assertRaisesRegex(ValueError, 'program_id'):
+            Kernel(unsupported_axis, sig, {'BLOCK': 32})
 
     def test_saxpy(self):
         sig = dict(x='*fp32', alpha='fp32', y='*fp32', n='i32', BLOCK='constexpr')
