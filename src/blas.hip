@@ -308,11 +308,37 @@ __global__ void hgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
     }
 }
 
-template<class T, class Kernel>
-hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
-    int m, int n, int k, const T* alpha, const T* a, int lda, long long strideA,
-    const T* b, int ldb, long long strideB, const T* beta, T* c, int ldc,
-    long long strideC, int batchCount) {
+// A float destination keeps the full reduction and the previous C in FP32.
+__global__ void mixed_gemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
+                             const __half* a, unsigned a0, unsigned ar, unsigned ac,
+                             const __half* b, unsigned b0, unsigned br, unsigned bc,
+                             float beta, float* c, unsigned c0, unsigned cr, unsigned ldc,
+                             unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned bi = b0 + batch * sb;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+                float sum = 0.0f;
+                for (unsigned p = 0u; p < k; ++p)
+                    sum += __half2float(a[ai + row * ar + p * ac]) *
+                           __half2float(b[bi + p * br + col * bc]);
+                unsigned i = ci + col * ldc + row * cr;
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * c[i];
+                c[i] = result;
+            }
+        }
+    }
+}
+
+template<class T, class Output, class Scale, class Kernel>
+hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t transA,
+                     hipblasOperation_t transB, int m, int n, int k,
+                     const Scale* alpha, const T* a, int lda, long long strideA,
+                     const T* b, int ldb, long long strideB, const Scale* beta,
+                     Output* c, int ldc, long long strideC, int batchCount) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
     bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
@@ -330,12 +356,12 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
     if (scaleA == 0) k = 0;
     if (!k && scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
 
-    BufferView<T> vc;
+    BufferView<Output> vc;
     if (!matrix_view(c, m, n, ldc, batchCount, strideC, true, vc))
         return HIPBLAS_STATUS_INVALID_VALUE;
     // With no product, A and B need not exist. Supply valid descriptors for
     // the unused shader arguments and let the empty reduction produce zero.
-    BufferView<T> va = vc, vb = vc;
+    BufferView<T> va{reinterpret_cast<T*>(vc.base), 0}, vb = va;
     if (k && (!matrix_view(a, ta ? k : m, ta ? m : k, lda, batchCount, strideA, false, va) ||
               !matrix_view(b, tb ? n : k, tb ? k : n, ldb, batchCount, strideB, false, vb)))
         return HIPBLAS_STATUS_INVALID_VALUE;
@@ -530,4 +556,42 @@ hipblasStatus_t hipblasHgemmStridedBatched(
     long long strideC, int batchCount) {
     return gemm(hgemm_kernel, handle, transA, transB, m, n, k, alpha, a, lda, strideA,
                 b, ldb, strideB, beta, c, ldc, strideC, batchCount);
+}
+
+hipblasStatus_t hipblasGemmEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
+    int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+    return hipblasGemmStridedBatchedEx(handle, transA, transB, m, n, k, alpha, a, aType, lda, 0,
+                                        b, bType, ldb, 0, beta, c, cType, ldc, 0, 1, computeType, algo);
+}
+
+hipblasStatus_t hipblasGemmStridedBatchedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    hipblasStride strideA, const void* b, hipDataType bType, int ldb, hipblasStride strideB,
+    const void* beta, void* c, hipDataType cType, int ldc, hipblasStride strideC,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (algo != HIPBLAS_GEMM_DEFAULT || computeType != HIPBLAS_COMPUTE_32F || aType != bType)
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    auto x = static_cast<const float*>(alpha);
+    auto y = static_cast<const float*>(beta);
+    if (aType == HIP_R_32F && cType == HIP_R_32F) {
+        return hipblasSgemmStridedBatched(handle, transA, transB, m, n, k, x,
+                                          static_cast<const float*>(a), lda, strideA,
+                                          static_cast<const float*>(b), ldb, strideB, y,
+                                          static_cast<float*>(c), ldc, strideC, batchCount);
+    }
+    if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
+    auto ha = static_cast<const hipblasHalf*>(a);
+    auto hb = static_cast<const hipblasHalf*>(b);
+    if (cType == HIP_R_16F)
+        return gemm(hgemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                    hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount);
+    if (cType == HIP_R_32F)
+        return gemm(mixed_gemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                    hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount);
+    return HIPBLAS_STATUS_NOT_SUPPORTED;
 }

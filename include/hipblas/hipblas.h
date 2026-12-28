@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/library_types.h>
 
 // Source-compatible subset. Handles and device pointers belong to Aurora.
 using hipblasHandle_t = void*;
@@ -23,6 +24,25 @@ enum hipblasStatus_t {
 };
 enum hipblasOperation_t { HIPBLAS_OP_N = 111, HIPBLAS_OP_T = 112, HIPBLAS_OP_C = 113 };
 enum hipblasPointerMode_t { HIPBLAS_POINTER_MODE_HOST, HIPBLAS_POINTER_MODE_DEVICE };
+
+enum hipblasGemmAlgo_t { HIPBLAS_GEMM_DEFAULT = 160 };
+enum hipblasComputeType_t {
+    HIPBLAS_COMPUTE_16F = 0,
+    HIPBLAS_COMPUTE_16F_PEDANTIC = 1,
+    HIPBLAS_COMPUTE_32F = 2,
+    HIPBLAS_COMPUTE_32F_PEDANTIC = 3,
+    HIPBLAS_COMPUTE_32F_FAST_16F = 4,
+    HIPBLAS_COMPUTE_32F_FAST_16BF = 5,
+    HIPBLAS_COMPUTE_32F_FAST_TF32 = 6,
+    HIPBLAS_COMPUTE_64F = 7,
+    HIPBLAS_COMPUTE_64F_PEDANTIC = 8,
+    HIPBLAS_COMPUTE_32I = 9,
+    HIPBLAS_COMPUTE_32I_PEDANTIC = 10
+};
+inline constexpr auto HIPBLAS_R_16F = HIP_R_16F;
+inline constexpr auto HIPBLAS_R_32F = HIP_R_32F;
+inline constexpr auto HIPBLAS_R_64F = HIP_R_64F;
+inline constexpr auto HIPBLAS_R_16B = HIP_R_16BF;
 
 extern "C" {
 hipblasStatus_t hipblasCreate(hipblasHandle_t* handle);
@@ -73,4 +93,17 @@ hipblasStatus_t hipblasHgemmStridedBatched(
     int m, int n, int k, const hipblasHalf* alpha, const hipblasHalf* a, int lda, long long strideA,
     const hipblasHalf* b, int ldb, long long strideB, const hipblasHalf* beta, hipblasHalf* c, int ldc,
     long long strideC, int batchCount);
+
+// Coefficients match the compute type, independently of matrix storage.
+hipblasStatus_t hipblasGemmEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
+    int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo);
+hipblasStatus_t hipblasGemmStridedBatchedEx(
+    hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
+    int m, int n, int k, const void* alpha, const void* a, hipDataType aType, int lda,
+    hipblasStride strideA, const void* b, hipDataType bType, int ldb, hipblasStride strideB,
+    const void* beta, void* c, hipDataType cType, int ldc, hipblasStride strideC,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo);
 }

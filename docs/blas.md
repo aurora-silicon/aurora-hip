@@ -76,6 +76,27 @@ odd strides and subviews, a broadcast input batch, both pointer modes
 and a cancellation case that distinguishes FP32 from FP16 accumulation.
 Run `ctest --test-dir build -R '^hgemm$' --output-on-failure`.
 
+## Selecting matrix storage with GemmEx
+
+`hipblasGemmEx` and `hipblasGemmStridedBatchedEx` take `hipDataType`
+arguments for A, B and C. Pass `HIPBLAS_COMPUTE_32F` and
+`HIPBLAS_GEMM_DEFAULT`. Supply α and β as pointers to **float** in both
+pointer modes, even when every matrix uses binary16 storage. Products,
+accumulation and scaling all use FP32. Only an FP16 output is narrowed.
+
+| A and B | C | Device requirement |
+| --- | --- | --- |
+| `HIP_R_32F` | `HIP_R_32F` | Standard SGEMM path |
+| `HIP_R_16F` | `HIP_R_32F` | `hasHalf` |
+| `HIP_R_16F` | `HIP_R_16F` | `hasHalf` |
+
+Other combinations, including mismatched A and B types, unsupported
+compute modes and other algorithms, return `HIPBLAS_STATUS_NOT_SUPPORTED`.
+Batch strides count elements of the corresponding matrix type. For example,
+a stride of eight is 16 bytes for an FP16 input and 32 bytes for an FP32
+output. [The GemmEx test](../tests/gemm_ex.cpp) checks both coefficient
+locations, subviews, leading dimensions, broadcasting and type errors.
+
 ## Training example
 
 [The MLP example](../examples/mlp.hip) trains an eight-unit hidden layer
@@ -92,7 +113,7 @@ build/train_xor
 
 ## CUDA source adapter
 
-`<cublas_v2.h>` exposes the same FP32 and FP16 routines with `cublas` prefixes,
+`<cublas_v2.h>` exposes the typed FP32 and FP16 routines with `cublas` prefixes,
 including stream and pointer mode accessors. The header translates
 operation and status codes and provides `cublasGetStatusName`. Link
 `aurora_hipblas` directly or use the driver's `-lcublas` alias. CUDA
