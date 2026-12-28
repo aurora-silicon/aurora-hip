@@ -72,3 +72,16 @@ examples to classify correctly and a maximum probability difference below
 tools/hipcc examples/mlp.hip -lhipblas -o build/train_xor
 build/train_xor
 ```
+
+## CUDA source adapter
+
+`<cublas_v2.h>` exposes the same FP32 routines with `cublas` prefixes,
+including stream and pointer mode accessors. The header translates
+operation and status codes and provides `cublasGetStatusName`. Link
+`aurora_hipblas` directly or use the driver's `-lcublas` alias. CUDA
+binary compatibility and the broader cuBLAS API are outside this subset.
+
+```sh
+tools/hipcc tests/cublas.cu -lcublas -o build/check_cublas
+build/check_cublas
+```

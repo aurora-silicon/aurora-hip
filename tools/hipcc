@@ -18,8 +18,8 @@ HELP = """Usage: hipcc [host options] [-c] input.hip|input.cu ... [-lLIB] [-o ou
 
 Translate .hip and .cu kernels, then compile or link with the host C++ compiler.
 Pass host-only C++ files and object files directly. Link the Aurora HIP
-runtime by default. Add -lhipblas or -lhipfft for the corresponding
-libraries. -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
+runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
+-lcufft for FFT. -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
 Environment:
   CXX                   host C++ compiler (default c++)
@@ -32,7 +32,11 @@ WITH_VALUE = {
     '-imacros', '-isysroot', '--sysroot', '-L', '-l', '-MF', '-MT', '-MQ',
     '-Xcompiler', '-Xlinker', '-Xpreprocessor', '-Xassembler', '-target', '-B',
 }
-LIBRARIES = {'hipblas', 'hipfft', 'hiprtc', 'amdhip64', 'cudart'}
+LIBRARIES = {
+    'hipblas': 'hipblas', 'cublas': 'hipblas',
+    'hipfft': 'hipfft', 'cufft': 'hipfft',
+    'hiprtc': 'hip', 'amdhip64': 'hip', 'cudart': 'hip',
+}
 NO_LINK = {'-c', '-S', '-E', '-fsyntax-only', '-M', '-MM'}
 
 
@@ -87,13 +91,13 @@ def command(args, temp):
     tokens = iter(args)
     for arg in tokens:
         if arg.startswith('-l') and arg[2:] in LIBRARIES:
-            requested.add(arg[2:])
+            requested.add(LIBRARIES[arg[2:]])
         elif arg in WITH_VALUE:
             value = next(tokens, None)
             if value is None:
                 raise ValueError(f'{arg} requires a value')
             if arg == '-l' and value in LIBRARIES:
-                requested.add(value)
+                requested.add(LIBRARIES[value])
                 continue
             if arg == '-o':
                 output = value

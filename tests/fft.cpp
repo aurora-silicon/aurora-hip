@@ -26,9 +26,28 @@ std::complex<double> dft(const hipfftComplex* input, int n, int k, int direction
     return sum;
 }
 
-void check(int n, int batch, bool inplace, hipStream_t stream) {
+std::complex<double> dft2d(const hipfftComplex* input, int rows, int cols, int index,
+                           int direction) {
+    std::complex<double> sum{};
+    const int u = index / cols;
+    const int v = index % cols;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const double cycles = double(u * r) / rows + double(v * c) / cols;
+            const auto value = input[r * cols + c];
+            sum += std::complex<double>(value.x, value.y) *
+                   std::polar(1.0, direction * 2.0 * std::acos(-1.0) * cycles);
+        }
+    }
+    return sum;
+}
+
+void check(int n, int batch, bool inplace, hipStream_t stream, bool matrix = false) {
     hipfftHandle plan{};
-    EXPECT(hipfftPlan1d(&plan, n, HIPFFT_C2C, batch), HIPFFT_SUCCESS);
+    if (matrix)
+        EXPECT(hipfftPlan2d(&plan, batch, n, HIPFFT_C2C), HIPFFT_SUCCESS);
+    else
+        EXPECT(hipfftPlan1d(&plan, n, HIPFFT_C2C, batch), HIPFFT_SUCCESS);
     EXPECT(hipfftSetStream(plan, stream), HIPFFT_SUCCESS);
     const int count = n * batch;
     const hipfftComplex sentinel{-99.0f, 111.0f};
@@ -61,9 +80,12 @@ void check(int n, int batch, bool inplace, hipStream_t stream) {
                 continue;
             }
             const int index = i - start;
-            auto expected = dft(source.data() + 1 + index / n * n, n, index % n, direction);
+            auto expected = matrix
+                                ? dft2d(source.data() + 1, batch, n, index, direction)
+                                : dft(source.data() + 1 + index / n * n, n, index % n, direction);
             std::complex<double> got{actual[i].x, actual[i].y};
-            if (!(std::abs(got - expected) <= 2e-5 * (std::sqrt(n) + std::abs(expected)))) {
+            if (!(std::abs(got - expected) <=
+                  2e-5 * (std::sqrt(matrix ? count : n) + std::abs(expected)))) {
                 std::fprintf(stderr,
                              "FFT n=%d batch=%d direction=%d in-place=%d index=%d: "
                              "got (%g,%g), expected (%g,%g)\n",
@@ -114,6 +136,9 @@ int main() {
     EXPECT(hipfftPlan1d(&plan, 3, HIPFFT_C2C, 1), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftPlan1d(&plan, 4, HIPFFT_C2C, 0), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftPlan1d(&plan, 1 << 30, HIPFFT_C2C, 2), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan2d(&plan, 3, 4, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan2d(&plan, 4, 3, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
+    EXPECT(hipfftPlan2d(&plan, 1 << 20, 1 << 12, HIPFFT_C2C), HIPFFT_INVALID_SIZE);
     EXPECT(hipfftDestroy(nullptr), HIPFFT_INVALID_PLAN);
 
     hipStream_t stream{};
@@ -122,6 +147,11 @@ int main() {
         check(n, 3, true, stream);
         check(n, 2, false, nullptr);
     }
+    check(8, 4, true, stream, true);
+    check(4, 8, false, nullptr, true);
+    check(16, 32, false, stream, true);
+    check(1, 8, true, stream, true);
+    check(8, 1, false, stream, true);
     round_trip(stream);
     EXPECT(hipStreamDestroy(stream), hipSuccess);
     std::puts("hipFFT forward and inverse matched the CPU DFT");

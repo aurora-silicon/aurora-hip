@@ -1,8 +1,8 @@
 # Using hipcc
 
 The Aurora driver translates `.hip` and `.cu` files through
-[hipvk](frontend.md) and runs a host C++ compiler. It builds ordinary Linux programs with embedded
-SPIR-V. The executable requires Vulkan and a compute-capable driver. The
+[hipvk](frontend.md) and runs a host C++ compiler. It builds ordinary
+Linux programs with embedded SPIR-V. The executable requires Vulkan and a compute-capable driver. The
 build host also needs Python 3, `glslc`, a C++17 compiler and Vulkan
 development files.
 
@@ -32,19 +32,24 @@ Use separate compile steps for sources with conflicting local header names.
 
 | Link flag | Aurora implementation |
 | --- | --- |
-| `-lhipblas` | `libaurora_hipblas` |
-| `-lhipfft` | `libaurora_hipfft` |
+| `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
+| `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and
 `-l hipfft`, removes duplicate requests and links the runtime last. It
 prefers static archives when both formats exist. For shared libraries
 it adds the selected directory to the executable's runtime search path.
+Applications that call `hiprtcCompileProgram` also need `hiprtc-compile`
+and `glslc` on PATH at run time. Alternatively, set
+`AURORA_HIPRTC_COMPILER` to the absolute path of `hiprtc-compile`.
 
 ## CUDA source subset
 
 ```sh
 tools/hipcc tests/cuda.cu -o build/my_cuda
+tools/hipcc tests/cublas.cu -lcublas -o build/my_cublas
+tools/hipcc tests/cufft.cu -lcufft -o build/my_cufft
 build/my_cuda
 ```
 

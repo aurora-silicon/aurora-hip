@@ -4,7 +4,7 @@
 #include <new>
 
 struct AuroraFftPlan {
-    unsigned length, count;
+    unsigned length, count, rows = 1;
     hipStream_t stream = nullptr;
 };
 
@@ -15,17 +15,17 @@ static_assert(sizeof(hipfftComplex) == 2 * sizeof(float));
 // place, the lower index owns both halves of each swap. Out of place, every
 // lane copies one value to a unique destination.
 __global__ void permute(const float* input, unsigned src, float* output, unsigned dst, unsigned n,
-                        unsigned count, unsigned inplace) {
+                        unsigned count, unsigned stride, unsigned inplace) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += blockDim.x * gridDim.x) {
-        unsigned k = i % n;
-        unsigned j = i - k;
+        unsigned k = (i / stride) % n;
+        unsigned j = i - k * stride;
         unsigned rev = 0u;
         for (unsigned bits = n; bits > 1u; bits >>= 1u) {
             rev = (rev << 1u) | (k & 1u);
             k >>= 1u;
         }
-        j += rev;
+        j += rev * stride;
         if (inplace == 0u || i < j) {
             unsigned a = src + 2u * i;
             unsigned b = dst + 2u * j;
@@ -49,13 +49,15 @@ __global__ void permute(const float* input, unsigned src, float* output, unsigne
 // Each lane owns one disjoint radix-2 butterfly. A launch boundary supplies
 // the cross-workgroup dependency before the next stage doubles its span.
 __global__ void butterfly(float* data, unsigned offset, unsigned pairs, unsigned halfSpan,
-                          float angle) {
+                          unsigned stride, float angle) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs;
          i += blockDim.x * gridDim.x) {
+        // For a column transform adjacent lanes operate on adjacent columns
+        // of the same row pair. The stride includes the entire row.
         unsigned j = i % halfSpan;
         unsigned a = offset + 2u * (2u * i - j);
         unsigned b = a + 2u * halfSpan;
-        float t = angle * float(j);
+        float t = angle * float(j / stride);
         float c = cosf(t);
         float s = sinf(t);
         float x = data[a];
@@ -109,6 +111,25 @@ hipfftResult status(hipError_t error) {
 }
 
 unsigned groups(unsigned n) { return std::min(65535u, (n + 127u) / 128u); }
+
+hipfftResult transform(hipfftHandle plan, View src, View dst, unsigned length, unsigned stride,
+                       int direction) {
+    const unsigned count = plan->count;
+    auto err = hipLaunchKernelGGL(permute, groups(count), 128, 0, plan->stream, src.base,
+                                  src.offset, dst.base, dst.offset, length, count, stride,
+                                  src.base == dst.base && src.offset == dst.offset);
+    if (err != hipSuccess)
+        return status(err);
+    for (unsigned half = 1; half < length; half *= 2) {
+        const float angle = float(direction) * 3.14159265358979323846f / float(half);
+        err = hipLaunchKernelGGL(butterfly, groups(count / 2), 128, 0, plan->stream, dst.base,
+                                 dst.offset, count / 2, half * stride, stride, angle);
+        if (err != hipSuccess)
+            return status(err);
+    }
+    return HIPFFT_SUCCESS;
+}
+
 } // namespace
 
 hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch) {
@@ -120,6 +141,15 @@ hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch
         return HIPFFT_INVALID_SIZE;
     *plan = new (std::nothrow) AuroraFftPlan{unsigned(nx), unsigned(nx) * unsigned(batch)};
     return *plan ? HIPFFT_SUCCESS : HIPFFT_ALLOC_FAILED;
+}
+
+hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type) {
+    if (nx <= 0 || (nx & (nx - 1)))
+        return HIPFFT_INVALID_SIZE;
+    auto result = hipfftPlan1d(plan, ny, type, nx);
+    if (result == HIPFFT_SUCCESS)
+        (*plan)->rows = unsigned(nx);
+    return result;
 }
 
 hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream) {
@@ -143,19 +173,10 @@ hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComple
         std::max(src.offset, dst.offset) - std::min(src.offset, dst.offset) < 2u * count)
         return HIPFFT_INVALID_VALUE;
 
-    auto err =
-        hipLaunchKernelGGL(permute, groups(count), 128, 0, plan->stream, src.base, src.offset,
-                           dst.base, dst.offset, plan->length, count, input == output);
-    if (err != hipSuccess)
-        return status(err);
-    for (unsigned half = 1; half < plan->length; half *= 2) {
-        const float angle = float(direction) * 3.14159265358979323846f / float(half);
-        err = hipLaunchKernelGGL(butterfly, groups(count / 2), 128, 0, plan->stream, dst.base,
-                                 dst.offset, count / 2, half, angle);
-        if (err != hipSuccess)
-            return status(err);
-    }
-    return HIPFFT_SUCCESS;
+    auto result = transform(plan, src, dst, plan->length, 1, direction);
+    if (result != HIPFFT_SUCCESS || plan->rows == 1)
+        return result;
+    return transform(plan, dst, dst, plan->rows, plan->length, direction);
 }
 
 hipfftResult hipfftDestroy(hipfftHandle plan) {

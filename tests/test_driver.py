@@ -68,8 +68,9 @@ int main() {
         run(driver, 'driver.o', '-lhipblas', '-o', 'test_driver')
         run(cwd / 'test_driver')
 
-        run(driver, ROOT / 'tests' / 'cuda.cu', '-lcudart', '-o', 'test_cuda')
-        run(cwd / 'test_cuda')
+        for client, library in [('cuda', 'cudart'), ('cublas', 'cublas'), ('cufft', 'cufft')]:
+            run(driver, ROOT / 'tests' / f'{client}.cu', '-l' + library, '-o', 'test_' + client)
+            run(cwd / ('test_' + client))
 
         # A host-only CUDA file receives the runtime header automatically.
         # Use both spellings of -l and make every library supply a symbol.
@@ -89,6 +90,18 @@ int main() {
         run(driver, '-lhiprtc', '-l', 'hipfft', 'libraries.cu', '-lamdhip64',
             '-lhipblas', '-lhipfft', '-o', 'test_libraries')
         run(cwd / 'test_libraries')
+
+        # With --as-needed this executable has only an indirect dependency
+        # on the runtime. Installed shared FFT must find its sibling library.
+        (cwd / 'plan.cu').write_text(r'''
+#include <hipfft/hipfft.h>
+int main() {
+    hipfftHandle plan;
+    return hipfftPlan1d(&plan, 8, HIPFFT_C2C, 1) || hipfftDestroy(plan);
+}
+''')
+        run(driver, 'plan.cu', '-Wl,--as-needed', '-lcufft', '-o', 'test_plan')
+        run(cwd / 'test_plan')
 
 
 if __name__ == '__main__':

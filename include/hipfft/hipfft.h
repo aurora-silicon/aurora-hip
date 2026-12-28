@@ -24,6 +24,8 @@ constexpr int HIPFFT_FORWARD = -1, HIPFFT_BACKWARD = 1, HIPFFT_INVERSE = HIPFFT_
 
 extern "C" {
 hipfftResult hipfftPlan1d(hipfftHandle* plan, int nx, hipfftType type, int batch);
+// Row-major nx by ny matrix. Adjacent elements differ along ny.
+hipfftResult hipfftPlan2d(hipfftHandle* plan, int nx, int ny, hipfftType type);
 hipfftResult hipfftSetStream(hipfftHandle plan, hipStream_t stream);
 hipfftResult hipfftExecC2C(hipfftHandle plan, hipfftComplex* input, hipfftComplex* output,
                            int direction);

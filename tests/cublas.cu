@@ -1,0 +1,49 @@
+#include <cublas_v2.h>
+#include <cstdio>
+#include <cstring>
+
+__global__ void initialize(float* values) {
+    unsigned i = threadIdx.x;
+    values[i] = float(i + 1u);
+}
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "line %d: %s failed\n", __LINE__, #expr); return 1; \
+} } while (false)
+
+int main() {
+    cublasHandle_t handle;
+    cudaStream_t stream, selected;
+    CHECK(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess);
+    CHECK(cublasSetStream(handle, stream) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cublasGetStream(handle, &selected) == CUBLAS_STATUS_SUCCESS && selected == stream);
+    cublasPointerMode_t mode;
+    CHECK(cublasGetPointerMode(handle, &mode) == CUBLAS_STATUS_SUCCESS && mode == CUBLAS_POINTER_MODE_HOST);
+
+    float *x, *gram;
+    CHECK(cudaMalloc(&x, 6 * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&gram, 4 * sizeof(float)) == cudaSuccess);
+    initialize<<<1, 6, 0, stream>>>(x);
+    CHECK(cudaGetLastError() == cudaSuccess);
+    constexpr float one = 1, zero = 0;
+    // X has two columns [1,2,3] and [4,5,6]. Calculate the Gram matrix.
+    CHECK(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3, &one, x, 3, x, 3, &zero, gram, 2)
+          == CUBLAS_STATUS_SUCCESS);
+    float dot;
+    CHECK(cublasSdot(handle, 3, x, 1, x + 3, 1, &dot) == CUBLAS_STATUS_SUCCESS);
+    CHECK(dot == 32);
+    float out[4];
+    CHECK(cudaMemcpy(out, gram, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 14 && out[1] == dot && out[2] == dot && out[3] == 77);
+
+    cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
+                                        &one, x, 2, x, 3, &zero, gram, 2);
+    CHECK(error == CUBLAS_STATUS_INVALID_VALUE);
+    CHECK(std::strcmp(cublasGetStatusName(error), "CUBLAS_STATUS_INVALID_VALUE") == 0);
+    CHECK(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaFree(gram) == cudaSuccess);
+    CHECK(cudaFree(x) == cudaSuccess);
+    CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+    std::puts("CUDA source Gram matrix and cuBLAS error handling passed");
+}
