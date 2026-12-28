@@ -59,9 +59,35 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 ## Kernel templates
 
 A kernel template can declare one type parameter (`typename T` or
-`class T`), integer parameters, or both. Supply all arguments explicitly
-after the definition, in the same source file. Each distinct set of
-arguments generates one kernel. Repeated launches reuse it.
+`class T`), integer parameters, or both. Launch after the definition in
+the same source file. Each distinct set of template arguments generates
+one kernel. Explicit and deduced launches reuse the same specialization.
+
+With a single type parameter and no integer parameters, the host compiler
+can deduce the type from a typed pointer. Both launch forms work.
+
+```cpp
+template <class T>
+__global__ void scale(T* data, T factor) {
+    data[threadIdx.x] *= factor;
+}
+
+void scale_block(float* values) {
+    scale<<<1, 64>>>(values, 2.0f);
+    hipLaunchKernelGGL(scale, 1, 64, 0, nullptr, values, 0.5f);
+}
+```
+
+The translator looks for a simple pointer variable or function parameter
+such as `float* values` passed to a `T*` or `const T*` parameter. It uses
+the nearest matching declaration to select shaders to generate. The C++
+compiler checks the full argument list against these specializations.
+For example, `scale<<<1, 64>>>(values, 2)` fails deduction because `2` is
+an `int`. Use `scale<float>` for a scalar conversion or when pointer types
+depend on aliases, shadowed names, `auto` or expressions.
+
+Supply all template arguments explicitly when a kernel has integer
+parameters.
 
 ```cpp
 template <typename T, unsigned Width>
@@ -94,7 +120,7 @@ independent of template values, so the caller must match them. See
   optional `u` or `U`. The declared type determines signedness. A value
   can serve as a static shared dimension, as in `tile[Width]`, or appear
   in an expression. Dimensions such as `tile[Width + 1]` remain unsupported.
-- Give each template a unique name. Type deduction, defaults, constant
+- Give each template a unique name. Defaults, constant
   expressions as template arguments, explicit specialization definitions
   and templated device helpers are unsupported. The translator needs at
   least one visible launch for each template, so a standalone HIPRTC

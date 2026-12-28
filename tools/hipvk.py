@@ -322,9 +322,9 @@ def call_arguments(body, start, name):
             if ch == ')':
                 break
             first = pos + 1
-        elif ch in '([':
+        elif ch in '([{':
             depth += 1
-        elif ch in ')]':
+        elif ch in ')]}':
             depth -= 1
     else:
         raise ValueError(f'unterminated {name} call')
@@ -806,8 +806,64 @@ def template_arguments(name, parameters, text):
     return tuple(result)
 
 
+def infer_launch(masked, call, sig, parameters):
+    """Find shader candidates. The C++ compiler verifies deduction at the call."""
+    name, params = sig.groups()
+    error = f'{name}: launch requires explicit template arguments'
+    if list(parameters.values()) != ['type']:
+        raise ValueError(error + ' for integer parameters')
+    param = next(iter(parameters))
+    if call['macro']:
+        start = call.start('macro') + len('hipLaunchKernelGGL')
+        actual = call_arguments(masked, start, name)[0][5:]
+    elif call['after'] == '<<<':
+        config = re.compile(r'[^;]*?>>>\s*(?=\()').match(masked, call.end())
+        if not config:
+            raise ValueError(f'{name}: expected a triple-chevron launch')
+        actual = call_arguments(masked, config.end(), name)[0]
+    else:
+        actual = call_arguments(masked, call.start('after'), name)[0][4:]
+    formals = params.split(',')
+    if len(formals) != len(actual):
+        raise ValueError(f'{name}: expected {len(formals)} kernel arguments')
+    pointer = re.compile(rf'\s*(?:const\s+)?{param}\s*\*\s*{IDENT}\s*')
+    candidates = set()
+    for formal, arg in zip(formals, actual):
+        if not pointer.fullmatch(formal) or not re.fullmatch(IDENT, arg):
+            continue
+        # Handle direct pointer declarations and simple comma-separated
+        # declarators. No attempt to resolve arbitrary C++ expressions here.
+        decl = re.compile(
+            rf'\b({TYPE}|half|__half)\b\s*'
+            rf'(?:\*?\s*{IDENT}\s*(?:\[[^;{{}}\]]*\])?\s*(?:=\s*(?:nullptr|0)\s*)?,\s*)*'
+            rf'\*\s*(?:const\s+)?{arg}\b')
+        matches = decl.findall(masked, 0, call.start())
+        if matches:
+            candidates.add(TEMPLATE_TYPES[' '.join(matches[-1].split())])
+    if not candidates:
+        raise ValueError(error + ' without a directly declared typed pointer')
+    if len(candidates) != 1:
+        raise ValueError(f'{name}: conflicting pointer types in template launch')
+    return (candidates.pop(),)
+
+
+def deduction_wrappers(name, param, params, inferred):
+    # Never dispatch based solely on a textual declaration match. Let C++
+    # deduce from the entire argument list, including any by-value T. A
+    # shadowed pointer of another type cannot call a mismatched shader.
+    config = 'dim3 hipvk_grid, dim3 hipvk_block, size_t hipvk_shared, hipStream_t hipvk_stream'
+    fields = 'hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream'
+    result = [f'template<class {param}> hipError_t {name}({config}, {params}) = delete;']
+    for kind, instance in inferred.items():
+        concrete = re.sub(rf'\b{param}\b', kind, params)
+        args = ', '.join(a.name for a in arguments(concrete))
+        result.append(f'template<> inline hipError_t {name}<{kind}>({config}, {concrete}) {{\n'
+                      f'    return {instance}({fields}, {args});\n}}')
+    return result
+
+
 def specialize_templates(source, masked, preprocessed):
-    """Resolve explicit launch types before the normal kernel and host passes."""
+    """Resolve launch types before the normal kernel and host passes."""
     edits = []
     headers = re.compile(r'\btemplate\s*<([^;{}]*?)>\s*(?=__global__\b)')
     for header in headers.finditer(masked):
@@ -822,6 +878,8 @@ def specialize_templates(source, masked, preprocessed):
         end = body_end(masked, sig, name)
         validate_source(masked[:header.start()], masked[header.start():end])
         instances = {}
+        inferred = {}
+        dispatcher = f'hipvk_deduce_{name}'
         # Preprocessing replaces hipLaunchKernelGGL with name<T>(grid, block, ...).
         calls = re.compile(
             rf'(?P<macro>\bhipLaunchKernelGGL\s*\(\s*)?'
@@ -839,10 +897,14 @@ def specialize_templates(source, masked, preprocessed):
             if call.start() < end:
                 raise ValueError(f'{name}: template must be defined before launch')
             if call['args'] is None:
-                raise ValueError(f'{name}: template launch requires explicit template arguments')
-            values = template_arguments(name, parameters, call['args'])
+                values = infer_launch(masked, call, sig, parameters)
+            else:
+                values = template_arguments(name, parameters, call['args'])
             suffix = '_'.join(value.lstrip('_') for value in values)
             instance = instances.setdefault(values, f'hipvk_spec_{name}_{suffix}')
+            if call['args'] is None:
+                inferred[values[0]] = instance
+                instance = dispatcher
             edits.append((*call.span('target'), instance))
         if not instances:
             raise ValueError(f'{name}: kernel template requires an explicit launch in the same file')
@@ -862,6 +924,8 @@ def specialize_templates(source, masked, preprocessed):
                 start = token.end()
             clone.append(source[start:end])
             clones.append(''.join(clone))
+        if inferred:
+            clones.extend(deduction_wrappers(dispatcher, next(iter(parameters)), sig[2], inferred))
         edits.append((header.start(), end, '\n'.join(clones)))
     if not edits:
         return source, masked

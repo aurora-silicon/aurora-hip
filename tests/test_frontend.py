@@ -408,6 +408,64 @@ class Frontend(unittest.TestCase):
         self.assertIn('hipvk_spec_reverse_tiles_int_32u(5, 32,0,0, s, n)', out)
         self.assertIn('hipLaunchKernelGGL(hipvk_spec_reverse_tiles_unsigned_64u, dim3(3)', out)
 
+    def test_deduced_template_launches(self):
+        source = """
+            template<class T> __global__ void assign(const T* x, T* y, T scale) {
+                y[0] = x[0] * scale;
+            }
+            void launch(const float* src, float* dst) {
+                int *a = nullptr, *b = nullptr;
+                assign<<<dim3(1, 1), dim3(1)>>>(src, dst, 2.0f);
+                hipLaunchKernelGGL(assign, dim3(1, 1), dim3(1), 0, nullptr, a, b, 3);
+                assign<int><<<1,1>>>(a, b, 5);
+            }
+        """
+        out = hipvk.translate(source)
+        self.assertEqual(out.count('inline hipError_t hipvk_spec_assign_'), 2)
+        self.assertIn('hipvk_deduce_assign<float>', out)
+        self.assertIn('hipvk_deduce_assign<int>', out)
+        self.assertIn('hipLaunchKernelGGL(hipvk_deduce_assign, dim3(1, 1)', out)
+        self.assertIn('hipvk_spec_assign_int(1,1,0,0, a, b, 5);', out)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_deduced_template_checks_host_types(self, compile_shader):
+        # A lexical match on the earlier float* must never launch a float
+        # shader for a shadowing pointer. C++ also checks dependent scalars.
+        def check(body):
+            source = """
+                template<class T> __global__ void scale(T* data, T value) { data[0] *= value; }
+                void launch(float* ptr) {
+            """ + body + "}"
+            flags = ['c++', '-x', 'c++', '-std=c++17', '-fsyntax-only',
+                     '-I', str(Path(__file__).resolve().parents[1] / 'include'), '-']
+            return subprocess.run(flags, text=True, capture_output=True, input=hipvk.translate(source))
+
+        for body, valid in [
+            ('scale<<<1,1>>>(ptr, 2.0f);', True),
+            ('hipLaunchKernelGGL(scale, 1, 1, 0, nullptr, ptr, 2.0f);', True),
+            ('scale<<<1,1>>>(ptr, 2);', False),
+            ('{ using Other = double; Other* ptr = nullptr; scale<<<1,1>>>(ptr, 2.0); }', False),
+        ]:
+            with self.subTest(body=body):
+                result = check(body)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_deduced_template_limits(self, compile_shader):
+        kernel = 'template<class T> __global__ void copy_pair(const T* a, T* b) {}'
+        for body, message in [
+            ('int* x; float* y; copy_pair<<<1,1>>>(x,y);', 'conflicting pointer types'),
+            ('copy_pair<<<1,1>>>(get_x(),get_y());', 'directly declared typed pointer'),
+            ('float* x; copy_pair<<<1,1>>>(x);', 'expected 2 kernel arguments'),
+        ]:
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, message):
+                hipvk.translate(kernel + body)
+        with self.assertRaisesRegex(ValueError, 'integer parameters'):
+            hipvk.translate(kernel.replace('class T', 'class T, int N') +
+                            'int* x; copy_pair<<<1,1>>>(x,x);')
+        out = hipvk.translate(kernel + 'half* x; copy_pair(1,1,0,0,x,x);', preprocessed=True)
+        self.assertIn('hipvk_deduce_copy_pair<__half>', out)
+
     def test_template_integer_dimensions(self):
         source = """
             template<int Rows, typename T, unsigned int Columns>

@@ -1,4 +1,4 @@
-// The same source exercises native AMD HIP and Aurora's explicit specializations.
+// The same source exercises native AMD HIP and Aurora's explicit and deduced specializations.
 #include <cstdio>
 #include <hip/hip_runtime.h>
 
@@ -61,9 +61,9 @@ int main() {
     CHECK(hipGetLastError() == hipSuccess);
     hipLaunchKernelGGL(fill_progression<int>, dim3(3), dim3(64), 0, nullptr, s, -5, -3, n);
     CHECK(hipGetLastError() == hipSuccess);
-    fill_progression<unsigned int><<<3, 64>>>(u, 7u, 2u, n);
+    fill_progression<<<3, 64>>>(u, 7u, 2u, n);
     CHECK(hipGetLastError() == hipSuccess);
-    double_values<float><<<3, 64>>>(f, n);
+    double_values<<<3, 64>>>(f, n);
     CHECK(hipGetLastError() == hipSuccess);
     hipLaunchKernelGGL(double_values<float>, dim3(3), dim3(64), 0, nullptr, f, n);
     CHECK(hipGetLastError() == hipSuccess);
@@ -90,5 +90,5 @@ int main() {
         CHECK(ints[i] == -5 - 3 * int(j) + int(j % 16));
         CHECK(uints[i] == 7u + 2u * k);
     }
-    std::puts("Explicit HIP kernel template specializations passed");
+    std::puts("Explicit and deduced HIP kernel template specializations passed");
 }
