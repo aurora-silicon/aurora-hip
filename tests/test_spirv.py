@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 root = Path(__file__).resolve().parents[1]
@@ -37,6 +38,13 @@ def check(path):
                 raise AssertionError(f'{path.name}/{name} has unguarded subgroup capability {capability}')
         count += 1
 
+    if path.name == 'compiler_guard.hip':
+        # Only the driver can select the active branch. Validate the
+        # resulting module with the same capability checks as raw kernels.
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / 'guard.bundle'
+            subprocess.run([root / 'tools/hipcc', '--genco', path, '-o', module], check=True)
+            return check(module)
     if path.suffix == '.bundle':
         version, *kernels = path.read_text().splitlines()
         if version not in ('AURORA_HIP_6', 'AURORA_HIP_7') or not kernels:
