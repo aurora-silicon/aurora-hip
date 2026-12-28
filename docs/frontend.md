@@ -1152,7 +1152,7 @@ The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
 
-### Packed four-bit dot products
+### Packed dot products
 
 The scalar AMD HIP overloads of `amd_mixed_dot(a, b, acc, saturate)`
 treat each 32-bit input word as eight four-bit lanes. Each lane multiplies
@@ -1165,12 +1165,29 @@ For example, `amd_mixed_dot(0x11111111u, 0x22222222u, 3u, false)`
 returns 19. Passing `true` clamps the final result to the destination
 integer range. Passing `false` retains the low 32 bits.
 
+For four byte lanes, pass two local `char4` values with an `int`
+accumulator, or two `uchar4` values with an `unsigned` accumulator.
+`make_char4` and `make_uchar4` keep the low eight bits of each integer
+argument and interpret them as signed or unsigned respectively.
+The same final saturation rule applies.
+
+```cpp
+char4 a = make_char4(-128, 1, 2, 127);
+char4 b = make_char4(1, 2, 3, 4);
+int result = amd_mixed_dot(a, b, 0, false);  // 388
+```
+
+These byte types are local dot operands only. Component access, general
+vector operators and byte-vector buffer parameters are unsupported.
+The [byte dot test](../tests/device_ops.hip) covers negative lanes,
+truncation and both accumulator limits.
+
 Integer shaders use 32-bit bitfield extraction and arithmetic. On FP16
 devices, `amd_mixed_dot(half2, half2, float, bool)` widens the lanes to
 FP32 for the dot product and addition. Both flag values preserve finite
 out-of-unit-range results on the tested gfx1151 device. Aurora follows
 that behavior. Nonfinite inputs and overflow are unverified. Short-pair
-and byte-vector overloads are unsupported.
+overloads are unsupported.
 The [packed dot test](../tests/intrinsics.hip) checks both signednesses
 and both saturation modes against a CPU reference with wide accumulators.
 

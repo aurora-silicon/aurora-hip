@@ -139,6 +139,7 @@ class _Context:
         self.ger = _bind(blas, 'hipblasSger', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
         self.cgeru = _bind(blas, 'hipblasCgeru', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
         self.cgerc = _bind(blas, 'hipblasCgerc', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
+        self.her = _bind(blas, 'hipblasCher', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr2 = _bind(blas, 'hipblasSsyr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
         self.syr2k = _bind(blas, 'hipblasSsyr2kStridedBatched', _P, _I, _I, _I, _I,
@@ -724,6 +725,24 @@ def ger(x, y, out, *, alpha=1, conjugate=False):
         update, scalar = ctx.ger, _F
     # BLAS updates out.T, so its second operand (conjugated by Cgerc) is x.
     update(ctx.handle, n, m, c.byref(scalar(alpha)), b.ptr, 1, a.ptr, 1, matrix.ptr, n)
+    return out
+
+
+def her(x, out, *, upper=False, alpha=1):
+    """Add real alpha * outer(conj(x), x) to one triangle of a complex64 matrix."""
+    vec, matrix = map(_storage, (x, out))
+    if vec.dtype != np.complex64 or matrix.dtype != np.complex64:
+        raise TypeError('her requires complex64 inputs')
+    if np.iscomplexobj(alpha):
+        raise TypeError('her requires a real alpha')
+    n = vec.size
+    if vec.shape != (n,) or matrix.shape != (n, n):
+        raise ValueError('expected a vector and a matching square matrix')
+    ctx = _context()
+    # Cher adds x @ x.H to the column-major view out.T. In row-major
+    # coordinates this conjugates the first index and swaps triangles.
+    ctx.her(ctx.handle, 122 if upper else 121, n, c.byref(_F(alpha)),
+            vec.ptr, 1, matrix.ptr, n)
     return out
 
 

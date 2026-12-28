@@ -152,6 +152,32 @@ symbol's response with a matrix-vector product. The example checks each
 partial result against a complex128 matrix product and the final estimate
 against an independent NumPy least-squares solve over all 48 pilots.
 
+### Hermitian covariance updates
+
+`ar.her(x, out, *, upper=False, alpha=1)` adds
+`alpha * conj(x[i]) * x[j]` to the selected triangle of `out` and returns
+`out`. Supply a `complex64` vector of length `n`, a row-major `complex64`
+matrix of shape `(n, n)` and a real scale. Initialize the selected triangle
+before accumulation. The default updates the lower triangle including the
+diagonal. Use `upper=True` to update the upper triangle. A nonzero update
+ignores the imaginary diagonal on input and sets it to zero on output.
+The opposite triangle stays untouched.
+
+**The first index is conjugated.** With observations stored as rows of
+`X`, accumulating each row with unit scale produces the selected triangle
+of `X.conj().T @ X`. The column-major `hipblasCher` call sees `out.T` and
+writes the opposite triangle in that view. To accumulate
+`outer(x, x.conj())` instead, supply conjugated samples when filling the
+mapped input vector. Graph replay uses the current vector and adds to the
+existing matrix without allocating a conjugated copy.
+
+Run `PYTHONPATH=python python3 -B examples/complex_covariance.py` to
+accumulate 64 centered observations from 33 sensors in eight graph replays.
+NumPy checks each partial covariance in complex128, reflects the lower
+triangle and scans 121 directions. A separate variance calculation on the
+original projected signals checks the power spectrum and the example
+verifies the simulated source angle.
+
 ### Banded matrix-vector products
 
 `ar.gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0)`

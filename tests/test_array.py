@@ -979,6 +979,54 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.ger(x, y, out)
 
+    def test_her_graph(self):
+        rng = np.random.default_rng(714)
+        ctx = ar._context()
+        for upper, n in itertools.product((False, True), (1, 41)):
+            selected = np.triu_indices(n) if upper else np.tril_indices(n)
+            diag = np.diag_indices(n)
+            with (self.subTest(upper=upper, n=n), ar.Array(n, np.complex64) as x,
+                  ar.Array((n, n), np.complex64) as out):
+                with (patch.object(ctx, 'her', wraps=ctx.her) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.her(x, out, upper=upper, alpha=-.25), out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for slot, arr in ((4, x), (6, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                expected = (rng.integers(-5, 6, out.shape) + 1j * rng.integers(-5, 6, out.shape))
+                # Imaginary diagonal entries must not participate in the update.
+                expected.imag[diag] = np.nan
+                out.numpy()[:] = expected
+                for _ in range(3):
+                    sample = rng.integers(-5, 6, n) + 1j * rng.integers(-5, 6, n)
+                    x.numpy()[:] = sample
+                    expected.imag[diag] = 0
+                    expected[selected] -= .25 * np.outer(sample.conj(), sample)[selected]
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(x.numpy(), sample)
+                graph.close()
+
+    def test_her_invalid(self):
+        with (ar.Array(5, np.complex64) as x, ar.Array((5, 5), np.complex64) as out,
+              ar.Array((1, 5), np.complex64) as row, ar.Array(5) as real,
+              ar.Array((5, 5)) as real_out):
+            for args in ((x, x), (row, out), (x, row), (out, out)):
+                with self.assertRaises(ValueError):
+                    ar.her(*args)
+            for args in ((real, out), (x, real_out)):
+                with self.assertRaises(TypeError):
+                    ar.her(*args)
+            for alpha in (1j, np.complex64(1 + 2j)):
+                with self.assertRaises(TypeError):
+                    ar.her(x, out, alpha=alpha)
+            out.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.her(x, out)
+
     def test_symmetric_updates(self):
         rng = np.random.default_rng(312)
         for n, upper in itertools.product((1, 37), (True, False)):

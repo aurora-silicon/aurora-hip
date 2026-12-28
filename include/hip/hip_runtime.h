@@ -75,6 +75,38 @@ enum hipMemLocationType {
     hipMemLocationTypeHostNuma = 3, hipMemLocationTypeHostNumaCurrent = 4
 };
 struct hipMemLocation { hipMemLocationType type; int id; };
+enum hipMemcpyFlags {
+    hipMemcpyFlagDefault = 0, hipMemcpyFlagPreferOverlapWithCompute = 1,
+    hipMemcpyFlagExtPreferCE = 0x100, hipMemcpyFlagExtOpSwap = 0x200,
+    hipMemcpyFlagExtOpIndirectSrc = 0x400, hipMemcpyFlagExtOpIndirectDst = 0x800
+};
+enum hipMemcpySrcAccessOrder {
+    hipMemcpySrcAccessOrderInvalid = 0, hipMemcpySrcAccessOrderStream = 1,
+    hipMemcpySrcAccessOrderDuringApiCall = 2, hipMemcpySrcAccessOrderAny = 3,
+    hipMemcpySrcAccessOrderMax = 0x7fffffff
+};
+struct hipMemcpyAttributes {
+    hipMemcpySrcAccessOrder srcAccessOrder;
+    hipMemLocation srcLocHint, dstLocHint;
+    unsigned flags;
+};
+enum hipMemcpy3DOperandType {
+    hipMemcpyOperandTypePointer = 1, hipMemcpyOperandTypeArray = 2, hipMemcpyOperandTypeMax = 0x7fffffff
+};
+struct hipOffset3D { size_t x, y, z; };
+struct hipMemcpy3DOperand {
+    hipMemcpy3DOperandType type;
+    union {
+        struct { void* ptr; size_t rowLength, layerHeight; hipMemLocation locHint; } ptr;
+        struct { hipArray_t array; hipOffset3D offset; } array;
+    } op;
+};
+struct hipMemcpy3DBatchOp {
+    hipMemcpy3DOperand src, dst;
+    hipExtent extent;
+    hipMemcpySrcAccessOrder srcAccessOrder;
+    unsigned flags;
+};
 enum hipMemAllocationType {
     hipMemAllocationTypeInvalid = 0, hipMemAllocationTypePinned = 1,
     hipMemAllocationTypeManaged = 2, hipMemAllocationTypeUncached = 0x40000000,
@@ -686,6 +718,11 @@ hipError_t hipStreamGetFlags(hipStream_t stream, unsigned* flags);
 hipError_t hipStreamDestroy(hipStream_t stream);
 hipError_t hipStreamSynchronize(hipStream_t stream);
 hipError_t hipStreamQuery(hipStream_t stream);
+hipError_t hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t count,
+                               hipMemcpyAttributes* attrs, size_t* indices, size_t numAttrs,
+                               size_t* failIdx, hipStream_t stream = nullptr);
+hipError_t hipMemcpy3DBatchAsync(size_t count, hipMemcpy3DBatchOp* ops, size_t* failIdx,
+                                 unsigned long long flags, hipStream_t stream = nullptr);
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind,
                           hipStream_t stream = nullptr);
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream = nullptr);

@@ -34,6 +34,7 @@ ctest --test-dir build --output-on-failure
 ./build/heat3d
 ./build/receiver
 ./build/int4_search
+./build/int8_conv
 ./build/transport
 ./build/spectral
 ./build/register_volume
@@ -119,6 +120,10 @@ per word. It replays changing queries against 1,031 database rows and
 checks every score against unpacked integer arithmetic. The
 [channel estimator](examples/complex_channel.py) uses complex rank-one
 updates to recover a simulated link from 48 pilot signals.
+[INT8 convolution](examples/int8_conv.hip) uploads images and filters in
+one batch, packs 13 channels into four words and checks every output.
+[Complex covariance](examples/complex_covariance.py) estimates the
+arrival angle of a wave from 64 snapshots of a 33-sensor array.
 
 ## Supported paths
 
@@ -134,6 +139,8 @@ updates to recover a simulated link from 48 pilot signals.
   runtime compilation. The [HIPRTC library client](tests/rtc_library.cpp)
   compiles two kernels, discovers their argument layouts and launches
   through both a kernel handle and a packed parameter buffer.
+  [Batched copies](tests/batch_copy.cpp) move independent spans and
+  padded 3D regions, including graph capture and replay.
   [Driver copies](tests/driver_volume.cpp) transfer pitched regions with
   independent plane strides. [Driver graph nodes](tests/driver_graph.cpp)
   support editing copy regions after instantiation.
@@ -166,7 +173,8 @@ updates to recover a simulated link from 48 pilot signals.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for real and complex FP32 vector operations, banded products,
-  complex rank-one updates, strided batched GEMV, symmetric rank-k and rank-2k updates,
+  complex and Hermitian rank-one updates, strided batched GEMV,
+  symmetric rank-k and rank-2k updates,
   matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.

@@ -3082,6 +3082,140 @@ hipMemcpy3DParms linearCopy(void* dst, const void* src, size_t bytes, hipMemcpyK
 }
 } // namespace
 
+namespace {
+// Normalize the two SDK descriptors before queueing anything. A bad later
+// operand must not leave earlier copies submitted or host bytes modified.
+struct BatchItem {
+    hipMemcpy3DParms params{};
+    Volume dst, src;
+    hipMemcpySrcAccessOrder order = hipMemcpySrcAccessOrderStream;
+    unsigned flags{};
+    size_t index{};
+};
+
+template<class Decode>
+hipError_t copyBatch(size_t count, size_t* failed, hipStream_t stream, Decode decode) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        std::vector<BatchItem> items;
+        bool gpu = true;
+        for (size_t i = 0; i < count; ++i) {
+            auto fail = [&](hipError_t rc) {
+                if (failed) *failed = i;
+                return rc;
+            };
+            BatchItem item;
+            item.index = i;
+            if (auto rc = decode(i, item)) return fail(rc);
+            if (item.flags & ~(hipMemcpyFlagPreferOverlapWithCompute | hipMemcpyFlagExtPreferCE))
+                return fail(hipErrorNotSupported);
+            if (item.order != hipMemcpySrcAccessOrderStream && item.order != hipMemcpySrcAccessOrderAny &&
+                item.order != hipMemcpySrcAccessOrderDuringApiCall) return fail(hipErrorInvalidValue);
+            const auto& p = item.params;
+            auto e = p.extent;
+            if (!e.width || !e.height || !e.depth) continue;
+            auto& d = item.dst;
+            auto& s = item.src;
+            if (!d.bind(r, p.dstPtr, {}, e) || !s.bind(r, p.srcPtr, {}, e))
+                return fail(hipErrorInvalidValue);
+            if (d.span.alloc && d.span.alloc == s.span.alloc &&
+                d.end > s.span.offset && s.end > d.span.offset) return fail(hipErrorInvalidValue);
+            if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) ||
+                e.width % 4 || item.order == hipMemcpySrcAccessOrderDuringApiCall) {
+                if (r.capture) return fail(r.invalidate());
+                gpu = false;
+            }
+            items.push_back(item);
+        }
+        if (items.empty()) return hipSuccess;
+        if (r.capture) {
+            // Keep each copy editable using the normal graph parameter API.
+            auto& graph = *r.capture->data;
+            for (const auto& item : items) {
+                auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemcpy, nullptr);
+                if (auto rc = prepareMemcpy(&item.params)(r, graph, cmd)) {
+                    if (failed) *failed = item.index;
+                    return rc;
+                }
+            }
+            return hipSuccess;
+        }
+        if (!gpu) {
+            // Pageable lifetimes end at return. One wait covers the entire
+            // mixed batch, including all earlier device work.
+            if (auto rc = aurora::synchronize(r.device)) return rc;
+            for (const auto& item : items) {
+                const auto& d = item.dst;
+                const auto& s = item.src;
+                auto e = item.params.extent;
+                for (size_t z = 0; z < e.depth; ++z)
+                    for (size_t y = 0; y < e.height; ++y)
+                        std::memmove(d.data + z * d.slice + y * d.pitch,
+                                     s.data + z * s.slice + y * s.pitch, e.width);
+            }
+            return hipSuccess;
+        }
+        std::vector<aurora::CopyRegion> regions;
+        regions.reserve(items.size());
+        for (const auto& item : items) {
+            const auto& d = item.dst;
+            const auto& s = item.src;
+            auto e = item.params.extent;
+            regions.push_back({d.span.alloc->buffer, s.span.alloc->buffer, d.span.offset, s.span.offset,
+                               e.width, e.height, e.depth, d.pitch, s.pitch, d.slice, s.slice});
+        }
+        if (auto rc = aurora::copyBatch(r.device, r.queue, r.family, regions.data(), regions.size())) return rc;
+        r.mark(stream);
+        return hipSuccess;
+    });
+}
+} // namespace
+
+hipError_t hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t count,
+                               hipMemcpyAttributes* attrs, size_t* indices, size_t numAttrs,
+                               size_t* failed, hipStream_t stream) {
+    if ((count && (!dsts || !srcs || !sizes)) || numAttrs > count ||
+        (numAttrs && (!attrs || !indices || indices[0]))) return record(hipErrorInvalidValue);
+    for (size_t j = 1; j < numAttrs; ++j)
+        if (indices[j] <= indices[j - 1] || indices[j] >= count) return record(hipErrorInvalidValue);
+    size_t group = 0;
+    return copyBatch(count, failed, stream, [&](size_t i, BatchItem& item) {
+        if (numAttrs) {
+            if (group + 1 < numAttrs && i == indices[group + 1]) ++group;
+            item.order = attrs[group].srcAccessOrder;
+            item.flags = attrs[group].flags;
+        }
+        item.params = linearCopy(dsts[i], srcs[i], sizes[i], hipMemcpyDefault);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipMemcpy3DBatchAsync(size_t count, hipMemcpy3DBatchOp* ops, size_t* failed,
+                                 unsigned long long flags, hipStream_t stream) {
+    if (flags || (count && !ops)) return record(hipErrorInvalidValue);
+    return copyBatch(count, failed, stream, [&](size_t i, BatchItem& item) {
+        const auto& op = ops[i];
+        if (op.src.type == hipMemcpyOperandTypeArray || op.dst.type == hipMemcpyOperandTypeArray)
+            return hipErrorNotSupported;
+        if (op.src.type != hipMemcpyOperandTypePointer || op.dst.type != hipMemcpyOperandTypePointer)
+            return hipErrorInvalidValue;
+        auto operand = [&](const hipMemcpy3DOperand& value) {
+            const auto& p = value.op.ptr;
+            const auto pitch = p.rowLength ? p.rowLength : op.extent.width;
+            const auto rows = p.layerHeight ? p.layerHeight : op.extent.height;
+            return make_hipPitchedPtr(p.ptr, pitch, pitch, rows);
+        };
+        item.params.dstPtr = operand(op.dst);
+        item.params.srcPtr = operand(op.src);
+        item.params.extent = op.extent;
+        item.params.kind = hipMemcpyDefault;
+        item.order = op.srcAccessOrder;
+        item.flags = op.flags;
+        return hipSuccess;
+    });
+}
+
 static auto prepareHost(const hipHostNodeParams* params) {
     return [params](Runtime&, Graph&, Command& command) {
         if (!params || !params->fn) return hipErrorInvalidValue;

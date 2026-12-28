@@ -913,6 +913,28 @@ __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
     }
 }
 
+// The imaginary diagonal is implicitly zero on input. Never feed its
+// storage into the arithmetic, even if it contains a NaN.
+__global__ void cher_kernel(unsigned n, unsigned upper, float hostAlpha, const float* coefficient,
+    unsigned p0, unsigned device, const float2* x, unsigned x0, unsigned incx,
+    float2* a, unsigned a0, unsigned lda) {
+    float alpha = device != 0u ? coefficient[p0] : hostAlpha;
+    if (alpha == 0.0f) return;
+    for (unsigned j = blockIdx.y * blockDim.y + threadIdx.y; j < n; j += gridDim.y * blockDim.y) {
+        float2 v = x[x0 + j * incx];
+        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+            if (upper != 0u ? i <= j : i >= j) {
+                float2 u = x[x0 + i * incx];
+                unsigned pos = a0 + i + j * lda;
+                float2 old = a[pos];
+                float real = old.x + alpha * (u.x * v.x + u.y * v.y);
+                float imag = i == j ? 0.0f : old.y + alpha * (u.y * v.x - u.x * v.y);
+                a[pos] = make_float2(real, imag);
+            }
+        }
+    }
+}
+
 // GERC conjugates y before scaling by alpha. Each lane owns one
 // matrix entry and the x and y vectors can share their storage.
 __global__ void cger_kernel(unsigned m, unsigned n, float ax, float ay,
@@ -1441,6 +1463,50 @@ hipblasStatus_t complex_ger(hipblasHandle_t handle, int m, int n, const hipCompl
         vy.base, vy.offset, incy, conjugate ? -1.f : 1.f, va.base, va.offset, lda));
 }
 } // namespace
+
+hipblasStatus_t hipblasCher(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                            const float* alpha, const hipComplex* x, int incx,
+                            hipComplex* a, int lda) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    if (n < 0 || !incx || lda < std::max(1, n)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    float scale = device ? 0.f : *alpha;
+    if (!device && scale == 0) return HIPBLAS_STATUS_SUCCESS;
+    View p{};
+    if (device) {
+        if (!view(alpha, 0, p)) return HIPBLAS_STATUS_INVALID_VALUE;
+        if (!x || !a) {
+            hipStreamCaptureStatus capture;
+            auto err = hipStreamIsCapturing(ctx->stream, &capture);
+            if (err != hipSuccess) return status(err);
+            if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+            auto rc = scalar(handle, alpha, scale);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            return scale == 0 ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+        }
+    }
+    ComplexView vx, va;
+    const auto last = last_element(n, n, lda);
+    if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
+    const int64_t end = va.offset + last;
+    TypedVectorRange<hipComplex> input(vx, n, incx);
+    if (vx.base == va.base && input.first <= end && va.offset <= input.last)
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    // A real scalar can alias either component of a complex matrix entry.
+    if (device && static_cast<void*>(p.base) == va.base &&
+        p.offset / 2 >= va.offset && p.offset / 2 <= end)
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!device) p = {reinterpret_cast<float*>(vx.base), 0};
+    dim3 grid(groups(n, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(cher_kernel, grid, dim3(16, 8), 0, ctx->stream,
+        n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), scale, p.base, p.offset, unsigned(device),
+        vx.base, vx.offset, incx, va.base, va.offset, lda));
+}
 
 hipblasStatus_t hipblasCgeru(hipblasHandle_t handle, int m, int n, const hipComplex* alpha,
                              const hipComplex* x, int incx, const hipComplex* y, int incy,

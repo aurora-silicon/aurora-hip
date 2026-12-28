@@ -37,6 +37,14 @@ hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
 hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
                    const std::shared_ptr<Timestamp>& stop, float period, uint32_t validBits);
 
+struct CopyRegion {
+    VkBuffer dst, src;
+    VkDeviceSize dstOffset, srcOffset;
+    size_t width, height, depth, dstPitch, srcPitch, dstSlice, srcSlice;
+};
+hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
+                     const CopyRegion* regions, size_t count);
+
 // The caller checks usage, range and alignment. Null source selects fill.
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,

@@ -509,40 +509,68 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
     return hipSuccess;
 }
 
+// Consecutive regions with the same endpoints share vkCmdCopyBuffer.
+// A fixed staging array bounds CPU scratch even for deep pitched volumes.
+hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
+                     const CopyRegion* regions, size_t count) {
+    return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
+        VkBufferCopy group[64];
+        VkBuffer src{}, dst{};
+        uint32_t used = 0;
+        auto flush = [&] {
+            if (used) vkCmdCopyBuffer(cmd, src, dst, used, group);
+            used = 0;
+        };
+        for (size_t i = 0; i < count; ++i) {
+            auto p = regions[i];
+            if (src != p.src || dst != p.dst) {
+                flush();
+                src = p.src;
+                dst = p.dst;
+            }
+            if (p.depth > 1 && p.srcSlice == p.height * p.srcPitch &&
+                p.dstSlice == p.height * p.dstPitch) {
+                p.height *= p.depth;
+                p.depth = 1;
+            }
+            if (p.srcPitch == p.width && p.dstPitch == p.width) {
+                p.width *= p.height;
+                p.height = 1;
+            }
+            for (size_t z = 0; z < p.depth; ++z) {
+                for (size_t y = 0; y < p.height; ++y) {
+                    group[used++] = {p.srcOffset + z * p.srcSlice + y * p.srcPitch,
+                                     p.dstOffset + z * p.dstSlice + y * p.dstPitch, p.width};
+                    if (used == 64) flush();
+                }
+            }
+        }
+        flush();
+        return hipSuccess;
+    });
+}
+
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
                     size_t spitch, size_t depth, size_t dslice, size_t sslice) {
-    // Flatten contiguous planes first. A tightly packed volume then needs
-    // a single region, while padded planes still share one submission.
-    if (depth > 1 && dslice == rows * dpitch && (!src || sslice == rows * spitch)) {
+    if (src) {
+        const CopyRegion region{dst, src, dstOffset, srcOffset, bytes, rows, depth,
+                                dpitch, spitch, dslice, sslice};
+        return copyBatch(device, queue, family, &region, 1);
+    }
+    if (depth > 1 && dslice == rows * dpitch) {
         rows *= depth;
         depth = 1;
     }
-    if (rows > 1 && dpitch == bytes && (!src || spitch == bytes)) {
+    if (rows > 1 && dpitch == bytes) {
         bytes *= rows;
         rows = 1;
     }
     return enqueue(device, queue, family, [&](Launch&, VkCommandBuffer cmd) {
-        if (src) {
-            VkBufferCopy regions[64];
-            uint32_t count = 0;
-            for (size_t z = 0; z < depth; ++z) {
-                for (size_t row = 0; row < rows; ++row) {
-                    regions[count++] = {srcOffset + z * sslice + row * spitch,
-                                        dstOffset + z * dslice + row * dpitch, bytes};
-                    if (count == 64) {
-                        vkCmdCopyBuffer(cmd, src, dst, count, regions);
-                        count = 0;
-                    }
-                }
-            }
-            if (count) vkCmdCopyBuffer(cmd, src, dst, count, regions);
-        } else {
-            for (size_t z = 0; z < depth; ++z)
-                for (size_t row = 0; row < rows; ++row)
-                    vkCmdFillBuffer(cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
-        }
+        for (size_t z = 0; z < depth; ++z)
+            for (size_t row = 0; row < rows; ++row)
+                vkCmdFillBuffer(cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
         return hipSuccess;
     });
 }

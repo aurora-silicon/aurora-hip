@@ -583,6 +583,37 @@ The [volume test](../tests/volume_memory.cpp) checks different plane
 strides, partial planes, nonzero offsets and replay after editing the
 original copy parameters.
 
+### Batched transfers
+
+Use `hipMemcpyBatchAsync` for arrays of destination pointers, source
+pointers and byte counts. Pass null attribute arrays with a zero count
+for the portable default. For `hipMemcpy3DBatchAsync` set both operand
+types to `hipMemcpyOperandTypePointer`. Width and row length count bytes.
+Layer height counts rows. Zero row length or layer height selects the
+corresponding extent. Use `hipMemcpySrcAccessOrderStream` for ordinary
+stream ordering and zero for the batch flags.
+
+Keep operations in one batch independent. A destination must not overlap
+a source or another destination, including across entries. Multiple
+copies may read the same source. Aurora validates descriptors and bounds
+on tracked allocations before changing memory. An invalid element reports
+its zero-based index through `failIdx` when provided. The caller remains
+responsible for the bounds and lifetime of pageable pointers.
+
+Outside capture, an aligned batch of device-accessible ranges uses one
+Vulkan submission. Up to 64 consecutive regions sharing the same two
+buffers fit in one copy command. During capture each nonempty transfer
+becomes an editable memcpy node. A batch containing a pageable pointer,
+misaligned transfer or source required during the API call finishes
+synchronously and invalidates active capture.
+
+Aurora accepts optional attribute groups whose start indices increase
+from zero. Stream and any-order sources follow stream order. Location
+and engine preferences are hints on the single queue. Array operands,
+swaps and indirect pointers are unsupported. The [batch client](../tests/batch_copy.cpp)
+checks partial-batch errors and replay. The [C ABI test](../tests/test_batch_regions.py)
+varies pitches and plane heights independently and verifies padding.
+
 ### Driver copy descriptors
 
 Use `hip_Memcpy2D` with `hipMemcpyParam2D`, `hipMemcpyParam2DAsync` or

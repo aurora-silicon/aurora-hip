@@ -49,6 +49,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasCher` | Complex FP32 A += αxxᴴ for a Hermitian matrix and real α | Signed, nonzero |
 | `hipblasCgeru` | Complex FP32 A += αxyᵀ | Signed, nonzero |
 | `hipblasCgerc` | Complex FP32 A += αxyᴴ | Signed, nonzero |
 | `hipblasCgemv` | Complex FP32 y = α op(A)x + βy | Signed, nonzero |
@@ -84,7 +85,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GBMV, GEAM,
   TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, SBMV, SPMV, SPR, SPR2,
-  CSCAL, CAXPY, CGEMV, CGERU, CGERC and SROT can read device coefficients
+  CSCAL, CAXPY, CGEMV, CGERU, CGERC, CHER and SROT can read device coefficients
   directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -695,6 +696,29 @@ The CUDA adapter exposes `cublasCscal`, `cublasCaxpy`, `cublasCdotu`,
 `cublasCdotc` and `cublasScnrm2`. [The vector tests](../tests/cvector.cpp)
 use double-precision CPU references, signed increments, padded storage,
 large and small norms, and graph replay with changing coefficients.
+
+## Hermitian FP32 rank-one updates
+
+`hipblasCher` adds **αxxᴴ** to the selected triangle of an n × n
+column-major Hermitian matrix. Supply a real `float` coefficient and
+`hipComplex` elements for x and A. Use `lda >= max(1, n)` and a signed
+nonzero vector increment in complex elements. Keep x and the device
+coefficient separate from the matrix span, including column padding.
+
+```cpp
+// Update the lower triangle with a reversed input vector.
+const float alpha = 0.5f;
+auto status = hipblasCher(handle, HIPBLAS_FILL_MODE_LOWER, n,
+                          &alpha, x, -1, a, lda);
+```
+
+Each nonzero update ignores the previous imaginary diagonal and writes
+zero there. The opposite triangle and padding remain untouched. A zero
+coefficient leaves the whole matrix unchanged. Host α is recorded by
+value during graph capture. Device α is read on every replay, so keep
+valid x and A buffers even when capturing with zero α. The
+[Hermitian tests](../tests/hermitian.cpp) exercise both triangles,
+poisoned diagonal storage and successive graph updates.
 
 ## Complex FP32 rank-one updates
 

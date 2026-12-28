@@ -1740,6 +1740,34 @@ class Frontend(unittest.TestCase):
         plain, _ = hipvk.shader(args, 'out[0] = 0u;')
         self.assertNotIn('hipvk_mixed_dot', plain)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_byte_dot(self, compile_shader):
+        source = (Path(__file__).parent / 'device_ops.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('hipvk_make_char4(ivec4 v)', code)
+            self.assertIn('hipvk_make_uchar4(uvec4 v)', code)
+            self.assertEqual(code.count('bitfieldExtract(v, 0, 8)'), 2)
+            self.assertEqual(code.count('hipvk_dot_sum(p.x + p.y + p.z + p.w'), 2)
+            self.assertNotIn('f16vec2', code)
+            self.assertNotIn('#extension', code)
+        args = hipvk.arguments('int* out')
+        code, _ = hipvk.shader(args, """
+            int i = 0;
+            char4 a = make_char4(i++, -128, 0, 127);
+            out[0] = amd_mixed_dot(a, make_char4(1, 2, 3, 4), 0, true);
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        plain, _ = hipvk.shader(args, 'out[0] = amd_mixed_dot(1, 2, 3, false);')
+        self.assertNotIn('hipvk_char4', plain)
+        for name in ('char4', 'uchar4'):
+            with self.assertRaisesRegex(ValueError, 'unsupported kernel argument'):
+                hipvk.arguments(f'{name}* input')
+            for params in ('1, 2, 3', '1, 2, 3,', '1, 2, 3, 4, 5'):
+                with self.assertRaisesRegex(ValueError, 'four byte components'):
+                    hipvk.shader(args, f'{name} a = make_{name}({params});')
+
     def test_mixed_dot_half_features(self):
         code, info = hipvk.shader(hipvk.arguments('int* x'),
                                   'x[0] = amd_mixed_dot(x[0], x[1], 0, false);')
