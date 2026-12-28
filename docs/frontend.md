@@ -638,6 +638,9 @@ Subnormal handling still depends on the Vulkan device.
 
 `sincosf(x, &s, &c)` evaluates its angle in radians once and writes
 the sine and cosine to two distinct writable local `float` variables.
+The helper evaluates the magnitude and restores the sine sign using
+the input sign bit. For |x| < 2⁻¹², the sine is x to FP32 precision. This
+avoids losing tiny negative angles during device argument reduction.
 Declare the variables before the call. Device buffer addresses, array
 elements and general pointer expressions are unsupported as destinations.
 

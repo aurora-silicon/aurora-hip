@@ -189,8 +189,12 @@ SPECIAL_MATH = {
         s = uintBitsToFloat(0x7fc00000u);
         c = s;
     } else {
-        s = mag == 0u ? x : sin(x);
-        c = cos(x);
+        // Reduce only nonnegative angles. Some devices round a tiny
+        // negative input to a full turn, losing the entire sine.
+        float angle = abs(x);
+        float value = angle < 0.000244140625 ? angle : sin(angle);
+        s = uintBitsToFloat(floatBitsToUint(value) ^ (floatBitsToUint(x) & 0x80000000u));
+        c = cos(angle);
     }
 }""",
     'copysignf': """float hipvk_copysignf(float x, float y) {
