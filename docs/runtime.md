@@ -65,6 +65,8 @@ Use `hipMallocAsync(&p, bytes, stream)` before the first use of `p` and
 to order both the first use and the final free. The [two-stream client](../tests/async_alloc.hip)
 sends a buffer to a consumer and waits for the consumer's copy before
 freeing the source. No CPU wait is required between those operations.
+The [concurrent pool client](../tests/pool_threads.cpp) uses four host threads
+with independent streams and checks every copied byte while trimming idle blocks.
 
 Aurora allocates coherent Vulkan storage on the host and returns the
 pointer immediately. Free removes the pointer from the live allocation

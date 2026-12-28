@@ -91,6 +91,7 @@ def main():
             ('tests/fast_math.hip', []),
             ('tests/compiler_guard.hip', []),
             ('tests/memory_info.cpp', []),
+            ('tests/pool_threads.cpp', []),
             ('tests/async_alloc.hip', []), ('tests/funnel.hip', []),
             ('tests/sbmv.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/conversions.hip', []), ('tests/gbmv.cpp', ['-lhipblas', '-lrocblas']),
