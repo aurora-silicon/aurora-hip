@@ -945,3 +945,45 @@ An application compiled against the 8918d47 header read matching UUIDs
 from the new shared library without modifying the 128-byte trailing guard.
 The runtime test also checked that legacy attribute 88 still queries warp
 size while new clients use 88 for pool support.
+
+### December 28, 2026 – private pools, shared arrays and triangular bands
+
+At f7d8640 M4 and M5 Max each passed 166 programs, five capability
+overrides, live HIPRTC and 93 mapped tests on daily41 with Vulkan Aurora
+2084903cff9. Each decoder matched 282 tokens in FP32 and Q4. M1 and
+M5 Ultra remained reserved. No performance comparisons were taken.
+
+The [pool client](../tests/pools.cpp) exercised explicit and current-pool
+selection, allocation limits and destruction with outstanding buffers.
+Framework compared pool property sizes, offsets and selected enums with
+the installed AMD headers. Both layouts used 88 bytes for pool properties.
+With memory budgets disabled, 128 additional two-pool cycles on Framework
+returned available bytes to baseline. A failed allocation in a capped
+pool left the other pool's idle reservation intact. All 256 handles
+were distinct.
+
+At dea0a3e the [threaded test](../tests/pool_threads.cpp) alternated
+between a shared pool and four private pools. Aurora destroyed each
+private pool before its worker synchronized. Both Macs passed eight
+consecutive runs. One initial native AMD run exited with signal 11
+during the experiment with early teardown. Its cause is unresolved.
+The AMD branch now synchronizes before destroying the private pool and
+passed 16 consecutive runs. This does not establish early teardown
+compatibility on AMD.
+
+The [dynamic alias test](../tests/shared_alias.hip) shared a byte base
+across four declarations and three launch sizes. The [atomic test](../tests/shared_atomic.hip)
+verified 4,864 prior values returned by contending FP32 adds, plus final
+totals after a barrier. Both HIPRTC images passed Vulkan 1.1 validation.
+
+The [beam example](../examples/banded_cholesky.py) checked six moving
+loads on 193 nodes against an independent dense FP64 solve. Both Macs
+reported maximum absolute displacement error 1.31e-7 and maximum residual
+2.91e-7. A separate Framework test with seed 21892 checked 172,128
+entries across 112 graph replays with orders through 2,049. Maximum
+absolute errors were below 2.95e-6 for products and 2.74e-6 for solves.
+
+Framework passed 163 static and 227 shared tests at f7d8640 and again
+at dea0a3e with the expanded concurrent pool test. The native
+AMD gfx1151 batch passed 34 syntax checks and 91 executions. The shared
+FP32 atomic client also passed separately on AMD.
