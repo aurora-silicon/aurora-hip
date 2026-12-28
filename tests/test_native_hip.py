@@ -17,7 +17,8 @@ def main():
     # other implementations, so only compile-check their SDK signatures.
     for source in ('tests/scan.cpp', 'tests/miopen.cpp', 'tests/softmax.cpp',
                    'tests/primitive_reduce.cpp', 'tests/select.cpp', 'tests/activation.cpp',
-                   'tests/pooling.cpp', 'tests/spmm.cpp', 'tests/cgemm.cpp'):
+                   'tests/pooling.cpp', 'tests/spmm.cpp', 'tests/cgemm.cpp',
+                   'tests/trsm.cpp', 'tests/solver.cpp'):
         subprocess.run([*flags, '-fsyntax-only', root / source], check=True)
     with tempfile.TemporaryDirectory(prefix='native-hip-') as directory:
         # Keep native runtime caches and artifacts private to this run.
@@ -26,8 +27,9 @@ def main():
             ('examples/vector_add.hip', []), ('examples/attention.hip', []),
             ('tests/vectors.hip', []), ('tests/templates.hip', []),
             ('tests/bits.hip', []),
-            ('tests/packed.hip', []),
+            ('tests/packed.hip', []), ('tests/bfloat.hip', []),
             ('examples/mlp.hip', ['-lhipblas']),
+            ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipblas', '-lhipsparse']),
             ('examples/diffusion.cpp', ['-lhipsparse']),
             ('examples/spectral.cpp', ['-lhipblas', '-lhipfft']),

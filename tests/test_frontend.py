@@ -153,6 +153,53 @@ class Frontend(unittest.TestCase):
         self.assertRegex(host, r'0, false, true, 0u,\s*true, 0u, 0u,\s*0u, 0u\);')
         self.assertRegex(host, r'0, false, true, 0u,\s*false, 0u, 0u,\s*0u, 0u\);')
 
+    def test_bfloat_storage_capabilities(self):
+        kernels = []
+
+        def inspect(name, args, words, info):
+            # OpCapability 4433 permits 16-bit storage. The runtime does
+            # not enable Int16 arithmetic (22), and BF16 needs no Float16 (9).
+            pos = 5
+            capabilities = set()
+            while pos < len(words):
+                if words[pos] & 0xffff == 17:
+                    capabilities.add(words[pos + 1])
+                pos += words[pos] >> 16
+            self.assertIn(4433, capabilities)
+            self.assertTrue(capabilities.isdisjoint({9, 22}), capabilities)
+            kernels.append((name, info.half_mask, info.needs_half))
+
+        hipvk.compile_kernels((Path(__file__).parent / 'bfloat.hip').read_text(), inspect)
+        self.assertEqual(kernels, [('compress', 2, True), ('expand', 1, True), ('scale_bf', 1, True)])
+
+    def test_bfloat_constructors_and_mixed_storage(self):
+        source = """
+            __global__ void mixed(hip_bfloat16* out, const half* in, unsigned* index) {
+                unsigned i = threadIdx.x;
+                hip_bfloat16 x = out[index[i]];
+                float sum = float(x) + __half2float(in[i]) + float(i);
+                out[i] = hip_bfloat16(sum);
+            }
+            __global__ void local_only(float* values) {
+                __hip_bfloat16 x = __float2bfloat16_rn(values[0]);
+                values[0] = __bfloat162float(x);
+            }
+        """
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((info.half_mask, info.needs_half)))
+        self.assertEqual(kernels, [(3, True), (0, False)])
+
+    def test_bfloat_limits(self):
+        for source, error in [
+            ('__global__ void f(float* out, hip_bfloat16 x) {}', 'bfloat16 parameters'),
+            ('__global__ void f(float* out) { __shared__ __hip_bfloat16 x[2]; }', 'bfloat16 shared'),
+            ('__global__ void f(const hip_bfloat16* x) { x[0] = x[1]; }', 'writable|Clang rejected'),
+            ('__global__ void f(hip_bfloat16* x) { x[0] = x[1] + x[2]; }', 'glslc|Clang rejected'),
+        ]:
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, error):
+                hipvk.translate(source)
+
     def test_packed_half_runtime_layout(self):
         source = (Path(__file__).parent / 'packed.hip').read_text()
         kernels = []

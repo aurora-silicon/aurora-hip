@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from aurora_activation import activation
 from aurora_attention import attention, compatible
 from aurora_conv import conv2d
+import aurora_linalg as la
 from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
@@ -27,6 +28,32 @@ def _eligible(*args, dtype=torch.float32):
         and not x.is_nested and all(d <= 2**31 - 1 for d in x.shape)
         for x in args if x is not None
     )
+
+
+def _square(a):
+    return (_eligible(a) and a.ndim == 2 and 0 < a.size(0) <= 256
+            and a.size(0) == a.size(1))
+
+
+def _cholesky(input, *, upper=False):
+    if _square(input):
+        return la.cholesky(input, upper)
+    return torch.linalg.cholesky(input, upper=upper)
+
+
+def _solve(input, input2, upper=False):
+    if (_square(input2) and _eligible(input) and input.ndim == 2
+            and input.size(0) == input2.size(0) and input.numel()):
+        return la.cholesky_solve(input, input2, upper)
+    return torch.cholesky_solve(input, input2, upper=upper)
+
+
+def _triangular(A, B, *, upper, left=True, unitriangular=False):
+    if (_square(A) and _eligible(B) and B.ndim == 2 and B.numel()
+            and B.size(0 if left else 1) == A.size(0)):
+        return la.triangular(A, B, upper, left, unitriangular)
+    return torch.linalg.solve_triangular(A, B, upper=upper, left=left,
+                                         unitriangular=unitriangular)
 
 
 def _product_eligible(a, b):
@@ -211,6 +238,10 @@ def _aten_log_softmax(self, dim, half_to_float):
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
     **FFT_FUNCTIONS,
+    torch.linalg.cholesky: _cholesky, torch.ops.aten.linalg_cholesky.default: _cholesky,
+    torch.cholesky_solve: _solve, torch.ops.aten.cholesky_solve.default: _solve,
+    torch.linalg.solve_triangular: _triangular,
+    torch.ops.aten.linalg_solve_triangular.default: _triangular,
     F.max_pool2d: _max_pool, torch.max_pool2d: _max_pool,
     torch.ops.aten.max_pool2d.default: _max_pool,
     torch.ops.aten.max_pool2d_with_indices.default: _max_indices,
@@ -236,6 +267,8 @@ _METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},
+    _triangular: {'A', 'B', 'upper', 'left', 'unitriangular'},
     **{fn: {"input", "dim", "norm", "s" if fn.__name__.endswith("2") else "n"}
        for fn in FFT_FUNCTIONS.values()},
     _max_pool: {'input', 'kernel_size', 'stride', 'padding', 'dilation', 'ceil_mode', 'return_indices'},

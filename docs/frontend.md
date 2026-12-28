@@ -319,6 +319,40 @@ Arithmetic uses native FP16 precision. By-value pair arguments, shared
 pair arrays and pair atomics are unsupported. See the
 [packed half test](../tests/packed.hip) for subview and rounding checks.
 
+## Bfloat16
+
+Include `<hip/hip_bf16.h>` for `__hip_bfloat16`, `__float2bfloat16`
+and `__bfloat162float`. The older `<hip/hip_bfloat16.h>` spelling
+provides `hip_bfloat16`. Aurora uses the same two-byte representation
+for both types. Explicitly widen to `float` for arithmetic and narrow
+the result for storage.
+
+```cpp
+__global__ void scale_bf(__hip_bfloat16* values, float gain, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = __bfloat162float(values[i]);
+        values[i] = __float2bfloat16(x * gain);
+    }
+}
+```
+
+The constructors `float(x)` and `hip_bfloat16(x)` or `__hip_bfloat16(x)`
+perform the same widening and narrowing. Narrowing rounds to nearest
+with ties to even and preserves NaNs as quiet NaNs. Widening restores
+the BF16 bits to the high half of the FP32 word. The Aurora header
+also accepts `__float2bfloat16_rn`.
+
+BF16 buffers use the same two-byte alignment, subview offsets, pointer
+mask and `hasHalf` runtime check as scalar half buffers. The shader uses
+16-bit storage and 32-bit integer operations for conversion. It requires
+neither native BF16 arithmetic nor Vulkan `shaderInt16`. A kernel with
+only local BF16 values and ordinary FP32 buffers can run without the
+half feature. Use simple indexed assignments for stores. By-value BF16
+kernel parameters, shared BF16 arrays, atomics and direct BF16 arithmetic
+are unsupported. See the [BF16 test](../tests/bfloat.hip) for bitwise
+conversion checks and odd-element subviews.
+
 ## Scalar device functions
 
 Define a helper before its first use in the same input file. Helpers can

@@ -16,6 +16,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
+| `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
 | `hipblasCgemm` | Complex FP32 matrix multiplication | Column-major matrices |
@@ -38,14 +39,14 @@ with `hipblasDestroy` to release any temporary reduction storage.
 - `HIPBLAS_OP_N` keeps the matrix order. `HIPBLAS_OP_T` and `HIPBLAS_OP_C`
   both transpose real matrices. A zero β skips the old output value. A zero α
   skips the input matrices, and a zero inner dimension in GEMM skips α too.
-  Do not overlap output and input views, except for the in-place SCAL
-  operation or identical SAXPY vectors.
+  Do not overlap output and input views, except for in-place SCAL,
+  the right-hand side of TRSM or identical SAXPY vectors.
 - Strided batches use one dispatch with the batch index on the z axis.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Input scalars in
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. Except for TRSM, input scalars in
   device mode are copied to the host and the stream is synchronized to
   prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
@@ -85,6 +86,54 @@ each vector as a single column and GER uses a reduction length of one.
 [The tests](../tests/gemv.cpp) compare both HIP and CUDA entry points
 with independent CPU references, including signed increments, padded
 storage, subviews, broadcasts, scalar pointer modes and error cases.
+
+## FP32 triangular solves
+
+`hipblasStrsm` overwrites an M × N matrix B with the solution X. The
+triangular matrix A and B use column-major storage. Choose the side
+according to the equation you want to solve.
+
+| Side | Equation | Size of A | Independent systems |
+| --- | --- | --- | --- |
+| `HIPBLAS_SIDE_LEFT` | op(A) X = α B | M × M | N columns |
+| `HIPBLAS_SIDE_RIGHT` | X op(A) = α B | N × N | M rows |
+
+For example, solve a lower triangular system with three right-hand sides
+using a handle in host pointer mode.
+
+```cpp
+const float alpha = 1.0f;
+auto result = hipblasStrsm(handle, HIPBLAS_SIDE_LEFT, HIPBLAS_FILL_MODE_LOWER,
+                            HIPBLAS_OP_N, HIPBLAS_DIAG_NON_UNIT, m, 3,
+                            &alpha, a, lda, b, ldb);
+```
+
+The fill mode describes A as stored, before applying the transpose.
+`HIPBLAS_OP_T` and `HIPBLAS_OP_C` both transpose FP32 inputs. Select
+`HIPBLAS_DIAG_UNIT` to treat every diagonal entry as one without reading
+it. The opposite triangle is never read. For a non-unit diagonal, supply
+a nonsingular matrix. The routine does not check for zero pivots.
+
+Use `lda` at least the order of A and `ldb` at least M, with both at least
+one. The allocation spans of A and B must be disjoint, including internal
+padding. The GPU assigns each system to one invocation and performs
+forward or backward substitution using previously solved entries of B.
+No temporary allocation is required. A zero α writes zeros without
+reading the previous B contents or the entries of A.
+
+Select a stream with `hipblasSetStream` before capture. Host α is fixed at
+capture time. A device α is read by the solve kernel on each replay and
+must be disjoint from B. Keep all device operands live through the last
+replay. A null A is accepted when host α is zero. If A is null and α is
+a device pointer, the library waits for the scalar to verify that it is
+zero. This special case is unavailable during capture.
+
+The CUDA adapter exposes `cublasStrsm` and the corresponding side, fill
+and diagonal enums. [The triangular solve tests](../tests/trsm.cpp)
+construct B from known solutions using double-precision CPU products
+and check all 24 side, triangle, transpose and diagonal combinations.
+They also cover padding, unused entries filled with NaNs, device
+coefficients and graph replay.
 
 ## Complex FP32 matrix multiplication
 
@@ -146,13 +195,30 @@ accumulation and scaling all use FP32. Only an FP16 output is narrowed.
 | `HIP_R_32F` | `HIP_R_32F` | Standard SGEMM path |
 | `HIP_R_16F` | `HIP_R_32F` | `hasHalf` |
 | `HIP_R_16F` | `HIP_R_16F` | `hasHalf` |
+| `HIP_R_16BF` | `HIP_R_32F` | `hasHalf` |
+
+For BF16 matrices, store A and B as `hipblasBfloat16` or
+`__hip_bfloat16`. Each entry occupies two bytes. The kernel widens both
+operands to FP32 before multiplication and writes FP32 output. This path
+uses the runtime's 16-bit storage support and requires no native BF16
+arithmetic. Use host coefficients for graph capture.
+
+```cpp
+const float alpha = 1.0f, beta = 0.0f;
+auto result = hipblasGemmEx(handle, HIPBLAS_OP_N, HIPBLAS_OP_N, m, n, k,
+                            &alpha, a, HIP_R_16BF, lda, b, HIP_R_16BF, ldb,
+                            &beta, c, HIP_R_32F, ldc,
+                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+```
 
 Other combinations, including mismatched A and B types, unsupported
 compute modes and other algorithms, return `HIPBLAS_STATUS_NOT_SUPPORTED`.
 Batch strides count elements of the corresponding matrix type. For example,
-a stride of eight is 16 bytes for an FP16 input and 32 bytes for an FP32
-output. [The GemmEx test](../tests/gemm_ex.cpp) checks both coefficient
+a stride of eight is 16 bytes for an FP16 or BF16 input and 32 bytes for
+an FP32 output. [The GemmEx test](../tests/gemm_ex.cpp) checks both coefficient
 locations, subviews, leading dimensions, broadcasting and type errors.
+It also replays a captured BF16 product whose factors exceed the FP16
+exponent range and whose sum needs FP32 accumulation.
 
 ## Training example
 

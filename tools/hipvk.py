@@ -30,6 +30,22 @@ VECTOR_TYPE = '|'.join(VECTORS)
 # Packed half2 has the same four-byte stride as a scalar float.
 MASKED_VECTOR_TYPES = set(VECTORS.values()) - {'f16vec2'}
 HALF = ('half', '__half')
+BFLOAT = ('hip_bfloat16', '__hip_bfloat16')
+BFLOAT_TYPE = '|'.join(BFLOAT)
+# Only storage accesses use 16-bit integers. Locals hold raw bits inside
+# a struct so arithmetic requires an explicit conversion to float.
+BFLOAT_GLSL = '''struct hipvk_bf { uint bits; };
+hipvk_bf hipvk_bf_rn(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u)
+        return hipvk_bf((u >> 16u) | 0x40u);
+    return hipvk_bf((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float hipvk_bf_float(hipvk_bf x) { return uintBitsToFloat(x.bits << 16u); }
+float hipvk_bf_float(int x) { return float(x); }
+float hipvk_bf_float(uint x) { return float(x); }
+float hipvk_bf_float(bool x) { return float(x); }
+float hipvk_bf_float(float x) { return x; }'''
 HALF_CONVERSIONS = {
     '__half2float': 'float', '__float2half': 'hipvk_half_rn', '__float2half_rn': 'hipvk_half_rn',
 }
@@ -91,7 +107,7 @@ DEVICE_SIGNATURE = re.compile(
     rf'({TYPE})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
 )
 SHARED = re.compile(
-    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{VECTOR_TYPE})\s+({IDENT})'
+    rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})'
     rf'((?:\s*\[\s*(?:[1-9]\d*[uU]?)?\s*\])+)\s*;'
 )
 # HIP's first-set position is one-based. GLSL returns -1 for zero in
@@ -114,7 +130,7 @@ MATH = {
     'ceilf': 'ceil', 'fminf': 'min', 'fmaxf': 'max', 'fmaf': 'fma',
 }
 ARGUMENT = re.compile(
-    rf'(?:(const)\s+)?({TYPE}|half|__half|{VECTOR_TYPE})\b\s*(\*)?\s*({IDENT})'
+    rf'(?:(const)\s+)?({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\b\s*(\*)?\s*({IDENT})'
 )
 ATOMICS = {
     'atomicAdd': 'atomicAdd', 'atomicSub': 'atomicAdd',
@@ -166,6 +182,8 @@ class KernelInfo:
 def shader_type(kind):
     if kind in VECTORS:
         return VECTORS[kind]
+    if kind in BFLOAT:
+        return 'uint16_t'
     if kind in HALF:
         return 'float16_t'
     return kind if kind in ('float', 'int') else 'uint'
@@ -181,11 +199,13 @@ def arguments(params, *, helper=False):
         if not match:
             raise ValueError(f'unsupported kernel argument {declaration!r}')
         const, kind, pointer, name = match.groups()
+        if kind in BFLOAT and not pointer:
+            raise ValueError('bfloat16 parameters must be pointers')
         if kind in HALF and not pointer:
             raise ValueError('half parameters must be pointers')
         if kind in VECTORS and not pointer:
             raise ValueError('vector parameters must be pointers')
-        if (name == 'warpSize' or name in HALF or name in VECTORS or name in BUILTINS or
+        if (name == 'warpSize' or name in HALF + BFLOAT or name in VECTORS or name in BUILTINS or
                 name.startswith('hipvk_') or any(a.name == name for a in result)):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
@@ -201,7 +221,7 @@ def validate_source(prefix, kernel):
     """Reject code whose meaning depends on a preprocessing step we skip."""
     if '#' in kernel or '\\\n' in kernel:
         raise ValueError('preprocessing inside a kernel is unsupported')
-    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|{VECTOR_TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
+    if re.search(rf'\(\s*(?:const\s+)?(?:{TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE}|double|short|long|char)\s*\**\s*\)', kernel):
         raise ValueError('use constructor conversions such as float(i) instead of C-style casts')
     if re.search(r'\b(?:(?:static|dynamic|const|reinterpret)_cast|sizeof|alignof|decltype|new|delete)\b', kernel):
         raise ValueError('unsupported kernel expression or named cast')
@@ -252,6 +272,11 @@ def clang_preamble():
         'template<class P> __device__ int __all(P);',
         'using __half = _Float16;',
         'using half = __half;',
+        'using __hip_bfloat16 = __bf16;',
+        'using hip_bfloat16 = __hip_bfloat16;',
+        '__device__ float __bfloat162float(__hip_bfloat16);',
+        '__device__ __hip_bfloat16 __float2bfloat16(float);',
+        '__device__ __hip_bfloat16 __float2bfloat16_rn(float);',
         '__device__ float __half2float(__half);',
         '__device__ __half __float2half(float);',
         '__device__ __half __float2half_rn(float);',
@@ -482,7 +507,7 @@ def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
-    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half|{VECTOR_TYPE})\s+({IDENT})\b', body):
+    for local in re.findall(rf'\b(?:float|int|unsigned|uint32_t|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})\b', body):
         if local in storage:
             raise ValueError(f'local variable shadows storage {local}')
     bracket_after = re.compile(r'\s*\[')
@@ -529,8 +554,8 @@ def lower_body(body, storage, helpers=(), masks=None):
             bracket = bracket_after.match(body, match.end())
             if not bracket:
                 raise ValueError(f'kernel pointer {value} requires direct indexing')
+            subscripts.append((len(output), storage[value]))
             output.append(f'v_{value}[{storage[value].offset} + (')
-            subscripts.append(True)
             pos = bracket.end()
             continue
         elif value == '[':
@@ -538,8 +563,22 @@ def lower_body(body, storage, helpers=(), masks=None):
         elif value == ']':
             if not subscripts:
                 raise ValueError('unmatched closing subscript')
-            if subscripts.pop():
+            pointer = subscripts.pop()
+            if pointer:
+                start, buffer = pointer
                 value = ')]'
+                if buffer.shader_type == 'uint16_t':
+                    store = re.compile(r'\s*=(?!=)').match(body, match.end())
+                    if store:
+                        end = body.find(';', store.end())
+                        if end < 0 or buffer.readonly:
+                            raise ValueError('expected a writable bfloat16 element assignment')
+                        rhs = lower_body(body[store.end():end], storage, helpers, masks)
+                        output.append(f')] = uint16_t(({rhs}).bits)')
+                        pos = end
+                        continue
+                    output[start] = 'hipvk_bf(uint(' + output[start]
+                    value += '))'
         elif value in ATOMICS:
             expression, pos = atomic_call(body, match.end(), value, storage, helpers, masks)
             output.append(expression)
@@ -584,6 +623,12 @@ def lower_body(body, storage, helpers=(), masks=None):
             fields = [lower_body(arg, storage, helpers, masks) for arg in args]
             output.append(f'{VECTORS[value[5:]]}({", ".join(fields)})')
             continue
+        elif value in BFLOAT:
+            value = 'hipvk_bf_rn' if re.match(r'\s*\(', body[match.end():]) else 'hipvk_bf'
+        elif value in ('__float2bfloat16', '__float2bfloat16_rn'):
+            value = 'hipvk_bf_rn'
+        elif value == '__bfloat162float':
+            value = 'hipvk_bf_float'
         elif value in HALF:
             value = 'hipvk_half_rn' if re.match(r'\s*\(', body[match.end():]) else 'float16_t'
         elif value in HALF_CONVERSIONS and re.match(r'\s*\(', body[match.end():]):
@@ -628,10 +673,10 @@ def shader(args, body, helpers=None):
     for arg in args:
         if arg.pointer:
             binding = len(storage)
-            if arg.shader_type == 'float16_t' or arg.shader_type in MASKED_VECTOR_TYPES:
+            if arg.shader_type in ('float16_t', 'uint16_t') or arg.shader_type in MASKED_VECTOR_TYPES:
                 if binding >= 32:
                     raise ValueError('typed buffer index exceeds the 32-bit pointer mask')
-                if arg.shader_type == 'float16_t':
+                if arg.shader_type in ('float16_t', 'uint16_t'):
                     half_mask |= 1 << binding
                 elif arg.shader_type.endswith('2'):
                     vec2_mask |= 1 << binding
@@ -655,6 +700,8 @@ def shader(args, body, helpers=None):
     def declare_shared(match):
         nonlocal static_bytes, dynamic
         external, kind, name, dimensions = match.groups()
+        if kind in BFLOAT:
+            raise ValueError('bfloat16 shared arrays are unsupported')
         if kind in HALF:
             raise ValueError('half shared arrays are unsupported')
         if kind in VECTORS:
@@ -690,6 +737,10 @@ def shader(args, body, helpers=None):
     # Place helpers before all bindings to prevent accidental capture.
     lines[2:2] = [code for name, code in helpers.items() if name in used]
     lines.extend(['void main() {', main, '}'])
+    if any('hipvk_bf' in line for line in lines):
+        # Preserve ordinary float constructors in mixed expressions via overloads.
+        lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
+        lines.insert(2, BFLOAT_GLSL)
     packed = {op for line in lines for op in re.findall(r'\bhipvk_pack_(\w+)\s*\(', line)}
     for op in sorted(packed):
         result, params, expr = PACKED_OPS['__' + op]
@@ -721,8 +772,10 @@ def shader(args, body, helpers=None):
             subgroup_ops |= 16  # VK_SUBGROUP_FEATURE_SHUFFLE_BIT
             lines.insert(2, '#extension GL_KHR_shader_subgroup_shuffle : require')
     if needs_half:
-        lines[1:1] = ['#extension GL_EXT_shader_16bit_storage : require',
-                      '#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require']
+        lines.insert(1, '#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require')
+    if needs_half or half_mask:
+        lines.insert(1, '#extension GL_EXT_shader_16bit_storage : require')
+        needs_half = True
     return '\n'.join(lines) + '\n', KernelInfo(
         static_bytes, dynamic, half_mask, needs_half, subgroup_ops, min_warp, vec2_mask, vec4_mask)
 

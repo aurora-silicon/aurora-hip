@@ -25,6 +25,7 @@ ctest --test-dir build --output-on-failure
 ./build/poisson
 ./build/diffusion
 ./build/spectral
+./build/ridge
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```
@@ -36,6 +37,8 @@ backpropagation and gradient updates. It compares the trained network's
 probabilities with a double-precision CPU implementation.
 The [attention example](docs/attention.md) checks tiled online softmax
 with and without causal masking.
+The [ridge regression example](examples/ridge.cpp) fits three targets with
+one Cholesky factorization and checks the gradient in double precision.
 
 Install under a private prefix to try the driver from another project.
 
@@ -58,7 +61,9 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
-  and FP16, FP32 and complex FP32 matrix products.
+  and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
+- [hipSOLVER](docs/solver.md) for FP32 Cholesky factorization and solves
+  with multiple right-hand sides up to matrix order 256.
 - [MIOpen](docs/miopen.md) for FP32 grouped convolutions, pooling, activations, softmax and their gradients.
 - [rocPRIM](docs/scan.md) for device-wide scans, reductions and stable selection.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.

@@ -265,6 +265,36 @@ bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long 
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
+// One invocation performs substitution for one independent right-hand
+// side. Previously solved components stay in B and have a single owner.
+// For right-side solves, the host passes strides for the transposed equation.
+__global__ void strsm_kernel(unsigned order, unsigned systems, const float* a, unsigned a0,
+                             unsigned ar, unsigned ac, float* b, unsigned b0, unsigned step,
+                             unsigned pitch, unsigned lower, unsigned unit, float hostAlpha,
+                             const float* coefficient, unsigned coeff0, unsigned device) {
+    float alpha = device != 0u ? coefficient[coeff0] : hostAlpha;
+    for (unsigned rhs = blockIdx.x * blockDim.x + threadIdx.x; rhs < systems;
+         rhs += blockDim.x * gridDim.x) {
+        unsigned start = b0 + rhs * pitch;
+        for (unsigned i = 0u; i < order; ++i) {
+            unsigned row = lower != 0u ? i : order - 1u - i;
+            unsigned pos = start + row * step;
+            float value = 0.0f;
+            if (alpha != 0.0f) {
+                value = alpha * b[pos];
+                unsigned ai = a0 + row * ar;
+                for (unsigned j = 0u; j < i; ++j) {
+                    unsigned col = lower != 0u ? j : order - 1u - j;
+                    value -= a[ai + col * ac] * b[start + col * step];
+                }
+                if (unit == 0u)
+                    value /= a[ai + row * ac];
+            }
+            b[pos] = value;
+        }
+    }
+}
+
 __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
                              const float* a, unsigned a0, unsigned ar, unsigned ac,
                              const float* b, unsigned b0, unsigned br, unsigned bc,
@@ -368,6 +398,32 @@ __global__ void mixed_gemm_kernel(unsigned m, unsigned n, unsigned k, float alph
                 for (unsigned p = 0u; p < k; ++p)
                     sum += __half2float(a[ai + row * ar + p * ac]) *
                            __half2float(b[bi + p * br + col * bc]);
+                unsigned i = ci + col * ldc + row * cr;
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * c[i];
+                c[i] = result;
+            }
+        }
+    }
+}
+
+// BF16 storage holds the high 16 bits of a float. Widen both operands
+// before multiplying to retain the FP32 exponent range and accumulator.
+__global__ void bf16_gemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
+                             const __hip_bfloat16* a, unsigned a0, unsigned ar, unsigned ac,
+                             const __hip_bfloat16* b, unsigned b0, unsigned br, unsigned bc,
+                             float beta, float* c, unsigned c0, unsigned cr, unsigned ldc,
+                             unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned bi = b0 + batch * sb;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+                float sum = 0.0f;
+                for (unsigned p = 0u; p < k; ++p)
+                    sum += __bfloat162float(a[ai + row * ar + p * ac]) *
+                           __bfloat162float(b[bi + p * br + col * bc]);
                 unsigned i = ci + col * ldc + row * cr;
                 float result = alpha * sum;
                 if (beta != 0.0f) result += beta * c[i];
@@ -594,6 +650,63 @@ hipblasStatus_t hipblasSgemvStridedBatched(
                                      batchCount, strideA, strideX, strideY));
 }
 
+hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
+                             const float* alpha, const float* a, int lda, float* b, int ldb) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || (side != HIPBLAS_SIDE_LEFT && side != HIPBLAS_SIDE_RIGHT) ||
+        (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER) ||
+        (diag != HIPBLAS_DIAG_NON_UNIT && diag != HIPBLAS_DIAG_UNIT))
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    const bool right = side == HIPBLAS_SIDE_RIGHT;
+    const int order = right ? n : m;
+    const int systems = right ? m : n;
+    if (m < 0 || n < 0 || lda < std::max(1, order) || ldb < std::max(1, m))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    const auto ctx = static_cast<Context*>(handle);
+    const auto lastB = last_element(m, n, ldb);
+    View vb;
+    if (!alpha || !view(b, lastB, vb)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto overlapsB = [&](View input, uint64_t last) {
+        return input.base == vb.base && input.offset <= vb.offset + lastB &&
+               vb.offset <= input.offset + last;
+    };
+
+    // Read device alpha inside the shader so graph replay sees the current
+    // scalar. If A is absent, a zero coefficient must be known before launch.
+    bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    View coeff = vb, va = vb;
+    float scale = 0;
+    if (device && (!view(alpha, 0, coeff) || overlapsB(coeff, 0)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (device && !a) {
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        device = false;
+    }
+    if (!device) {
+        auto err = scalar(handle, alpha, scale);
+        if (err != HIPBLAS_STATUS_SUCCESS) return err;
+    }
+    if (device || scale != 0) {
+        const auto lastA = last_element(order, order, lda);
+        if (!view(a, lastA, va) || overlapsB(va, lastA)) return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+
+    // X op(A) = alpha B becomes op(A)^T X^T = alpha B^T. Transposing
+    // the coefficient matrix reverses the direction of substitution.
+    const bool transpose = (transA != HIPBLAS_OP_N) != right;
+    const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
+    return status(hipLaunchKernelGGL(strsm_kernel, groups(systems, 128), 128, 0, ctx->stream,
+                                     order, systems, va.base, va.offset, transpose ? lda : 1,
+                                     transpose ? 1 : lda, vb.base, vb.offset, right ? ldb : 1,
+                                     right ? 1 : ldb, lower, diag == HIPBLAS_DIAG_UNIT, scale,
+                                     coeff.base, coeff.offset, device));
+}
+
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,
@@ -671,6 +784,11 @@ hipblasStatus_t hipblasGemmStridedBatchedEx(
                                           static_cast<const float*>(b), ldb, strideB, y,
                                           static_cast<float*>(c), ldc, strideC, batchCount);
     }
+    if (aType == HIP_R_16BF && cType == HIP_R_32F)
+        return gemm(bf16_gemm_kernel, handle, transA, transB, m, n, k, x,
+                    static_cast<const __hip_bfloat16*>(a), lda, strideA,
+                    static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
+                    static_cast<float*>(c), ldc, strideC, batchCount);
     if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
     auto ha = static_cast<const hipblasHalf*>(a);
     auto hb = static_cast<const hipblasHalf*>(b);

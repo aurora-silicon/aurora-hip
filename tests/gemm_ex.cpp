@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -81,6 +82,41 @@ void product(hipblasHandle_t handle, hipDataType input, hipDataType output, bool
     b.check();
 }
 
+// The outer products have magnitude 4096. Both inputs are outside the
+// binary16 range, and a BF16 accumulator would lose the middle addend.
+void bfloatReplay(hipblasHandle_t h) {
+    constexpr float one = 1.0f, zero = 0.0f;
+    Buffer<hipblasBfloat16> a{99, 0x1p60f, 1, -0x1p60f};
+    Buffer<hipblasBfloat16> b{88, 0x1p-48f, 1, 0x1p-48f};
+    Buffer<float> c{77, std::numeric_limits<float>::quiet_NaN(), 66};
+    hipStream_t stream{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    CHECK(hipblasSetStream(h, stream) == HIPBLAS_STATUS_SUCCESS);
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
+    CHECK(hipblasGemmEx(h, op, op, 1, 1, 3, &one, a.ptr + 1, HIP_R_16BF, 1,
+                        b.ptr + 1, HIP_R_16BF, 3, &zero, c.ptr + 1, HIP_R_32F, 1,
+                        compute, algo) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+    CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+    CHECK(hipGraphDestroy(graph) == hipSuccess);
+    for (float middle : {1.0f, -2.5f}) {
+        a.expected[2] = hipblasBfloat16(middle);
+        CHECK(hipMemcpy(a.ptr + 2, &a.expected[2], sizeof(hipblasBfloat16),
+                        hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        c.expected[1] = middle;
+        c.check();
+    }
+    CHECK(hipGraphExecDestroy(exec) == hipSuccess);
+    CHECK(hipblasSetStream(h, nullptr) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+    a.check();
+    b.check();
+}
+
 void unsupported(hipblasHandle_t h) {
     auto check = [&](hipDataType a, hipDataType b, hipDataType c,
                      hipblasComputeType_t type = compute, hipblasGemmAlgo_t algorithm = algo) {
@@ -90,7 +126,9 @@ void unsupported(hipblasHandle_t h) {
     check(HIP_R_16F, HIP_R_32F, HIP_R_32F);
     check(HIP_R_32F, HIP_R_32F, HIP_R_16F);
     check(HIP_R_16F, HIP_R_16F, HIP_R_16BF);
-    check(HIP_R_16BF, HIP_R_16BF, HIP_R_32F);
+    check(HIP_R_16BF, HIP_R_16BF, HIP_R_16BF);
+    check(HIP_R_16BF, HIP_R_16BF, HIP_R_16F);
+    check(HIP_R_16BF, HIP_R_16F, HIP_R_32F);
     check(HIP_R_16F, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F);
     check(HIP_R_32F, HIP_R_32F, HIP_R_32F, compute, static_cast<hipblasGemmAlgo_t>(161));
 }
@@ -107,9 +145,11 @@ int main() {
         if (props.hasHalf) {
             product<half, half>(handle, HIP_R_16F, HIP_R_16F, device);
             product<half, float>(handle, HIP_R_16F, HIP_R_32F, device);
+            product<hipblasBfloat16, float>(handle, HIP_R_16BF, HIP_R_32F, device);
         }
     }
     if (props.hasHalf) {
+        bfloatReplay(handle);
         constexpr float zero = 0, two = 2;
         Buffer<float> c{8, 7, 9};
         CHECK(hipblasGemmEx(handle, op, op, 1, 1, 2, &zero, nullptr, HIP_R_16F, 1,
@@ -124,6 +164,6 @@ int main() {
               == HIPBLAS_STATUS_INVALID_VALUE);
     }
     CHECK(hipblasDestroy(handle) == HIPBLAS_STATUS_SUCCESS);
-    std::puts(props.hasHalf ? "FP32 and mixed-precision GemmEx passed"
-                           : "FP32 GemmEx passed, FP16 unavailable");
+    std::puts(props.hasHalf ? "FP32, FP16 and BF16 GemmEx passed"
+                           : "FP32 GemmEx passed, FP16/BF16 unavailable");
 }

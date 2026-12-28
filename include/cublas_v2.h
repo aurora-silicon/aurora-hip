@@ -19,6 +19,9 @@ inline constexpr auto CUBLAS_POINTER_MODE_HOST = HIPBLAS_POINTER_MODE_HOST;
 inline constexpr auto CUBLAS_POINTER_MODE_DEVICE = HIPBLAS_POINTER_MODE_DEVICE;
 
 enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1, CUBLAS_OP_C = 2 };
+enum cublasSideMode_t { CUBLAS_SIDE_LEFT = 0, CUBLAS_SIDE_RIGHT = 1 };
+enum cublasFillMode_t { CUBLAS_FILL_MODE_LOWER = 0, CUBLAS_FILL_MODE_UPPER = 1, CUBLAS_FILL_MODE_FULL = 2 };
+enum cublasDiagType_t { CUBLAS_DIAG_NON_UNIT = 0, CUBLAS_DIAG_UNIT = 1 };
 enum cublasStatus_t {
     CUBLAS_STATUS_SUCCESS = 0,
     CUBLAS_STATUS_NOT_INITIALIZED = 1,
@@ -132,6 +135,19 @@ inline cublasStatus_t cublasSgemvStridedBatched(
     return aurora::cublas::status(hipblasSgemvStridedBatched(
         h, aurora::cublas::operation(op), m, n, alpha, a, lda, strideA, x, incx, strideX,
         beta, y, incy, strideY, count));
+}
+inline cublasStatus_t cublasStrsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo,
+                                  cublasOperation_t op, cublasDiagType_t diag, int m, int n,
+                                  const float* alpha, const float* a, int lda, float* b, int ldb) {
+    if ((side != CUBLAS_SIDE_LEFT && side != CUBLAS_SIDE_RIGHT) ||
+        (uplo != CUBLAS_FILL_MODE_LOWER && uplo != CUBLAS_FILL_MODE_UPPER) ||
+        (diag != CUBLAS_DIAG_NON_UNIT && diag != CUBLAS_DIAG_UNIT))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return aurora::cublas::status(hipblasStrsm(
+        h, side == CUBLAS_SIDE_LEFT ? HIPBLAS_SIDE_LEFT : HIPBLAS_SIDE_RIGHT,
+        uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER,
+        aurora::cublas::operation(op), diag == CUBLAS_DIAG_UNIT ? HIPBLAS_DIAG_UNIT : HIPBLAS_DIAG_NON_UNIT,
+        m, n, alpha, a, lda, b, ldb));
 }
 inline cublasStatus_t cublasSgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
                                   int m, int n, int k, const float* alpha, const float* a, int lda,

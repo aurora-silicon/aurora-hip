@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_complex.h>
 #include <hip/library_types.h>
 
@@ -9,6 +10,7 @@
 using hipblasHandle_t = void*;
 using hipblasStride = int64_t;
 using hipblasHalf = __half;
+using hipblasBfloat16 = hip_bfloat16;
 using hipblasComplex = hipComplex;
 enum hipblasStatus_t {
     HIPBLAS_STATUS_SUCCESS = 0,
@@ -25,6 +27,11 @@ enum hipblasStatus_t {
     HIPBLAS_STATUS_UNKNOWN = 11
 };
 enum hipblasOperation_t { HIPBLAS_OP_N = 111, HIPBLAS_OP_T = 112, HIPBLAS_OP_C = 113 };
+enum hipblasSideMode_t { HIPBLAS_SIDE_LEFT = 141, HIPBLAS_SIDE_RIGHT = 142, HIPBLAS_SIDE_BOTH = 143 };
+enum hipblasFillMode_t {
+    HIPBLAS_FILL_MODE_UPPER = 121, HIPBLAS_FILL_MODE_LOWER = 122, HIPBLAS_FILL_MODE_FULL = 123
+};
+enum hipblasDiagType_t { HIPBLAS_DIAG_NON_UNIT = 131, HIPBLAS_DIAG_UNIT = 132 };
 enum hipblasPointerMode_t { HIPBLAS_POINTER_MODE_HOST, HIPBLAS_POINTER_MODE_DEVICE };
 
 enum hipblasGemmAlgo_t { HIPBLAS_GEMM_DEFAULT = 160 };
@@ -79,6 +86,9 @@ hipblasStatus_t hipblasSgemvStridedBatched(
     hipblasHandle_t handle, hipblasOperation_t trans, int m, int n, const float* alpha,
     const float* a, int lda, hipblasStride strideA, const float* x, int incx, hipblasStride strideX,
     const float* beta, float* y, int incy, hipblasStride strideY, int batchCount);
+hipblasStatus_t hipblasStrsm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int m, int n,
+                             const float* alpha, const float* a, int lda, float* b, int ldb);
 hipblasStatus_t hipblasSgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const float* alpha, const float* a, int lda,
