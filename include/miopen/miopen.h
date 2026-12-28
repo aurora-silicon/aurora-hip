@@ -24,6 +24,9 @@ enum miopenStatus_t {
     miopenStatusGpuOperationsSkipped = 9,
     miopenStatusVersionMismatch = 10
 };
+enum miopenTensorOp_t {
+    miopenTensorOpAdd = 0, miopenTensorOpMul = 1, miopenTensorOpMin = 2, miopenTensorOpMax = 3
+};
 enum miopenDataType_t {
     miopenHalf = 0, miopenFloat = 1, miopenInt32 = 2, miopenInt8 = 3,
     miopenBFloat16 = 5, miopenDouble = 6, miopenInt64 = 9
@@ -113,6 +116,13 @@ miopenStatus_t miopenGetTensorDescriptor(miopenTensorDescriptor_t desc, miopenDa
                                          int* dims, int* strides);
 miopenStatus_t miopenGetTensorDescriptorSize(miopenTensorDescriptor_t desc, int* rank);
 miopenStatus_t miopenGetTensorNumBytes(miopenTensorDescriptor_t desc, size_t* bytes);
+miopenStatus_t miopenOpTensor(miopenHandle_t handle, miopenTensorOp_t op,
+    const void* alpha1, miopenTensorDescriptor_t aDesc, const void* a,
+    const void* alpha2, miopenTensorDescriptor_t bDesc, const void* b,
+    const void* beta, miopenTensorDescriptor_t cDesc, void* c);
+miopenStatus_t miopenTransformTensor(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y);
 
 miopenStatus_t miopenCreateConvolutionDescriptor(miopenConvolutionDescriptor_t* desc);
 miopenStatus_t miopenDestroyConvolutionDescriptor(miopenConvolutionDescriptor_t desc);

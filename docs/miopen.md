@@ -2,8 +2,40 @@
 
 Include `<miopen/miopen.h>` and link the installed CMake target
 `AuroraHIP::miopen` or pass `-lMIOpen` or `-lmiopen` to Aurora's `hipcc`.
-FP32 convolution, pooling, softmax, activations, spatial batch normalization
-and their gradients run on the HIP stream associated with the MIOpen handle.
+FP32 tensor operations, convolution, pooling, softmax, activations and
+normalization run on the HIP stream associated with the MIOpen handle.
+
+## Element-wise tensor operations
+
+`miopenOpTensor` computes `C = op(alpha1 * A, alpha2 * B) + beta * C`.
+Choose `miopenTensorOpAdd`, `miopenTensorOpMul`, `miopenTensorOpMin` or
+`miopenTensorOpMax`. A and C must have the same packed NCHW shape.
+Every dimension of B must equal the corresponding dimension of C or
+be one. For example, a B descriptor of shape [1, 1, 1, W] applies the
+same vector to every row. A [1, C, 1, 1] descriptor broadcasts a
+separate scalar per channel.
+
+`miopenTransformTensor` computes `Y = alpha * X + beta * Y` for matching
+packed shapes. Both APIs accept host float coefficients. A zero beta
+skips the read of the old destination. An output may reuse an input at
+the same address and shape. Partial overlap and broadcasting from the
+destination are rejected.
+
+For example, multiply each row by a weight vector and add a residual.
+Here `d` describes the full tensor and `v` describes [1, 1, 1, W].
+
+```cpp
+const float one = 1, zero = 0;
+auto rc = miopenOpTensor(handle, miopenTensorOpMul, &one, d, x,
+                         &one, v, weight, &zero, d, y);
+if (rc == miopenStatusSuccess)
+    rc = miopenTransformTensor(handle, &one, d, residual, &one, d, y);
+```
+
+Both calls support graph capture. Replay uses the captured coefficient
+values and reads current data at the captured device addresses. The
+[tensor test](../tests/op_tensor.cpp) checks all 16 singleton-axis
+patterns for all four operations and replays an in-place graph twice.
 
 ## Convolution setup
 

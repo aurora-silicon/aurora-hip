@@ -95,6 +95,8 @@ int main() {
         for source, flags in [
             ('tests/templates.hip', ['--hip-preprocess']),
             ('tests/helper_refs.hip', ['--hip-preprocess']),
+            ('tests/constexpr.hip', []),
+            ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
             ('examples/register_volume.hip', ['-lhipfft', '-lhipblas']),

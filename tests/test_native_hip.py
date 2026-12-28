@@ -22,6 +22,7 @@ def main():
                    'tests/fft3.cpp', 'tests/cvector.cpp',
                    'tests/sddmm.cpp', 'tests/rocsolver.cpp', 'tests/spmv_v2.cpp', 'tests/rocsparse.cpp',
                    'tests/rocrand.cpp', 'tests/layernorm.cpp',
+                   'tests/op_tensor.cpp',
                    'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):
@@ -47,6 +48,8 @@ def main():
             ('tests/special_math.hip', []),
             ('tests/helper_template.hip', []),
             ('tests/helper_refs.hip', []),
+            ('tests/constexpr.hip', []),
+            ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),
             ('examples/voxelize.hip', []), ('tests/float_atomic.hip', []),

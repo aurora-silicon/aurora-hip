@@ -1,6 +1,6 @@
-"""MIOpen normalization on caller-owned mapped arrays."""
+"""MIOpen normalization and activations on caller-owned mapped arrays."""
 import ctypes as c
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import math
 
 import numpy as np
@@ -21,28 +21,19 @@ class _Norm:
         self.layer = _bind(lib, 'miopenLayerNormForward', _P, _I, *([_P] * 6), _F, _I, *([_P] * 6))
         self.rms = _bind(lib, 'miopenT5LayerNormForward', _P, _I, *([_P] * 4), _F, *([_P] * 4))
 
+        backward = (_P, _I, _P, c.c_size_t)
+        self.layer_grad = _bind(lib, 'miopenLayerNormBackward', *backward, *([_P] * 10),
+                                _I, *([_P] * 6))
+        self.rms_grad = _bind(lib, 'miopenT5LayerNormBackward', *backward, *([_P] * 12))
+        self.act_create = _bind(lib, 'miopenCreateActivationDescriptor', ref)
+        self.act_free = _bind(lib, 'miopenDestroyActivationDescriptor', _P)
+        self.act_set = _bind(lib, 'miopenSetActivationDescriptor', _P, _I, *([c.c_double] * 3))
+        self.act = _bind(lib, 'miopenActivationForward', *([_P] * 8))
+        self.act_grad = _bind(lib, 'miopenActivationBackward', *([_P] * 12))
 
-def normalize(x, weight, out, rstd, *, bias=None, mean=None, eps=1.e-5):
-    """Queue RMSNorm, or LayerNorm when both bias and mean are supplied."""
-    if (bias is None) != (mean is None):
-        raise ValueError('supply both bias and mean for LayerNorm')
-    rms = bias is None
-    arrays = (x, weight, out, rstd) if rms else (x, weight, out, rstd, bias, mean)
-    buffers = list(map(_storage, arrays))
-    src, scale, dst, inv = buffers[:4]
-    if any(buf.dtype != np.float32 for buf in buffers):
-        raise TypeError('expected FP32 arrays')
-    if src.shape != dst.shape or src.shape[-len(scale.shape):] != scale.shape:
-        raise ValueError('weight shape must match an input suffix and output must match input')
-    rows = src.size // scale.size
-    if inv.shape != (rows,) or (not rms and (buffers[4].shape != scale.shape or buffers[5].shape != inv.shape)):
-        raise ValueError('invalid parameter or statistics shape')
-    eps = _F(eps).value
-    if not math.isfinite(eps) or eps <= 0:
-        raise ValueError('expected positive finite FP32 epsilon')
-    for i in ((2, 3) if rms else (2, 3, 5)):
-        if any(buffers[i] is buf for j, buf in enumerate(buffers) if i != j):
-            raise ValueError('outputs must be disjoint')
+
+@contextmanager
+def _session():
     ctx = _context()
     if not hasattr(ctx, 'norm'):
         ctx.norm = _Norm(ctx.directory)
@@ -62,10 +53,115 @@ def normalize(x, weight, out, rstd, *, bias=None, mean=None, eps=1.e-5):
         handle = resource(api.create, api.destroy)
         if ctx.capture is not None:
             api.stream(handle, ctx.capture._stream)
+        yield api, handle, desc, resource
+
+
+def _buffers(*arrays):
+    buffers = tuple(map(_storage, arrays))
+    if any(buf.dtype != np.float32 for buf in buffers):
+        raise TypeError('expected FP32 arrays')
+    return buffers
+
+
+def _disjoint(inputs, outputs):
+    if len(set(outputs)) != len(outputs) or set(inputs).intersection(outputs):
+        raise ValueError('outputs must be disjoint from inputs and one another')
+
+
+def _rows(src, scale, inv):
+    if src.shape[-len(scale.shape):] != scale.shape:
+        raise ValueError('weight shape must match an input suffix')
+    rows = src.size // scale.size
+    if inv.shape != (rows,):
+        raise ValueError('expected one saved statistic per row')
+    return rows
+
+
+def normalize(x, weight, out, rstd, *, bias=None, mean=None, eps=1.e-5):
+    """Queue RMSNorm, or LayerNorm when both bias and mean are supplied."""
+    if (bias is None) != (mean is None):
+        raise ValueError('supply both bias and mean for LayerNorm')
+    src, scale, dst, inv = _buffers(x, weight, out, rstd)
+    rows = _rows(src, scale, inv)
+    if src.shape != dst.shape:
+        raise ValueError('output must match input')
+    eps = _F(eps).value
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError('expected positive finite FP32 epsilon')
+    if bias is None:
+        _disjoint((src, scale), (dst, inv))
+    else:
+        shift, center = _buffers(bias, mean)
+        if shift.shape != scale.shape or center.shape != inv.shape:
+            raise ValueError('invalid parameter or statistics shape')
+        _disjoint((src, scale, shift), (dst, inv, center))
+    with _session() as (api, handle, desc, _):
         data, param, stats = desc(rows, scale.size), desc(1, scale.size), desc(rows, 1)
-        if rms:
+        if bias is None:
             api.rms(handle, 5, data, src.ptr, param, scale.ptr, eps, data, dst.ptr, stats, inv.ptr)
         else:
-            api.layer(handle, 1, data, src.ptr, param, scale.ptr, param, buffers[4].ptr, eps, 3,
-                      data, dst.ptr, stats, buffers[5].ptr, stats, inv.ptr)
+            api.layer(handle, 1, data, src.ptr, param, scale.ptr, param, shift.ptr, eps, 3,
+                      data, dst.ptr, stats, center.ptr, stats, inv.ptr)
     return out
+
+
+def normalize_backward(dy, x, weight, rstd, dx, dw, *, mean=None, db=None):
+    """Queue RMSNorm or LayerNorm gradients using the forward pass statistics."""
+    if (mean is None) != (db is None):
+        raise ValueError('supply both mean and db for LayerNorm')
+    grad, src, scale, inv, dst, gain_grad = _buffers(dy, x, weight, rstd, dx, dw)
+    rows = _rows(src, scale, inv)
+    if grad.shape != src.shape or dst.shape != src.shape or gain_grad.shape != scale.shape:
+        raise ValueError('dy and dx must match x, and dw must match weight')
+    inputs = (grad, src, scale, inv)
+    if mean is None:
+        _disjoint(inputs, (dst, gain_grad))
+    else:
+        center, bias_grad = _buffers(mean, db)
+        if center.shape != inv.shape or bias_grad.shape != scale.shape:
+            raise ValueError('mean must match rstd and db must match weight')
+        _disjoint((*inputs, center), (dst, gain_grad, bias_grad))
+    with _session() as (api, handle, desc, _):
+        data, param, stats = desc(rows, scale.size), desc(1, scale.size), desc(rows, 1)
+        # Both native backward kernels use zero workspace.
+        args = (None, 0, data, grad.ptr, data, src.ptr, param, scale.ptr)
+        outputs = (data, dst.ptr, param, gain_grad.ptr)
+        if mean is None:
+            api.rms_grad(handle, 5, *args, stats, inv.ptr, *outputs)
+        else:
+            api.layer_grad(handle, 1, *args, stats, center.ptr, stats, inv.ptr, 3,
+                           *outputs, param, bias_grad.ptr)
+    return (dx, dw) if mean is None else (dx, dw, db)
+
+
+_MODES = {'relu': 3, 'silu': 1001, 'gelu': 1002, 'gelu_tanh': 1003}
+
+
+def _activation(mode, x, out, *saved):
+    if not isinstance(mode, str) or mode not in _MODES:
+        raise ValueError('expected silu, gelu, gelu_tanh or relu')
+    src, dst, *extra = _buffers(x, out, *saved)
+    if any(buf.shape != src.shape for buf in (dst, *extra)):
+        raise ValueError('activation tensors must have equal shapes')
+    with _session() as (api, handle, desc, resource):
+        act = resource(api.act_create, api.act_free)
+        api.act_set(act, _MODES[mode], 1., 1., 0.)
+        data = desc(1, src.size)
+        one, zero = c.byref(_F(1)), c.byref(_F(0))
+        if extra:
+            grad, result = extra
+            api.act_grad(handle, act, one, data, result.ptr, data, grad.ptr, data, src.ptr,
+                         zero, data, dst.ptr)
+        else:
+            api.act(handle, act, one, data, src.ptr, zero, data, dst.ptr)
+    return out
+
+
+def activate(x, out, mode='silu'):
+    """Queue an elementwise activation and return out."""
+    return _activation(mode, x, out)
+
+
+def activate_backward(dy, x, y, dx, mode='silu'):
+    """Queue dx = dy * f'(x) given the forward output y."""
+    return _activation(mode, x, dx, dy, y)

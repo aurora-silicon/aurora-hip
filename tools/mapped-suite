@@ -27,9 +27,10 @@ if not suite.countTestCases():
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(not result.wasSuccessful())
 PY
+python3 -B -s examples/mapped_decoder.py
 RUN
 chmod +x "$scratch/run"
-tar -cf "$scratch/mapped.tar" python/aurora_{array,fft,norm,rand,scan,solver,sort,sparse}.py \
-    tests/test_array.py tests/test_mapped_*.py -C "$build" \
+tar -cf "$scratch/mapped.tar" python/aurora_{array,fft,norm,rand,scan,solver,sort,sparse,tensor}.py \
+    examples/mapped_decoder.py tests/test_array.py tests/test_mapped_*.py -C "$build" \
     libaurora_{hip,hipblas,hipfft,hiprand,hipsolver,hipsparse,miopen,rocprim}.so -C "$scratch" run
 mv "$scratch/mapped.tar" "$build/mapped.tar"

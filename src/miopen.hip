@@ -967,7 +967,7 @@ miopenStatus_t miopenGetActivationDescriptor(miopenActivationDescriptor_t desc,
 }
 
 namespace {
-bool activation_input(miopenTensorDescriptor_t desc, const void* ptr,
+bool elementwise_input(miopenTensorDescriptor_t desc, const void* ptr,
                       miopenTensorDescriptor_t output, Span dst) {
     if (!matching(desc, output)) return false;
     Span src{ptr, dst.bytes};
@@ -981,7 +981,7 @@ miopenStatus_t miopenActivationForward(miopenHandle_t handle, miopenActivationDe
     if (!handle || !desc || !desc->initialized) return miopenStatusNotInitialized;
     if (!alpha || !beta || !yDesc) return miopenStatusBadParm;
     Span out{y, yDesc->elements() * sizeof(float)};
-    if (!out.valid() || !activation_input(xDesc, x, yDesc, out)) return miopenStatusBadParm;
+    if (!out.valid() || !elementwise_input(xDesc, x, yDesc, out)) return miopenStatusBadParm;
     return status(hipLaunchKernelGGL(activation_forward, blocks(yDesc->elements()), 128, 0, handle->stream,
         static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(), int(desc->mode),
         float(desc->a), float(desc->b), *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
@@ -994,8 +994,8 @@ miopenStatus_t miopenActivationBackward(miopenHandle_t handle, miopenActivationD
     if (!handle || !desc || !desc->initialized) return miopenStatusNotInitialized;
     if (!alpha || !beta || !dxDesc) return miopenStatusBadParm;
     Span out{dx, dxDesc->elements() * sizeof(float)};
-    if (!out.valid() || !activation_input(yDesc, y, dxDesc, out) ||
-        !activation_input(dyDesc, dy, dxDesc, out) || !activation_input(xDesc, x, dxDesc, out))
+    if (!out.valid() || !elementwise_input(yDesc, y, dxDesc, out) ||
+        !elementwise_input(dyDesc, dy, dxDesc, out) || !elementwise_input(xDesc, x, dxDesc, out))
         return miopenStatusBadParm;
     return status(hipLaunchKernelGGL(activation_backward, blocks(dxDesc->elements()), 128, 0, handle->stream,
         static_cast<const float*>(y), static_cast<const float*>(dy), static_cast<const float*>(x),
@@ -1495,4 +1495,77 @@ miopenStatus_t miopenT5LayerNormBackward(miopenHandle_t handle, miopenNormMode_t
     return status(hipLaunchKernelGGL(layer_norm_params, blocks(width), 128, 0, handle->stream,
         static_cast<const float*>(dy), static_cast<const float*>(x), r, r, grad, grad,
         rows, width, unsigned(mode)));
+}
+
+namespace {
+// Zero strides implement singleton-axis broadcasting. Identical layouts
+// use the linear output index directly, avoiding coordinate divisions.
+__global__ void tensor_op(const float* a, const float* b, float* c, unsigned count,
+    unsigned channels, unsigned height, unsigned width, unsigned bn, unsigned bc,
+    unsigned bh, unsigned bw, unsigned broadcast, unsigned op, float alpha1, float alpha2, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned j = i;
+        if (broadcast != 0u) {
+            unsigned row = i / width;
+            unsigned plane = row / height;
+            j = (plane / channels) * bn + (plane % channels) * bc + (row % height) * bh + (i % width) * bw;
+        }
+        float left = alpha1 * a[i];
+        float right = alpha2 * b[j];
+        float value = 0.0f;
+        if (op == 0u) value = left + right;
+        else if (op == 1u) value = left * right;
+        else if (op == 2u) value = fminf(left, right);
+        else value = fmaxf(left, right);
+        if (beta != 0.0f) value += beta * c[i];
+        c[i] = value;
+    }
+}
+
+__global__ void tensor_transform(const float* x, float* y, unsigned count, float alpha, float beta) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        float value = alpha * x[i];
+        if (beta != 0.0f) value += beta * y[i];
+        y[i] = value;
+    }
+}
+} // namespace
+
+miopenStatus_t miopenOpTensor(miopenHandle_t handle, miopenTensorOp_t op,
+    const void* alpha1, miopenTensorDescriptor_t aDesc, const void* a,
+    const void* alpha2, miopenTensorDescriptor_t bDesc, const void* b,
+    const void* beta, miopenTensorDescriptor_t cDesc, void* c) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (op != miopenTensorOpAdd && op != miopenTensorOpMul &&
+        op != miopenTensorOpMin && op != miopenTensorOpMax) return miopenStatusNotImplemented;
+    if (!alpha1 || !alpha2 || !beta || !bDesc || !cDesc ||
+        (bDesc->n != 1 && bDesc->n != cDesc->n) || (bDesc->c != 1 && bDesc->c != cDesc->c) ||
+        (bDesc->h != 1 && bDesc->h != cDesc->h) || (bDesc->w != 1 && bDesc->w != cDesc->w))
+        return miopenStatusBadParm;
+    Span dst{c, cDesc->elements() * sizeof(float)};
+    Span rhs{b, bDesc->elements() * sizeof(float)};
+    const bool broadcast = !matching(bDesc, cDesc);
+    if (!dst.valid() || !elementwise_input(aDesc, a, cDesc, dst) || !rhs.valid() ||
+        (rhs.overlaps(dst) && (broadcast || b != c))) return miopenStatusBadParm;
+    const unsigned bn = bDesc->n == 1 ? 0 : bDesc->c * bDesc->h * bDesc->w;
+    const unsigned bc = bDesc->c == 1 ? 0 : bDesc->h * bDesc->w;
+    const unsigned bh = bDesc->h == 1 ? 0 : bDesc->w;
+    const unsigned bw = bDesc->w == 1 ? 0 : 1;
+    return status(hipLaunchKernelGGL(tensor_op, blocks(cDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(c),
+        cDesc->elements(), cDesc->c, cDesc->h, cDesc->w, bn, bc, bh, bw, unsigned(broadcast),
+        unsigned(op), *static_cast<const float*>(alpha1), *static_cast<const float*>(alpha2),
+        *static_cast<const float*>(beta)));
+}
+
+miopenStatus_t miopenTransformTensor(miopenHandle_t handle, const void* alpha,
+    miopenTensorDescriptor_t xDesc, const void* x, const void* beta,
+    miopenTensorDescriptor_t yDesc, void* y) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!alpha || !beta || !yDesc) return miopenStatusBadParm;
+    Span dst{y, yDesc->elements() * sizeof(float)};
+    if (!dst.valid() || !elementwise_input(xDesc, x, yDesc, dst)) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(tensor_transform, blocks(yDesc->elements()), 128, 0, handle->stream,
+        static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(),
+        *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
