@@ -360,6 +360,9 @@ local temporaries. The module loader continues to accept versions 1–3.
 same 16 bytes from Vulkan's physical device ID. Compare the bytes directly
 when matching APIs. The two older property query symbols still write
 only their respective prefixes, before the UUID and before pool support.
+The current device attribute numbers match the tested AMD SDK. The legacy
+attribute entry point translates the old shared-memory, unified-addressing,
+warp-size and pool numbers for existing binaries.
 The Linux implementation of `hipDeviceGetLuid` returns
 `hipErrorNotSupported` without modifying either output.
 

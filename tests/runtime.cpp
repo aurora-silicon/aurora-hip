@@ -136,6 +136,11 @@ int main() {
     std::puts("allocation bounds, errors and handles passed");
 }
 
+static_assert(hipDeviceAttributeMaxSharedMemoryPerBlock == 74);
+static_assert(hipDeviceAttributeUnifiedAddressing == 85);
+static_assert(hipDeviceAttributeWarpSize == 87);
+static_assert(hipDeviceAttributeMemoryPoolsSupported == 88);
+extern "C" hipError_t legacyAttribute(int*, int, int) asm("hipDeviceGetAttribute");
 #undef hipGetDeviceProperties
 extern "C" hipError_t hipGetDeviceProperties(void*, int);
 extern "C" hipError_t auroraHipGetDevicePropertiesV2(void*, int);
@@ -153,5 +158,7 @@ static int checkLegacyProperties(const hipDeviceProp_t& props) {
     int pools{};
     REQUIRE(!hipDeviceGetAttribute(&pools, hipDeviceAttributeMemoryPoolsSupported, 0));
     REQUIRE(pools == 1 && props.memoryPoolsSupported == pools);
+    int width{};
+    REQUIRE(!legacyAttribute(&width, 88, 0) && width == props.warpSize);
     return 0;
 }

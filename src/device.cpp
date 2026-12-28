@@ -95,3 +95,16 @@ hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int devi
     }
     return hipSuccess;
 }
+
+// Keep the previous attribute numbering for binaries built before the
+// SDK enum alignment. In particular, 88 used to request the warp size.
+#undef hipDeviceGetAttribute
+extern "C" hipError_t hipDeviceGetAttribute(int* value, int attr, int device) {
+    switch (attr) {
+    case 75: attr = hipDeviceAttributeMaxSharedMemoryPerBlock; break;
+    case 86: attr = hipDeviceAttributeUnifiedAddressing; break;
+    case 88: attr = hipDeviceAttributeWarpSize; break;
+    case 89: attr = hipDeviceAttributeMemoryPoolsSupported; break;
+    }
+    return auroraHipDeviceGetAttributeV2(value, static_cast<hipDeviceAttribute_t>(attr), device);
+}

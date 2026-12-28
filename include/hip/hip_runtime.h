@@ -271,10 +271,10 @@ enum hipDeviceAttribute_t {
     hipDeviceAttributeMaxGridDimY,
     hipDeviceAttributeMaxGridDimZ,
     hipDeviceAttributeMaxThreadsPerBlock = 56,
-    hipDeviceAttributeMaxSharedMemoryPerBlock = 75,
-    hipDeviceAttributeUnifiedAddressing = 86,
-    hipDeviceAttributeWarpSize = 88,
-    hipDeviceAttributeMemoryPoolsSupported = 89
+    hipDeviceAttributeMaxSharedMemoryPerBlock = 74,
+    hipDeviceAttributeUnifiedAddressing = 85,
+    hipDeviceAttributeWarpSize = 87,
+    hipDeviceAttributeMemoryPoolsSupported = 88
 };
 struct hipUUID_t { char bytes[16]; };
 using hipUUID = hipUUID_t;
@@ -422,6 +422,7 @@ hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device);
 hipError_t hipDeviceGetLuid(char* luid, unsigned* deviceNodeMask, hipDevice_t device);
 hipError_t hipDeviceGetName(char* name, int len, hipDevice_t device);
 hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t device);
+#define hipDeviceGetAttribute auroraHipDeviceGetAttributeV2
 hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int device);
 hipError_t hipGetDevice(int* device);
 hipError_t hipSetDevice(int device);
