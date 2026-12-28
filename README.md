@@ -132,6 +132,8 @@ It checks every circular shift against a direct spatial calculation.
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
   The [least-squares sensitivity example](examples/mapped_sensitivity.py)
   checks how changing a sensor matrix affects the gradient.
+  [Covariance whitening](examples/mapped_whitening.py) applies a symmetric
+  matrix between two triangular solves for eleven signals in one graph.
   The [mapped decoder](docs/mapped_attention.md) trains a causal transformer
   block with rotary embeddings and grouped-query attention on the GPU.
   [Incremental inference](docs/mapped_attention.md#incremental-inference) reuses a sliding KV cache across graph replays.

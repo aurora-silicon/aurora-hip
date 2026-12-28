@@ -346,6 +346,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(mapped_decoder "${AURORA_NUMPY_PYTHON}" examples/mapped_decoder.py)
     aurora_python_test(mapped_stream "${AURORA_NUMPY_PYTHON}" examples/mapped_stream.py)
     aurora_python_test(mapped_sensitivity "${AURORA_NUMPY_PYTHON}" examples/mapped_sensitivity.py)
+    aurora_python_test(mapped_whitening "${AURORA_NUMPY_PYTHON}" examples/mapped_whitening.py)
     aurora_python_test(mapped_tensor "${AURORA_NUMPY_PYTHON}" tests/test_mapped_tensor.py)
     aurora_python_test(mapped_norm "${AURORA_NUMPY_PYTHON}" tests/test_mapped_norm.py)
     aurora_python_test(mapped_rand "${AURORA_NUMPY_PYTHON}" tests/test_mapped_rand.py)
