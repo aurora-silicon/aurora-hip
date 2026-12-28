@@ -669,3 +669,30 @@ Both FP32 and Q4 matched every token against the dense FP64 reference.
 At 754299d both Macs and both Framework builds also passed the additional
 topology rollback and stale nested allocation checks. Those follow-ups
 remain unverified on M1 and M5 Ultra. These are correctness checks only.
+
+### December 28, 2026 – graph edits and queued transport
+
+At 802f4b6 the M4 and M5 Max each passed 137 ARM64 programs, four
+capability overrides, live HIPRTC, 63 mapped tests and both mapped
+decoder examples on daily41 with Vulkan Aurora 2084903cff9. Nine Vulkan
+1.1 shaders from four bundles passed validation. FP32 and Q4 generation
+each matched all 282 reference tokens. M1 and M5 Ultra were reserved
+by another campaign and remain unverified for this revision.
+
+The [transport example](../examples/transport.hip) changed the kernel
+arguments for 73 consecutive launches before waiting. All 149,869
+samples matched the double-precision reference within 3.28e-7 maximum
+absolute error on both Macs, Framework Vulkan and AMD gfx1151. The
+[graph tests](../tests/graph_params.hip) checked parameter queries,
+replaced allocations, independent snapshots and captured child updates.
+The pitched copy case changed the box origin between launches and
+verified padding as well as the copied region.
+
+Framework passed 135 static checks with Clang validation and 191 shared
+checks at 314223f, followed by 22 shared checks and the static pitched
+copy test after the mapped SYR/SYR2 and 3D test additions. A separate
+seeded comparison with Python graphlib on 17 nodes matched all edge and
+root sets over 2,500 edit batches, including 419 cyclic proposals.
+Native AMD HIP passed 34 syntax checks and 62 executions in the suite
+before adding transport, then transport and the revised dependency and
+volume clients separately. No throughput measurements were taken.
