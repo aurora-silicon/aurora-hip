@@ -67,6 +67,8 @@ def main():
             ('tests/volume_memory.cpp', []),
             ('tests/array_params.hip', []),
             ('tests/graph_nodes.hip', []),
+            ('tests/graph_update.hip', []),
+            ('examples/heat3d.hip', []),
             ('tests/rotation.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/rank_one.cpp', ['-lhipblas', '-lrocblas']),
             ('examples/channel_gate.cpp', ['-lMIOpen']),

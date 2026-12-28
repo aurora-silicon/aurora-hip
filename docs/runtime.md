@@ -167,6 +167,13 @@ replays of that instance. Destroying the source retires its node handles
 while preserving existing executable state. Disabled operations still
 require valid allocations. See the [topology test](../tests/graph_nodes.hip).
 
+Use `hipGraphExecUpdate` to replace an executable's recorded commands
+and allocations from another capture. The command count and operation
+type at each index must match. A failed replacement preserves the old
+executable. Successful replacement keeps the original graph's node handles
+for enable controls, including their previous state. Already submitted
+work is unaffected. See the [update test](../tests/graph_update.hip).
+
 The implementation records an ordered list and submits each operation
 on replay. It saves shader words and scalar arguments, so a later host
 variable change has no effect. Replay reads current buffer contents.

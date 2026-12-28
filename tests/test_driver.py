@@ -110,6 +110,8 @@ int main() {
             ('tests/volume_memory.cpp', []),
             ('tests/array_params.hip', []),
             ('tests/graph_nodes.hip', []),
+            ('tests/graph_update.hip', []),
+            ('examples/heat3d.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),

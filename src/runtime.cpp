@@ -675,6 +675,7 @@ const char* hipGetErrorName(hipError_t e) {
         CASE(hipErrorInvalidResourceHandle);
         CASE(hipErrorNotSupported);
         CASE(hipErrorStreamCaptureInvalidated);
+        CASE(hipErrorGraphExecUpdateFailure);
         CASE(hipErrorStreamCaptureUnsupported);
     default:
         return "hipErrorUnknown";
@@ -1298,6 +1299,36 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph,
     return hipGraphInstantiate(exec, graph);
 }
 
+hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNode_t* errorNode,
+                              hipGraphExecUpdateResult* result) {
+    if (!result || !errorNode) return record(hipErrorInvalidValue);
+    *errorNode = nullptr;
+    *result = hipGraphExecUpdateError;
+    return locked([&](Runtime& r) {
+        auto current = r.executables.find(exec);
+        auto next = r.graphs.find(graph);
+        if (current == r.executables.end() || next == r.graphs.end()) return hipErrorInvalidValue;
+        const auto& before = current->second.data->commands;
+        const auto& after = next->second.data->commands;
+        if (before.size() != after.size()) {
+            *result = hipGraphExecUpdateErrorTopologyChanged;
+            return hipErrorGraphExecUpdateFailure;
+        }
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (before[i].type != after[i].type) {
+                *errorNode = next->second.nodes[i];
+                *result = hipGraphExecUpdateErrorNodeTypeChanged;
+                return hipErrorGraphExecUpdateFailure;
+            }
+        }
+        // Each captured dispatch owns its complete code and binding layout.
+        // Swap the immutable sequence only after checking the entire chain.
+        // Existing node controls still refer to the instantiating graph.
+        current->second.data = next->second.data;
+        *result = hipGraphExecUpdateSuccess;
+        return hipSuccess;
+    });
+}
 hipError_t hipGraphDestroy(hipGraph_t graph) {
     return locked([&](Runtime& r) {
         return r.graphs.erase(graph) ? hipSuccess : hipErrorInvalidResourceHandle;

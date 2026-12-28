@@ -24,6 +24,7 @@ ctest --test-dir build --output-on-failure
 ./build/attention_graph
 ./build/poisson
 ./build/diffusion
+./build/heat3d
 ./build/spectral
 ./build/register_volume
 ./build/rocfft_volume
@@ -81,6 +82,11 @@ normalization and inference with a double-precision CPU calculation.
 streams and resets the running position at each track boundary.
 [Sparse assembly](examples/assemble.cpp) sorts and sums graph Laplacian
 contributions that share a matrix coordinate.
+
+[Heat diffusion](examples/heat3d.hip) advances a 3D field with a seven-point
+stencil, zero-temperature walls and two pitched volumes. A captured pair
+of kernel launches alternates buffers for 24 steps. The CPU check uses
+dense FP64 storage and verifies every interior cell.
 
 [Volume registration](examples/register_volume.hip) locates a 3D translation
 using real FFTs, a complex cross-spectrum kernel and complex scaling.

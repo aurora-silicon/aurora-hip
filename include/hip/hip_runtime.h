@@ -28,6 +28,7 @@ enum hipError_t {
     hipErrorNotSupported = 801,
     hipErrorStreamCaptureUnsupported = 900,
     hipErrorStreamCaptureInvalidated = 901,
+    hipErrorGraphExecUpdateFailure = 910,
     hipErrorUnknown = 999
 };
 enum hipMemcpyKind {
@@ -69,6 +70,16 @@ enum hipGraphNodeType {
     hipGraphNodeTypeKernel = 0,
     hipGraphNodeTypeMemcpy = 1,
     hipGraphNodeTypeMemset = 2
+};
+enum hipGraphExecUpdateResult {
+    hipGraphExecUpdateSuccess = 0,
+    hipGraphExecUpdateError = 1,
+    hipGraphExecUpdateErrorTopologyChanged = 2,
+    hipGraphExecUpdateErrorNodeTypeChanged = 3,
+    hipGraphExecUpdateErrorFunctionChanged = 4,
+    hipGraphExecUpdateErrorParametersChanged = 5,
+    hipGraphExecUpdateErrorNotSupported = 6,
+    hipGraphExecUpdateErrorUnsupportedFunctionChange = 7
 };
 enum hipStreamCaptureMode {
     hipStreamCaptureModeGlobal,
@@ -168,6 +179,8 @@ hipError_t hipGraphNodeSetEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsi
 hipError_t hipGraphNodeGetEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* enabled);
 hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph,
                                         unsigned long long flags);
+hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNode_t* errorNode,
+                              hipGraphExecUpdateResult* result);
 hipError_t hipGraphDestroy(hipGraph_t graph);
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec);
 hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
