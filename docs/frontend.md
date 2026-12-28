@@ -992,6 +992,28 @@ The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
 
+### Integer averages, distances and byte selection
+
+For 32-bit `int` operands, `__hadd(a, b)` rounds the average toward
+negative infinity and `__rhadd(a, b)` rounds toward positive infinity.
+For example, averaging −4 and 1 gives −2 and −1 respectively.
+`__uhadd` and `__urhadd` take and return `unsigned`. The implementation
+avoids overflow even when both inputs are near the same limit.
+Only the integer overload of `__hadd` is supported.
+
+`__sad(a, b, c)` compares signed `int` inputs and `__usad(a, b, c)`
+compares unsigned inputs. Both add the absolute difference to the
+unsigned accumulator `c` and return an unsigned result modulo 2³².
+
+`__byte_perm(a, b, selector)` takes three unsigned words. Number the
+bytes of `a` from 0 to 3 starting at the least significant byte, then
+those of `b` from 4 to 7. Each of the four low nibbles of `selector`
+selects a result byte using its low three bits. The lowest nibble
+selects the least significant result byte. For example, `0x3210u`
+copies `a` and `0x7654u` copies `b`. The
+[integer math test](../tests/integer_math.hip) checks these operations
+against a CPU reference. No 64-bit shader arithmetic is needed.
+
 ### Integer products
 
 | Call | Operands | Result |

@@ -34,6 +34,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSsyr2k` | Update one triangle of C with two symmetric product terms | Column-major matrices |
 | `hipblasSsyr2kStridedBatched` | One symmetric rank-2k update per batch | Strides count floats |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
+| `hipblasStrmv` | Multiply x by a triangular matrix in place | Signed, nonzero |
+| `hipblasStrsv` | Solve a triangular system in place | Signed, nonzero |
 | `hipblasStrmm` | Multiply by a triangular matrix on either side | Column-major matrices |
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
@@ -59,8 +61,9 @@ with `hipblasDestroy` to release any temporary reduction storage.
   both transpose real matrices. GEMM skips the product for zero α and
   skips the old output value for zero β. A zero inner dimension in GEMM
   skips α too. Keep output and input views disjoint except for in-place
-  SCAL, the right-hand side of TRSM, identical SAXPY vectors and the
-  exact in-place DGMM, GEAM and TRMM cases below.
+  SCAL, the vector in TRMV or TRSV, the right-hand side of TRSM,
+  identical SAXPY vectors and the exact in-place DGMM, GEAM and TRMM
+  cases below.
 - Strided batches use one dispatch with the batch index on the z axis.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
@@ -398,6 +401,36 @@ same alpha and beta. One GPU dispatch processes the entire batch.
 [The SYR2K test](../tests/syr2k.cpp) compares both triangles and all
 three transpose flags with a double-precision reference. It also checks
 zero coefficients, K = 0 and graph replay with changed input values.
+
+## FP32 triangular vector products and solves
+
+`hipblasStrmv` replaces x with **op(A)x**. `hipblasStrsv` solves
+**op(A)z = x** and overwrites x with z. Both accept an N × N
+column-major matrix with `lda >= max(1, N)` and a length-N vector
+with a signed nonzero increment. For a negative increment, pass
+the lowest address of the vector view. Keep its storage separate
+from the matrix span, including the padding between columns.
+
+Specify the stored triangle with `HIPBLAS_FILL_MODE_UPPER` or
+`HIPBLAS_FILL_MODE_LOWER`. The transpose flag applies after this
+selection. Both `HIPBLAS_OP_T` and `HIPBLAS_OP_C` transpose a real
+matrix. Use `HIPBLAS_DIAG_UNIT` to treat all diagonal entries as one
+without reading them. A solve with `HIPBLAS_DIAG_NON_UNIT` requires
+a nonsingular matrix. The routine does not test for singularity.
+
+For example, solve a lower triangular system with a reversed right-hand
+side stored at every other element.
+
+```cpp
+auto status = hipblasStrsv(handle, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_N,
+                          HIPBLAS_DIAG_NON_UNIT, n, a, lda, x, -2);
+```
+
+One workgroup processes the vector without temporary allocations.
+Both operations support graph capture and use the current matrix and
+vector contents at each replay. The [triangular vector tests](../tests/triangular_vector.cpp)
+compare products against a dense CPU reference and solve systems with
+known solutions. They include vectors longer than the workgroup width.
 
 ## FP32 triangular matrix multiplication
 

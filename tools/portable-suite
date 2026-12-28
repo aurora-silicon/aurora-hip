@@ -76,10 +76,10 @@ def pack(build, images, scratch, live_rtc=False):
             raise ValueError(f'{path} is not a little-endian ARM64 executable')
         args = rtc_args if name == 'test_rtc' else MODULES.get(name, '')
         commands.extend([f'echo {name}', f'timeout 25 ./{name} {args}'.rstrip()])
-    for flag, test in [('VOTE', 'vote'), ('BALLOT', 'vote'), ('FP16', 'rtc'), ('SHUFFLE', 'rtc')]:
+    for flag, test in [('VOTE', 'vote'), ('BALLOT', 'vote'), ('FP16', 'rtc'), ('SHUFFLE', 'rtc'), ('MEMORY_BUDGET', 'memory_info')]:
         arg = ' ' + rtc_args if test == 'rtc' else ''
         commands.append(f'AURORA_HIP_DISABLE_{flag}=1 timeout 25 ./test_{test}{arg}')
-    commands.append(f'echo "Passed {len(programs)} programs and 4 capability overrides"')
+    commands.append(f'echo "Passed {len(programs)} programs and 5 capability overrides"')
 
     def add(name, contents, executable=False):
         info = tarfile.TarInfo(name)

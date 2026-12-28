@@ -38,6 +38,7 @@ class _Solver:
         self.getrs = _bind(lib, 'hipsolverDnSgetrs', P, I, I, I, P, I, P, P, I, P)
         self.factor = _bind(lib, 'hipsolverSpotrf', P, I, I, P, I, P, I, P)
         self.solve = _bind(lib, 'hipsolverDnSpotrs', P, I, I, I, P, I, P, I, P)
+        self.trsv = _bind(rt.blas, 'hipblasStrsv', P, I, I, I, I, P, I, P, I)
         self.trsm = _bind(rt.blas, 'hipblasStrsm', P, I, I, I, I, I, I,
                           c.POINTER(F), P, I, P, I)
 
@@ -122,8 +123,14 @@ class _Solver:
             if left is not None:
                 rt.create(c.byref(h))
                 scope.callback(rt.destroy, h)
-                self.trsm(h, 141 if left else 142, uplo, 111, 132 if unit else 131,
-                          *b.shape, c.byref(F(1)), x, n, y, b.size(0))
+                if b.size(1 if left else 0) == 1:
+                    # A single row on the right solves A.T @ x.T = b.T.
+                    # Both uploaded vector layouts have unit stride.
+                    self.trsv(h, uplo, 111 if left else 112, 132 if unit else 131,
+                              n, x, n, y, 1)
+                else:
+                    self.trsm(h, 141 if left else 142, uplo, 111, 132 if unit else 131,
+                              *b.shape, c.byref(F(1)), x, n, y, b.size(0))
             else:
                 self.create(c.byref(h))
                 scope.callback(self.destroy, h)

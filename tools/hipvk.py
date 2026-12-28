@@ -146,6 +146,29 @@ MULTIPLIES = {
                              'uint(bitfieldExtract(b, 0, 24)));'),
     '__umul24': ('int', 'unsigned', 'return int((a & 0xffffffu) * (b & 0xffffffu));'),
 }
+# Average identities avoid both overflowing the sum and requiring Int64.
+# Compare signed SAD operands before computing their distance modulo 2^32.
+INTEGER_INTRINSICS = {
+    **{name: (result, (kind, kind), expr) for name, (result, kind, expr) in MULTIPLIES.items()},
+    '__hadd': ('int', ('int', 'int'), 'return (a & b) + ((a ^ b) >> 1);'),
+    '__rhadd': ('int', ('int', 'int'), 'return (a | b) - ((a ^ b) >> 1);'),
+    '__uhadd': ('unsigned', ('unsigned', 'unsigned'), 'return (a & b) + ((a ^ b) >> 1);'),
+    '__urhadd': ('unsigned', ('unsigned', 'unsigned'), 'return (a | b) - ((a ^ b) >> 1);'),
+    '__sad': ('unsigned', ('int', 'int', 'unsigned'),
+              'return (a > b ? uint(a) - uint(b) : uint(b) - uint(a)) + c;'),
+    '__usad': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
+               'return (a > b ? a - b : b - a) + c;'),
+    '__byte_perm': ('unsigned', ('unsigned', 'unsigned', 'unsigned'), """
+    uint result = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint index = (c >> (4u * i)) & 7u;
+        uint word = index < 4u ? a : b;
+        uint octet = (word >> (8u * (index & 3u))) & 255u;
+        result |= octet << (8u * i);
+    }
+    return result;
+"""),
+}
 # Above 2^23 every finite binary32 value is already integral. Keep
 # infinity and NaN out of the arithmetic and preserve signed zero even
 # on implementations that return +0 from trunc or roundEven.
@@ -501,8 +524,8 @@ def clang_preamble():
             lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
     for name, (result, arg, _) in BIT_OPS.items():
         lines.append(f'__device__ {result} {name}({arg});')
-    for name, (result, arg, _) in MULTIPLIES.items():
-        lines.append(f'__device__ {result} {name}({arg}, {arg});')
+    for name, (result, params, _) in INTEGER_INTRINSICS.items():
+        lines.append(f'__device__ {result} {name}({", ".join(params)});')
     lines.append('__device__ int __ffs(unsigned);')
     for name in MATH:
         if name in ('sincosf', '__sincosf'):
@@ -1346,12 +1369,17 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
             value = 'hipvk_fn_' + value
-        elif value in MULTIPLIES:
+        elif value in INTEGER_INTRINSICS:
             args, pos = call_arguments(body, match.end(), value)
-            if len(args) != 2 or not all(args):
-                raise ValueError(f'{value} requires two arguments')
-            kind = shader_type(MULTIPLIES[value][1])
-            operands = [f'{kind}({lower_body(arg, storage, helpers, masks)})' for arg in args]
+            params = INTEGER_INTRINSICS[value][1]
+            if len(args) != len(params) or not all(args):
+                count = 'two' if len(params) == 2 else 'three'
+                raise ValueError(f'{value} requires {count} arguments')
+            operands = [lower_body(arg, storage, helpers, masks) for arg in args]
+            # Leave __hadd typed so unsupported FP16 overloads cannot
+            # silently turn into signed integer averages.
+            if value != '__hadd':
+                operands = [f'{shader_type(kind)}({arg})' for kind, arg in zip(params, operands)]
             output.append(f'hipvk_{value[2:]}({", ".join(operands)})')
             continue
         elif value in BIT_OPS:
@@ -1535,11 +1563,11 @@ def shader(args, body, helpers=None):
         # Preserve ordinary float constructors in mixed expressions via overloads.
         lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
         lines.insert(2, BFLOAT_GLSL)
-    for name, (result, operand, expr) in MULTIPLIES.items():
+    for name, (result, params, expr) in INTEGER_INTRINSICS.items():
         function = 'hipvk_' + name[2:]
         if any(function + '(' in line for line in lines):
-            kind = shader_type(operand)
-            lines.insert(2, f'{shader_type(result)} {function}({kind} a, {kind} b) {{ {expr} }}')
+            fields = ', '.join(f'{shader_type(kind)} {var}' for kind, var in zip(params, 'abc'))
+            lines.insert(2, f'{shader_type(result)} {function}({fields}) {{ {expr} }}')
     packed = {op for line in lines for op in re.findall(r'\bhipvk_pack_(\w+)\s*\(', line)}
     for op in sorted(packed):
         result, params, expr = PACKED_OPS['__' + op]

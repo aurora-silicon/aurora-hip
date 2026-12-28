@@ -11,6 +11,14 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_memory_info(self):
+        initial, capacity = ar.mem_get_info()
+        self.assertTrue(0 <= initial <= capacity)
+        with ar.Array((513, 517)) as data:
+            live, total = ar.mem_get_info()
+            self.assertEqual(capacity, total)
+            self.assertTrue(0 <= live <= total - data.numpy().nbytes)
+
     def test_dgmm_replay(self):
         rng = np.random.default_rng(511)
         ctx = ar._context()
@@ -161,6 +169,73 @@ class MappedArrays(unittest.TestCase):
             out.close()
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trmm(a, b, out)
+
+    def test_triangular_vector_graph(self):
+        rng = np.random.default_rng(913)
+        ctx = ar._context()
+        n = 139
+        for upper, trans, unit in itertools.product((False, True), repeat=3):
+            opts = dict(upper=upper, transpose=trans, unit=unit)
+            with (self.subTest(**opts), ar.Array((n, n)) as a, ar.Array(n) as x,
+                  ar.Array(n) as rhs):
+                with (patch.object(ctx, 'trmv', wraps=ctx.trmv) as mv,
+                      patch.object(ctx, 'trsv', wraps=ctx.trsv) as sv,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.trmv(a, x, **opts), x)
+                    self.assertIs(ar.trsv(a, rhs, **opts), rhs)
+                self.addCleanup(graph.close)
+                for fn, vec in ((mv, x), (sv, rhs)):
+                    fn.assert_called_once()
+                    self.assertEqual(fn.call_args.args[5].value, a.numpy().ctypes.data)
+                    self.assertEqual(fn.call_args.args[7].value, vec.numpy().ctypes.data)
+                mask = np.tri(n, k=-int(unit), dtype=bool)
+                for _ in range(2):
+                    raw = rng.integers(-5, 6, a.shape) / 512.
+                    np.fill_diagonal(raw, 1 if unit else 1.25)
+                    stored = np.where(mask.T if upper else mask, raw, np.nan)
+                    mat = np.triu(raw) if upper else np.tril(raw)
+                    op = mat.T if trans else mat
+                    # Independent inputs prevent reciprocal bugs in the two
+                    # native routines from canceling each other out.
+                    a.numpy()[:] = stored
+                    x.numpy()[:] = rng.normal(size=n)
+                    product = op @ x.numpy()
+                    solution = rng.normal(size=n)
+                    rhs.numpy()[:] = op @ solution
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_allclose(x.numpy(), product, atol=3.e-6, rtol=4.e-6)
+                    np.testing.assert_allclose(rhs.numpy(), solution, atol=3.e-6, rtol=4.e-6)
+                    np.testing.assert_array_equal(a.numpy(), stored)
+                graph.close()
+
+    def test_triangular_vector_singleton(self):
+        with ar.Array((1, 1)) as a, ar.Array(1) as x:
+            a.numpy().fill(-2)
+            x.numpy().fill(3)
+            ar.trmv(a, x)
+            ar.synchronize()
+            self.assertEqual(x.numpy()[0], -6)
+            ar.trsv(a, x)
+            ar.synchronize()
+            self.assertEqual(x.numpy()[0], 3)
+
+    def test_triangular_vector_invalid(self):
+        with (ar.Array((3, 3)) as a, ar.Array(3) as x, ar.Array(2) as short,
+              ar.Array((3, 2)) as rect, ar.Array((3, 1)) as column,
+              ar.Array((3, 3), np.float16) as half, ar.Array(3, np.int32) as integer):
+            for fn in (ar.trmv, ar.trsv):
+                for mat, vec in ((a, a), (x, x), (a, short), (a, column), (rect, x)):
+                    with self.assertRaises(ValueError):
+                        fn(mat, vec)
+                for mat, vec in ((half, x), (a, integer)):
+                    with self.assertRaises(TypeError):
+                        fn(mat, vec)
+            x.close()
+            for fn in (ar.trmv, ar.trsv):
+                with self.assertRaisesRegex(RuntimeError, 'closed'):
+                    fn(a, x)
 
     def test_trsm_graph(self):
         rng = np.random.default_rng(254)

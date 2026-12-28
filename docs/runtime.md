@@ -23,6 +23,25 @@ touches either region. No OS-level memory locking guarantee is made.
 `hipPointerGetAttributes` distinguishes device, host, managed and
 unregistered pointers.
 
+Use `hipPointerGetAttribute` or the batched `hipDrvPointerGetAttributes`
+for [driver queries](../tests/memory_info.cpp) on live allocations.
+Interior addresses share their allocation's range and ID. The pointer
+aliases include the offset. The driver interface reports managed mappings
+as host memory with the managed flag set, matching the tested AMD SDK.
+
+| Attribute suffix | Output |
+| --- | --- |
+| `MEMORY_TYPE` | `hipMemoryType` |
+| `DEVICE_POINTER`, `HOST_POINTER`, `RANGE_START_ADDR` | pointer |
+| `BUFFER_ID`, `RANGE_SIZE` | `unsigned` |
+| `DEVICE_ORDINAL` | `int` |
+| `IS_MANAGED`, `MAPPED`, `SYNC_MEMOPS` | `bool` |
+
+The driver range size rejects allocations larger than UINT32_MAX.
+Use `hipMemGetAddressRange` for a full `size_t` result. A device-only
+allocation has no host alias in this API. Unsupported attributes fail
+before any output in the batch is written.
+
 Use `hipMallocManaged` with `hipMemAttachGlobal` for direct CPU access.
 Synchronize the stream before reading or rewriting its results. Managed
 memory here uses coherent shared storage with no page migration.
@@ -290,6 +309,16 @@ threads. `hipDeviceTotalMem` and `totalGlobalMem` sum the distinct memory
 heaps with a coherent host-visible type, counting each heap once. These
 are heap capacities. The OS, driver and other applications also consume
 memory, and a single allocation or binding can have a smaller limit.
+
+`hipMemGetInfo(&available, &total)` reports bytes without synchronizing.
+The total uses the same heaps as `hipDeviceTotalMem`. When the driver
+advertises `VK_EXT_memory_budget`, Aurora queries the current per-heap
+budget and usage. It caps each budget at heap capacity and charges at
+least the rounded Vulkan allocation sizes of live Aurora buffers. Without
+the extension, available capacity subtracts just those live allocations.
+This estimate can be optimistic under system memory pressure. Set
+`AURORA_HIP_DISABLE_MEMORY_BUDGET=1` before initialization to test the
+fallback. The CUDA adapter exposes the same query as `cudaMemGetInfo`.
 
 ## Subgroup requirements
 

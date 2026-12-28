@@ -59,6 +59,7 @@ inline constexpr auto cudaEventDisableTiming = hipEventDisableTiming;
 #define cudaMallocManaged hipMallocManaged
 #define cudaMallocPitch hipMallocPitch
 #define cudaFree hipFree
+#define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpy2D hipMemcpy2D
 #define cudaMemcpy2DAsync hipMemcpy2DAsync

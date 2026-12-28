@@ -25,6 +25,9 @@ int main() {
 
     cudaDeviceProp props{};
     CHECK(cudaGetDeviceProperties(&props, 0));
+    size_t available{}, total{};
+    CHECK(cudaMemGetInfo(&available, &total));
+    if (available > total || !total) return 1;
     cudaStream_t stream;
     cudaEvent_t ready;
     CHECK(cudaStreamCreate(&stream));

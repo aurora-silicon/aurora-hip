@@ -240,8 +240,8 @@ temporary directory on an authorized ARM64 test machine. Run `./run`
 there and remove the directory afterwards. The runner requires GNU
 `sha256sum` and `timeout`. It fails on any nonzero status, including
 unsupported features. Its checksums detect accidental file changes.
-It also reruns the vote and module clients with vote, ballot, FP16 and
-shuffle support disabled individually.
+It also disables vote, ballot, FP16, shuffle and memory budget reporting
+individually to exercise the corresponding fallback paths.
 Pass `--live-rtc` to also package the translator and three HIPRTC clients.
 The target needs Python 3, c++ and glslc on PATH. The runner compiles
 the module fixture locally in addition to loading the bundled image,

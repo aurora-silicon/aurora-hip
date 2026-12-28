@@ -1337,9 +1337,36 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('mulExtended', plain)
         self.assertNotIn('bitfieldExtract', plain)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_integer_math(self, compile_shader):
+        source = (Path(__file__).parent / 'integer_math.hip').read_text()
+        hipvk.translate(source, validate=bool(shutil.which('clang++')))
+        code = compile_shader.call_args.args[0]
+        self.assertIn('int hipvk_hadd(int a, int b)', code)
+        self.assertIn('uint hipvk_urhadd(uint a, uint b)', code)
+        self.assertIn('uint hipvk_sad(int a, int b, uint c)', code)
+        self.assertIn('uint hipvk_usad(uint a, uint b, uint c)', code)
+        self.assertIn('(c >> (4u * i)) & 7u', code)
+        self.assertNotIn('int64', code)
+        args = hipvk.arguments('unsigned* out')
+        code, _ = hipvk.shader(args, """
+            unsigned i = 0u;
+            out[0] = __byte_perm(__uhadd(i++, 8u), 2u, 0x7654u);
+        """)
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertNotIn('hipvk_hadd', code)
+        self.assertNotIn('hipvk_usad', code)
+
+    def test_integer_math_arity(self):
+        args = hipvk.arguments('unsigned* out')
+        for name in ('__sad', '__usad', '__byte_perm'):
+            for params in ('1, 2', '1, 2,', '1, 2, 3, 4'):
+                with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'three arguments'):
+                    hipvk.shader(args, f'out[0] = {name}({params});')
+
     def test_integer_product_arity(self):
         args = hipvk.arguments('int* out')
-        for name in hipvk.MULTIPLIES:
+        for name in (*hipvk.MULTIPLIES, '__hadd', '__rhadd', '__uhadd', '__urhadd'):
             for params in ['', '1', '1,', '1, 2, 3']:
                 with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'two arguments'):
                     hipvk.shader(args, f'out[0] = {name}({params});')

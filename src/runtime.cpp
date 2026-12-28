@@ -39,6 +39,8 @@ struct Allocation {
     VkDeviceMemory memory{};
     void* data{};
     size_t size{};
+    uint32_t heap{};
+    VkDeviceSize reserved{};
     explicit Allocation(VkDevice d) : device(d) {}
     ~Allocation() {
         if (data)
@@ -130,6 +132,9 @@ struct Runtime {
     VkQueue queue{};
     uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{};
     size_t totalGlobalMem{};
+    VkPhysicalDevice physical{};
+    uint32_t coherentHeaps{};
+    bool hasBudget{};
     bool hasHalf{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -233,15 +238,19 @@ struct Runtime {
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
                 bool advertised = core;
                 uint32_t extensions = 0;
-                if (!core &&
-                    !vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
+                if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
                     std::vector<VkExtensionProperties> list(extensions);
                     if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions,
                                                               list.data()))
-                        advertised = std::any_of(list.begin(), list.end(), [&](const auto& ext) {
-                            return std::strcmp(ext.extensionName, extension) == 0;
-                        });
+                        for (const auto& ext : list) {
+                            advertised |= std::strcmp(ext.extensionName, extension) == 0;
+                            hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+                        }
                 }
+                const char* enabled[2]{};
+                dc.ppEnabledExtensionNames = enabled;
+                hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
+                if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
                 VkPhysicalDeviceShaderFloat16Int8Features arithmetic{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
                 VkPhysicalDevice16BitStorageFeatures storage{
@@ -258,10 +267,7 @@ struct Runtime {
                             storage.storagePushConstant16 = VK_FALSE;
                         arithmetic.shaderInt8 = VK_FALSE;
                         dc.pNext = &storage;
-                        if (!core) {
-                            dc.enabledExtensionCount = 1;
-                            dc.ppEnabledExtensionNames = &extension;
-                        }
+                        if (!core) enabled[dc.enabledExtensionCount++] = extension;
                     }
                 }
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
@@ -286,14 +292,14 @@ struct Runtime {
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
                 // Several types often reference the same physical heap.
                 // Count only heaps that can back our coherent allocations.
-                uint32_t seen = 0;
+                physical = gpu;
                 constexpr auto host =
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
                 for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
                     const auto type = memory.memoryTypes[i];
                     const uint32_t bit = 1u << type.heapIndex;
-                    if ((type.propertyFlags & host) == host && !(seen & bit)) {
-                        seen |= bit;
+                    if ((type.propertyFlags & host) == host && !(coherentHeaps & bit)) {
+                        coherentHeaps |= bit;
                         totalGlobalMem += memory.memoryHeaps[type.heapIndex].size;
                     }
                 }
@@ -333,6 +339,8 @@ struct Runtime {
             if (vkBindBufferMemory(device, a->buffer, a->memory, 0) ||
                 vkMapMemory(device, a->memory, 0, req.size, 0, &a->data))
                 return hipErrorOutOfMemory;
+            a->heap = memory.memoryTypes[i].heapIndex;
+            a->reserved = req.size;
             auto data = a->data;
             allocations.emplace(reinterpret_cast<uintptr_t>(data), std::move(a));
             *ptr = data;
@@ -457,6 +465,81 @@ hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags) {
 }
 hipError_t hipFree(void* ptr) { return release(ptr, false); }
 hipError_t hipHostFree(void* ptr) { return release(ptr, true); }
+hipError_t hipMemGetInfo(size_t* available, size_t* total) {
+    if (!available || !total) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        if (r.hasBudget) {
+            VkPhysicalDeviceMemoryProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+            info.pNext = &budget;
+            vkGetPhysicalDeviceMemoryProperties2(r.physical, &info);
+        }
+        // Count the driver's rounded sizes, separately for each heap. The
+        // budget extension includes these buffers in its usage estimate.
+        VkDeviceSize reserved[VK_MAX_MEMORY_HEAPS]{};
+        for (const auto& entry : r.allocations)
+            reserved[entry.second->heap] += entry.second->reserved;
+        size_t remaining = 0;
+        for (uint32_t i = 0; i < r.memory.memoryHeapCount; ++i) {
+            if (!(r.coherentHeaps & (1u << i))) continue;
+            auto size = r.memory.memoryHeaps[i].size;
+            auto limit = r.hasBudget ? std::min(size, budget.heapBudget[i]) : size;
+            auto used = std::max(reserved[i], budget.heapUsage[i]);
+            if (limit > used) remaining += limit - used;
+        }
+        *available = remaining;
+        *total = r.totalGlobalMem;
+        return hipSuccess;
+    });
+}
+
+hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attributes,
+                                       void** data, hipDeviceptr_t ptr) {
+    if (!count || !attributes || !data || !ptr) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        const auto* a = r.find(ptr).alloc;
+        if (!a) return hipErrorInvalidValue;
+        // The driver API uses bool and unsigned results for several
+        // attributes, unlike the fields in the runtime attribute struct.
+        auto query = [&](unsigned i, bool write) {
+            if (!data[i]) return hipErrorInvalidValue;
+            auto emit = [&](auto value) {
+                if (write) std::memcpy(data[i], &value, sizeof(value));
+                return hipSuccess;
+            };
+            switch (attributes[i]) {
+            case HIP_POINTER_ATTRIBUTE_MEMORY_TYPE:
+                return emit(a->type == hipMemoryTypeDevice ? hipMemoryTypeDevice : hipMemoryTypeHost);
+            case HIP_POINTER_ATTRIBUTE_DEVICE_POINTER: return emit(ptr);
+            case HIP_POINTER_ATTRIBUTE_HOST_POINTER:
+                if (a->type == hipMemoryTypeDevice) return hipErrorInvalidValue;
+                return emit(ptr);
+            case HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS: return emit(false);
+            case HIP_POINTER_ATTRIBUTE_BUFFER_ID: return emit(unsigned(a->id));
+            case HIP_POINTER_ATTRIBUTE_IS_MANAGED: return emit(a->type == hipMemoryTypeManaged);
+            case HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL: return emit(0);
+            case HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR: return emit(a->data);
+            case HIP_POINTER_ATTRIBUTE_RANGE_SIZE:
+                if (a->size > UINT32_MAX) return hipErrorNotSupported;
+                return emit(unsigned(a->size));
+            case HIP_POINTER_ATTRIBUTE_MAPPED: return emit(true);
+            default: return hipErrorNotSupported;
+            }
+        };
+        // Validate the complete request before publishing any result.
+        for (unsigned i = 0; i < count; ++i)
+            if (auto rc = query(i, false)) return rc;
+        for (unsigned i = 0; i < count; ++i)
+            if (auto rc = query(i, true)) return rc;
+        return hipSuccess;
+    });
+}
+
+hipError_t hipPointerGetAttribute(void* data, hipPointer_attribute attribute, hipDeviceptr_t ptr) {
+    return hipDrvPointerGetAttributes(1, &attribute, &data, ptr);
+}
+
 hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr) {
     if (!attrs || !ptr)
         return record(hipErrorInvalidValue);

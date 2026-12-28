@@ -36,6 +36,20 @@ class Dense(unittest.TestCase):
             ref = torch.linalg.solve_triangular(a, b, upper=upper, left=left, unitriangular=unit)
             self.check(la.triangular(a, b, upper, left, unit), ref, (a, b))
 
+    def test_triangular_vector(self):
+        solver = la._solver()
+        with (patch.object(solver, 'trsv', wraps=solver.trsv) as calls,
+              patch.object(solver, 'trsm', side_effect=AssertionError('matrix path'))):
+            for upper, left, unit in product((False, True), repeat=3):
+                a = (self.a.detach() * .01 + torch.eye(13)).requires_grad_()
+                b = self.b[:, :1] if left else self.b[:, :1].T
+                ref = torch.linalg.solve_triangular(a, b, upper=upper, left=left, unitriangular=unit)
+                calls.reset_mock()
+                actual = la.triangular(a, b, upper, left, unit)
+                calls.assert_called_once()
+                self.assertEqual(calls.call_args.args[2], 111 if left else 112)
+                self.check(actual, ref, (a, b))
+
     def test_factor_and_solve(self):
         for upper in (False, True):
             chol = torch.linalg.cholesky(self.a, upper=upper)

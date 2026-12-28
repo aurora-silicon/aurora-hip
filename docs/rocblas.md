@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
+| Matrix and vector | `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -34,6 +34,12 @@ length or increment yields zero. Use device pointer mode during graph
 capture and keep the handle alive through replay. See the
 [hipBLAS magnitude extrema notes](blas.md#fp32-magnitude-extrema)
 for tie handling and workspace lifetime.
+
+`rocblas_strmv` multiplies a vector by a triangular matrix in place.
+`rocblas_strsv` overwrites the right-hand side with the solution.
+Both support signed nonzero increments and either diagonal mode.
+See the [triangular vector example](blas.md#fp32-triangular-vector-products-and-solves)
+for storage and capture rules.
 
 `rocblas_strmm` multiplies B by a triangular A on the left or right.
 Use `rocblas_diagonal_unit` to skip the stored diagonal or

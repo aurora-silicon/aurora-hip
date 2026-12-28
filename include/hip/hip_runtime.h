@@ -208,6 +208,25 @@ enum hipMemoryType {
     hipMemoryTypeManaged
 };
 constexpr unsigned hipHostMallocDefault = 0, hipHostMallocMapped = 2;
+enum hipPointer_attribute {
+    HIP_POINTER_ATTRIBUTE_CONTEXT = 1,
+    HIP_POINTER_ATTRIBUTE_MEMORY_TYPE,
+    HIP_POINTER_ATTRIBUTE_DEVICE_POINTER,
+    HIP_POINTER_ATTRIBUTE_HOST_POINTER,
+    HIP_POINTER_ATTRIBUTE_P2P_TOKENS,
+    HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS,
+    HIP_POINTER_ATTRIBUTE_BUFFER_ID,
+    HIP_POINTER_ATTRIBUTE_IS_MANAGED,
+    HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+    HIP_POINTER_ATTRIBUTE_IS_LEGACY_HIP_IPC_CAPABLE,
+    HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+    HIP_POINTER_ATTRIBUTE_RANGE_SIZE,
+    HIP_POINTER_ATTRIBUTE_MAPPED,
+    HIP_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES,
+    HIP_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE,
+    HIP_POINTER_ATTRIBUTE_ACCESS_FLAGS,
+    HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE
+};
 struct hipPointerAttribute_t {
     hipMemoryType type;
     int device;
@@ -380,6 +399,10 @@ hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned flags = hipHostMallo
 hipError_t hipHostFree(void* ptr);
 hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned flags);
 hipError_t hipHostGetFlags(unsigned* flags, void* ptr);
+hipError_t hipMemGetInfo(size_t* free, size_t* total);
+hipError_t hipPointerGetAttribute(void* data, hipPointer_attribute attribute, hipDeviceptr_t ptr);
+hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attributes,
+                                       void** data, hipDeviceptr_t ptr);
 hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr);
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);

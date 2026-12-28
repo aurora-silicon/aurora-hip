@@ -14,7 +14,9 @@ python3 -B tests/test_array.py
 ```
 
 Set `AURORA_HIP_BUILD_DIR` to select a different shared library directory
-before the first allocation.
+before the first allocation. `available, total = ar.mem_get_info()`
+reports the [estimated available memory and heap capacity](runtime.md#device-queries)
+in bytes. A single buffer can have a lower size limit.
 
 ## Queue two products into one output
 
@@ -136,6 +138,37 @@ with ar.Array((2, 3)) as a, ar.Array(2) as rows, ar.Array(3) as cols:
 square FP32 matrix `a`. The operation reflects the other triangle while
 reading. Supply separate FP32 matrices of identical shape for `b` and
 `out`. Host coefficients are copied during capture.
+
+### In-place triangular vector operations
+
+`ar.trmv(a, x, *, upper=False, transpose=False, unit=False)` replaces
+`x` with `op(A) @ x`. The matching `ar.trsv(a, x, *, upper=False,
+transpose=False, unit=False)` solves `op(A) @ solution = x` and writes
+the solution into `x`. Both return the original vector wrapper. Supply
+a square FP32 matrix and a one-dimensional FP32 vector of matching length.
+
+Choose the lower triangle by default or set `upper=True`. Selection
+refers to the stored matrix before any transpose. Set `transpose=True`
+to apply its transpose, or `unit=True` to assume a diagonal of ones
+without reading it. For a non-unit solve, supply nonzero diagonal entries.
+The solver does not check for singularity.
+
+```python
+with ar.Array((2, 2)) as a, ar.Array(2) as x:
+    a.numpy()[:] = [[2, np.nan], [1, 3]]
+    x.numpy()[:] = [2, 1]
+    ar.trmv(a, x)
+    ar.synchronize()
+    np.testing.assert_array_equal(x.numpy(), [4, 5])
+    ar.trsv(a, x)
+    ar.synchronize()
+    np.testing.assert_allclose(x.numpy(), [2, 1])
+```
+
+Both calls support graph capture. Replay reads the current matrix and
+vector, so reset the vector before replay to start from a fresh input.
+Use [`ar.trsm`](#in-place-triangular-solves) for multiple right-hand sides
+or a solve with a scaling coefficient.
 
 ### Triangular matrix products
 

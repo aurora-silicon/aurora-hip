@@ -331,6 +331,35 @@ inline rocblas_status rocblas_ssyr2k(rocblas_handle h, rocblas_fill uplo, rocbla
     auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
     return status(hipblasSsyr2k(native(h), fill, op, n, k, alpha, a, lda, b, ldb, beta, c, ldc));
 }
+namespace aurora::rocblas {
+inline rocblas_status triangular_vector(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
+                                        rocblas_diagonal diag, rocblas_int n, const float* a,
+                                        rocblas_int lda, float* x, rocblas_int incx, bool solve) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t op;
+    if (!operation(trans, op) || (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper) ||
+        (diag != rocblas_diagonal_unit && diag != rocblas_diagonal_non_unit))
+        return rocblas_status_invalid_value;
+    if (n < 0 || !incx || !validLd(lda, n))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    auto diagonal = diag == rocblas_diagonal_unit ? HIPBLAS_DIAG_UNIT : HIPBLAS_DIAG_NON_UNIT;
+    auto call = solve ? hipblasStrsv : hipblasStrmv;
+    return status(call(native(h), fill, op, diagonal, n, a, lda, x, incx));
+}
+} // namespace aurora::rocblas
+
+inline rocblas_status rocblas_strmv(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
+                                    rocblas_diagonal diag, rocblas_int n, const float* a,
+                                    rocblas_int lda, float* x, rocblas_int incx) {
+    return aurora::rocblas::triangular_vector(h, uplo, trans, diag, n, a, lda, x, incx, false);
+}
+inline rocblas_status rocblas_strsv(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
+                                    rocblas_diagonal diag, rocblas_int n, const float* a,
+                                    rocblas_int lda, float* x, rocblas_int incx) {
+    return aurora::rocblas::triangular_vector(h, uplo, trans, diag, n, a, lda, x, incx, true);
+}
 inline rocblas_status rocblas_strmm(rocblas_handle h, rocblas_side side, rocblas_fill uplo,
                                     rocblas_operation trans, rocblas_diagonal diag, rocblas_int m,
                                     rocblas_int n, const float* alpha, const float* a, rocblas_int lda,

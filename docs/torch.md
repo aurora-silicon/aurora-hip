@@ -335,7 +335,7 @@ with a square coefficient matrix of order 1 through 256.
 | --- | --- | --- |
 | `torch.linalg.cholesky` | `hipsolverSpotrf` | Upper or lower factor |
 | `torch.cholesky_solve` | `hipsolverDnSpotrs` | Upper or lower factor, multiple columns |
-| `torch.linalg.solve_triangular` | `hipblasStrsm` | Left or right, upper or lower, unit or explicit diagonal |
+| `torch.linalg.solve_triangular` | `hipblasStrsv` for a single right-hand side, `hipblasStrsm` otherwise | Left or right, upper or lower, unit or explicit diagonal |
 
 Batched systems, larger matrices and other dtypes stay in PyTorch.
 Factorization checks the device status before returning and raises

@@ -70,6 +70,7 @@ class _Context:
         self.launch = _bind(runtime, 'hipGraphLaunch', _P, _P)
         self.capture = None
         self.malloc = _bind(runtime, 'hipMallocManaged', c.POINTER(_P), c.c_size_t, c.c_uint)
+        self.mem_info = _bind(runtime, 'hipMemGetInfo', c.POINTER(c.c_size_t), c.POINTER(c.c_size_t))
         self.free = _bind(runtime, 'hipFree', _P)
         self.sync = _bind(runtime, 'hipDeviceSynchronize')
         runtime.auroraHasHalf.argtypes = ()
@@ -111,6 +112,9 @@ class _Context:
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
+        triangular_vector = (_P, _I, _I, _I, _I, _P, _I, _P, _I)
+        self.trmv = _bind(blas, 'hipblasStrmv', *triangular_vector)
+        self.trsv = _bind(blas, 'hipblasStrsv', *triangular_vector)
         triangular = (_P, _I, _I, _I, _I, _I, _I, _FP, _P, _I, _P, _I)
         self.trsm = _bind(blas, 'hipblasStrsm', *triangular)
         self.trmm = _bind(blas, 'hipblasStrmm', *triangular, _P, _I)
@@ -137,6 +141,13 @@ def _context():
     if not hasattr(_local, 'context'):
         _local.context = _Context()
     return _local.context
+
+
+def mem_get_info():
+    """Return estimated available bytes and total coherent heap capacity."""
+    available, total = c.c_size_t(), c.c_size_t()
+    _context().mem_info(c.byref(available), c.byref(total))
+    return available.value, total.value
 
 
 def has_half():
@@ -436,6 +447,32 @@ def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
     ctx.symm(ctx.handle, side, triangle, n, m, c.byref(_F(alpha)), mat.ptr, mat.shape[0],
              src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
     return out
+
+
+def _triangular_vector(a, x, upper, transpose, unit, *, solve):
+    mat, vec = map(_storage, (a, x))
+    if mat.dtype != np.float32 or vec.dtype != np.float32:
+        raise TypeError('expected float32 matrix and vector')
+    n = vec.size
+    if vec.shape != (n,) or mat.shape != (n, n):
+        raise ValueError('expected a square matrix and a matching vector')
+    ctx = _context()
+    op = ctx.trsv if solve else ctx.trmv
+    # Column-major BLAS sees A.T. Flip both the stored triangle and the
+    # transpose flag to apply the requested operator to a column vector.
+    op(ctx.handle, 122 if upper else 121, 111 if transpose else 112, 132 if unit else 131,
+       n, mat.ptr, n, vec.ptr, 1)
+    return x
+
+
+def trmv(a, x, *, upper=False, transpose=False, unit=False):
+    """Overwrite x with op(a) @ x using the selected triangle of a."""
+    return _triangular_vector(a, x, upper, transpose, unit, solve=False)
+
+
+def trsv(a, x, *, upper=False, transpose=False, unit=False):
+    """Overwrite x with the solution of op(a) @ result = x."""
+    return _triangular_vector(a, x, upper, transpose, unit, solve=True)
 
 
 def trmm(a, b, out, *, upper=False, left=True, transpose=False, unit=False, alpha=1):

@@ -739,6 +739,40 @@ __global__ void ssyr2k_kernel(unsigned n, unsigned k, unsigned upper,
     }
 }
 
+// Each lane owns the same vector positions throughout the operation.
+// For a solve, broadcast the newly solved component and subtract its
+// contribution from the remaining equations. For a product, reverse the
+// traversal so the broadcast reads an original, still untouched value.
+__global__ void triangular_vector_kernel(unsigned n, const float* a, unsigned a0,
+    unsigned ar, unsigned ac, float* x, unsigned x0, unsigned incx,
+    unsigned lower, unsigned unit, unsigned solve) {
+    __shared__ float pivot[1];
+    unsigned lane = threadIdx.x;
+    for (unsigned step = 0u; step < n; ++step) {
+        unsigned j = lower == solve ? step : n - 1u - step;
+        unsigned column = a0 + j * ac;
+        if (lane == j % blockDim.x) {
+            unsigned pos = x0 + j * incx;
+            float original = x[pos];
+            float value = original;
+            if (unit == 0u) {
+                float d = a[column + j * ar];
+                value = solve != 0u ? original / d : original * d;
+                x[pos] = value;
+            }
+            pivot[0] = solve != 0u ? -value : original;
+        }
+        __syncthreads();
+        unsigned begin = lower != 0u ? (j / blockDim.x) * blockDim.x : 0u;
+        unsigned end = lower != 0u ? n : j;
+        for (unsigned i = begin + lane; i < end; i += blockDim.x) {
+            if (lower == 0u || i > j)
+                x[x0 + i * incx] += a[column + i * ar] * pivot[0];
+        }
+        __syncthreads();
+    }
+}
+
 // Treat a right product as a left product on transposed views. In-place
 // launches use exactly one lane per independent vector. Traversing lower
 // products backwards (upper forwards) preserves all unread source entries.
@@ -1562,6 +1596,43 @@ hipblasStatus_t hipblasSsyr2kStridedBatched(
     int ldc, hipblasStride strideC, int batchCount) {
     return symmetric_rank_k(handle, uplo, transA, n, k, alpha, a, lda, strideA, beta, c, ldc,
                             strideC, batchCount, true, b, ldb, strideB);
+}
+
+namespace {
+hipblasStatus_t triangular_vector(hipblasHandle_t handle, hipblasFillMode_t uplo,
+    hipblasOperation_t transA, hipblasDiagType_t diag, int n, const float* a, int lda,
+    float* x, int incx, bool solve) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || (uplo != HIPBLAS_FILL_MODE_LOWER && uplo != HIPBLAS_FILL_MODE_UPPER) ||
+        (diag != HIPBLAS_DIAG_UNIT && diag != HIPBLAS_DIAG_NON_UNIT))
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    if (n < 0 || lda < std::max(1, n) || !incx) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!n) return HIPBLAS_STATUS_SUCCESS;
+    View va, vx;
+    const auto last = last_element(n, n, lda);
+    if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
+    VectorRange out(vx, n, incx);
+    if (va.base == vx.base && va.offset <= out.last && out.first <= int64_t(va.offset + last))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    const bool transpose = transA != HIPBLAS_OP_N;
+    const bool lower = (uplo == HIPBLAS_FILL_MODE_LOWER) != transpose;
+    auto stream = static_cast<Context*>(handle)->stream;
+    return status(hipLaunchKernelGGL(triangular_vector_kernel, 1, 128, 0, stream, n, va.base,
+        va.offset, transpose ? lda : 1, transpose ? 1 : lda, vx.base, vx.offset, incx,
+        unsigned(lower), unsigned(diag == HIPBLAS_DIAG_UNIT), unsigned(solve)));
+}
+} // namespace
+
+hipblasStatus_t hipblasStrmv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, int lda, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, false);
+}
+
+hipblasStatus_t hipblasStrsv(hipblasHandle_t handle, hipblasFillMode_t uplo,
+                             hipblasOperation_t transA, hipblasDiagType_t diag, int n,
+                             const float* a, int lda, float* x, int incx) {
+    return triangular_vector(handle, uplo, transA, diag, n, a, lda, x, incx, true);
 }
 
 hipblasStatus_t hipblasStrmm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
