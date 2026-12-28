@@ -63,5 +63,18 @@ __global__ void apply(int* out) { out[0] = APPLY(7); }
     CHECK(!hiprtcGetProgramLog(program, log.data()));
     CHECK(std::string(log.data()).find("missing compile options") != std::string::npos);
     CHECK(!hiprtcDestroyProgram(&program));
+    // Even with zero options or headers, conditionals must observe RTC mode.
+    const char* standalone = R"(
+#ifdef __HIPCC_RTC__
+#define CONST_VALUE 28
+#else
+#error expected HIPRTC mode
+#endif
+__global__ void specialized(int* out) { out[0] = CONST_VALUE; }
+)";
+    CHECK(!hiprtcCreateProgram(&program, standalone, nullptr, 0, nullptr, nullptr));
+    CHECK(!hiprtcCompileProgram(program, 0, nullptr));
+    CHECK(!hiprtcGetCodeSize(program, &size));
+    CHECK(!hiprtcDestroyProgram(&program));
     std::puts("HIPRTC nested headers, macro specialization and diagnostics passed");
 }

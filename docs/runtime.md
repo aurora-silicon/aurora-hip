@@ -64,7 +64,7 @@ options to specialize a kernel. Provide parallel arrays of header contents
 and relative names to `hiprtcCreateProgram`. The program copies the strings
 and permits nested includes. Duplicate names and dot components are invalid.
 
-Virtual headers or macro flags invoke the host `c++` preprocessor with
+Source directives, virtual headers or macro flags invoke the host `c++` preprocessor with
 `__HIPCC_RTC__` defined and standard include paths disabled. Supply every
 required header. Treat source and options as trusted input, as for any
 compiler. See [the specialization test](../tests/rtc_headers.cpp).

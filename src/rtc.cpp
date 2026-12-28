@@ -111,8 +111,7 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char** option
         return HIPRTC_ERROR_INVALID_INPUT;
     std::vector<char*> args{nullptr};
     std::string count = "--headers=" + std::to_string(prog->headers);
-    if (prog->headers)
-        args.push_back(count.data());
+    args.push_back(count.data());
     for (int i = 0; i < n; ++i) {
         const char* option = options[i];
         if (!option)

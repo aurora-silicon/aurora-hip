@@ -2,6 +2,7 @@
 """Compile HIP source on stdin into the Aurora runtime's text bundle."""
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,14 +14,18 @@ import hipvk
 def read_source():
     options = sys.argv[1:]
     count = 0
-    if options and options[0].startswith('--headers='):
+    runtime = bool(options and options[0].startswith('--headers='))
+    if runtime:
         count = int(options.pop(0).split('=', 1)[1])
     if count < 0 or any(not opt.startswith(('-D', '-U')) or len(opt) <= 2 for opt in options):
         raise ValueError('invalid preprocessor arguments')
     parts = sys.stdin.buffer.read().split(b'\0')
     if len(parts) != 2 * count + 1:
         raise ValueError('invalid virtual header input')
-    if not options and not count:
+    # Only runtime source has a private include environment. Raw offline
+    # input can contain ordinary host includes that belong to hipcc.
+    directives = runtime and re.search(rb'^\s*#', parts[-1], re.MULTILINE)
+    if not options and not count and not directives:
         return parts[0].decode()
     with tempfile.TemporaryDirectory(prefix='hiprtc-') as directory:
         for i in range(count):

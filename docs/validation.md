@@ -76,3 +76,16 @@ and HIPRTC compilation from virtual headers. A separate static Clang
 build passed 35 tests with Clang kernel validation enabled. Only the
 compiled programs and module images ran on the Macs. These checks did
 not exercise Python or runtime source compilation there.
+
+## 2026-12-28, local revision a7ce988
+
+Framework cross-compiled the header-based RMSNorm example with Clang
+kernel validation and the AArch64 GNU host compiler. Both the M4 and
+M5 Max passed both 32- and 128-thread specializations on daily41 with
+Borealis 2084903cff9. All four runs reported a maximum absolute error of
+1.45 × 10⁻⁷ against the double-precision reference. These were targeted
+runs of RMSNorm only. The M1 and M5 Ultra did not run these binaries.
+
+Framework passed 42 shared and 35 static tests. Both driver test paths
+exercise rejection of a 48-thread configuration, expansion of a header
+with a conditional device function and offline module generation.

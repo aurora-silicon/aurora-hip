@@ -252,15 +252,15 @@ semantics.
 
 ## Boundaries
 
-The translator skips host preprocessing. It rejects kernel definitions
-inside conditional branches, preprocessing within a kernel, references
-to macros defined earlier in the same file and C-style or named casts.
-Conventional header guards around a file are accepted. Macros from
-headers or command-line definitions remain invisible during translation.
-Use host compiler flags only for host code.
+Direct `hipvk.py` translation skips host preprocessing. It rejects kernel
+definitions inside conditional branches, preprocessing within a kernel
+and references to macros defined earlier in the same file. Conventional
+header guards around a file are accepted. Use `hipcc --hip-preprocess`
+to expand includes and conditionals before translation. The standalone
+translator cannot see definitions from compiler arguments or headers.
 
-Avoid templates, overloaded names, pointer arithmetic, block-scoped
-shared names, macros and conditional compilation of device code. Keep
+Avoid templates, overloaded names, pointer arithmetic, C-style or named
+casts and block-scoped shared names even after preprocessing. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.
 
