@@ -120,6 +120,7 @@ struct Executable {
     hipGraph_t source;
     std::vector<hipGraphNode_t> nodes;
     std::vector<unsigned char> disabled;
+    unsigned long long flags;
 };
 
 struct Runtime {
@@ -1473,16 +1474,69 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, hipGraphN
         *errorNode = nullptr;
     if (log && logSize)
         *log = 0;
+    return hipGraphInstantiateWithFlags(exec, graph, 0);
+}
+
+namespace {
+hipError_t checkGraphInputs(Runtime& r, const Graph& graph) {
+    for (auto event : graph.events)
+        if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
+    // Validate all generations before the first submission. A new mapping
+    // at the same address must never receive work from the old graph.
+    for (auto [address, id] : graph.allocations) {
+        auto allocation = r.allocations.find(address);
+        if (allocation == r.allocations.end() || allocation->second->id != id)
+            return hipErrorInvalidDevicePointer;
+    }
+    return hipSuccess;
+}
+} // namespace
+
+hipError_t hipGraphUpload(hipGraphExec_t exec, hipStream_t stream) {
     return locked([&](Runtime& r) {
-        auto it = r.graphs.find(graph);
-        if (it == r.graphs.end())
-            return hipErrorInvalidResourceHandle;
-        auto handle = aurora::newHandle<hipGraphExec_t>();
-        r.executables.emplace(handle, Executable{it->second.data, graph, it->second.nodes, {}});
-        *exec = handle;
+        if (r.capture) return r.invalidate();
+        auto it = r.executables.find(exec);
+        if (it == r.executables.end() || !r.valid(stream)) return hipErrorInvalidResourceHandle;
+        // Command data and coherent buffers are resident already. There is
+        // no transfer or queue marker to submit for this backend.
+        return checkGraphInputs(r, *it->second.data);
+    });
+}
+
+hipError_t hipGraphExecGetFlags(hipGraphExec_t exec, unsigned long long* flags) {
+    if (!flags) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.executables.find(exec);
+        if (it == r.executables.end()) return hipErrorInvalidResourceHandle;
+        *flags = it->second.flags;
         return hipSuccess;
     });
 }
+
+hipError_t hipGraphInstantiateWithParams(hipGraphExec_t* exec, hipGraph_t graph,
+                                         hipGraphInstantiateParams* params) {
+    if (!params) return record(hipErrorInvalidValue);
+    params->errNode_out = nullptr;
+    params->result_out = hipGraphInstantiateError;
+    if (!exec) return record(hipErrorInvalidValue);
+    if (params->flags & ~static_cast<unsigned long long>(hipGraphInstantiateFlagUpload))
+        return record(hipErrorNotSupported);
+    return locked([&](Runtime& r) {
+        auto it = r.graphs.find(graph);
+        if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
+        if (params->flags & hipGraphInstantiateFlagUpload) {
+            if (r.capture) return r.invalidate();
+            if (!r.valid(params->uploadStream)) return hipErrorInvalidResourceHandle;
+            if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
+        }
+        auto handle = aurora::newHandle<hipGraphExec_t>();
+        r.executables.emplace(handle, Executable{it->second.data, graph, it->second.nodes, {}, params->flags});
+        *exec = handle;
+        params->result_out = hipGraphInstantiateSuccess;
+        return hipSuccess;
+    });
+}
+
 namespace {
 // Count queries require no output storage. A short array receives a
 // prefix, and excess output slots are cleared as specified by HIP.
@@ -1731,8 +1785,9 @@ hipError_t hipGraphNodeGetEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsi
 }
 hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph,
                                         unsigned long long flags) {
-    if (flags) return record(hipErrorNotSupported);
-    return hipGraphInstantiate(exec, graph);
+    hipGraphInstantiateParams params{};
+    params.flags = flags;
+    return hipGraphInstantiateWithParams(exec, graph, &params);
 }
 
 namespace {
@@ -2172,15 +2227,7 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
         auto it = r.executables.find(exec);
         if (!r.valid(stream) || it == r.executables.end())
             return hipErrorInvalidResourceHandle;
-        for (auto event : it->second.data->events)
-            if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
-        // Validate all generations before the first submission. A new mapping
-        // at the same address must never receive work from the old graph.
-        for (auto [address, id] : it->second.data->allocations) {
-            auto allocation = r.allocations.find(address);
-            if (allocation == r.allocations.end() || allocation->second->id != id)
-                return hipErrorInvalidDevicePointer;
-        }
+        if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
         const auto& instance = it->second;
         return submitGraph(r, stream, *instance.data, instance.disabled);
     });

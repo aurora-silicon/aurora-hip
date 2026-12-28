@@ -209,6 +209,16 @@ fills and external event nodes. End capture on the same stream and thread. Use
 `hipGraphInstantiate` to create a replayable executable. Destroying the
 graph does not invalidate the executable.
 
+`hipGraphInstantiateWithParams` reports the instantiation result and accepts
+`hipGraphInstantiateFlagUpload` on a chosen stream. The flags-only form
+uses the default stream. Query the selected flags with
+`hipGraphExecGetFlags`. Other nonzero flags are unsupported.
+On coherent Vulkan memory the graph commands and buffers are already
+resident. [Upload](../tests/graph_upload.cpp) validates the stream, events
+and allocation generations without executing the graph or inserting a
+queue wait. Shader pipelines can still be compiled at first launch.
+Launch repeats these checks in case a resource was freed after upload.
+
 Use `hipStreamGetCaptureInfo` to query capture status and the active
 capture ID. After capture, `hipGraphGetNodes`, `hipGraphGetRootNodes`
 and `hipGraphGetEdges` describe the chain in recording order. The node

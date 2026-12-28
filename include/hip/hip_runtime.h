@@ -66,6 +66,7 @@ inline hipExtent make_hipExtent(size_t width, size_t height, size_t depth) {
 }
 inline hipPos make_hipPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
 
+using hipStream_t = struct ihipStream_t*;
 using hipGraph_t = struct ihipGraph_t*;
 using hipGraphExec_t = struct ihipGraphExec_t*;
 using hipGraphNode_t = struct ihipGraphNode_t*;
@@ -92,6 +93,25 @@ struct hipMemsetParams {
     size_t height, pitch;
     unsigned value;
     size_t width;
+};
+enum hipGraphInstantiateFlags {
+    hipGraphInstantiateFlagAutoFreeOnLaunch = 1,
+    hipGraphInstantiateFlagUpload = 2,
+    hipGraphInstantiateFlagDeviceLaunch = 4,
+    hipGraphInstantiateFlagUseNodePriority = 8
+};
+enum hipGraphInstantiateResult {
+    hipGraphInstantiateSuccess = 0,
+    hipGraphInstantiateError = 1,
+    hipGraphInstantiateInvalidStructure = 2,
+    hipGraphInstantiateNodeOperationNotSupported = 3,
+    hipGraphInstantiateMultipleDevicesNotSupported = 4
+};
+struct hipGraphInstantiateParams {
+    hipGraphNode_t errNode_out;
+    unsigned long long flags;
+    hipGraphInstantiateResult result_out;
+    hipStream_t uploadStream;
 };
 enum hipGraphExecUpdateResult {
     hipGraphExecUpdateSuccess = 0,
@@ -143,7 +163,6 @@ enum hipFunction_attribute {
 using hipDeviceptr_t = void*;
 using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
-using hipStream_t = struct ihipStream_t*;
 constexpr unsigned hipStreamDefault = 0, hipStreamNonBlocking = 1;
 constexpr unsigned hipEventRecordDefault = 0, hipEventRecordExternal = 1;
 constexpr unsigned hipEventWaitDefault = 0, hipEventWaitExternal = 1;
@@ -305,6 +324,10 @@ hipError_t hipGraphClone(hipGraph_t* clone, hipGraph_t original);
 hipError_t hipGraphNodeFindInClone(hipGraphNode_t* out, hipGraphNode_t node, hipGraph_t clone);
 hipError_t hipGraphNodeSetEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned enabled);
 hipError_t hipGraphNodeGetEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* enabled);
+hipError_t hipGraphExecGetFlags(hipGraphExec_t exec, unsigned long long* flags);
+hipError_t hipGraphUpload(hipGraphExec_t exec, hipStream_t stream);
+hipError_t hipGraphInstantiateWithParams(hipGraphExec_t* exec, hipGraph_t graph,
+                                         hipGraphInstantiateParams* params);
 hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph,
                                         unsigned long long flags);
 hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNode_t* errorNode,
