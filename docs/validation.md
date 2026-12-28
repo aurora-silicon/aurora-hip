@@ -340,3 +340,36 @@ It used 20 LU factorizations and 40 solves. A separate comparison of
 16 left and right solves up to order 256 against double precision had
 maximum absolute error 9.50e-7. The extended frontend suite passed all
 48 tests both with and without Clang validation.
+
+## 2026-12-28, spatial normalization and stable sorting
+
+M5 Ultra first completed the earlier 68-client suite at `2f01e0b`,
+including four overrides and a PageRank maximum L1 error of 2.94e-7.
+At `e6d6a4d` M1, M4, M5 Max and M5 Ultra each passed 75 ARM64 programs
+and four capability overrides on daily41 with Borealis 2084903cff9.
+The host validated nine shaders from four module images. Only the
+native programs and precompiled modules ran on the Macs.
+
+Each Mac reported a maximum error of 3.99e-7 for channel calibration
+and inference. Radeon Vulkan matched that error and native AMD MIOpen
+reported 3.07e-7. The voxel example placed 8,197 points in 512 occupied
+cells. Stable index order, run counts and FP32 atomic sums matched
+the CPU reference on each implementation. Input weights are exact
+multiples of 1/16 so every possible partial sum is representable.
+The hipCUB test covered nine device operations with 1,031 signed keys.
+
+Framework passed 75 static tests with Clang validation and 111 shared
+tests at `e6d6a4d`, including 23 unmodified AMD HIP executions and 15
+syntax-only clients. The normalized convolution example trained for
+eight steps with 152 MIOpen calls and 25 SGEMMs. It classified 30 of
+30 synthetic validation samples correctly and differed from eager
+PyTorch by at most 2.38e-6 across compared tensors.
+
+The additional quantile example at `ac72a5d` used 28 GPU sorts in 14
+updates. It fitted slope 1.599987 and intercept −0.799987 for samples
+generated with 1.6 and −0.8, respectively. Sorting and training through
+the Python bridge were checked on Radeon Vulkan only.
+
+After adding the quantile case and the argsort wrapper, all 111 shared
+tests other than `native_hip` passed again at `ac72a5d`. The unchanged
+native HIP comparison was run in the preceding full suite.
