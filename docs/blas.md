@@ -49,6 +49,8 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasCgeru` | Complex FP32 A += αxyᵀ | Signed, nonzero |
+| `hipblasCgerc` | Complex FP32 A += αxyᴴ | Signed, nonzero |
 | `hipblasCgemv` | Complex FP32 y = α op(A)x + βy | Signed, nonzero |
 | `hipblasCgemvStridedBatched` | One complex GEMV per batch | Strides count complex elements |
 | `hipblasCgemm` | Complex FP32 matrix multiplication | Column-major matrices |
@@ -81,8 +83,9 @@ with `hipblasDestroy` to release any temporary reduction storage.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
   `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GBMV, GEAM,
-  TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, SBMV, CSCAL, CAXPY and SROT
-  can read device coefficients directly in the kernel. Other routines
+  TRMM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV, SBMV, SPMV, SPR, SPR2,
+  CSCAL, CAXPY, CGEMV, CGERU, CGERC and SROT can read device coefficients
+  directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
 - Buffer ranges are checked against the underlying allocation. The full
@@ -692,6 +695,30 @@ The CUDA adapter exposes `cublasCscal`, `cublasCaxpy`, `cublasCdotu`,
 `cublasCdotc` and `cublasScnrm2`. [The vector tests](../tests/cvector.cpp)
 use double-precision CPU references, signed increments, padded storage,
 large and small norms, and graph replay with changing coefficients.
+
+## Complex FP32 rank-one updates
+
+`hipblasCgeru` adds **αxyᵀ** to an m × n column-major matrix A.
+`hipblasCgerc` adds **αxyᴴ**, conjugating only y. With x = [1 + 2i],
+y = [3 + 4i] and α = 1, these calls add −5 + 10i and 11 + 2i,
+respectively. Both update every logical entry and preserve column padding.
+
+Use length m for x, length n for y and `lda >= max(1, m)`. Signed
+nonzero increments count complex elements. The vectors may share storage.
+Keep their spans and the device coefficient separate from the matrix span,
+including the padding between columns.
+
+```cpp
+// Add an outer product with y reversed and conjugated.
+const hipComplex alpha = make_hipComplex(0.5f, -0.25f);
+auto status = hipblasCgerc(handle, m, n, &alpha, x, 1, y, -1, a, lda);
+```
+
+Zero α leaves A unchanged. During graph capture, host α is recorded by
+value. A device α is read on every replay, so retain all three data
+pointers even when the initial coefficient is zero. The
+[complex rank-one tests](../tests/complex_ger.cpp) compare several
+successive updates against double-precision complex arithmetic.
 
 ## Complex FP32 matrix–vector products
 

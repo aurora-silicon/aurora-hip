@@ -1152,6 +1152,24 @@ The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
 
+### Packed four-bit dot products
+
+The scalar AMD HIP overloads of `amd_mixed_dot(a, b, acc, saturate)`
+treat each 32-bit input word as eight four-bit lanes. Each lane multiplies
+the lane at the same position in the other word. The result is the sum
+of those eight products plus the 32-bit accumulator.
+
+Use `int` for all three numeric arguments to select signed lanes (−8 to
+7), or `unsigned` for all three to select unsigned lanes (0 to 15).
+For example, `amd_mixed_dot(0x11111111u, 0x22222222u, 3u, false)`
+returns 19. Passing `true` clamps the final result to the destination
+integer range. Passing `false` retains the low 32 bits.
+
+The shader uses 32-bit bitfield extraction and arithmetic. The SDK
+overloads for short pairs, byte vectors and half pairs are unsupported.
+The [packed dot test](../tests/intrinsics.hip) checks both signednesses
+and both saturation modes against a CPU reference with wide accumulators.
+
 ### Unsigned bitfields
 
 `__bitextract_u32(word, offset, width)` returns the selected bits

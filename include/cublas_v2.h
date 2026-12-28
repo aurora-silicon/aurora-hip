@@ -227,6 +227,16 @@ inline cublasStatus_t cublasSasum(cublasHandle_t h, int n, const float* x, int i
 inline cublasStatus_t cublasSnrm2(cublasHandle_t h, int n, const float* x, int ix, float* result) {
     return aurora::cublas::status(hipblasSnrm2(h, n, x, ix, result));
 }
+inline cublasStatus_t cublasCgeru(cublasHandle_t h, int m, int n, const cuComplex* alpha,
+                                  const cuComplex* x, int ix, const cuComplex* y, int iy,
+                                  cuComplex* a, int lda) {
+    return aurora::cublas::status(hipblasCgeru(h, m, n, alpha, x, ix, y, iy, a, lda));
+}
+inline cublasStatus_t cublasCgerc(cublasHandle_t h, int m, int n, const cuComplex* alpha,
+                                  const cuComplex* x, int ix, const cuComplex* y, int iy,
+                                  cuComplex* a, int lda) {
+    return aurora::cublas::status(hipblasCgerc(h, m, n, alpha, x, ix, y, iy, a, lda));
+}
 inline cublasStatus_t cublasSger(cublasHandle_t h, int m, int n, const float* alpha,
                                  const float* x, int ix, const float* y, int iy, float* a, int lda) {
     return aurora::cublas::status(hipblasSger(h, m, n, alpha, x, ix, y, iy, a, lda));

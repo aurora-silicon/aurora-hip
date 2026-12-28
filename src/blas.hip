@@ -913,6 +913,30 @@ __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
     }
 }
 
+// GERC conjugates y before scaling by alpha. Each lane owns one
+// matrix entry and the x and y vectors can share their storage.
+__global__ void cger_kernel(unsigned m, unsigned n, float ax, float ay,
+    const float2* coefficient, unsigned p0, unsigned device, const float2* x, unsigned x0,
+    unsigned incx, const float2* y, unsigned y0, unsigned incy, float signY,
+    float2* a, unsigned a0, unsigned lda) {
+    float2 alpha = make_float2(ax, ay);
+    if (device != 0u) alpha = coefficient[p0];
+    if (alpha.x == 0.0f && alpha.y == 0.0f) return;
+    for (unsigned j = blockIdx.y * blockDim.y + threadIdx.y; j < n; j += gridDim.y * blockDim.y) {
+        float2 v = y[y0 + j * incy];
+        float vi = signY * v.y;
+        float real = alpha.x * v.x - alpha.y * vi;
+        float imag = alpha.x * vi + alpha.y * v.x;
+        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
+            float2 u = x[x0 + i * incx];
+            unsigned pos = a0 + i + j * lda;
+            float2 old = a[pos];
+            a[pos] = make_float2(old.x + (u.x * real - u.y * imag),
+                                 old.y + (u.x * imag + u.y * real));
+        }
+    }
+}
+
 // The matrix strides describe op(A). Only the matrix's imaginary
 // component changes sign for conjugate transpose.
 __global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, unsigned a0,
@@ -1368,6 +1392,66 @@ hipblasStatus_t hipblasSsyr2(hipblasHandle_t handle, hipblasFillMode_t uplo, int
                              const float* alpha, const float* x, int incx, const float* y,
                              int incy, float* a, int lda) {
     return symmetric_update(handle, uplo, n, alpha, x, incx, y, incy, a, lda, true);
+}
+
+namespace {
+hipblasStatus_t complex_ger(hipblasHandle_t handle, int m, int n, const hipComplex* alpha,
+    const hipComplex* x, int incx, const hipComplex* y, int incy, hipComplex* a, int lda,
+    bool conjugate) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (m < 0 || n < 0 || !incx || !incy || lda < std::max(1, m))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    hipComplex scale{};
+    ComplexView va, vx, vy, p{};
+    if (device) {
+        if (!view(alpha, 0, p)) return HIPBLAS_STATUS_INVALID_VALUE;
+        if (!a || !x || !y) {
+            // A zero device coefficient can only excuse missing operands
+            // outside capture, where it cannot change on later replays.
+            hipStreamCaptureStatus capture;
+            auto err = hipStreamIsCapturing(ctx->stream, &capture);
+            if (err != hipSuccess) return status(err);
+            if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+            auto rc = scalar(handle, alpha, scale);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            return scale.x == 0 && scale.y == 0 ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_INVALID_VALUE;
+        }
+    } else {
+        scale = *alpha;
+        if (scale.x == 0 && scale.y == 0) return HIPBLAS_STATUS_SUCCESS;
+    }
+    const auto last = last_element(m, n, lda);
+    if (!view(a, last, va) || !vector_view(x, m, incx, vx) || !vector_view(y, n, incy, vy))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    const int64_t end = va.offset + last;
+    auto overlaps = [&](ComplexView v, int length, int inc) {
+        TypedVectorRange<hipComplex> input(v, length, inc);
+        return v.base == va.base && input.first <= end && va.offset <= input.last;
+    };
+    if (overlaps(vx, m, incx) || overlaps(vy, n, incy) || (device && overlaps(p, 1, 1)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!device) p = vx;
+    dim3 grid(groups(m, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(cger_kernel, grid, dim3(16, 8), 0, ctx->stream,
+        m, n, scale.x, scale.y, p.base, p.offset, unsigned(device), vx.base, vx.offset, incx,
+        vy.base, vy.offset, incy, conjugate ? -1.f : 1.f, va.base, va.offset, lda));
+}
+} // namespace
+
+hipblasStatus_t hipblasCgeru(hipblasHandle_t handle, int m, int n, const hipComplex* alpha,
+                             const hipComplex* x, int incx, const hipComplex* y, int incy,
+                             hipComplex* a, int lda) {
+    return complex_ger(handle, m, n, alpha, x, incx, y, incy, a, lda, false);
+}
+
+hipblasStatus_t hipblasCgerc(hipblasHandle_t handle, int m, int n, const hipComplex* alpha,
+                             const hipComplex* x, int incx, const hipComplex* y, int incy,
+                             hipComplex* a, int lda) {
+    return complex_ger(handle, m, n, alpha, x, incx, y, incy, a, lda, true);
 }
 
 hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,

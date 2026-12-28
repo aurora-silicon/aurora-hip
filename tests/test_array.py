@@ -928,6 +928,57 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.symv(a, x, out)
 
+    def test_ger_graph(self):
+        ctx = ar._context()
+        rng = np.random.default_rng(263)
+        for dtype, conjugate in itertools.product((np.float32, np.complex64), (False, True)):
+            complex_data = dtype == np.complex64
+            name = ('cgerc' if conjugate else 'cgeru') if complex_data else 'ger'
+            alpha = -.25 + .5j if complex_data else -.25
+            with (self.subTest(dtype=dtype, conjugate=conjugate), ar.Array(19, dtype) as x,
+                  ar.Array(37, dtype) as y, ar.Array((19, 37), dtype) as out):
+                with (patch.object(ctx, name, wraps=getattr(ctx, name)) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    result = ar.ger(x, y, out, alpha=alpha, conjugate=conjugate)
+                    self.assertIs(result, out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                for slot, arr in ((4, y), (6, x), (8, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                expected = rng.integers(-5, 6, out.shape).astype(np.complex128 if complex_data
+                                                               else np.float64)
+                out.numpy()[:] = expected
+                for _ in range(3):
+                    a, b = rng.integers(-4, 5, x.shape), rng.integers(-4, 5, y.shape)
+                    if complex_data:
+                        a = a + 1j * rng.integers(-4, 5, x.shape)
+                        b = b + 1j * rng.integers(-4, 5, y.shape)
+                    x.numpy()[:] = a
+                    y.numpy()[:] = b
+                    expected += alpha * np.outer(a.conj() if conjugate else a, b)
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                    np.testing.assert_array_equal(x.numpy(), a)
+                    np.testing.assert_array_equal(y.numpy(), b)
+                graph.close()
+
+    def test_ger_invalid(self):
+        with (ar.Array(3, np.complex64) as x, ar.Array(5, np.complex64) as y,
+              ar.Array((3, 5), np.complex64) as out, ar.Array((1, 3), np.complex64) as row,
+              ar.Array(3) as real, ar.Array((3, 5)) as real_out, ar.Array(1, np.int32) as integer,
+              ar.Array((1, 1), np.int32) as integer_out):
+            for args in ((y, x, out), (row, y, out), (x, x, out), (x, y, x), (x, y, y)):
+                with self.assertRaises(ValueError):
+                    ar.ger(*args)
+            for args in ((real, y, out), (x, y, real_out), (integer, integer, integer_out)):
+                with self.assertRaises(TypeError):
+                    ar.ger(*args)
+            out.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.ger(x, y, out)
+
     def test_symmetric_updates(self):
         rng = np.random.default_rng(312)
         for n, upper in itertools.product((1, 37), (True, False)):

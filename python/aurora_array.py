@@ -136,6 +136,9 @@ class _Context:
         self.trmm = _bind(blas, 'hipblasStrmm', *triangular, _P, _I)
         self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
                           _FP, _P, _I, _FP, _P, _I, _P, _I)
+        self.ger = _bind(blas, 'hipblasSger', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
+        self.cgeru = _bind(blas, 'hipblasCgeru', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
+        self.cgerc = _bind(blas, 'hipblasCgerc', _P, _I, _I, cp, _P, _I, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
         self.syr2 = _bind(blas, 'hipblasSsyr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P, _I)
         self.syr2k = _bind(blas, 'hipblasSsyr2kStridedBatched', _P, _I, _I, _I, _I,
@@ -701,6 +704,26 @@ def geam(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1, beta=1):
     ctx.geam(ctx.handle, 112 if transpose_a else 111, 112 if transpose_b else 111,
              n, m, c.byref(_F(alpha)), x.ptr, x.shape[1], c.byref(_F(beta)),
              y.ptr, y.shape[1], z.ptr, n)
+    return out
+
+
+def ger(x, y, out, *, alpha=1, conjugate=False):
+    """Accumulate alpha * outer(x, y) in out, optionally conjugating x."""
+    a, b, matrix = map(_storage, (x, y, out))
+    if a.dtype not in (np.float32, np.complex64) or not a.dtype == b.dtype == matrix.dtype:
+        raise TypeError('ger requires matching float32 or complex64 arrays')
+    if matrix is a or matrix is b:
+        raise ValueError('ger output must be distinct from inputs')
+    m, n = a.size, b.size
+    if a.shape != (m,) or b.shape != (n,) or matrix.shape != (m, n):
+        raise ValueError('expected two vectors and a matching outer product matrix')
+    ctx = _context()
+    if a.dtype == np.complex64:
+        update, scalar = (ctx.cgerc if conjugate else ctx.cgeru), _Complex
+    else:
+        update, scalar = ctx.ger, _F
+    # BLAS updates out.T, so its second operand (conjugated by Cgerc) is x.
+    update(ctx.handle, n, m, c.byref(scalar(alpha)), b.ptr, 1, a.ptr, 1, matrix.ptr, n)
     return out
 
 

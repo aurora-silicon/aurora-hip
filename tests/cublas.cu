@@ -125,6 +125,12 @@ int main() {
     CHECK(cudaMemcpy(&z, a + 2, sizeof(z), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(z.x == -1 && z.y == 2);
 
+    // (1 + 2i) * ((2 + i) + (2 - i)) adds 4 + 8i to the prior result.
+    CHECK(cublasCgeru(handle, 1, 1, &unit, a, 1, b, 1, a + 2, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cublasCgerc(handle, 1, 1, &unit, a, 1, b, 1, a + 2, 1) == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(&z, a + 2, sizeof(z), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(z.x == 3 && z.y == 10);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

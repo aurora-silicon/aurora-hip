@@ -130,6 +130,28 @@ with ar.Array((3, 5)) as a, ar.Array(5) as x, ar.Array(3) as out:
     np.testing.assert_array_equal(out.numpy(), [5, 17.5, 30])
 ```
 
+### Outer product updates
+
+`ar.ger(x, y, out, *, alpha=1, conjugate=False)` adds `alpha * outer(x, y)`
+to an initialized row-major matrix and returns `out`. For vectors of length
+`m` and `n`, supply a distinct output of shape `(m, n)`. All three arrays
+must use the same dtype, either `float32` or `complex64`.
+
+As with `ar.dot`, `conjugate=True` conjugates the **first** vector. For complex
+data the update is `out[i,j] += alpha * conj(x[i]) * y[j]`. The bridge
+updates the transposed BLAS view with the vectors in reverse order, so
+`hipblasCgerc` conjugates `x`. The unconjugated path uses `hipblasCgeru`.
+Both flags give the same `hipblasSger` update for real data. No temporary
+matrix or conjugated vector is needed. Replaying a captured update adds
+to the current output, so zero it before starting a fresh accumulation.
+
+Run `PYTHONPATH=python python3 -B examples/complex_channel.py` to estimate a
+channel between 13 transmitters and nine receivers. Each graph replay
+accumulates eight pairs of pilot and received vectors and predicts a new
+symbol's response with a matrix-vector product. The example checks each
+partial result against a complex128 matrix product and the final estimate
+against an independent NumPy least-squares solve over all 48 pilots.
+
 ### Banded matrix-vector products
 
 `ar.gbmv(bands, x, out, *, rows, lower, upper, transpose=False, alpha=1, beta=0)`

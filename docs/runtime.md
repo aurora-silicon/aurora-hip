@@ -58,6 +58,35 @@ graph capture for four-byte-aligned addresses, byte widths and pitches.
 They replicate the element across a 32-bit Vulkan fill word. Short or
 unaligned transfers outside capture use the synchronized CPU path.
 
+### Managed placement and access hints
+
+Aurora keeps managed buffers mapped on CPU and GPU throughout their
+lifetime. `hipMemAdvise` tracks read-mostly, preferred-location and
+accessed-by hints. `hipMemPrefetchAsync` records the requested destination
+without a transfer or a queue wait. Continue to synchronize before host
+access. Device zero and `hipCpuDeviceId` are the two destinations. The
+`_v2` entry points take `hipMemLocation` and prefetch requires zero flags.
+Coarse-grain policy changes and stream-specific attachment are unsupported.
+Prefetch during capture invalidates the capture.
+
+Use `hipMemPrefetchBatchAsync` with zero flags and an explicit stream for
+portable batched requests. Each location index starts a run of ranges.
+For example, start indices `{0, 2}` with three ranges send the first two
+to the first location and the last to the second. Indices must start at
+zero and increase. Invalid batches leave all placement records unchanged.
+
+`hipMemRangeGetAttribute` and `hipMemRangeGetAttributes` query nonempty
+subranges of one live managed allocation. A hint affects every CPU page
+touched by the requested bytes. A mixed preferred location or prefetch
+destination returns `hipInvalidDeviceId`. Read-mostly requires all pages.
+Accessed-by reports the intersection across pages and fills unused
+integer slots with `hipInvalidDeviceId`. Coherency is fine-grained.
+The runtime stores only boundaries where hints change and merges adjacent
+identical records. The [range test](../tests/test_advice.py) compares
+overlapping changes against a dense page table. The
+[HIP client](../tests/managed.hip) also verifies a kernel between prefetch
+requests and checks results through the mapped pointer.
+
 ## Stream-ordered device memory
 
 Use `hipMallocAsync(&p, bytes, stream)` before the first use of `p` and

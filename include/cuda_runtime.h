@@ -92,6 +92,27 @@ inline constexpr auto cudaMemPoolAttrUsedMemHigh = hipMemPoolAttrUsedMemHigh;
 #define cudaMemPoolSetAttribute hipMemPoolSetAttribute
 #define cudaMemPoolTrimTo hipMemPoolTrimTo
 #define cudaMalloc hipMalloc
+using cudaMemoryAdvise = hipMemoryAdvise;
+using cudaMemRangeAttribute = hipMemRangeAttribute;
+inline constexpr auto cudaMemLocationTypeHost = hipMemLocationTypeHost;
+inline constexpr auto cudaCpuDeviceId = hipCpuDeviceId;
+inline constexpr auto cudaInvalidDeviceId = hipInvalidDeviceId;
+inline constexpr auto cudaMemAttachHost = hipMemAttachHost;
+inline constexpr auto cudaMemAttachSingle = hipMemAttachSingle;
+inline constexpr auto cudaMemAdviseSetReadMostly = hipMemAdviseSetReadMostly;
+inline constexpr auto cudaMemAdviseUnsetReadMostly = hipMemAdviseUnsetReadMostly;
+inline constexpr auto cudaMemAdviseSetPreferredLocation = hipMemAdviseSetPreferredLocation;
+inline constexpr auto cudaMemAdviseUnsetPreferredLocation = hipMemAdviseUnsetPreferredLocation;
+inline constexpr auto cudaMemAdviseSetAccessedBy = hipMemAdviseSetAccessedBy;
+inline constexpr auto cudaMemAdviseUnsetAccessedBy = hipMemAdviseUnsetAccessedBy;
+inline constexpr auto cudaMemRangeAttributeReadMostly = hipMemRangeAttributeReadMostly;
+inline constexpr auto cudaMemRangeAttributePreferredLocation = hipMemRangeAttributePreferredLocation;
+inline constexpr auto cudaMemRangeAttributeAccessedBy = hipMemRangeAttributeAccessedBy;
+inline constexpr auto cudaMemRangeAttributeLastPrefetchLocation = hipMemRangeAttributeLastPrefetchLocation;
+#define cudaMemAdvise hipMemAdvise
+#define cudaMemPrefetchAsync hipMemPrefetchAsync
+#define cudaMemRangeGetAttribute hipMemRangeGetAttribute
+#define cudaMemRangeGetAttributes hipMemRangeGetAttributes
 #define cudaMallocManaged hipMallocManaged
 #define cudaMallocPitch hipMallocPitch
 #define cudaFree hipFree

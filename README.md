@@ -33,6 +33,7 @@ ctest --test-dir build --output-on-failure
 ./build/diffusion
 ./build/heat3d
 ./build/receiver
+./build/int4_search
 ./build/transport
 ./build/spectral
 ./build/register_volume
@@ -113,6 +114,12 @@ a CPU median calculation and a GPU gain adjustment in one replayable
 graph. It checks 12 frames against a double-precision reference, including
 silence, burst interference and a partial final block.
 
+[INT4 search](examples/int4_search.hip) packs eight signed four-bit lanes
+per word. It replays changing queries against 1,031 database rows and
+checks every score against unpacked integer arithmetic. The
+[channel estimator](examples/complex_channel.py) uses complex rank-one
+updates to recover a simulated link from 48 pilot signals.
+
 ## Supported paths
 
 - [Driver](docs/driver.md) and [kernel language](docs/frontend.md).
@@ -141,6 +148,8 @@ silence, burst interference and a partial final block.
   embedded graphs and pending GPU submissions.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
   nested graphs and optional launch parameters.
+  [Managed memory](tests/managed.hip) supports CPU and device placement
+  hints, batched prefetch requests and page-level attribute queries.
   [Stream-ordered allocation](tests/async_alloc.hip) shares temporary
   buffers between streams using events and reuses completed allocations.
   [Custom pools](tests/pools.cpp) provide independent allocation limits
@@ -157,7 +166,7 @@ silence, burst interference and a partial final block.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for real and complex FP32 vector operations, banded products,
-  strided batched GEMV, symmetric rank-k and rank-2k updates,
+  complex rank-one updates, strided batched GEMV, symmetric rank-k and rank-2k updates,
   matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.

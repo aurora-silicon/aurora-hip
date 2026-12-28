@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <unistd.h>
 
 struct ihipCtx_t {};
 static ihipCtx_t primaryContext;
@@ -38,6 +39,21 @@ hipError_t record(hipError_t status) {
     return status;
 }
 
+// Coherent storage stays mapped on both processors. Store placement hints
+// as changes at CPU page boundaries, with implicit defaults before the
+// first boundary. Even a very large untouched allocation needs no entries.
+struct Advice {
+    int preferred = hipInvalidDeviceId;
+    int prefetch = hipInvalidDeviceId;
+    unsigned access = 0;
+    bool readMostly = false;
+    bool operator==(const Advice& other) const {
+        return preferred == other.preferred && prefetch == other.prefetch &&
+               access == other.access && readMostly == other.readMostly;
+    }
+};
+using Hints = std::map<uintptr_t, Advice>;
+
 struct Allocation {
     uint64_t id{};
     hipMemoryType type{};
@@ -50,6 +66,7 @@ struct Allocation {
     size_t size{};
     uint32_t heap{};
     VkDeviceSize reserved{};
+    Hints hints;
     explicit Allocation(VkDevice d) : device(d) {}
     ~Allocation() {
         if (data)
@@ -1020,6 +1037,177 @@ hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
         return hipSuccess;
     });
 }
+namespace {
+struct ManagedRange {
+    Hints* hints{};
+    uintptr_t first{}, end{};
+    bool resolve(Runtime& r, const void* ptr, size_t bytes) {
+        auto span = r.find(ptr);
+        if (!bytes || bytes > span.remaining || span.alloc->type != hipMemoryTypeManaged)
+            return false;
+        static const auto page = static_cast<uintptr_t>(getpagesize());
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        first = addr / page;
+        end = (addr + bytes - 1) / page + 1;
+        hints = &span.alloc->hints;
+        return true;
+    }
+
+    static Advice at(const Hints& map, uintptr_t page) {
+        auto it = map.upper_bound(page);
+        return it == map.begin() ? Advice{} : std::prev(it)->second;
+    }
+
+    template<class F> void update(Hints& map, F change) const {
+        auto stop = map.emplace(end, at(map, end)).first;
+        auto it = map.emplace(first, at(map, first)).first;
+        Advice prior = it == map.begin() ? Advice{} : std::prev(it)->second;
+        while (it != stop) {
+            change(it->second);
+            if (prior == it->second) it = map.erase(it);
+            else prior = (it++)->second;
+        }
+        if (stop->second == prior) map.erase(stop);
+    }
+
+    Advice common() const {
+        Advice value = at(*hints, first);
+        for (auto it = hints->upper_bound(first); it != hints->end() && it->first < end; ++it) {
+            const auto& next = it->second;
+            value.readMostly &= next.readMostly;
+            value.access &= next.access;
+            if (value.preferred != next.preferred) value.preferred = hipInvalidDeviceId;
+            if (value.prefetch != next.prefetch) value.prefetch = hipInvalidDeviceId;
+        }
+        return value;
+    }
+};
+
+int destination(hipMemLocation loc) {
+    if (loc.type == hipMemLocationTypeHost) return hipCpuDeviceId;
+    return loc.type == hipMemLocationTypeDevice && loc.id == 0 ? 0 : hipInvalidDeviceId;
+}
+} // namespace
+
+hipError_t hipMemAdvise(const void* ptr, size_t bytes, hipMemoryAdvise advice, int device) {
+    return locked([&](Runtime& r) {
+        ManagedRange range;
+        if (!range.resolve(r, ptr, bytes)) return hipErrorInvalidValue;
+        if (advice == hipMemAdviseSetCoarseGrain || advice == hipMemAdviseUnsetCoarseGrain)
+            return hipErrorNotSupported;
+        if (advice < hipMemAdviseSetReadMostly || advice > hipMemAdviseUnsetAccessedBy)
+            return hipErrorInvalidValue;
+        if ((advice == hipMemAdviseSetPreferredLocation || advice == hipMemAdviseSetAccessedBy ||
+             advice == hipMemAdviseUnsetAccessedBy) && device != 0 && device != hipCpuDeviceId)
+            return hipErrorInvalidDevice;
+        const unsigned bit = device == hipCpuDeviceId ? 2u : 1u;
+        range.update(*range.hints, [&](Advice& a) {
+            switch (advice) {
+            case hipMemAdviseSetReadMostly: a.readMostly = true; break;
+            case hipMemAdviseUnsetReadMostly: a.readMostly = false; break;
+            case hipMemAdviseSetPreferredLocation: a.preferred = device; break;
+            case hipMemAdviseUnsetPreferredLocation: a.preferred = hipInvalidDeviceId; break;
+            case hipMemAdviseSetAccessedBy: a.access |= bit; break;
+            case hipMemAdviseUnsetAccessedBy: a.access &= ~bit; break;
+            default: break;
+            }
+        });
+        return hipSuccess;
+    });
+}
+hipError_t hipMemAdvise_v2(const void* ptr, size_t bytes, hipMemoryAdvise advice, hipMemLocation loc) {
+    return hipMemAdvise(ptr, bytes, advice, destination(loc));
+}
+
+hipError_t hipMemPrefetchAsync(const void* ptr, size_t bytes, int device, hipStream_t stream) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (r.capture) return r.invalidate();
+        if (device != 0 && device != hipCpuDeviceId) return hipErrorInvalidDevice;
+        ManagedRange range;
+        if (!range.resolve(r, ptr, bytes)) return hipErrorInvalidValue;
+        // Both destinations already have access. Record the request now,
+        // leaving the stream's existing completion boundary intact.
+        range.update(*range.hints, [device](Advice& a) { a.prefetch = device; });
+        return hipSuccess;
+    });
+}
+hipError_t hipMemPrefetchAsync_v2(const void* ptr, size_t bytes, hipMemLocation loc,
+                                  unsigned flags, hipStream_t stream) {
+    if (flags) return record(hipErrorInvalidValue);
+    return hipMemPrefetchAsync(ptr, bytes, destination(loc), stream);
+}
+
+hipError_t hipMemPrefetchBatchAsync(void** ptrs, size_t* sizes, size_t count,
+                                    hipMemLocation* locations, size_t* indices, size_t locationCount,
+                                    unsigned long long flags, hipStream_t stream) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (r.capture) return r.invalidate();
+        if (flags || !ptrs || !sizes || !locations || !indices || !locationCount ||
+            locationCount > count || indices[0]) return hipErrorInvalidValue;
+        // Each index starts a run of ranges. Stage each affected allocation
+        // once so a bad later range cannot publish a partial batch.
+        std::map<Hints*, Hints> staged;
+        for (size_t j = 0; j < locationCount; ++j) {
+            size_t stop = j + 1 < locationCount ? indices[j + 1] : count;
+            if (stop <= indices[j] || stop > count) return hipErrorInvalidValue;
+            int device = destination(locations[j]);
+            if (device == hipInvalidDeviceId) return hipErrorInvalidDevice;
+            for (size_t i = indices[j]; i < stop; ++i) {
+                ManagedRange range;
+                if (!range.resolve(r, ptrs[i], sizes[i])) return hipErrorInvalidValue;
+                auto& map = staged.try_emplace(range.hints, *range.hints).first->second;
+                range.update(map, [device](Advice& a) { a.prefetch = device; });
+            }
+        }
+        for (auto& entry : staged) entry.first->swap(entry.second);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipMemRangeGetAttributes(void** data, size_t* sizes, hipMemRangeAttribute* attrs,
+                                     size_t count, const void* ptr, size_t bytes) {
+    return locked([&](Runtime& r) {
+        ManagedRange range;
+        if (!count || !data || !sizes || !attrs || !range.resolve(r, ptr, bytes))
+            return hipErrorInvalidValue;
+        for (size_t i = 0; i < count; ++i) {
+            if (!data[i] || !sizes[i] || sizes[i] % sizeof(int) ||
+                (attrs[i] != hipMemRangeAttributeAccessedBy && sizes[i] != sizeof(int)))
+                return hipErrorInvalidValue;
+            if ((attrs[i] < hipMemRangeAttributeReadMostly || attrs[i] > hipMemRangeAttributeLastPrefetchLocation)
+                && attrs[i] != hipMemRangeAttributeCoherencyMode) return hipErrorInvalidValue;
+        }
+        Advice a = range.common();
+        for (size_t i = 0; i < count; ++i) {
+            int value = hipInvalidDeviceId;
+            switch (attrs[i]) {
+            case hipMemRangeAttributeReadMostly: value = a.readMostly; break;
+            case hipMemRangeAttributePreferredLocation: value = a.preferred; break;
+            case hipMemRangeAttributeLastPrefetchLocation: value = a.prefetch; break;
+            case hipMemRangeAttributeCoherencyMode: value = hipMemRangeCoherencyModeFineGrain; break;
+            case hipMemRangeAttributeAccessedBy: {
+                auto out = static_cast<unsigned char*>(data[i]);
+                unsigned mask = a.access;
+                for (size_t j = 0; j < sizes[i]; j += sizeof(int)) {
+                    value = mask & 1 ? 0 : mask & 2 ? hipCpuDeviceId : hipInvalidDeviceId;
+                    mask &= mask - 1;
+                    std::memcpy(out + j, &value, sizeof(value));
+                }
+                continue;
+            }
+            }
+            std::memcpy(data[i], &value, sizeof(value));
+        }
+        return hipSuccess;
+    });
+}
+hipError_t hipMemRangeGetAttribute(void* data, size_t size, hipMemRangeAttribute attr,
+                                    const void* ptr, size_t bytes) {
+    return hipMemRangeGetAttributes(&data, &size, &attr, 1, ptr, bytes);
+}
+
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags) {
     // Mapped coherent allocations already expose identical addresses to the
     // host and kernel wrappers. Host access still requires completion.

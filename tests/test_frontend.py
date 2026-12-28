@@ -1712,6 +1712,39 @@ class Frontend(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsupported kernel builtin'):
                 hipvk.shader(args, f'out[0] = {name}(1u, 2u, 3u);')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_packed_dot(self, compile_shader):
+        source = (Path(__file__).parent / 'intrinsics.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            for kind in ('int', 'uint'):
+                self.assertIn(f'{kind} hipvk_mixed_dot({kind} a, {kind} b, {kind} acc, bool saturate)', code)
+            self.assertEqual(code.count('bitfieldExtract(a, bit, 4)'), 2)
+            self.assertIn('int(uint(acc) + uint(delta))', code)
+            self.assertIn('saturate && delta < 0 && result > acc', code)
+            self.assertIn('saturate && delta > 0 && result < acc', code)
+            self.assertIn('saturate && result < acc ? 0xffffffffu', code)
+            self.assertNotIn('int64', code)
+        args = hipvk.arguments('unsigned* out')
+        code, _ = hipvk.shader(args, """
+            unsigned i = 0u;
+            unsigned j = 1u;
+            unsigned k = 2u;
+            unsigned flag = 0u;
+            out[4] = amd_mixed_dot(out[i++], out[j++], k++, flag++ != 0u);
+        """)
+        for name in ('i', 'j', 'k', 'flag'):
+            self.assertEqual(code.count(f'v_{name}++'), 1)
+        plain, _ = hipvk.shader(args, 'out[0] = 0u;')
+        self.assertNotIn('hipvk_mixed_dot', plain)
+
+    def test_packed_dot_arity(self):
+        args = hipvk.arguments('unsigned* out')
+        for params in ('', '1, 2, 3', '1, 2, 3,', '1, 2, 3, true, false'):
+            with self.subTest(params=params), self.assertRaisesRegex(ValueError, 'amd_mixed_dot requires'):
+                hipvk.shader(args, f'out[0] = amd_mixed_dot({params});')
+
     def test_integer_math_arity(self):
         args = hipvk.arguments('unsigned* out')
         for name in ('__sad', '__usad', '__byte_perm', '__bitextract_u32', '__funnelshift_l', '__funnelshift_lc',

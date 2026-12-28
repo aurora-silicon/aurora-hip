@@ -194,6 +194,25 @@ MULTIPLIES = {
                              'uint(bitfieldExtract(b, 0, 24)));'),
     '__umul24': ('int', 'unsigned', 'return int((a & 0xffffffu) * (b & 0xffffffu));'),
 }
+# AMD's scalar amd_mixed_dot overloads pair eight four-bit lanes.
+# The dot itself fits in 32 bits. Add the accumulator as unsigned bits
+# so even the non-saturating signed operation wraps without overflow.
+MIXED_DOT = """int hipvk_mixed_dot(int a, int b, int acc, bool saturate) {
+    int delta = 0;
+    for (int bit = 0; bit < 32; bit += 4)
+        delta += bitfieldExtract(a, bit, 4) * bitfieldExtract(b, bit, 4);
+    int result = int(uint(acc) + uint(delta));
+    if (saturate && delta > 0 && result < acc) return 2147483647;
+    if (saturate && delta < 0 && result > acc) return int(0x80000000u);
+    return result;
+}
+uint hipvk_mixed_dot(uint a, uint b, uint acc, bool saturate) {
+    uint delta = 0u;
+    for (int bit = 0; bit < 32; bit += 4)
+        delta += bitfieldExtract(a, bit, 4) * bitfieldExtract(b, bit, 4);
+    uint result = acc + delta;
+    return saturate && result < acc ? 0xffffffffu : result;
+}"""
 # Average identities avoid both overflowing the sum and requiring Int64.
 # Compare signed SAD operands before computing their distance modulo 2^32.
 INTEGER_INTRINSICS = {
@@ -606,6 +625,8 @@ def clang_preamble():
                   '#define half2(...) make_half2(__VA_ARGS__)'])
     for name, (result, params, _) in PACKED_OPS.items():
         lines.append(f'__device__ {result} {name}({", ".join(params)});')
+    for kind in ('int', 'unsigned'):
+        lines.append(f'__device__ {kind} amd_mixed_dot({kind}, {kind}, {kind}, bool);')
     for name in ATOMICS:
         kinds = ('unsigned',) if name in COUNTER_OPS else ('int', 'unsigned')
         for kind in kinds:
@@ -1519,6 +1540,14 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
             value = 'hipvk_fn_' + value
+        elif value == 'amd_mixed_dot':
+            args, pos = call_arguments(body, match.end(), value)
+            if len(args) != 4 or not all(args):
+                raise ValueError('amd_mixed_dot requires two packed words, accumulator and saturation flag')
+            operands = [lower_body(arg, storage, helpers, masks) for arg in args]
+            operands[3] = f'bool({operands[3]})'
+            output.append(f'hipvk_mixed_dot({", ".join(operands)})')
+            continue
         elif value in INTEGER_INTRINSICS:
             args, pos = call_arguments(body, match.end(), value)
             params = INTEGER_INTRINSICS[value][1]
@@ -1755,6 +1784,8 @@ def shader(args, body, helpers=None):
         # Preserve ordinary float constructors in mixed expressions via overloads.
         lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
         lines.insert(2, BFLOAT_GLSL)
+    if any('hipvk_mixed_dot(' in line for line in lines):
+        lines.insert(2, MIXED_DOT)
     if any('hipvk_integer_float(' in line for line in lines):
         lines.insert(2, INTEGER_TO_FLOAT)
     for name, (result, params, expr) in INTEGER_INTRINSICS.items():

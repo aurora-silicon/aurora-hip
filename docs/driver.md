@@ -69,7 +69,10 @@ with `cublasSdgmm`. It then applies a triangular matrix in place using
 The vector forms `cublasStrmv` and `cublasStrsv` apply the same operation
 to a reversed row using a negative increment. The `cublasSgbmv` call
 uses the packed lower band of a matrix to compute a transposed product.
-The complex case uses `cublasCgemv` with a conjugate transpose.
+The complex case uses `cublasCgemv` with a conjugate transpose and
+checks rank-one updates with `cublasCgeru` and `cublasCgerc`.
+The CUDA runtime header also exposes device-ID forms of `cudaMemAdvise`
+and `cudaMemPrefetchAsync` with the [managed range queries](runtime.md#managed-placement-and-access-hints).
 Include `<cuComplex.h>` directly for `cuComplex` and `cuFloatComplex` in
 host and device code. The [CUDA client](../tests/cuda.cu) uses conjugation,
 division and multiply-add on a stream. These helpers share the FP32

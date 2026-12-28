@@ -98,6 +98,16 @@ int main() {
     CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaMemPoolTrimTo(pool, 0));
     CHECK(cudaMemPoolDestroy(pool));
+    float* managed{};
+    CHECK(cudaMallocManaged(&managed, sizeof(float)));
+    CHECK(cudaMemAdvise(managed, sizeof(float), cudaMemAdviseSetPreferredLocation, 0));
+    CHECK(cudaMemPrefetchAsync(managed, sizeof(float), cudaCpuDeviceId, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    int last = cudaInvalidDeviceId;
+    CHECK(cudaMemRangeGetAttribute(&last, sizeof(last), cudaMemRangeAttributeLastPrefetchLocation,
+                                   managed, sizeof(float)));
+    if (last != cudaCpuDeviceId) return 7;
+    CHECK(cudaFree(managed));
     CHECK(cudaStreamDestroy(stream));
     for (unsigned i = 0; i < n; ++i)
         if (host[i] != 2.0f * float(i) - 3.0f)

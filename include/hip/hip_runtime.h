@@ -287,7 +287,23 @@ struct HIP_LAUNCH_CONFIG {
 using hipStreamAttrID = hipLaunchAttributeID;
 using hipStreamAttrValue = hipLaunchAttributeValue;
 constexpr auto hipStreamAttributePriority = hipLaunchAttributePriority;
-constexpr unsigned hipMemAttachGlobal = 1;
+constexpr unsigned hipMemAttachGlobal = 1, hipMemAttachHost = 2, hipMemAttachSingle = 4;
+constexpr int hipCpuDeviceId = -1, hipInvalidDeviceId = -2;
+enum hipMemoryAdvise {
+    hipMemAdviseSetReadMostly = 1, hipMemAdviseUnsetReadMostly = 2,
+    hipMemAdviseSetPreferredLocation = 3, hipMemAdviseUnsetPreferredLocation = 4,
+    hipMemAdviseSetAccessedBy = 5, hipMemAdviseUnsetAccessedBy = 6,
+    hipMemAdviseSetCoarseGrain = 100, hipMemAdviseUnsetCoarseGrain = 101
+};
+enum hipMemRangeAttribute {
+    hipMemRangeAttributeReadMostly = 1, hipMemRangeAttributePreferredLocation = 2,
+    hipMemRangeAttributeAccessedBy = 3, hipMemRangeAttributeLastPrefetchLocation = 4,
+    hipMemRangeAttributeCoherencyMode = 100
+};
+enum hipMemRangeCoherencyMode {
+    hipMemRangeCoherencyModeFineGrain = 0, hipMemRangeCoherencyModeCoarseGrain = 1,
+    hipMemRangeCoherencyModeIndeterminate = 2
+};
 enum hipMemoryType {
     hipMemoryTypeUnregistered,
     hipMemoryTypeHost,
@@ -588,6 +604,18 @@ hipError_t hipPointerGetAttribute(void* data, hipPointer_attribute attribute, hi
 hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attributes,
                                        void** data, hipDeviceptr_t ptr);
 hipError_t hipPointerGetAttributes(hipPointerAttribute_t* attrs, const void* ptr);
+hipError_t hipMemAdvise(const void* ptr, size_t bytes, hipMemoryAdvise advice, int device);
+hipError_t hipMemAdvise_v2(const void* ptr, size_t bytes, hipMemoryAdvise advice, hipMemLocation location);
+hipError_t hipMemPrefetchAsync(const void* ptr, size_t bytes, int device, hipStream_t stream = nullptr);
+hipError_t hipMemPrefetchAsync_v2(const void* ptr, size_t bytes, hipMemLocation location,
+                                  unsigned flags, hipStream_t stream = nullptr);
+hipError_t hipMemPrefetchBatchAsync(void** ptrs, size_t* sizes, size_t count,
+                                    hipMemLocation* locations, size_t* indices, size_t locationCount,
+                                    unsigned long long flags, hipStream_t stream);
+hipError_t hipMemRangeGetAttribute(void* data, size_t size, hipMemRangeAttribute attr,
+                                    const void* ptr, size_t bytes);
+hipError_t hipMemRangeGetAttributes(void** data, size_t* sizes, hipMemRangeAttribute* attrs,
+                                     size_t count, const void* ptr, size_t bytes);
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags = hipMemAttachGlobal);
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height);
 hipError_t hipMalloc3D(hipPitchedPtr* dst, hipExtent extent);
