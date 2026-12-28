@@ -2,7 +2,7 @@
 """Lower a small subset of HIP kernels to Vulkan, preserving the host C++."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -19,7 +19,9 @@ NON_CODE = re.compile(
     r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S
 )
 IDENT = r'[a-zA-Z_]\w*'
-SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
+BOUNDS = r'__launch_bounds__\s*\([^()]*\)\s*'
+SIGNATURE = re.compile(rf'__global__\s+(?:{BOUNDS})?void\s+(?:{BOUNDS})?'
+                       rf'({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
 VECTORS = {
     'half2': 'f16vec2', '__half2': 'f16vec2',
@@ -108,7 +110,7 @@ DEVICE_SIGNATURE = re.compile(
 )
 SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE}|half|__half|{BFLOAT_TYPE}|{VECTOR_TYPE})\s+({IDENT})'
-    rf'((?:\s*\[\s*(?:[1-9]\d*[uU]?)?\s*\])+)\s*;'
+    r'((?:\s*\[[^\[\];{}]*\])+)\s*;'
 )
 # HIP's first-set position is one-based. GLSL returns -1 for zero in
 # both bit searches. Always search unsigned bits for the highest set bit.
@@ -204,8 +206,12 @@ class Storage:
     shader_type: str
     offset: str = ''  # Only descriptors have a subview offset.
     readonly: bool = False
-    rank: int = 1
+    extents: tuple = (None,)  # Descriptors and dynamic arrays have no static bound.
     float_atomic: bool = False
+
+    @property
+    def rank(self):
+        return len(self.extents)
 
 
 @dataclass(frozen=True)
@@ -218,6 +224,7 @@ class KernelInfo:
     min_warp_size: int
     vec2_mask: int
     vec4_mask: int
+    max_threads: int = 0
 
 
 def shader_type(kind):
@@ -303,6 +310,7 @@ def clang_preamble():
     # Keep the validation independent of AMD headers and device libraries.
     lines = [
         '#define __global__ __attribute__((global))',
+        '#define __launch_bounds__(n)',
         '#define __shared__ __attribute__((shared))',
         '#define __device__ __attribute__((device))',
         '#define __forceinline__ inline',
@@ -635,6 +643,42 @@ def local_array(body, declaration, storage, helpers, masks):
     return '\n'.join(lines), suffix.end()
 
 
+def shared_extent(name, text):
+    # Fold only literal padding after template substitution. The value
+    # used in the GLSL declaration must exactly match byte accounting.
+    match = re.fullmatch(r'([1-9][0-9]{0,9})[uU]?(?:\s*\+\s*(0|[1-9][0-9]{0,9})[uU]?)?', text)
+    if not match:
+        raise ValueError(f'{name}: expected a positive decimal shared dimension '
+                         f'with optional literal padding, got {text!r}')
+    return int(match[1]) + int(match[2] or 0)
+
+
+def check_shared_access(body, pos, name, storage):
+    # Leave lowering of the indices to the normal expression pass so
+    # nested descriptor lookups retain their own subview offsets.
+    opening = re.compile(r'\s*\[')
+    message = f'{name}: shared array requires {storage.rank} complete indices'
+    for axis, extent in enumerate(storage.extents, 1):
+        bracket = opening.match(body, pos)
+        if not bracket:
+            raise ValueError(message)
+        first = pos = bracket.end()
+        depth = 1
+        while pos < len(body) and depth:
+            depth += (body[pos] == '[') - (body[pos] == ']')
+            pos += 1
+        index = body[first:pos - 1].strip()
+        if depth or not index:
+            raise ValueError(message)
+        literal = re.fullmatch(r'([+-]?)\s*(0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)[uU]?', index)
+        if literal:
+            value = int(literal[1] + literal[2], 0)
+            if value < 0 or (extent is not None and value >= extent):
+                raise ValueError(f'{name}: index {value} out of bounds on dimension {axis}')
+    if opening.match(body, pos):
+        raise ValueError(message)
+
+
 def lower_body(body, storage, helpers=(), masks=None):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
@@ -695,6 +739,9 @@ def lower_body(body, storage, helpers=(), masks=None):
             output.append(f'v_{value}[{storage[value].offset} + (')
             pos = bracket.end()
             continue
+        elif value in storage:
+            check_shared_access(body, match.end(), value, storage[value])
+            value = 'v_' + value
         elif value == '[':
             subscripts.append(False)
         elif value == ']':
@@ -879,20 +926,23 @@ def shader(args, body, helpers=None):
             raise ValueError('vector shared arrays are unsupported')
         if name in storage:
             raise ValueError(f'duplicate storage name {name}')
-        sizes = re.findall(r'\[\s*(\d*)[uU]?\s*\]', dimensions)
+        sizes = [part.strip() for part in re.findall(r'\[([^\]]*)\]', dimensions)]
         if external:
             if dynamic or sizes != ['']:
                 raise ValueError('expected one extern __shared__ array with empty brackets')
             dynamic = True
             lines.append('layout(constant_id=3) const uint hipvk_dynamic_words = 1u;')
             dimensions = '[hipvk_dynamic_words]'
+            extents = (None,)
         else:
             if '' in sizes:
                 raise ValueError('unsized shared array requires extern')
-            static_bytes += 4 * math.prod(map(int, sizes))
+            extents = tuple(shared_extent(name, part) for part in sizes)
+            dimensions = ''.join(f'[{size}]' for size in extents)
+            static_bytes += 4 * math.prod(extents)
             if static_bytes > 0xffffffff:
                 raise ValueError('static shared storage exceeds 32-bit size')
-        storage[name] = Storage(shader_type(kind), rank=len(sizes))
+        storage[name] = Storage(shader_type(kind), extents=extents)
         lines.append(f'shared {shader_type(kind)} v_{name}{dimensions};')
         return ''
 
@@ -981,9 +1031,13 @@ def wrapper(name, args, words, info):
     values = ', '.join(f'aurora::bits({a.name})' for a in args if not a.pointer)
     code = '\n'.join('        ' + ', '.join(f'0x{w:08x}' for w in words[i:i+8]) + ','
                      for i in range(0, len(words), 8))
+    guard = ''
+    if info.max_threads:
+        guard = (f'    if (!aurora::fitsLaunchBounds(hipvk_block, {info.max_threads}u))\n'
+                 '        return aurora::recordError(hipErrorInvalidConfiguration);\n')
     return f"""inline hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
     size_t hipvk_shared, hipStream_t hipvk_stream, {declarations}) {{
-    static constexpr uint32_t hipvk_code[] = {{
+{guard}    static constexpr uint32_t hipvk_code[] = {{
 {code}
     }};
     return aurora::launch(hipvk_grid, hipvk_block, hipvk_shared, hipvk_stream,
@@ -1205,13 +1259,14 @@ def specialize_templates(source, masked, preprocessed, expressions=None):
         # unsupported literals. Only replace whole tokens in the masked code.
         # A parameter named x must not replace the component in threadIdx.x.
         identifier = re.compile(rf'\.\s*{IDENT}|\b{IDENT}\b')
-        tokens = [token for token in identifier.finditer(masked, sig.end(1), end)
-                  if token[0] in parameters]
+        tokens = [token for token in identifier.finditer(masked, sig.start(), end)
+                  if token[0] in parameters or token.start() == sig.start(1)]
         clones = []
         for values, instance in instances.items():
             bindings = dict(zip(parameters, values))
-            clone = [source[sig.start():sig.start(1)], instance]
-            start = sig.end(1)
+            bindings[name] = instance
+            clone = []
+            start = sig.start()
             for token in tokens:
                 clone.extend([source[start:token.start()], bindings[token[0]]])
                 start = token.end()
@@ -1261,6 +1316,15 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
                 raise ValueError(f'{name}: unsupported device helper qualifier or template')
         else:
             name, params = signature.groups()
+            bounds = re.findall(r'__launch_bounds__\s*\(([^()]*)\)', masked[signature.start():signature.start(1)])
+            max_threads = 0
+            if bounds:
+                bound = re.fullmatch(r'\s*([1-9][0-9]{0,9})[uU]?\s*', bounds[0])
+                if len(bounds) != 1 or not bound or int(bound[1]) > 0x7fffffff:
+                    raise ValueError(f'{name}: __launch_bounds__ requires one positive decimal integer')
+                max_threads = int(bound[1])
+            if re.search(r'__launch_bounds__\s*\([^()]*\)\s*$', masked[:marker.start()]):
+                raise ValueError(f'{name}: place __launch_bounds__ after __global__')
         if name in names or name in helpers:
             label = 'device helper' if helper else 'kernel name'
             raise ValueError(f'duplicate {label} {name}')
@@ -1284,6 +1348,7 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
             else:
                 names.add(name)
                 glsl, info = shader(args, body, helpers)
+                info = replace(info, max_threads=max_threads)
                 words = compile_shader(glsl)
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc

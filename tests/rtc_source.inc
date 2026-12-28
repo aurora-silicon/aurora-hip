@@ -1,5 +1,5 @@
 R"(
-extern "C" __global__ void affine(float scale, const float* x, float bias, float* y) {
+extern "C" __global__ void __launch_bounds__(64) affine(float scale, const float* x, float bias, float* y) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     y[i] = scale * x[i] + bias;
 }

@@ -88,6 +88,8 @@ class _Context:
             matrix = (_P, _I, c.c_longlong)
             return _bind(blas, name, _P, _I, _I, _I, _I, _I, ref, *matrix, *matrix, ref, *matrix, _I)
 
+        self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
+                          _FP, _P, _I, _FP, _P, _I, _P, _I)
         self.syrk = _bind(blas, 'hipblasSsyrkStridedBatched', _P, _I, _I, _I, _I,
                           _FP, _P, _I, c.c_longlong, _FP, _P, _I, c.c_longlong, _I)
         self.sbatch = batched('hipblasSgemmStridedBatched', _F)
@@ -305,6 +307,24 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False,
     product(ctx.handle, op_b, op_a,
             n, m, k, c.byref(scalar(alpha)), *matrix(y), *matrix(x),
             c.byref(scalar(beta)), *matrix(z), *batch)
+    return out
+
+
+def geam(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1, beta=1):
+    """Queue a weighted sum of two optionally transposed FP32 matrices."""
+    x, y, z = map(_storage, (a, b, out))
+    if any(t.dtype != np.float32 for t in (x, y, z)):
+        raise TypeError('geam requires float32 matrices')
+    if (transpose_a and x is z) or (transpose_b and y is z):
+        raise ValueError('cannot transpose an operand in place')
+    if (len(z.shape) != 2 or (x.shape[::-1] if transpose_a else x.shape) != z.shape
+            or (y.shape[::-1] if transpose_b else y.shape) != z.shape):
+        raise ValueError('incompatible geam matrix shapes')
+    ctx = _context()
+    m, n = z.shape
+    ctx.geam(ctx.handle, 112 if transpose_a else 111, 112 if transpose_b else 111,
+             n, m, c.byref(_F(alpha)), x.ptr, x.shape[1], c.byref(_F(beta)),
+             y.ptr, y.shape[1], z.ptr, n)
     return out
 
 

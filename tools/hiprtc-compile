@@ -51,7 +51,7 @@ def read_source(requests):
 
 
 def main():
-    lines = ['AURORA_HIP_6']
+    rows = []
     symbols = set()
     requests = []
 
@@ -61,9 +61,9 @@ def main():
         symbols.add(name)
         layout = ''.join('p' if arg.pointer else 's' for arg in args)
         code = ''.join(f'{word:08x}' for word in words)
-        lines.append(f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
+        rows.append((f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
                      f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} '
-                     f'{info.vec2_mask} {info.vec4_mask} {code}')
+                     f'{info.vec2_mask} {info.vec4_mask}', info.max_threads, code))
 
     try:
         source = read_source(requests)
@@ -73,7 +73,12 @@ def main():
         for key, symbol in zip(requests, lowered):
             if symbol not in symbols:
                 raise ValueError(f'unknown kernel name expression {key!r}')
-        lines = lowered + lines
+        bounded = any(limit for _, limit, _ in rows)
+        lines = lowered + ['AURORA_HIP_7' if bounded else 'AURORA_HIP_6']
+        for metadata, limit, code in rows:
+            if bounded:
+                metadata += f' {limit}'
+            lines.append(f'{metadata} {code}')
         # Publish only complete bundles. A later kernel can still fail.
         sys.stdout.write('\n'.join(lines) + '\n')
     except (OSError, ValueError) as exc:

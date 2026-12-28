@@ -1,6 +1,7 @@
 // Keep the same consumer usable with AMD hipCUB and Aurora's rocPRIM adapter.
 #include <hip/hip_runtime.h>
 #include <hipcub/device/device_radix_sort.hpp>
+#include <hipcub/device/device_reduce.hpp>
 #include <hipcub/device/device_run_length_encode.hpp>
 #include <hipcub/device/device_scan.hpp>
 #include <hipcub/device/device_select.hpp>
@@ -130,6 +131,54 @@ int main() {
                                                            count, 0, 32, stream);
     });
     output.check(sorted);
+    // Reused keys after a boundary start new segments. One long run
+    // crosses multiple workgroups and the final element is a singleton.
+    Values segments(count), inclusive(count), exclusive(count), shifted(count);
+    int carry = 0;
+    for (int i = 0; i < count; ++i) {
+        segments[i] = i < 700 ? -1 : (i == count - 1 ? -2 : i / 13 % 5 - 1);
+        if (i && segments[i] != segments[i - 1]) carry = 0;
+        exclusive[i] = carry;
+        shifted[i] = carry - 7;
+        inclusive[i] = carry += keys[i];
+    }
+    mask.write(segments);
+    using Scan = hipcub::DeviceScan;
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return Scan::InclusiveSumByKey(temp, bytes, mask.ptr, input.ptr, output.ptr,
+                                       count, hipcub::Equality{}, stream);
+    });
+    output.check(inclusive);
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return Scan::ExclusiveSumByKey(temp, bytes, mask.ptr, input.ptr, output.ptr,
+                                       count, hipcub::Equality{}, stream);
+    });
+    output.check(exclusive);
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return Scan::InclusiveScanByKey(temp, bytes, mask.ptr, input.ptr, output.ptr,
+                                        hipcub::Sum{}, count, hipcub::Equality{}, stream);
+    });
+    output.check(inclusive);
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return Scan::ExclusiveScanByKey(temp, bytes, mask.ptr, input.ptr, output.ptr,
+                                        hipcub::Sum{}, -7, count, hipcub::Equality{}, stream);
+    });
+    output.check(shifted);
+    Values runs, sums;
+    for (int i = 0; i < count; ++i) {
+        if (!i || segments[i] != segments[i - 1]) {
+            runs.push_back(segments[i]);
+            sums.push_back(0);
+        }
+        sums.back() += keys[i];
+    }
+    execute(stream, [&](void* temp, size_t& bytes) {
+        return hipcub::DeviceReduce::ReduceByKey(temp, bytes, mask.ptr, positions.ptr,
+                input.ptr, output.ptr, total.ptr, hipcub::Sum{}, count, stream);
+    });
+    total.check({int(runs.size())});
+    positions.check(runs);
+    output.check(sums);
     HIP(hipStreamDestroy(stream));
-    std::puts("hipCUB scan, selection, stable radix sort and run-length checks passed");
+    std::puts("hipCUB scan, segmented sums, selection, stable radix sort and run-length checks passed");
 }

@@ -265,6 +265,25 @@ bool matrix_view(const T* ptr, int rows, int cols, int ld, int count, long long 
     return batch_view(ptr, last_element(rows, cols, ld), count, stride, output, result);
 }
 
+// One writer per output element. For a legal in-place operand that same
+// lane is its only reader. Zero coefficients skip the corresponding loads.
+__global__ void sgeam_kernel(unsigned m, unsigned n, const float* a, unsigned a0, unsigned ar,
+                             unsigned ac, const float* b, unsigned b0, unsigned br, unsigned bc,
+                             float* c, unsigned c0, unsigned ldc, float hostAlpha, float hostBeta,
+                             const float* alphaPtr, unsigned x0, const float* betaPtr, unsigned y0,
+                             unsigned device) {
+    float alpha = device != 0u ? alphaPtr[x0] : hostAlpha;
+    float beta = device != 0u ? betaPtr[y0] : hostBeta;
+    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+            float result = 0.0f;
+            if (alpha != 0.0f) result = alpha * a[a0 + row * ar + col * ac];
+            if (beta != 0.0f) result += beta * b[b0 + row * br + col * bc];
+            c[c0 + row + col * ldc] = result;
+        }
+    }
+}
+
 // Each active lane writes a selected entry. The caller may store
 // unrelated data in the opposite triangle.
 __global__ void ssyrk_kernel(unsigned n, unsigned k, unsigned upper, const float* a,
@@ -684,6 +703,68 @@ hipblasStatus_t hipblasSgemvStridedBatched(
                                      va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
                                      vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
                                      batchCount, strideA, strideX, strideY));
+}
+
+hipblasStatus_t hipblasSgeam(hipblasHandle_t handle, hipblasOperation_t transA,
+                             hipblasOperation_t transB, int m, int n, const float* alpha,
+                             const float* a, int lda, const float* beta, const float* b, int ldb,
+                             float* c, int ldc) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(transA) || !operation(transB)) return HIPBLAS_STATUS_INVALID_ENUM;
+    const bool ta = transA != HIPBLAS_OP_N, tb = transB != HIPBLAS_OP_N;
+    if (m < 0 || n < 0 || lda < std::max(1, ta ? n : m) || ldb < std::max(1, tb ? n : m) ||
+        ldc < std::max(1, m)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha || !beta || !c || (a == c && (ta || lda != ldc)) || (b == c && (tb || ldb != ldc)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    const auto lastC = last_element(m, n, ldc);
+    View vc;
+    if (!view(c, lastC, vc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto overlapsC = [&](View input, uint64_t last) {
+        return input.base == vc.base && input.offset <= vc.offset + lastC &&
+               vc.offset <= input.offset + last;
+    };
+    View vx = vc, vy = vc, va = vc, vb = vc;
+    float scaleA = 0, scaleB = 0;
+    if (device) {
+        if (!view(alpha, 0, vx) || !view(beta, 0, vy) || overlapsC(vx, 0) || overlapsC(vy, 0))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+        // A missing matrix requires a zero coefficient. A captured device
+        // scalar can change on replay, so both addresses must then exist.
+        if (!a || !b) {
+            hipStreamCaptureStatus capture;
+            auto err = hipStreamIsCapturing(ctx->stream, &capture);
+            if (err != hipSuccess) return status(err);
+            if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+            if (!a) {
+                auto rc = scalar(handle, alpha, scaleA);
+                if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            }
+            if (!b) {
+                auto rc = scalar(handle, beta, scaleB);
+                if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            }
+        }
+    } else {
+        scaleA = *alpha;
+        scaleB = *beta;
+    }
+    auto input = [&](const float* ptr, bool transpose, int ld, float scale, View& v) {
+        if (!ptr) return scale == 0;
+        auto last = last_element(transpose ? n : m, transpose ? m : n, ld);
+        return view(ptr, last, v) && (ptr == c || !overlapsC(v, last));
+    };
+    if (!input(a, ta, lda, scaleA, va) || !input(b, tb, ldb, scaleB, vb))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+
+    dim3 grid(groups(m, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(sgeam_kernel, grid, dim3(16, 8), 0, ctx->stream, m, n,
+        va.base, va.offset, ta ? lda : 1, ta ? 1 : lda, vb.base, vb.offset, tb ? ldb : 1,
+        tb ? 1 : ldb, vc.base, vc.offset, ldc, scaleA, scaleB, vx.base, vx.offset,
+        vy.base, vy.offset, device));
 }
 
 hipblasStatus_t hipblasSsyrk(hipblasHandle_t handle, hipblasFillMode_t uplo,

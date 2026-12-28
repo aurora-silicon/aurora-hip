@@ -18,6 +18,7 @@ from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
 from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
+from aurora_torch_scan import cumsum
 from aurora_torch_sort import argsort, sort
 
 
@@ -261,6 +262,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # Accept only known non-mutating signatures. Out variants, extra keywords such
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
+    torch.cumsum: cumsum, torch.ops.aten.cumsum.default: cumsum,
     **FFT_FUNCTIONS,
     torch.linalg.qr: _qr, torch.ops.aten.linalg_qr.default: _qr,
     torch.sort: sort, torch.argsort: argsort,
@@ -292,10 +294,11 @@ _FUNCTIONS = {
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
-_METHODS = {'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
+_METHODS = {'cumsum': cumsum, 'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    cumsum: {"input", "dim", "dtype"},
     _qr: {'A', 'mode'},
     sort: {'input', 'dim', 'descending', 'stable'},
     argsort: {'input', 'dim', 'descending', 'stable'},

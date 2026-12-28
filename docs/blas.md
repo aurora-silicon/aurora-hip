@@ -16,6 +16,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
+| `hipblasSgeam` | C = α op(A) + β op(B) | Independent transpose flags |
 | `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
 | `hipblasSsyrkStridedBatched` | One symmetric rank-k update per batch | Strides count floats |
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
@@ -39,16 +40,17 @@ with `hipblasDestroy` to release any temporary reduction storage.
   increment pass the lowest address of the view. Its first logical element
   is at offset `(n - 1) * abs(inc)`.
 - `HIPBLAS_OP_N` keeps the matrix order. `HIPBLAS_OP_T` and `HIPBLAS_OP_C`
-  both transpose real matrices. A zero β skips the old output value. A zero α
-  skips the input matrices, and a zero inner dimension in GEMM skips α too.
-  Do not overlap output and input views, except for in-place SCAL,
-  the right-hand side of TRSM or identical SAXPY vectors.
+  both transpose real matrices. GEMM skips the product for zero α and
+  skips the old output value for zero β. A zero inner dimension in GEMM
+  skips α too. Keep output and input views disjoint except for in-place
+  SCAL, the right-hand side of TRSM, identical SAXPY vectors and the
+  exact in-place GEAM cases below.
 - Strided batches use one dispatch with the batch index on the z axis.
   Strides must be nonnegative. Set a matrix input stride to zero to reuse it
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. TRSM and SYRK
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM and SYRK
   can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -89,6 +91,36 @@ each vector as a single column and GER uses a reduction length of one.
 [The tests](../tests/gemv.cpp) compare both HIP and CUDA entry points
 with independent CPU references, including signed increments, padded
 storage, subviews, broadcasts, scalar pointer modes and error cases.
+
+## Matrix addition and transpose
+
+`hipblasSgeam` computes C = α op(A) + β op(B) for M × N outputs. Use
+`HIPBLAS_OP_N` for an M × N input and `HIPBLAS_OP_T` or `HIPBLAS_OP_C`
+for a stored N × M input. Each leading dimension must accommodate the
+stored row count. A zero coefficient skips the corresponding matrix read.
+For example, transpose a column-major M × N matrix into an N × M matrix
+with host coefficients as follows.
+
+```cpp
+const float one = 1, zero = 0;
+auto status = hipblasSgeam(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                           n, m, &one, A, lda, &zero, nullptr, n, C, ldc);
+```
+
+C may equal A when `transA == HIPBLAS_OP_N` and `lda == ldc`. The same
+rule applies independently to B. Both inputs may equal C when both
+conditions hold. Other overlap with the output span, including internal
+padding, is rejected. Device coefficient pointers must lie outside C.
+
+With host coefficients, graph capture stores scalar values. With device
+coefficients and both matrices present, the kernel reads the current
+coefficients on each replay. A null operand requires a zero coefficient.
+Checking that condition in device pointer mode synchronizes the stream and
+is unsupported during capture. Use an allocated operand for that case.
+
+The CUDA adapter exposes `cublasSgeam`. [The GEAM test](../tests/geam.cpp)
+covers all transpose combinations, host and device coefficient replay,
+padded matrices, valid in-place sums and rejected overlaps.
 
 ## FP32 symmetric rank-k updates
 

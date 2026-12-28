@@ -41,6 +41,31 @@ int main(int argc, char** argv) {
         CHECK(!hiprtcGetProgramLog(prog, log.data()));
         CHECK(std::string(log.data()).find("bad.hip") != std::string::npos);
         CHECK(!hiprtcDestroyProgram(&prog) && !prog);
+        const char* bounded = "__global__ void __launch_bounds__(32) bound(unsigned* out) {"
+                              "out[threadIdx.x] = threadIdx.x + 1u; }";
+        CHECK(!hiprtcCreateProgram(&prog, bounded, "bound.hip", 0, nullptr, nullptr));
+        CHECK(!hiprtcCompileProgram(prog, 0, nullptr));
+        CHECK(!hiprtcGetCodeSize(prog, &size));
+        code.resize(size);
+        CHECK(!hiprtcGetCode(prog, code.data()));
+        CHECK(!hiprtcDestroyProgram(&prog));
+        CHECK(!hipModuleLoadData(&module, code.data()));
+        hipFunction_t bound;
+        CHECK(!hipModuleGetFunction(&bound, module, "bound"));
+        int maximum;
+        CHECK(!hipFuncGetAttribute(&maximum, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, bound));
+        CHECK(maximum == 32);
+        unsigned* output;
+        CHECK(!hipMallocManaged(&output, 32 * sizeof(unsigned)));
+        void* params[] = {&output};
+        CHECK(hipModuleLaunchKernel(bound, 1, 1, 1, 4, 3, 3, 0, nullptr, params, nullptr) ==
+              hipErrorInvalidConfiguration);
+        CHECK(!hipModuleLaunchKernel(bound, 1, 1, 1, 32, 1, 1, 0, nullptr, params, nullptr));
+        CHECK(!hipDeviceSynchronize());
+        CHECK(output[31] == 32);
+        CHECK(!hipFree(output));
+        CHECK(!hipModuleUnload(module));
+
         const char* source =
 #include "rtc_source.inc"
             ;
@@ -74,7 +99,7 @@ int main(int argc, char** argv) {
     CHECK(!hipModuleGetFunctionCount(&count, module) && count == 6);
     int limit = -1;
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) &&
-          limit >= 64);
+          limit == 64);
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) &&
           limit == 0);
     CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) == hipErrorNotSupported);
@@ -87,6 +112,8 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 64; ++i)
         x[i] = float(i);
     void* args[] = {&scale, &x, &bias, &y};
+    CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 5, 13, 1, 0, nullptr, args, nullptr) ==
+          hipErrorInvalidConfiguration);
     struct Packed {
         float factor;
         float* input;

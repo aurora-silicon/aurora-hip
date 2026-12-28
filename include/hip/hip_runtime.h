@@ -206,6 +206,11 @@ template <class T> hipError_t hipHostGetDevicePointer(T** device, void* host, un
 }
 
 namespace aurora {
+hipError_t recordError(hipError_t error);
+// Divide the limit instead of multiplying three potentially large dimensions.
+inline bool fitsLaunchBounds(dim3 block, uint32_t limit) {
+    return block.x && block.y && block.z && block.x <= limit / block.y / block.z;
+}
 template <class T> uint32_t bits(T value) {
     static_assert(sizeof(T) == 4);
     uint32_t word;

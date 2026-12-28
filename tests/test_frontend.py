@@ -115,6 +115,70 @@ class Frontend(unittest.TestCase):
                 hipvk.translate('__global__ void f(float* out) {' + declaration + '}')
         self.assertEqual(compile_shader.call_count, 3)
 
+    def test_launch_bounds(self):
+        source = (Path(__file__).parent / 'launch_bounds.hip').read_text()
+        host = hipvk.translate(source)
+        self.assertIn('aurora::fitsLaunchBounds(hipvk_block, 32u)', host)
+        self.assertIn('aurora::recordError(hipErrorInvalidConfiguration)', host)
+        host = hipvk.translate("""
+            template <unsigned Width>
+            __global__ __launch_bounds__(Width) void limited(int* x) { x[0] = 1; }
+            limited<64><<<1, 64>>>(x);
+        """)
+        self.assertIn('aurora::fitsLaunchBounds(hipvk_block, 64u)', host)
+        tool = Path(__file__).resolve().parents[1] / 'tools' / 'hiprtc-compile'
+        source += '\n__global__ void plain(int* a) { a[0] = 2; }'
+        result = subprocess.run([tool], input=source, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, bounded, plain = result.stdout.splitlines()
+        self.assertEqual(header, 'AURORA_HIP_7')
+        self.assertEqual(bounded.split()[10], '32')
+        self.assertEqual(plain.split()[10], '0')
+
+    def test_launch_bounds_limits(self):
+        for bound in ['', '0', '-1', '32, 2', 'size', '2147483648', '4 * 16']:
+            with self.subTest(bound=bound), self.assertRaisesRegex(ValueError, 'launch_bounds'):
+                hipvk.translate(f'__global__ void __launch_bounds__({bound}) k(int* a) {{}}')
+        with self.assertRaisesRegex(ValueError, 'launch_bounds'):
+            hipvk.translate('__global__ __launch_bounds__(8) void __launch_bounds__(9) k(int* a) {}')
+
+    def test_padded_shared_tiles(self):
+        source = (Path(__file__).parent / 'tiled.hip').read_text()
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((info.static_bytes, info.dynamic)))
+        self.assertEqual(kernels, [(16 * 17 * 4, False)])
+
+        args = hipvk.arguments('unsigned* out, const unsigned* order')
+        code, info = hipvk.shader(args, """
+            __shared__ unsigned int tile[8u][8U + 1u];
+            __shared__ int flags[3][4];
+            extern __shared__ unsigned scratch[];
+            unsigned i = threadIdx.x;
+            tile[threadIdx.y][order[i]] = i;
+            __syncthreads();
+            atomicAdd(&tile[order[i]][8], scratch[i]);
+            out[i] = tile[order[order[i]]][threadIdx.y];
+        """)
+        self.assertEqual((info.static_bytes, info.dynamic), (4 * (8 * 9 + 3 * 4), True))
+        self.assertIn('shared uint v_tile[8][9];', code)
+        self.assertIn('v_tile[gl_LocalInvocationID.y][v_order[hipvk_offset_1 + (v_i)]]', code)
+        self.assertIn('atomicAdd(v_tile[v_order[hipvk_offset_1 + (v_i)]][8], v_scratch[v_i])', code)
+        self.assertIn('v_order[hipvk_offset_1 + (v_order[hipvk_offset_1 + (v_i)])]', code)
+
+    def test_shared_tile_limits(self):
+        args = hipvk.arguments('int* out, unsigned n')
+        for dimensions in ['[3][0]', '[2][]', '[][4]', '[3][n]', '[3][2 - 1]', '[3][1 + n]',
+                           '[0][4]', '[65536][65535 + 1]', '[2][4294967295u + 2u]']:
+            with self.subTest(dimensions=dimensions), self.assertRaisesRegex(ValueError, 'shared'):
+                hipvk.shader(args, f'__shared__ int tile{dimensions};')
+        for access in ['tile', 'tile[1]', 'tile[0][]', 'tile[0][0][1]', 'tile[2][0]',
+                       'tile[0][3u]', 'tile[-1][2]', 'tile[1][0x3]']:
+            with self.subTest(access=access), self.assertRaisesRegex(ValueError, 'indices|out of bounds'):
+                hipvk.shader(args, f'__shared__ int tile[2][2 + 1]; out[0] = {access};')
+        with self.assertRaisesRegex(ValueError, 'out of bounds'):
+            hipvk.shader(args, '__shared__ int tile[1][4]; atomicAdd(&tile[0][4], 1);')
+
     @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
     def test_helper_order_and_abi(self, compile_shader):
         text = (Path(__file__).parent / 'device.hip').read_text()

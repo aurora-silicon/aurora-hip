@@ -96,6 +96,8 @@ int main() {
             ('tests/templates.hip', ['--hip-preprocess']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
+            ('examples/assemble.cpp', ['-lrocprim']),
+            ('examples/trajectories.cpp', ['-lhipblas', '-lrocprim']),
             ('examples/voxelize.hip', ['-lrocprim']),
             ('tests/hipcub.cpp', ['-lhipcub']),
             ('examples/normalize.cpp', ['-lMIOpen']),

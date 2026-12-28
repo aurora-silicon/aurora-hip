@@ -41,7 +41,7 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   as conditions. Use unsigned indices and constructor-style conversions
   such as `float(i)` and `int(threadIdx.x)`.
 - Declare static workgroup arrays at kernel scope with positive decimal
-  literal dimensions, for example `__shared__ float tile[8][8];`. One
+  dimensions, for example `__shared__ float tile[8][8 + 1];`. One
   additional array may take its length from the launch configuration
   using `extern __shared__ float scratch[];`. Both forms support the
   same 32-bit element types as kernel arguments.
@@ -58,6 +58,65 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   submission order. Parenthesize launch fields containing top-level
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
+
+## Launch bounds
+
+Declare a maximum thread count per block with one positive decimal
+argument to `__launch_bounds__`. An integer template parameter also works
+after specialization. The attribute may follow `__global__` or `void`.
+
+```cpp
+__global__ void __launch_bounds__(64) fill(float* data) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    data[i] = 1.0f;
+}
+
+fill<<<grid, 64>>>(data);
+```
+
+The limit applies to the product of all three block dimensions. Grid
+size does not affect it. Direct launches and module launches reject a
+larger block with `hipErrorInvalidConfiguration` before dispatch. The
+device's normal per-axis and total limits still apply. The module query
+`HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` returns the smaller of the
+declared limit and the device maximum. The two-argument occupancy hint
+is unsupported.
+
+HIPRTC emits version 7 when any kernel in an image declares a bound.
+Each row then stores the maximum just before its SPIR-V words. A zero
+in that field means no extra limit. Images without bounds remain version
+6, and the loader still accepts versions 1 through 6. See the
+[launch test](../tests/launch_bounds.hip) and [module test](../tests/rtc.cpp).
+
+## Shared tiles
+
+A two-dimensional `__shared__` array is visible to all threads in one
+block. For a transpose, write by row, synchronize the entire block,
+then read by column. The [tiled transpose](../tests/tiled.hip) uses
+16 × 16 threads to process a 53 × 37 matrix. It guards loads and stores
+at the edges while keeping the barrier unconditional.
+
+```cpp
+__shared__ float tile[16][16 + 1];
+tile[threadIdx.y][threadIdx.x] = input[i];
+__syncthreads();
+output[j] = tile[threadIdx.x][threadIdx.y];
+```
+
+Each static dimension accepts a positive decimal literal, optionally
+plus a nonnegative decimal padding amount. Either term can come from
+integer template specialization. The compiler folds the dimensions
+before emitting GLSL and computing the launch requirement. The array
+above reserves 16 × 17 × 4 = 1,088 bytes per block, including the padded
+column. Multiple static arrays contribute the sum of their sizes.
+An additional dynamically sized array must be one-dimensional.
+
+Index every dimension, including in atomic addresses such as
+`atomicAdd(&bins[row][column], 1u)` for an unsigned integer tile.
+The frontend rejects incomplete indices and out-of-range literal
+indices. The kernel must keep computed indices in bounds. A shared
+array has no device buffer offset. A buffer used inside an index,
+such as `tile[order[i]][column]`, still uses its own subview offset.
 
 ## Per-thread arrays
 
@@ -158,8 +217,8 @@ independent of template values, so the caller must match them. See
 - Integer parameters can be `int`, `unsigned`, `unsigned int` or `uint32_t`.
   Use positive decimal literals within the declared 32-bit range, with
   optional `u` or `U`. The declared type determines signedness. A value
-  can serve as a static shared dimension, as in `tile[Width]`, or appear
-  in an expression. Dimensions such as `tile[Width + 1]` remain unsupported.
+  can serve as a static shared dimension, as in `tile[Width]` or
+  `tile[Width][Width + 1]`, or appear in an expression.
 - Give each template a unique name. Defaults, constant
   expressions as template arguments, explicit specialization definitions
   and templated device helpers are unsupported. For source files the translator needs

@@ -288,3 +288,91 @@ The scan count limit, device storage-buffer limits and capture rules apply.
 using original positions as payloads. They cover both directions, signed
 extrema, duplicate keys, partial integer ranges, FP32 signed zeros and
 infinities, and graph replay on 65,537 items.
+
+## Inclusive and exclusive scans by key
+
+`rocprim::inclusive_scan_by_key` and `rocprim::exclusive_scan_by_key`
+restart their running sum whenever adjacent keys differ. For keys
+`[3, 3, 1, 3, 3]` and values `[2, 4, 8, 1, 5]`, the inclusive result is
+`[2, 6, 8, 1, 6]`. An exclusive scan with initial value 10 produces
+`[10, 12, 10, 10, 11]`. A later run of key 3 starts a fresh sum.
+
+Include `<rocprim/device/device_scan_by_key.hpp>` or
+`<rocprim/rocprim.hpp>`. Keys are 32-bit `int` or `unsigned`. Values,
+outputs and accumulators use matching `float`, `int` or `unsigned` types.
+The supported operators are `rocprim::plus` and `rocprim::equal_to`,
+with explicit element types or empty template arguments.
+
+```cpp
+// keys is an unsigned device array. input and output hold FP32 values.
+size_t bytes = 0;
+void* scratch = nullptr;
+auto status = rocprim::exclusive_scan_by_key(nullptr, bytes, keys, input,
+                                            output, 10.0f, count);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::exclusive_scan_by_key(scratch, bytes, keys, input, output,
+                                            10.0f, count, rocprim::plus<float>{},
+                                            rocprim::equal_to<unsigned>{}, stream);
+```
+
+For an inclusive scan omit the initial value. Input and output values
+may share the same pointer. Partial overlap is rejected. Keep the output
+disjoint from the keys and reserve a separate scratch range. The ordinary
+scan size limits and capture rules apply. Integer addition wraps modulo
+2³². Floating-point sums may differ from a sequential fold due to rounding.
+
+Each workgroup scans up to 128 elements in shared memory. It records the
+first new segment position and the last segment sum. A recursive scan of
+these summaries supplies the carry from preceding groups. Only lanes
+before the first new segment receive that carry. This uses two 32-bit
+scratch words per workgroup at each level and no host readback.
+
+[The scan-by-key tests](../tests/scan_key.cpp) check inclusive and exclusive
+scans against CPU sums and replay a graph with changing segment
+boundaries, from one segment per item to one segment for the entire array.
+
+## Sum adjacent values by key
+
+`rocprim::reduce_by_key` returns one key and one sum for each consecutive
+run, in input order. With keys `[3, 3, 1, 3, 3]` and values
+`[2, 4, 8, 1, 5]`, the outputs are keys `[3, 1, 3]`, sums `[6, 8, 6]`
+and a device count of 3. To obtain one sum per distinct key regardless
+of input order, first use `rocprim::radix_sort_pairs` to group equal keys.
+
+Include `<rocprim/device/device_reduce_by_key.hpp>` or
+`<rocprim/rocprim.hpp>`. The input size comes before all output pointers.
+
+```cpp
+// Keys are unsigned, values are float and total points to a device size_t.
+size_t bytes = 0;
+void* scratch = nullptr;
+auto status = rocprim::reduce_by_key(nullptr, bytes, keys, values, count,
+                                     out_keys, sums, total);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::reduce_by_key(scratch, bytes, keys, values, count,
+                                    out_keys, sums, total, rocprim::plus<float>{},
+                                    rocprim::equal_to<unsigned>{}, stream);
+```
+
+The supported key types, value types, equality and addition operators
+match scan by key. The run count may be a signed or unsigned 32-bit or
+64-bit integer. Supply separate, naturally aligned output ranges, each
+with room for every run. Allocate one key and one sum per input if the
+number of runs is unknown. The output tails remain untouched. For an
+empty input, the count is set to zero and both input and both output
+arrays may be null. Scratch and the count pointer must remain valid.
+
+An inclusive scan by key puts each sum at the end of its run. A second
+scan assigns output positions to the run ends. The GPU then writes
+the corresponding keys and sums and the final run count. Scratch holds
+two 32-bit arrays of input length plus the larger of the two scan
+workspaces. Both scans reuse that workspace on the same stream. The
+usual scan limits and capture rules apply.
+
+[The reduce-by-key tests](../tests/reduce_key.cpp) compare against CPU
+folds and replay captured work with changing inputs, including one run
+spanning 65,537 values.

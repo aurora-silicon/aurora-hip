@@ -81,7 +81,7 @@ hiprtcResult compile(_hiprtcProgram& program, std::vector<char*>& argv) {
         start = end + 1;
     }
     bundle.erase(0, start);
-    if (bundle.find("AURORA_HIP_6\n") != 0)
+    if (bundle.find("AURORA_HIP_6\n") != 0 && bundle.find("AURORA_HIP_7\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;
