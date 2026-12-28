@@ -17,6 +17,7 @@ class _Tensor:
         self.tensor = _bind(lib, 'miopenCreateTensorDescriptor', ref)
         self.free = _bind(lib, 'miopenDestroyTensorDescriptor', _P)
         self.shape = _bind(lib, 'miopenSet4dTensorDescriptor', _P, _I, _I, _I, _I, _I)
+        self.heads = _bind(lib, "auroraPermuteHeads", _P, _P, _P, _P, *([_I] * 5))
         self.op = _bind(lib, 'miopenOpTensor', _P, _I, *([_P] * 9))
         self.forward = _bind(lib, 'miopenSoftmaxForward_V2', *([_P] * 7), _I, _I)
         self.backward = _bind(lib, 'miopenSoftmaxBackward_V2', *([_P] * 9), _I, _I)
@@ -101,11 +102,12 @@ def softmax_backward(dy, y, dx, *, log=False):
     return _softmax(y, dx, log, dy)
 
 
-def _attention(q, k, v, probs, out, scale):
+def _attention(q, k, v, probs, out, scale, enable_gqa):
     query, key, value, scores, result = _buffers(q, k, v, probs, out)
     batch = query.shape[:-2]
     if (len(query.shape) not in (2, 3) or len(key.shape) != len(query.shape)
-            or len(value.shape) != len(query.shape) or key.shape[:-2] != batch
+            or len(value.shape) != len(query.shape)
+            or (key.shape[:-2] != batch and not (enable_gqa and batch[0] % key.shape[0] == 0))
             or value.shape[:-1] != key.shape[:-1] or query.shape[-1] != key.shape[-1]
             or scores.shape != query.shape[:-1] + (key.shape[-2],)
             or result.shape != query.shape[:-1] + (value.shape[-1],)):
@@ -113,37 +115,85 @@ def _attention(q, k, v, probs, out, scale):
     factor = _F(query.shape[-1] ** -.5 if scale is None else scale).value
     if not math.isfinite(factor):
         raise ValueError('expected finite FP32 scale')
-    return factor
+    return factor, key.shape[0] if batch and key.shape[0] != batch[0] else None
 
 
-def attention(q, k, v, probs, out, *, bias=None, scale=None):
+def _product(a, b, dst, groups, *, ta=False, tb=False, alpha=1.):
+    if groups is None:
+        return gemm(a, b, dst, transpose_a=ta, transpose_b=tb, alpha=alpha)
+    # One contiguous matrix per KV head. Adjacent query heads become
+    # consecutive rows, so transposed products sum their shared gradients.
+    def matrix(t):
+        buf = _storage(t)
+        stride = buf.size // groups
+        return buf.ptr, buf.shape[-1], stride
+
+    x, y, z = matrix(a), matrix(b), matrix(dst)
+    m, n = z[2] // z[1], z[1]
+    inner = x[2] // x[1] if ta else x[1]
+    ctx = _context()
+    ctx.sbatch(ctx.handle, 112 if tb else 111, 112 if ta else 111, n, m, inner,
+               c.byref(_F(alpha)), *y, *x, c.byref(_F(0)), *z, groups)
+    return dst
+
+
+def attention(q, k, v, probs, out, *, bias=None, scale=None, enable_gqa=False):
     """Save softmax(scale*q@k.T + bias) in probs, then compute out = probs@v."""
-    factor = _attention(q, k, v, probs, out, scale)
+    factor, groups = _attention(q, k, v, probs, out, scale, enable_gqa)
     inputs = (q, k, v)
     if bias is not None:
         _broadcast(*_buffers(probs, bias))
         inputs += (bias,)
     if probs in inputs or out in inputs or out is probs:
         raise ValueError('attention outputs must be distinct from each other and inputs')
-    gemm(q, k, probs, transpose_b=True, alpha=factor)
+    _product(q, k, probs, groups, tb=True, alpha=factor)
     if bias is not None:
         binary(probs, bias, probs)
     softmax(probs, probs)
-    return gemm(probs, v, out)
+    return _product(probs, v, out, groups)
 
 
-def attention_backward(dy, q, k, v, probs, dq, dk, dv, ds, *, scale=None):
+def attention_backward(dy, q, k, v, probs, dq, dk, dv, ds, *, scale=None, enable_gqa=False):
     """Queue Q/K/V gradients and the pre-softmax score gradient ds."""
-    factor = _attention(q, k, v, probs, dy, scale)
+    factor, groups = _attention(q, k, v, probs, dy, scale, enable_gqa)
     outputs = (dq, dk, dv, ds)
     _buffers(*outputs)
     if any(a.shape != b.shape for a, b in zip(outputs, (q, k, v, probs))):
         raise ValueError('incompatible attention gradient shapes')
     if len(set(outputs)) != 4 or set(outputs).intersection((q, k, v, probs, dy)):
         raise ValueError('gradient buffers must be disjoint')
-    gemm(probs, dy, dv, transpose_a=True)
-    gemm(dy, v, ds, transpose_b=True)
+    _product(probs, dy, dv, groups, ta=True)
+    _product(dy, v, ds, groups, tb=True)
     softmax_backward(ds, probs, ds)
-    gemm(ds, k, dq, alpha=factor)
-    gemm(ds, q, dk, transpose_a=True, alpha=factor)
+    _product(ds, k, dq, groups, alpha=factor)
+    _product(ds, q, dk, groups, ta=True, alpha=factor)
     return dq, dk, dv, ds
+
+
+def _heads(src, dst, angles, merge):
+    x, y = _buffers(src, dst)
+    split, packed = (x, y) if merge else (y, x)
+    if len(split.shape) != 3:
+        raise ValueError('expected heads, tokens and features')
+    h, n, d = split.shape
+    if packed.shape != (n, h * d):
+        raise ValueError('incompatible packed shape')
+    table, pairs = None, 0
+    if angles is not None:
+        a, = _buffers(angles)
+        if len(a.shape) != 2 or a.shape[0] != n or a.shape[1] > d // 2 or a is y:
+            raise ValueError('expected separate token-by-pair angle table')
+        table, pairs = a.ptr, a.shape[1]
+    with _session() as (api, handle, _):
+        api.heads(handle, x.ptr, y.ptr, table, n, h, d, pairs, merge)
+    return dst
+
+
+def split_heads(src, out, angles=None):
+    """Split packed tokens into heads, rotating leading pairs by angles in radians."""
+    return _heads(src, out, angles, False)
+
+
+def merge_heads(src, out, angles=None):
+    """Pack heads into tokens, applying the transpose of the optional rotation."""
+    return _heads(src, out, angles, True)

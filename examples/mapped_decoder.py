@@ -5,25 +5,41 @@ import numpy as np
 
 import aurora_array as ar
 from aurora_norm import normalize, normalize_backward, activate, activate_backward
-from aurora_tensor import attention, attention_backward, binary
+from aurora_tensor import attention, attention_backward, binary, split_heads, merge_heads
 
 
-def initialize(rng, width, hidden):
+def initialize(rng, width, hidden, groups=1):
+    if groups < 1 or width % groups:
+        raise ValueError("invalid query group size")
     def matrix(m, n):
         return rng.normal(0, .5 / np.sqrt(m), (m, n)).astype(np.float32)
     return dict(pre=np.ones(width, np.float32), query=matrix(width, width),
-                key=matrix(width, width), value=matrix(width, width), merge=matrix(width, width),
+                key=matrix(width, width // groups), value=matrix(width, width // groups), merge=matrix(width, width),
                 post=np.ones(width, np.float32), shift=np.zeros(width, np.float32),
                 gate=matrix(width, hidden), up=matrix(width, hidden), down=matrix(hidden, width))
 
 
+def positions(length, depth):
+    pairs = np.arange(depth // 2)
+    return np.outer(np.arange(length), 10000. ** (-2 * pairs / depth)).astype(np.float32)
+
+
 class Decoder:
     """Own all buffers for one fixed-shape sequence, including gradients."""
-    def __init__(self, scope, length, weights, rate):
+    def __init__(self, scope, length, weights, rate, heads=1, rotary=False):
         width, hidden = weights['gate'].shape
         tokens = (length, width)
         expanded = (length, hidden)
-        scores = (length, length)
+        if heads < 1 or width % heads or (rotary and width // heads < 2):
+            raise ValueError('invalid attention head dimensions')
+        depth = width // heads
+        split = (heads, length, depth)
+        kv_width = weights['key'].shape[1]
+        if kv_width < depth or kv_width % depth or width % kv_width:
+            raise ValueError('invalid number of shared heads')
+        kv_split = (kv_width // depth, length, depth)
+        scores = (heads, length, length)
+        angles = None
 
         def array(shape):
             return scope.enter_context(ar.Array(shape))
@@ -33,17 +49,24 @@ class Decoder:
         self.grad = {k: array(v.shape) for k, v in weights.items()}
         for key, host in weights.items():
             self.weights[key].numpy()[:] = host
-        mask = array(scores)
-        mask.numpy()[:] = np.triu(np.full(scores, -np.inf, np.float32), 1)
+        if rotary:
+            angles = array((length, depth // 2))
+            angles.numpy()[:] = positions(length, depth)
+        mask = array((length, length))
+        mask.numpy()[:] = np.triu(np.full(mask.shape, -np.inf, np.float32), 1)
         w, g = self.weights, self.grad
         x, y = self.input, self.output
         factor = 2. / (length * width)
         # All allocations precede capture. The graph retains scratch storage.
-        pre, q, k, v, heads, skip, post = (array(tokens) for _ in range(7))
+        pre, packed, context, skip, post = (array(tokens) for _ in range(5))
+        q, attended = array(split), array(split)
+        k, v, dk, dv = (array(kv_split) for _ in range(4))
+        kv_packed = array((length, kv_width))
         inv, mean, stdinv = (array(length) for _ in range(3))
         gate, act, up, product = (array(expanded) for _ in range(4))
         prob, ds = array(scores), array(scores)
-        dy, dpost, dskip, dheads, dq, dk, dv, dpre = (array(tokens) for _ in range(8))
+        dy, dpost, dskip, dcontext, dpre = (array(tokens) for _ in range(5))
+        dheads, dq = array(split), array(split)
         dproduct, dup, dact, dgate = (array(expanded) for _ in range(4))
 
         def project_grad(name, src, dout, din, accumulate=False):
@@ -53,10 +76,13 @@ class Decoder:
         with ar.capture() as self.graph:
             normalize(x, w['pre'], pre, inv)
             for name, dst in (('query', q), ('key', k), ('value', v)):
-                ar.gemm(pre, w[name], dst)
-            attention(q, k, v, prob, heads, bias=mask)
+                tmp = packed if name == 'query' else kv_packed
+                ar.gemm(pre, w[name], tmp)
+                split_heads(tmp, dst, None if name == 'value' else angles)
+            attention(q, k, v, prob, attended, bias=mask, enable_gqa=True)
+            merge_heads(attended, context)
             ar.copy(x, skip)
-            ar.gemm(heads, w['merge'], skip, beta=1)
+            ar.gemm(context, w['merge'], skip, beta=1)
             normalize(skip, w['post'], post, stdinv, bias=w['shift'], mean=mean)
             ar.gemm(post, w['gate'], gate)
             activate(gate, act)
@@ -76,11 +102,13 @@ class Decoder:
             normalize_backward(dpost, skip, w['post'], stdinv, dskip, g['post'],
                                mean=mean, db=g['shift'])
             ar.axpy(1, dy, dskip)
-            project_grad('merge', heads, dskip, dheads)
-            attention_backward(dheads, q, k, v, prob, dq, dk, dv, ds)
-            project_grad('query', pre, dq, dpre)
-            project_grad('key', pre, dk, dpre, True)
-            project_grad('value', pre, dv, dpre, True)
+            project_grad('merge', context, dskip, dcontext)
+            split_heads(dcontext, dheads)
+            attention_backward(dheads, q, k, v, prob, dq, dk, dv, ds, enable_gqa=True)
+            for name, grad in (('query', dq), ('key', dk), ('value', dv)):
+                tmp = packed if name == 'query' else kv_packed
+                merge_heads(grad, tmp, None if name == 'value' else angles)
+                project_grad(name, pre, tmp, dpre, name != 'query')
             normalize_backward(dpre, x, w['pre'], inv, self.dx, g['pre'])
             ar.axpy(1, dskip, self.dx)
             # Update only after the last read of every original weight.
@@ -89,20 +117,37 @@ class Decoder:
         scope.callback(self.graph.close)
 
 
-def reference(x, target, w):
+def reference(x, target, w, heads=1, rotary=False):
     """Double precision CPU oracle. Return output, input and parameter gradients."""
     g = {}
     inv = (np.mean(x * x, axis=1, keepdims=True) + 1.e-5) ** -.5
     z = x * inv
     pre = z * w['pre']
-    q, k, v = (pre @ w[name] for name in ('query', 'key', 'value'))
-    scale = x.shape[1] ** -.5
-    logits = (q @ k.T) * scale
-    logits[np.triu_indices(len(x), 1)] = -np.inf
-    p = np.exp(logits - logits.max(axis=1, keepdims=True))
-    p /= p.sum(axis=1, keepdims=True)
-    heads = p @ v
-    skip = x + heads @ w['merge']
+    depth = x.shape[1] // heads
+    def split(a):
+        return a.reshape(len(x), -1, depth).transpose(1, 0, 2)
+    def pack(a):
+        return a.transpose(1, 0, 2).reshape(len(x), -1)
+    def rotate(a, sign=1):
+        if not rotary:
+            return a
+        phase = np.exp(sign * 1j * positions(len(x), depth).astype(np.float64))
+        end = 2 * (depth // 2)
+        result = a.copy()
+        pairs = (a[..., :end:2] + 1j * a[..., 1:end:2]) * phase
+        result[..., :end:2], result[..., 1:end:2] = pairs.real, pairs.imag
+        return result
+    q, k = (rotate(split(pre @ w[name])) for name in ('query', 'key'))
+    v = split(pre @ w['value'])
+    scale = depth ** -.5
+    groups = heads // len(k)
+    k, v = np.repeat(k, groups, axis=0), np.repeat(v, groups, axis=0)
+    logits = (q @ k.swapaxes(1, 2)) * scale
+    logits[:, np.triu(np.ones((len(x), len(x)), bool), 1)] = -np.inf
+    p = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    p /= p.sum(axis=-1, keepdims=True)
+    context = pack(p @ v)
+    skip = x + context @ w['merge']
     r = (skip.var(axis=1, keepdims=True) + 1.e-5) ** -.5
     normal = (skip - skip.mean(axis=1, keepdims=True)) * r
     post = normal * w['post'] + w['shift']
@@ -121,11 +166,15 @@ def reference(x, target, w):
     g['post'], g['shift'] = (dpost * normal).sum(0), dpost.sum(0)
     dn = dpost * w['post']
     dskip = dy + r * (dn - dn.mean(1, keepdims=True) - normal * (dn * normal).mean(1, keepdims=True))
-    g['merge'] = heads.T @ dskip
-    dh = dskip @ w['merge'].T
-    dp = dh @ v.T
-    ds = p * (dp - (p * dp).sum(1, keepdims=True))
-    dq, dk, dv = scale * ds @ k, scale * ds.T @ q, p.T @ dh
+    g['merge'] = context.T @ dskip
+    dh = split(dskip @ w['merge'].T)
+    dp = dh @ v.swapaxes(1, 2)
+    ds = p * (dp - (p * dp).sum(-1, keepdims=True))
+    dq = pack(rotate(scale * ds @ k, -1))
+    def reduce_heads(a):
+        return a.reshape(-1, groups, len(x), depth).sum(1)
+    dk = pack(rotate(reduce_heads(scale * ds.swapaxes(1, 2) @ q), -1))
+    dv = pack(reduce_heads(p.swapaxes(1, 2) @ dh))
     dpre = np.zeros_like(pre)
     for name, grad in (('query', dq), ('key', dk), ('value', dv)):
         g[name] = pre.T @ grad
@@ -138,8 +187,8 @@ def reference(x, target, w):
 
 def main():
     rng = np.random.default_rng(47)
-    length, width, hidden, steps, rate = 23, 12, 29, 24, .5
-    initial = initialize(rng, width, hidden)
+    length, width, hidden, steps, rate = 23, 32, 47, 24, .5
+    initial = initialize(rng, width, hidden, groups=2)
     weights = {k: v.astype(np.float64) for k, v in initial.items()}
     x = rng.normal(size=(length, width)).astype(np.float32).astype(np.float64)
     target = (x + x.cumsum(0) / np.arange(1, length + 1)[:, None]).astype(np.float32).astype(np.float64)
@@ -152,12 +201,12 @@ def main():
         worst = max(worst, np.abs(buf.numpy() - expected).max())
 
     with ExitStack() as scope:
-        decoder = Decoder(scope, length, initial, rate)
+        decoder = Decoder(scope, length, initial, rate, heads=4, rotary=True)
         decoder.input.numpy()[:] = x
         decoder.target.numpy()[:] = target
         for _ in range(steps):
             decoder.graph.replay()
-            y, dx, grads = reference(x, target, weights)
+            y, dx, grads = reference(x, target, weights, heads=4, rotary=True)
             ar.synchronize()
             compare(decoder.output, y)
             compare(decoder.dx, dx)

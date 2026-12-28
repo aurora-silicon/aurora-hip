@@ -1569,3 +1569,47 @@ miopenStatus_t miopenTransformTensor(miopenHandle_t handle, const void* alpha,
         static_cast<const float*>(x), static_cast<float*>(y), yDesc->elements(),
         *static_cast<const float*>(alpha), *static_cast<const float*>(beta)));
 }
+
+namespace {
+// Split [tokens, heads * width] to [heads, tokens, width], optionally
+// rotating adjacent feature pairs. Merge implements the transpose map,
+// including the inverse rotation required for backpropagation.
+__global__ void permute_heads(const float* src, float* dst, const float* angles,
+    unsigned count, unsigned tokens, unsigned heads, unsigned width, unsigned pairs, unsigned merge) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned feature = i % width;
+        unsigned token = (i / width) % tokens;
+        unsigned head = i / width / tokens;
+        unsigned packed = (token * heads + head) * width + feature;
+        unsigned input = merge != 0u ? i : packed;
+        unsigned output = merge != 0u ? packed : i;
+        if (feature < 2u * pairs) {
+            if ((feature & 1u) == 0u) {
+                float s, c;
+                sincosf(angles[token * pairs + feature / 2u], &s, &c);
+                if (merge != 0u) s = -s;
+                float a = src[input];
+                float b = src[input + 1u];
+                dst[output] = a * c - b * s;
+                dst[output + 1u] = a * s + b * c;
+            }
+        } else {
+            dst[output] = src[input];
+        }
+    }
+}
+} // namespace
+
+extern "C" miopenStatus_t auroraPermuteHeads(miopenHandle_t handle, const float* src, float* dst,
+    const float* angles, int tokens, int heads, int width, int pairs, int merge) {
+    if (!handle) return miopenStatusNotInitialized;
+    if (!packed(1, tokens, heads, width) || pairs < 0 || pairs > width / 2 ||
+        (merge != 0 && merge != 1)) return miopenStatusBadParm;
+    unsigned count = tokens * heads * width;
+    Span input{src, count * sizeof(float)}, output{dst, count * sizeof(float)};
+    Span table{angles, size_t(tokens) * pairs * sizeof(float)};
+    if (!input.valid() || !output.valid() || input.overlaps(output) ||
+        (pairs && (!table.valid() || table.overlaps(output)))) return miopenStatusBadParm;
+    return status(hipLaunchKernelGGL(permute_heads, blocks(count), 128, 0, handle->stream,
+        src, dst, pairs ? angles : src, count, tokens, heads, width, pairs, merge));
+}

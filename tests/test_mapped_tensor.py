@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 import aurora_array as ar
-from aurora_tensor import binary, softmax, softmax_backward, attention, attention_backward
+from aurora_tensor import split_heads, merge_heads, binary, softmax, softmax_backward, attention, attention_backward
 
 
 class Tensor(unittest.TestCase):
@@ -78,6 +78,46 @@ class Tensor(unittest.TestCase):
                 self.check(dq, factor * (grad @ b))
                 self.check(dk, factor * (grad.swapaxes(-1, -2) @ a))
                 self.check(dv, prob.swapaxes(-1, -2) @ g)
+
+    def test_rotary(self):
+        rng = self.rng
+        packed, split, back = map(self.array, ((37, 45), (5, 37, 9), (37, 45)))
+        angles = self.array((37, 3))
+        with ar.capture() as graph:
+            split_heads(packed, split, angles)
+            merge_heads(split, back, angles)
+        self.addCleanup(graph.close)
+        for limit in (3., 3000., 262144.):
+            x = self.fill(packed)
+            angles.numpy()[:] = rng.uniform(-limit, limit, size=angles.shape)
+            rot = np.exp(1j * angles.numpy().astype(np.float64))
+            heads = x.reshape(37, 5, 9).transpose(1, 0, 2).copy()
+            pairs = (heads[..., :6:2] + 1j * heads[..., 1:6:2]) * rot
+            heads[..., :6:2], heads[..., 1:6:2] = pairs.real, pairs.imag
+            graph.replay()
+            self.check(split, heads)
+            self.check(back, x)
+
+    def test_shared_kv(self):
+        q, k, v, p, y = map(self.array, ((6, 5, 7), (2, 11, 7), (2, 11, 3),
+                                        (6, 5, 11), (6, 5, 3)))
+        dq, dk, dv, ds, dy = (self.array(a.shape) for a in (q, k, v, p, y))
+        a, b, c, grad = map(self.fill, (q, k, v, dy))
+        with self.assertRaises(ValueError):
+            attention(q, k, v, p, y)
+        attention(q, k, v, p, y, scale=-.25, enable_gqa=True)
+        attention_backward(dy, q, k, v, p, dq, dk, dv, ds, scale=-.25, enable_gqa=True)
+        bk, bv = b.repeat(3, axis=0), c.repeat(3, axis=0)
+        prob = np.exp(-.25 * a @ bk.swapaxes(1, 2))
+        prob /= prob.sum(-1, keepdims=True)
+        dp = grad @ bv.swapaxes(1, 2)
+        d = prob * (dp - (prob * dp).sum(-1, keepdims=True))
+        def reduce(t):
+            return t.reshape(2, 3, 11, -1).sum(1)
+        self.check(y, prob @ bv)
+        self.check(dq, -.25 * d @ bk)
+        self.check(dk, reduce(-.25 * d.swapaxes(1, 2) @ a))
+        self.check(dv, reduce(prob.swapaxes(1, 2) @ grad))
 
     def test_invalid(self):
         x, y, z = (self.array((3, 3)) for _ in range(3))
