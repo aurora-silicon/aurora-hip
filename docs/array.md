@@ -71,19 +71,19 @@ FP32 calls use `hipblasSgemm`. FP16 calls use `hipblasHgemm` with binary16
 coefficients, FP32 accumulation and binary16 output. Check `ar.has_half()`
 before requesting HGEMM. An unsupported call raises an error.
 
-Level 1 calls flatten FP32 arrays in row-major order with unit increments.
-Paired arrays must have equal shapes. Updates queue on the GPU. Scalar
-reductions wait for their result and return a Python float.
+Level 1 calls flatten real or complex FP32 arrays in row-major order with unit increments.
+Paired arrays must have equal shapes and types. Updates queue on the GPU. Scalar
+reductions wait for their result and return a Python float or complex number.
 
 | Python call | hipBLAS operation | Result |
 | --- | --- | --- |
 | `copy(x, y)` | Scopy | Copy x into y and return y |
 | `swap(x, y)` | Sswap | Exchange contents |
-| `scal(alpha, x)` | Sscal | Scale x in place and return x |
-| `axpy(alpha, x, y)` | Saxpy | Add alpha times x into y and return y |
-| `dot(x, y)` | Sdot | Dot product |
+| `scal(alpha, x)` | Sscal, Cscal | Scale x in place and return x |
+| `axpy(alpha, x, y)` | Saxpy, Caxpy | Add alpha times x into y and return y |
+| `dot(x, y, conjugate=False)` | Sdot, Cdotu, Cdotc | Optionally conjugate the first input |
 | `asum(x)` | Sasum | Sum of absolute values |
-| `nrm2(x)` | Snrm2 | Euclidean norm |
+| `nrm2(x)` | Snrm2, Scnrm2 | Euclidean norm |
 
 [The tests](../tests/test_array.py) check these results against NumPy,
 verify the mapped addresses passed to both GEMM entry points, and retain
@@ -151,7 +151,7 @@ conjugate transpose. Each operand can have at most one of its transpose
 and adjoint flags set. The adjoint of a real matrix is its transpose.
 
 With the shared hipFFT target built, `from aurora_fft import fft` provides
-`fft(x, out, *, inverse=False, dimensions=1)`. The last one or two axes
+`fft(x, out, *, inverse=False, dimensions=1)`. The last one, two or three axes
 are transformed together, with preceding axes treated as batches. Use
 power-of-two sizes. Inverses are unnormalized. Complex transforms allow
 in-place operation. For real transforms use separate float32 and complex64

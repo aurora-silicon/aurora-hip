@@ -1,4 +1,5 @@
 """Verify compiled complex products and spectral adjoints against eager PyTorch."""
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,24 @@ class Spectral(unittest.TestCase):
             self.check(ref, got, (source,))
         self.assertEqual(self.fft.call_count, 8)
 
+    def test_volume_shapes(self):
+        from aurora_torch_fft import FUNCTIONS
+        torch.manual_seed(102)
+        # Degenerate final dimensions change which axis holds the packed
+        # real transform. Exercise every combination, including 1x1x1.
+        for d, h, w in itertools.product((1, 2, 4, 8), repeat=3):
+            for op, dtype in ((torch.fft.irfftn, torch.complex64),
+                              (torch.fft.rfftn, torch.float32), (torch.fft.fftn, torch.complex64)):
+                width = w // 2 + 1 if op == torch.fft.irfftn else w
+                x = torch.randn(2, d, h, width, dtype=dtype, requires_grad=True)
+                actual = FUNCTIONS[op](x, s=(d, h, w), norm='ortho')
+                ref = op(x, s=(d, h, w), norm='ortho')
+                seed = torch.randn_like(actual)
+                grad, = torch.autograd.grad(actual, x, seed)
+                expected, = torch.autograd.grad(ref, x, seed)
+                torch.testing.assert_close((actual, grad), (ref, expected), atol=4e-6, rtol=5e-6)
+        self.assertEqual(self.fft.call_count, 384)
+
     def test_nd_defaults(self):
         def model(x):
             return (torch.fft.fftn(x, s=(8,)), torch.fft.rfftn(x, s=(-1, 8)),
@@ -70,6 +89,18 @@ class Spectral(unittest.TestCase):
         run = torch.compile(model, backend=backend, fullgraph=True)
         torch.testing.assert_close(run(x), model(x))
         self.fft.assert_not_called()
+
+    def test_hermitian(self):
+        def transform(a, b):
+            return (torch.fft.hfft(a), torch.fft.ihfft(b, norm='forward'),
+                    torch.fft.hfft2(a, norm='ortho'), torch.fft.ihfft2(b),
+                    torch.fft.hfftn(a, s=(2, 4, 8)), torch.fft.ihfftn(b, norm='ortho'))
+        a = torch.randn(2, 4, 5, dtype=torch.complex64, requires_grad=True)
+        b = torch.randn(2, 4, 8, requires_grad=True)
+        run = torch.compile(transform, backend=backend, fullgraph=True)
+        for ref, got, x in zip(transform(a, b), run(a, b), (a, b) * 3):
+            self.check(ref, got, (x,))
+        self.assertEqual(self.fft.call_count, 12)
 
     def test_image_batch(self):
         def model(x):

@@ -32,9 +32,9 @@ Use separate compile steps for sources with conflicting local header names.
 
 | Link flag | Aurora implementation |
 | --- | --- |
-| `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
+| `-lhipblas`, `-lrocblas`, `-lcublas` | `libaurora_hipblas` |
 | `-lhipsolver`, `-lcusolver` | `libaurora_hipsolver` |
-| `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
+| `-lhipfft`, `-lrocfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
 | `-lhipsparse`, `-lcusparse` | `libaurora_hipsparse` |
 | `-lMIOpen`, `-lmiopen` | `libaurora_miopen` |
@@ -219,4 +219,17 @@ tools/hipcc examples/pagerank.cpp -lhipsolver -o build/ranking
 tools/hipcc examples/intervals.hip -lrocprim -o build/trace
 tools/hipcc examples/diffusion.cpp -lhipsparse -o build/ring
 tools/hipcc examples/attention_graph.cpp -lhipblas -lMIOpen -o build/heads
+```
+
+## ROCm library clients
+
+The driver maps `-lrocblas` and `-lrocfft` to Aurora's BLAS and FFT
+implementations. Use the same source files with AMD hipcc to compare
+the supported APIs. The optional native test links each program to
+the corresponding AMD library without adding Aurora include paths.
+
+```sh
+tools/hipcc examples/rocblas_covariance.cpp -lrocblas -o build/covariance
+tools/hipcc examples/rocfft_volume.cpp -lrocfft -o build/impulses
+tools/hipcc examples/register_volume.hip -lhipfft -lhipblas -o build/registration
 ```

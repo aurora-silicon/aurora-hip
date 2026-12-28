@@ -271,8 +271,12 @@ PYTHONPATH=python python3 -B examples/train_graph.py
 ## Spectral models
 
 The compiler backend lowers `torch.fft` calls to `fft`, `ifft`, `rfft`,
-`irfft` and their 2D variants on power-of-two axes. Leading dimensions
-are batched. The bridge moves selected axes to the end before packing
+`irfft` and their 2D variants on power-of-two axes. The N-dimensional
+entry points `fftn`, `ifftn`, `rfftn` and `irfftn` support one to three
+selected axes, including noncontiguous axis orders. The Hermitian
+variants `hfft`, `ihfft`, `hfft2`, `ihfft2`, `hfftn` and `ihfftn` reuse
+the real plans with conjugation and reversed normalization.
+Leading dimensions are batched. The bridge moves selected axes to the end before packing
 and restores their order afterwards. Real input uses FP32 and complex
 input uses complex64. Padding, truncation, autocast, other precisions and
 non-power-of-two transforms stay in PyTorch. Build the shared hipFFT and
@@ -280,10 +284,21 @@ hipBLAS libraries and use a PyTorch environment with NumPy.
 
 The [bridge](../python/aurora_torch_fft.py) uses CPU operations for
 normalization and Hermitian projection of the boundary columns of an
-inverse real 2D input. The real forward gradient zero-fills omitted
+inverse real 2D or 3D input. The real forward gradient zero-fills omitted
 frequency bins before an inverse complex transform. The real inverse
 gradient doubles interior columns after a real forward transform.
 Both complex matrix gradients use conjugate transposes.
+
+`torch.dot` and `torch.vdot` use hipBLAS for nonempty FP32 and complex64
+vectors. The latter conjugates the first vector. The result is a CPU
+scalar tensor, so the reduction waits for GPU completion. Both operations
+support differentiation with respect to both inputs.
+
+The [volume example](../examples/train_volume.py) estimates a diffusion
+coefficient from three 8 × 16 × 32 fields. Its reference applies a
+six-neighbor stencil with periodic boundaries in double precision.
+Training uses the Fourier representation of the stencil and checks
+the trajectory against eager PyTorch, including the rate derivative.
 
 The [spectral filter](../examples/train_spectral.py) learns periodic
 shifts and channel mixing from time-domain targets. It checks the

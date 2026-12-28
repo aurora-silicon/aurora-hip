@@ -25,6 +25,9 @@ ctest --test-dir build --output-on-failure
 ./build/poisson
 ./build/diffusion
 ./build/spectral
+./build/register_volume
+./build/rocfft_volume
+./build/rocblas_covariance
 ./build/pagerank
 ./build/intervals
 ./build/voxelize
@@ -74,6 +77,10 @@ streams and resets the running position at each track boundary.
 [Sparse assembly](examples/assemble.cpp) sorts and sums graph Laplacian
 contributions that share a matrix coordinate.
 
+[Volume registration](examples/register_volume.hip) locates a 3D translation
+using real FFTs, a complex cross-spectrum kernel and complex scaling.
+It checks every circular shift against a direct spatial calculation.
+
 ## Supported paths
 
 - [Driver](docs/driver.md) and [kernel language](docs/frontend.md).
@@ -85,7 +92,7 @@ contributions that share a matrix coordinate.
   shared arrays, synchronization and integer atomic addition.
   [Integer atomic tests](tests/atomics.hip) also cover compare-and-swap,
   exchange, subtraction, min, max and bitwise updates.
-- [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV, symmetric rank-k updates,
+- [hipBLAS](docs/blas.md) for real and complex FP32 vector operations, strided batched GEMV, symmetric rank-k updates,
   matrix addition with optional transposes and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Householder QR, Cholesky and pivoted LU
   with dimensions up to 256.
@@ -94,8 +101,11 @@ contributions that share a matrix coordinate.
   consecutive duplicate removal and run-length encoding.
 - [hipCUB](docs/hipcub.md) for fourteen device algorithms backed by rocPRIM.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
-- [hipFFT](docs/fft.md) for batched 1D and 2D real and complex transforms
+- [hipFFT](docs/fft.md) for batched 1D, 2D and 3D real and complex transforms
   with power-of-two dimensions.
+- [rocFFT](docs/rocfft.md) for default-layout FP32 plans and
+  [rocBLAS](docs/rocblas.md) for selected FP32 vector and matrix routines.
+  These source adapters use Aurora's FFT and BLAS libraries.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR products with dense vectors and matrices.
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
@@ -123,7 +133,8 @@ compare a [convolution classifier](examples/train_conv.py),
 [motion calibration](examples/train_motion.py),
 [variable-length classifier](examples/train_bags.py),
 [shared frequency fit](examples/train_frequency.py),
-[spectral filter](examples/train_spectral.py) and
+[spectral filter](examples/train_spectral.py),
+[3D diffusion fit](examples/train_volume.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)
 targets one-dimensional pointwise kernels and row reductions, including

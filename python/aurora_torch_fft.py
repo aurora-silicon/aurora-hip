@@ -84,6 +84,11 @@ def _call(x, kind, dims, size, dim, norm, original, *, nd=False):
     def fallback():
         return original(x, size, dim, norm)
 
+    # A Hermitian input has a real spectrum. Conjugate and exchange
+    # forward/inverse normalization to reuse the corresponding real plan.
+    hermitian = kind in ('hfft', 'ihfft')
+    if hermitian:
+        kind = 'irfft' if kind == 'hfft' else 'rfft'
     if (not isinstance(x, torch.Tensor) or x.ndim < dims or x.layout != torch.strided
             or x.device.type != 'cpu' or x.is_nested or torch.is_autocast_enabled('cpu')
             or norm not in (None, 'forward', 'backward', 'ortho')):
@@ -112,7 +117,13 @@ def _call(x, kind, dims, size, dim, norm, original, *, nd=False):
         _shape(packed, kind, dims, width)
     except (TypeError, ValueError):
         return fallback()
+    if hermitian:
+        if kind == 'irfft':
+            packed = packed.conj()
+        norm = {'ortho': 'ortho', 'forward': 'backward'}.get(norm, 'forward')
     y = spectral(packed, kind, dims, width)
+    if hermitian and kind == 'rfft':
+        y = y.conj()
     count = width * math.prod(packed.shape[-dims:-1])
     if norm == 'ortho':
         y = y * (count ** -0.5)
@@ -143,5 +154,5 @@ def _wrapper(name, dims):
 
 
 FUNCTIONS = {getattr(torch.fft, kind + suffix): _wrapper(kind + suffix, dims)
-             for kind in ('fft', 'ifft', 'rfft', 'irfft')
+             for kind in ('fft', 'ifft', 'rfft', 'irfft', 'hfft', 'ihfft')
              for suffix, dims in (('', 1), ('2', 2), ('n', None))}
