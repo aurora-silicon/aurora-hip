@@ -27,6 +27,8 @@ ctest --test-dir build --output-on-failure
 ./build/spectral
 ./build/pagerank
 ./build/intervals
+./build/voxelize
+./build/normalize
 ./build/ridge
 ./build/bf_projection  # requires 16-bit storage
 tools/hipcc examples/vector_add.hip -o build/add
@@ -57,7 +59,10 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 [Personalized PageRank](examples/pagerank.cpp) solves four directed graph
 queries with one pivoted LU factorization. The [interval example](examples/intervals.hip)
 compresses a sampled trace, scans run lengths and counts mismatches using
-a block-wide vote.
+a block-wide vote. [Voxel grouping](examples/voxelize.hip) combines a
+stable key-value sort with run counts and FP32 atomic accumulation.
+[Channel calibration](examples/normalize.cpp) compares spatial batch
+normalization and inference with a double-precision CPU calculation.
 
 ## Supported paths
 
@@ -74,8 +79,10 @@ a block-wide vote.
   and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
 - [hipSOLVER](docs/solver.md) for FP32 Cholesky and pivoted LU factorizations and solves
   with multiple right-hand sides up to matrix order 256.
-- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, pooling, activations, softmax and their gradients.
-- [rocPRIM](docs/scan.md) for scans, reductions, selection, consecutive duplicate removal and run-length encoding.
+- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, batch normalization, pooling, activations, softmax and their gradients.
+- [rocPRIM](docs/scan.md) for stable radix sorts, scans, reductions, selection,
+  consecutive duplicate removal and run-length encoding.
+- [hipCUB](docs/hipcub.md) for nine device algorithms backed by rocPRIM.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
 - [hipFFT](docs/fft.md) for batched 1D and 2D real and complex transforms
   with power-of-two dimensions.
@@ -101,6 +108,7 @@ compare a [convolution classifier](examples/train_conv.py),
 [causal attention model](examples/train_attention.py),
 [Gaussian process](examples/train_gp.py),
 [PageRank parameter fit](examples/train_pagerank.py),
+[quantile fit](examples/train_quantiles.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)

@@ -38,7 +38,7 @@ Use separate compile steps for sources with conflicting local header names.
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
 | `-lhipsparse`, `-lcusparse` | `libaurora_hipsparse` |
 | `-lMIOpen`, `-lmiopen` | `libaurora_miopen` |
-| `-lrocprim` | `libaurora_rocprim` |
+| `-lrocprim`, `-lhipcub` | `libaurora_rocprim` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and

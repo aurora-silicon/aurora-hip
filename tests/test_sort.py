@@ -29,6 +29,15 @@ class Stable(unittest.TestCase):
                                            torch.autograd.grad(ref.values, x, grad))
             self.assertEqual(calls.call_count, 4)
 
+    def test_argsort(self):
+        def rank(x):
+            return torch.argsort(x, stable=True), x.argsort(stable=True, descending=True)
+        x = torch.tensor([3., -2., 0., 0., 2., -2.])
+        with patch.object(ops, '_call', wraps=ops._call) as calls:
+            result = torch.compile(rank, backend=backend, fullgraph=True)(x)
+            torch.testing.assert_close(result, rank(x))
+            self.assertEqual(calls.call_count, 2)
+
     def test_fallback(self):
         def sort(x):
             return x.sort(stable=True)

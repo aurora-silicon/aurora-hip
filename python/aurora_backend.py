@@ -18,7 +18,7 @@ from aurora_pool import pool2d
 from aurora_softmax import softmax
 from aurora_torch import bmm, has_half, mm
 from aurora_torch_fft import FUNCTIONS as FFT_FUNCTIONS
-from aurora_torch_sort import sort
+from aurora_torch_sort import argsort, sort
 
 
 def _eligible(*args, dtype=torch.float32):
@@ -255,7 +255,7 @@ def _aten_log_softmax(self, dim, half_to_float):
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
     **FFT_FUNCTIONS,
-    torch.sort: sort,
+    torch.sort: sort, torch.argsort: argsort,
     F.batch_norm: batch_norm,
     torch.linalg.solve: _linear_solve, torch.ops.aten.linalg_solve.default: _linear_solve,
     torch.linalg.inv: _inverse, torch.inverse: _inverse, torch.ops.aten.linalg_inv.default: _inverse,
@@ -284,11 +284,12 @@ _FUNCTIONS = {
     F.conv2d: _conv2d, torch.ops.aten.conv2d.default: _conv2d,
     F.linear: _linear, torch.ops.aten.linear.default: _linear,
 }
-_METHODS = {'sort': sort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
+_METHODS = {'sort': sort, 'argsort': argsort, 'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
     sort: {'input', 'dim', 'descending', 'stable'},
+    argsort: {'input', 'dim', 'descending', 'stable'},
     batch_norm: {"input", "running_mean", "running_var", "weight", "bias", "training", "momentum", "eps"},
     _linear_solve: {'A', 'B', 'left'}, _inverse: {'A'},
     _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},

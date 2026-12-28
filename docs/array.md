@@ -225,3 +225,18 @@ capture can combine a factorization and several solves. Supply distinct
 status buffers and check each after synchronization. The
 [mapped tests](../tests/test_mapped_solver.py) replay three systems
 whose permutations require different pivots.
+
+## Stable pair sorting
+
+`aurora_sort.sort_pairs(keys, values, sorted_keys, sorted_values)`
+queues a stable ascending sort on four distinct mapped vectors of equal
+length. Use matching input and output dtypes for keys and for values.
+Each can independently be int32, uint32 or float32. Use
+`descending=True` for reverse ordering. Integer keys accept an inclusive
+`begin` bit and exclusive `end` bit. Float keys require the full range.
+See [rocPRIM](scan.md) for signed zero and NaN ordering.
+
+The thread context retains reusable scratch for ordinary calls. Captured
+calls allocate separate workspace retained by the graph. Synchronize
+before inspecting outputs. The [mapped tests](../tests/test_mapped_sort.py)
+check permutations and replay with changing keys.

@@ -344,3 +344,29 @@ factorization. A separate double-precision random walk generates the
 target scores. The test fits a scalar continuation probability, compares
 every step with eager PyTorch, and verifies one factorization and two
 solves per step.
+
+## Batch normalization and stable sorting
+
+The backend maps `torch.nn.functional.batch_norm` and the corresponding
+BatchNorm modules to MIOpen spatial normalization for contiguous CPU
+FP32 inputs of rank two through five. Channel parameters must be
+contiguous vectors. Training updates tracked running statistics in place,
+uses population variance to normalize, and saves the batch mean and
+inverse standard deviation for MIOpen backward. Evaluation uses the
+stored statistics. Evaluation gradients and higher derivatives use
+PyTorch expressions. Other layouts, CPU autocast and unsupported
+parameters retain the native implementation.
+
+Run `PYTHONPATH=python python3 examples/train_conv.py --batch-norm` to
+exercise two normalization layers in a convolutional classifier. The test
+compares gradients, parameters, running buffers and evaluation predictions
+to eager PyTorch and checks MIOpen call counts.
+
+Stable `sort` and `argsort` on nonempty one-dimensional CPU FP32 and
+int32 tensors route through rocPRIM in either direction. Explicitly set
+`stable=True`. The sort carries original positions as 32-bit payloads
+and returns CPU int64 indices. Backward scatters the incoming gradient
+through the saved permutation. Float vectors containing NaNs use PyTorch
+to preserve its NaN placement. Unsupported shapes and unstable sorts
+also use PyTorch. The [quantile example](../examples/train_quantiles.py)
+fits an affine transform by sorting two unpaired collections of samples.

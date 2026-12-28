@@ -60,3 +60,9 @@ def sort(input, dim=-1, descending=False, *, stable=False):
             and not input.is_nested and 0 < input.numel() < 2**30):
         return torch.return_types.sort(stable_sort(input, descending))
     return torch.sort(input, dim=dim, descending=descending, stable=stable)
+
+
+def argsort(input, dim=-1, descending=False, *, stable=False):
+    if stable and input.ndim == 1 and dim in (0, -1):
+        return sort(input, dim=dim, descending=descending, stable=True).indices
+    return torch.argsort(input, dim=dim, descending=descending, stable=stable)

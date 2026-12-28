@@ -3,14 +3,15 @@
 Include `<hipcub/hipcub.hpp>` or the individual headers below. This C++17
 source adapter forwards to Aurora's [rocPRIM implementation](scan.md).
 Link `AuroraHIP::rocprim` from the installed CMake package,
-`aurora_rocprim` in the source tree, or pass `-lrocprim` to Aurora's
+`aurora_rocprim` in the source tree, or pass `-lhipcub` or `-lrocprim` to Aurora's
 `hipcc`.
 
 | Header under `hipcub/device/` | hipCUB entry points | Supported data |
 | --- | --- | --- |
 | `device_scan.hpp` | `DeviceScan::InclusiveSum`, `DeviceScan::ExclusiveSum` | Matching 32-bit signed or unsigned integers |
-| `device_radix_sort.hpp` | `DeviceRadixSort::SortKeys`, `DeviceRadixSort::SortPairs` | 32-bit signed or unsigned integers and FP32 keys or values |
+| `device_radix_sort.hpp` | `DeviceRadixSort::SortKeys`, `DeviceRadixSort::SortPairs` and both `Descending` variants | 32-bit signed or unsigned integers and FP32 keys or values |
 | `device_select.hpp` | `DeviceSelect::Flagged` | 32-bit integer or FP32 data with 32-bit integer flags |
+| `device_select.hpp` | `DeviceSelect::Unique` | Consecutive equal 32-bit integer keys |
 | `device_run_length_encode.hpp` | `DeviceRunLengthEncode::Encode` | 32-bit signed or unsigned integer keys |
 
 Use plain device pointers. The final stream argument defaults to the HIP
@@ -38,7 +39,7 @@ hipError_t prefixes(const int* input, int* output, int count, hipStream_t stream
 
 - Scans support exact in-place operation. Exclusive sum starts at zero.
   Both implement addition modulo 2³².
-- Radix sorts are stable and ascending. Integer keys accept a nonempty
+- Radix sorts are stable in either direction. Integer keys accept a nonempty
   bit interval `[begin_bit, end_bit)` within 32 bits. FP32 keys use the
   full 32-bit range. Provide separate input and output buffers.
 - Flagged selection preserves input order and copies each element whose
@@ -49,6 +50,6 @@ hipError_t prefixes(const int* input, int* output, int count, hipStream_t stream
   successive operations in one stream after checking each size query.
   Keep allocations alive until queued operations finish.
 
-[The portable consumer](../tests/hipcub.cpp) compares all six entry points
+[The portable consumer](../tests/hipcub.cpp) compares all nine entry points
 with CPU results for 1,031 signed keys containing duplicates. It includes
 the same four individual headers on Aurora and AMD hipCUB.
