@@ -75,6 +75,15 @@ int main() {
 """)
         run(driver, 'loader.cpp', '-o', 'loader')
         run(cwd / 'loader')
+        # Scalar-only v5 images used the same SPIR-V layout without the
+        # two vector masks. Load an older image through the same client.
+        version, kernel = before.decode().splitlines()
+        fields = kernel.split()
+        if version != 'AURORA_HIP_6' or fields[8:10] != ['0', '0']:
+            raise RuntimeError('unexpected vector metadata for scalar kernel')
+        legacy = 'AURORA_HIP_5\n' + ' '.join(fields[:8] + fields[10:]) + '\n'
+        (cwd / 'add.bundle').write_text(legacy)
+        run(cwd / 'loader')
 
         # Single-step translation and linking, including a nontrivial kernel.
         run(driver, ROOT / 'tests' / 'reduce.hip', '-O2', '-o', 'test reduce')
@@ -190,6 +199,9 @@ int main() {
         run(cwd / 'test_plan')
         run(driver, ROOT / 'tests' / 'sparse.cpp', '-lhipsparse', '-o', 'test_sparse')
         run(cwd / 'test_sparse')
+        for test, lib in [('miopen', 'MIOpen'), ('scan', 'rocprim')]:
+            run(driver, ROOT / 'tests' / f'{test}.cpp', '-l' + lib, '-o', test)
+            run(cwd / test)
 
 
 if __name__ == '__main__':

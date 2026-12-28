@@ -26,6 +26,7 @@ Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
 -lcufft for FFT, -lhiprand or -lcurand for random numbers, and
 -lhipsparse or -lcusparse for sparse matrix operations.
+Use -lMIOpen for convolutions and -lrocprim for scans.
 -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
 Environment:
@@ -40,6 +41,7 @@ WITH_VALUE = {
     '-Xcompiler', '-Xlinker', '-Xpreprocessor', '-Xassembler', '-target', '-B',
 }
 LIBRARIES = {
+    'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim',
     'hipblas': 'hipblas', 'cublas': 'hipblas',
     'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
     'hiprand': 'hiprand', 'curand': 'hiprand',
@@ -58,7 +60,7 @@ def link_libraries(requested):
     directory = library_dir()
     result = []
     # Place the runtime last so dependencies from either archive resolve.
-    libraries = ['aurora_' + lib for lib in ('hipblas', 'hipfft', 'hiprand', 'hipsparse') if lib in requested]
+    libraries = ['aurora_' + lib for lib in ('hipblas', 'hipfft', 'hiprand', 'hipsparse', 'rocprim', 'miopen') if lib in requested]
     needs_rpath = False
     for name in libraries + ['aurora_hip']:
         archive = directory / f'lib{name}.a'

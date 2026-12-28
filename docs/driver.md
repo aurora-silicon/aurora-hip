@@ -24,8 +24,8 @@ tools/hipcc tests/blas.cpp -lhipblas -o build/my_blas
 
 The driver adds the Aurora header directory, C++17, the Aurora HIP
 runtime and Vulkan. Ordinary compiler options such as `-I`, `-D`, `-g`
-and `-O2` apply to host compilation. Shader translation happens before
-the C++ preprocessor. Keep kernel definitions in `.hip` or `.cu` files.
+and `-O2` apply to host compilation. Use `--hip-preprocess` to
+expand headers before translation. A macro option also selects this mode.
 Use separate compile steps for sources with conflicting local header names.
 
 ## Library selection
@@ -36,6 +36,8 @@ Use separate compile steps for sources with conflicting local header names.
 | `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
 | `-lhipsparse`, `-lcusparse` | `libaurora_hipsparse` |
+| `-lMIOpen`, `-lmiopen` | `libaurora_miopen` |
+| `-lrocprim` | `libaurora_rocprim` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and
@@ -136,3 +138,21 @@ Rows of zeros and tiny values exercise epsilon handling.
 tools/hipcc -x hip -DROW_THREADS=128 examples/rmsnorm.cpp -o build/rmsnorm
 build/rmsnorm
 ```
+
+## Independent AMD compiler check
+
+On a development host with a supported AMD GPU and an existing ROCm SDK,
+enable an optional comparison against AMD's own HIP compiler. Point the
+cache entry to the SDK executable using an absolute path. Set
+`AURORA_ROCM_ARCH` only if the compiler needs a target override.
+
+```sh
+cmake -S . -B build -DAURORA_ROCM_HIPCC=/opt/rocm/bin/hipcc
+ctest --test-dir build -R '^native_hip$' --output-on-failure
+```
+
+This test compiles and runs the vector addition, attention and vector
+component clients without any Aurora headers or libraries. It also
+syntax-checks the rocPRIM and MIOpen clients against the SDK. Their
+negative tests concern Aurora's own argument checking and are excluded
+from native execution. The Apple GPU runtime has no ROCm SDK dependency.
