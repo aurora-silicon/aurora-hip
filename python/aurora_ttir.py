@@ -1,7 +1,7 @@
 """Lower a straight-line, one-dimensional Triton 3.8 program to Aurora HIP.
 
 One Triton program becomes a workgroup and each tensor element becomes a
-single invocation. This mapping permits elementwise operations only.
+single invocation. Reductions use a synchronized tree within a workgroup.
 """
 
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ import math
 import re
 from types import SimpleNamespace
 
-from triton._C.libtriton import ir
+from triton._C.libtriton import ir, passes
 from triton.compiler import ASTSource
 
 
@@ -49,6 +49,63 @@ def _literal(text, kind):
     raise ValueError(f'unsupported TTIR constant {text!r} of type {kind}')
 
 
+def _reduction_bodies(ops):
+    """Match the combiner's SSA edges before replacing a region with a tree."""
+    bodies = {op.get_region(0).id(): [] for op in ops if op.get_name() == 'tt.reduce'}
+    if not bodies:
+        return bodies
+    for op in ops:
+        if op.get_name() == 'builtin.module':
+            continue
+        region = op.get_block().get_parent().id()
+        if region in bodies:
+            bodies[region].append(op)
+    for region, body in bodies.items():
+        if len(body) != 2:
+            raise ValueError('unsupported TTIR reduction body')
+        combine, ret = body
+        block = combine.get_block()
+        if (block.get_num_arguments() != 2 or ret.get_name() != 'tt.reduce.return'
+                or combine.get_num_operands() != 2 or combine.get_num_results() != 1
+                or ret.get_num_operands() != 1
+                or ret.get_operand(0).id() != combine.get_result(0).id()
+                or {combine.get_operand(j).id() for j in range(2)}
+                != {block.get_argument(j).id() for j in range(2)}):
+            raise ValueError('unsupported TTIR reduction data flow')
+        bodies[region] = combine.get_name()
+    return bodies
+
+
+def _reduce(lines, op, combine, src, kind, width, tmp):
+    if (op.get_int_attr('axis') != 0 or op.get_num_operands() != 1
+            or op.get_operand(0).get_shape() != [width] or width & (width - 1)):
+        raise ValueError('expected one power-of-two TTIR reduction along axis 0')
+    expressions = {
+        ('arith.addf', 'f32'): '{a} + {b}',
+        ('arith.addi', 'i32'): '{a} + {b}',
+        ('arith.maxnumf', 'f32'): 'fmaxf({a}, {b})',
+        ('arith.minnumf', 'f32'): 'fminf({a}, {b})',
+    }
+    expr = expressions.get((combine, kind))
+    if expr is None:
+        raise ValueError(f'unsupported TTIR reduction {combine} on {kind}')
+    array = f'shared{tmp}'
+    lane = 'threadIdx.x'
+    lhs, rhs = f'{array}[{lane}]', f'{array}[{lane} + step]'
+    ctype = _LOCAL_TYPES[kind]
+    lines.extend([
+        f'    __shared__ {ctype} {array}[{width}];',
+        f'    {lhs} = {src};',
+        '    __syncthreads();',
+        f'    for (unsigned step = {width // 2}u; step > 0u; step >>= 1u) {{',
+        f'        if ({lane} < step) {lhs} = {expr.format(a=lhs, b=rhs)};',
+        '        __syncthreads();',
+        '    }',
+        f'    {ctype} {tmp} = {array}[0];',
+    ])
+    return tmp
+
+
 def _emit(module, runtime):
     entry = module.get_function(module.get_entry_func_name())
     if entry.get_num_args() != len(runtime):
@@ -77,6 +134,7 @@ def _emit(module, runtime):
     if not 1 <= block <= 1024:
         raise ValueError(f'unsupported TTIR block width {block}')
 
+    bodies = _reduction_bodies(ops)
     literals = iter(re.findall(r' = arith\.constant (.+?) : ', module.str_nodebug()))
     lines = [f'__global__ void aurora_triton_kernel({", ".join(params)}) {{']
     stores = 0
@@ -84,19 +142,25 @@ def _emit(module, runtime):
         name = op.get_name()
         if name in ('builtin.module', 'tt.func', 'tt.return'):
             continue
-        if op.get_num_regions() or op.get_num_results() > 1:
+        if bodies and op.get_block().get_parent().id() in bodies:
+            continue
+        if (op.get_num_regions() and name != 'tt.reduce') or op.get_num_results() > 1:
             raise ValueError(f'unsupported TTIR operation {name}')
         operands = [op.get_operand(j) for j in range(op.get_num_operands())]
         if any(arg.id() not in values for arg in operands):
             raise ValueError(f'unsupported TTIR control flow at {name}')
         args = [values[arg.id()] for arg in operands]
         if name == 'tt.store':
-            if operands[0].get_shape() != [block] or len(args) not in (2, 3):
+            shape = operands[0].get_shape()
+            if shape not in (None, [block]) or len(args) not in (2, 3):
                 raise ValueError('unsupported TTIR store shape or mask')
             target, data = args[:2]
             if target.element == 'unsigned':
                 data = f'unsigned({data})'
-            guard = f'if ({args[2]}) ' if len(args) == 3 else ''
+            conditions = ['threadIdx.x == 0u'] if shape is None else []
+            if len(args) == 3:
+                conditions.append(args[2])
+            guard = 'if (' + ' && '.join(conditions) + ') ' if conditions else ''
             lines.append(f'    {guard}{target.access()} = {data};')
             stores += 1
             continue
@@ -116,6 +180,11 @@ def _emit(module, runtime):
             if op.get_int_attr('axis') != 0:
                 raise ValueError('only tl.program_id(0) is supported')
             value = 'int(blockIdx.x)'
+        elif name == 'tt.reduce':
+            value = _reduce(lines, op, bodies[op.get_region(0).id()], args[0], kind, block, tmp)
+        elif name == 'math.exp' and kind == 'f32':
+            lines.append(f'    float {tmp} = expf({args[0]});')
+            value = tmp
         elif name == 'tt.make_range':
             if op.get_int_attr('start') != 0:
                 raise ValueError('only tl.arange(0, BLOCK) is supported')
@@ -197,4 +266,9 @@ def lower(fn, signature, constants):
     options = SimpleNamespace(arch='aurora', debug=False, sanitize_overflow=False)
     source = ASTSource(fn, signature, constexprs=constants)
     module = source.make_ir(None, options, {}, {}, context)
+    # tl.sum and tl.max use JIT helper functions for their combiners.
+    # Inline them with Triton's own pass before inspecting the region.
+    pm = ir.pass_manager(context)
+    passes.common.add_inliner(pm)
+    pm.run(module, 'aurora-inline')
     return _emit(module, runtime)

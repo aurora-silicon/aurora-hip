@@ -48,6 +48,32 @@ def increment(x, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def block_sum(x, out, n, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    i = row * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(x + i, mask=i < n, other=0)
+    tl.store(out + row, tl.sum(a, axis=0))
+
+
+@triton.jit
+def centered(x, out, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(x + i)
+    tl.store(out + i, a - tl.min(a, axis=0))
+
+
+@triton.jit
+def multiply(a, b):
+    return a * b
+
+
+@triton.jit
+def unsupported_product(x, out, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(out + tl.program_id(0), tl.reduce(tl.load(x + i), 0, multiply))
+
+
+@triton.jit
 def unsupported_axis(x, BLOCK: tl.constexpr):
     i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     tl.store(x + i, i)
@@ -124,6 +150,30 @@ class TestTriton(unittest.TestCase):
             x = np.array([0, 2**31 - 1, 2**31, 2**32 - 1, 42], dtype=np.uint32)
             compiled.run(1, x, 4)
             np.testing.assert_array_equal(x, [1, 2**31, 2**31 + 1, 0, 42])
+
+    def test_masked_block_sum(self):
+        for kind, dtype in [('fp32', np.float32), ('i32', np.int32)]:
+            sig = dict(x='*' + kind, out='*' + kind, n='i32', BLOCK='constexpr')
+            for width in (32, 128):
+                with Kernel(block_sum, sig, {'BLOCK': width}) as kernel:
+                    for n in (1, width, width * 3 + 7):
+                        rows = triton.cdiv(n, width)
+                        x = (np.arange(n) % 23 - 11).astype(dtype)
+                        out = np.full(rows + 1, -12345, dtype=dtype)
+                        kernel.run(rows, x, out, n)
+                        ref = np.add.reduceat(x, np.arange(0, n, width))
+                        np.testing.assert_array_equal(out[:rows], ref)
+                        self.assertEqual(out[rows], -12345)
+
+    def test_reduction_broadcast(self):
+        sig = dict(x='*fp32', out='*fp32', BLOCK='constexpr')
+        x = np.random.default_rng(33).normal(size=(11, 64)).astype(np.float32)
+        out = np.empty_like(x)
+        with Kernel(centered, sig, {'BLOCK': 64}) as kernel:
+            kernel.run(11, x, out)
+        np.testing.assert_array_equal(out, x - x.min(axis=1, keepdims=True))
+        with self.assertRaisesRegex(ValueError, 'unsupported TTIR reduction'):
+            lower(unsupported_product, sig, {'BLOCK': 64})
 
     def test_unsupported_axis(self):
         sig = dict(x='*i32', BLOCK='constexpr')

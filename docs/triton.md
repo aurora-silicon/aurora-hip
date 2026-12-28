@@ -1,4 +1,4 @@
-# Triton pointwise kernels
+# Triton pointwise kernels and workgroup reductions
 
 The experimental adapter accepts a Triton JIT function and an explicit
 signature. It asks Triton for its typed intermediate representation,
@@ -72,14 +72,37 @@ argument layout and block size are specific to this example. It checks
 4,099 sums and verifies that the masked final workgroup leaves a guard
 element untouched.
 
+## Row reductions and softmax
+
+The adapter inlines JIT helper functions using Triton's compiler pass and
+checks the operations and data flow in each reduction body. For a
+power-of-two block, it lowers a one-dimensional `tl.sum` of FP32 or
+32-bit integers, and `tl.min` or `tl.max` of finite FP32 values, to a
+shared array and a synchronized binary tree. Each reduction consumes
+four bytes of workgroup memory per lane. The result is available to every
+lane. Only lane zero writes a scalar output. If the final block is short,
+supply an appropriate identity in masked loads, such as zero for a sum.
+
+[Row softmax](../examples/triton_softmax.py) subtracts the maximum, computes
+FP32 exponentials and divides by the sum. Each row has exactly 128 columns.
+The [portable client](../examples/triton_softmax.cpp) uses a packed HIP
+argument buffer to run the compiled module. It checks every probability,
+each row sum and a guard after the last row.
+
+```sh
+python3 examples/triton_softmax.py --export build-shared/softmax.bundle
+build-shared/triton_softmax build-shared/softmax.bundle
+```
+
 ## Limits
 
 Use `aurora_triton.Kernel` explicitly. The adapter does not install a
 Triton driver or replace the default `kernel[grid]` launcher. The adapter
 supports one-dimensional masked FP16 and FP32 pointwise arithmetic and a
-subset of 32-bit integer operations. Reductions,
-matrix operations, shared memory, arbitrary control flow and general
-Triton programs are outside that subset.
+subset of 32-bit integer operations, plus the reductions above. Floating
+sums can differ in their last bits due to reduction order. Custom reduction
+bodies beyond the recognized forms, reductions across workgroups, matrix
+operations and general control flow are unsupported.
 
 Use one writable, contiguous NumPy array per pointer and a one-dimensional
 grid. The caller is responsible for indexing and mask bounds. The Python

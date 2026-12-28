@@ -75,7 +75,8 @@ throughput claims.
 
 [PyTorch graph lowering](docs/torch.md) supports selected CPU FP16 and FP32 matrix
 operations through `torch.compile`. A [Triton adapter](docs/triton.md)
-targets one-dimensional pointwise kernels. These optional checks can
+targets one-dimensional pointwise kernels and row reductions, including
+[softmax](examples/triton_softmax.py). These optional checks can
 use different Python environments.
 
 ```sh
