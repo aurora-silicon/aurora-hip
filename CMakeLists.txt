@@ -295,7 +295,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_pitched PRIVATE aurora_hip)
   add_test(NAME pitched COMMAND test_pitched)
   add_executable(test_runtime tests/runtime.cpp)
-  target_link_libraries(test_runtime PRIVATE aurora_hip)
+  target_link_libraries(test_runtime PRIVATE aurora_hip Vulkan::Vulkan)
   add_test(NAME runtime COMMAND test_runtime)
   if(CMAKE_CROSSCOMPILING AND NOT BUILD_SHARED_LIBS)
     # Record actual CMake targets so leftover executables from older

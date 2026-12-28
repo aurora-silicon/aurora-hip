@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <hip/hip_runtime.h>
 #include <thread>
+#include <vulkan/vulkan.h>
+#include <vector>
 #define REQUIRE(x)                                                                                 \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -8,6 +10,50 @@
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
+// Compare against a second Vulkan instance. Comparing two Aurora queries
+// alone would also accept an uninitialized UUID or a double-counted heap.
+static int checkPhysicalDevice(const hipDeviceProp_t& device) {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo create{};
+    create.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    create.pApplicationInfo = &app;
+    VkInstance instance{};
+    REQUIRE(!vkCreateInstance(&create, nullptr, &instance));
+    uint32_t count{};
+    REQUIRE(!vkEnumeratePhysicalDevices(instance, &count, nullptr));
+    std::vector<VkPhysicalDevice> devices(count);
+    REQUIRE(!vkEnumeratePhysicalDevices(instance, &count, devices.data()));
+    bool matched = false;
+    for (auto gpu : devices) {
+        VkPhysicalDeviceIDProperties id{};
+        id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &id;
+        vkGetPhysicalDeviceProperties2(gpu, &props);
+        if (std::memcmp(id.deviceUUID, device.uuid.bytes, VK_UUID_SIZE)) continue;
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+        size_t bytes = 0;
+        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+            for (uint32_t j = 0; j < memory.memoryTypeCount; ++j) {
+                const auto& type = memory.memoryTypes[j];
+                if (type.heapIndex == i && (type.propertyFlags & flags) == flags) {
+                    bytes += memory.memoryHeaps[i].size;
+                    break;
+                }
+            }
+        }
+        matched |= bytes == device.totalGlobalMem;
+    }
+    vkDestroyInstance(instance, nullptr);
+    REQUIRE(matched);
+    return 0;
+}
+
 static int checkLegacyProperties(const hipDeviceProp_t& props);
 int main() {
     int count = 0;
@@ -17,6 +63,7 @@ int main() {
     hipDeviceProp_t props{};
     REQUIRE(!hipGetDeviceProperties(&props, device));
     REQUIRE(!checkLegacyProperties(props));
+    REQUIRE(!checkPhysicalDevice(props));
     hipUUID uuid{};
     REQUIRE(hipDeviceGetUuid(nullptr, 0) == hipErrorInvalidValue);
     REQUIRE(hipDeviceGetUuid(&uuid, 1) == hipErrorInvalidDevice);
