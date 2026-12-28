@@ -11,12 +11,18 @@ sys.dont_write_bytecode = True
 import hipvk
 
 
-def read_source():
+def read_source(requests):
     options = sys.argv[1:]
     count = 0
     runtime = bool(options and options[0].startswith('--headers='))
     if runtime:
         count = int(options.pop(0).split('=', 1)[1])
+        while options and options[0].startswith('--name='):
+            expression = options.pop(0)[7:].strip()
+            expression = expression.removeprefix('&').strip().removeprefix('::').strip()
+            if not re.fullmatch(r'[a-zA-Z_]\w*(?:\s*<[\w,\s]+>)?', expression):
+                raise ValueError(f'unsupported name expression {expression!r}')
+            requests.append(expression)
     if count < 0 or any(not opt.startswith(('-D', '-U')) or len(opt) <= 2 for opt in options):
         raise ValueError('invalid preprocessor arguments')
     parts = sys.stdin.buffer.read().split(b'\0')
@@ -46,10 +52,13 @@ def read_source():
 
 def main():
     lines = ['AURORA_HIP_6']
+    symbols = set()
+    requests = []
 
     def emit_kernel(name, args, words, info):
         if not name.isascii():
             raise ValueError('runtime kernel names must be ASCII')
+        symbols.add(name)
         layout = ''.join('p' if arg.pointer else 's' for arg in args)
         code = ''.join(f'{word:08x}' for word in words)
         lines.append(f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
@@ -57,7 +66,14 @@ def main():
                      f'{info.vec2_mask} {info.vec4_mask} {code}')
 
     try:
-        hipvk.compile_kernels(read_source(), emit_kernel)
+        source = read_source(requests)
+        expressions = {key: key for key in requests}
+        hipvk.compile_kernels(source, emit_kernel, expressions=expressions)
+        lowered = [expressions[key] for key in requests]
+        for key, symbol in zip(requests, lowered):
+            if symbol not in symbols:
+                raise ValueError(f'unknown kernel name expression {key!r}')
+        lines = lowered + lines
         # Publish only complete bundles. A later kernel can still fail.
         sys.stdout.write('\n'.join(lines) + '\n')
     except (OSError, ValueError) as exc:

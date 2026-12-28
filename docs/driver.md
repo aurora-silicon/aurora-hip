@@ -177,7 +177,7 @@ AURORA_HIP_VALIDATE_CLANG=1 tools/portable-suite build-arm build-shared
 ```
 
 [The packer](../tools/portable-suite) reads the executable list generated
-by CMake, builds four CUDA library probes and two RMSNorm variants with
+by CMake, builds five CUDA library probes and two RMSNorm variants with
 `CXX` (default `aarch64-linux-gnu-g++`), and compiles the HIPRTC fixture.
 It requires `spirv-val` and checks every module and the ELF architecture
 of each executable. Use a fresh build or rebuild all targets after source

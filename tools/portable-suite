@@ -26,9 +26,14 @@ def pack(build, images, scratch):
     modules = {name: images / name for name in MODULES.values()}
     modules['rtc.bundle'] = scratch / 'rtc.bundle'
     source = (ROOT / 'tests/rtc_source.inc').read_bytes().splitlines(keepends=True)
-    with modules['rtc.bundle'].open('wb') as out:
-        subprocess.run([ROOT / 'tools/hiprtc-compile'], input=b''.join(source[1:-1]),
-                       stdout=out, check=True)
+    payload = subprocess.check_output(
+        [ROOT / 'tools/hiprtc-compile', '--headers=0', '--name=bucket<7>'],
+        input=b''.join(source[1:-1]))
+    symbol, bundle = payload.split(b'\n', 1)
+    if not re.fullmatch(rb'[a-zA-Z_][a-zA-Z0-9_]*', symbol):
+        raise ValueError('invalid lowered kernel name')
+    rtc_args = 'rtc.bundle ' + symbol.decode('ascii')
+    modules['rtc.bundle'].write_bytes(bundle)
     subprocess.run([sys.executable, '-B', ROOT / 'tests/test_spirv.py', 'spirv-val',
                     *modules.values()], stdout=sys.stderr, check=True)
 
@@ -52,9 +57,10 @@ def pack(build, images, scratch):
             header = f.read(20)
         if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\xb7\x00':
             raise ValueError(f'{path} is not a little-endian ARM64 executable')
-        commands.extend([f'echo {name}', f'timeout 25 ./{name} {MODULES.get(name, "")}'.rstrip()])
+        args = rtc_args if name == 'test_rtc' else MODULES.get(name, '')
+        commands.extend([f'echo {name}', f'timeout 25 ./{name} {args}'.rstrip()])
     for flag, test in [('VOTE', 'vote'), ('BALLOT', 'vote'), ('FP16', 'rtc'), ('SHUFFLE', 'rtc')]:
-        arg = ' rtc.bundle' if test == 'rtc' else ''
+        arg = ' ' + rtc_args if test == 'rtc' else ''
         commands.append(f'AURORA_HIP_DISABLE_{flag}=1 timeout 25 ./test_{test}{arg}')
     commands.append(f'echo "Passed {len(programs)} programs and 4 capability overrides"')
 

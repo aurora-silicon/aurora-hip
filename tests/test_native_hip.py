@@ -26,6 +26,7 @@ def main():
         for source, libs in [
             ('examples/vector_add.hip', []), ('examples/attention.hip', []),
             ('tests/vectors.hip', []), ('tests/templates.hip', []),
+            ('tests/rtc_names.cpp', ['-lhiprtc']),
             ('tests/bits.hip', []), ('tests/block_vote.hip', []),
             ('tests/packed.hip', []), ('tests/bfloat.hip', []),
             ('examples/mlp.hip', ['-lhipblas']),

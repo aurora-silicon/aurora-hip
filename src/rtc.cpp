@@ -14,6 +14,8 @@
 
 struct _hiprtcProgram {
     std::string source, name, code, log;
+    struct Name { std::string expression, argument, lowered; };
+    std::vector<Name> names;
     int headers{};
 };
 
@@ -66,7 +68,20 @@ hiprtcResult compile(_hiprtcProgram& program, std::vector<char*>& argv) {
         return HIPRTC_ERROR_COMPILATION;
     }
     std::string bundle;
-    if (!readFile(output.get(), bundle) || bundle.find("AURORA_HIP_6\n") != 0)
+    if (!readFile(output.get(), bundle))
+        return HIPRTC_ERROR_INTERNAL_ERROR;
+    // The helper returns one resolved symbol per registration before the
+    // normal bundle. Never expose this private prefix to module consumers.
+    size_t start = 0;
+    for (auto& name : program.names) {
+        auto end = bundle.find('\n', start);
+        if (end == std::string::npos || end == start)
+            return HIPRTC_ERROR_INTERNAL_ERROR;
+        name.lowered = bundle.substr(start, end - start);
+        start = end + 1;
+    }
+    bundle.erase(0, start);
+    if (bundle.find("AURORA_HIP_6\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;
@@ -102,6 +117,31 @@ hiprtcResult hiprtcCreateProgram(hiprtcProgram* prog, const char* src, const cha
     return HIPRTC_ERROR_OUT_OF_MEMORY;
 }
 
+hiprtcResult hiprtcAddNameExpression(hiprtcProgram prog, const char* expression) try {
+    if (!prog) return HIPRTC_ERROR_INVALID_PROGRAM;
+    if (!expression || !*expression) return HIPRTC_ERROR_INVALID_INPUT;
+    if (!prog->code.empty()) return HIPRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION;
+    for (const auto& name : prog->names)
+        if (name.expression == expression) return HIPRTC_SUCCESS;
+    prog->names.push_back({expression, std::string("--name=") + expression, {}});
+    return HIPRTC_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return HIPRTC_ERROR_OUT_OF_MEMORY;
+}
+
+hiprtcResult hiprtcGetLoweredName(hiprtcProgram prog, const char* expression, const char** lowered) {
+    if (!prog) return HIPRTC_ERROR_INVALID_PROGRAM;
+    if (!expression || !lowered) return HIPRTC_ERROR_INVALID_INPUT;
+    if (prog->code.empty()) return HIPRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION;
+    for (const auto& name : prog->names) {
+        if (name.expression == expression) {
+            *lowered = name.lowered.c_str();
+            return HIPRTC_SUCCESS;
+        }
+    }
+    return HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID;
+}
+
 hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char** options) try {
     if (!prog)
         return HIPRTC_ERROR_INVALID_PROGRAM;
@@ -112,6 +152,8 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char** option
     std::vector<char*> args{nullptr};
     std::string count = "--headers=" + std::to_string(prog->headers);
     args.push_back(count.data());
+    for (auto& name : prog->names)
+        args.push_back(name.argument.data());
     for (int i = 0; i < n; ++i) {
         const char* option = options[i];
         if (!option)
@@ -179,6 +221,9 @@ const char* hiprtcGetErrorString(hiprtcResult status) {
         CASE(HIPRTC_ERROR_INVALID_PROGRAM);
         CASE(HIPRTC_ERROR_INVALID_OPTION);
         CASE(HIPRTC_ERROR_COMPILATION);
+        CASE(HIPRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION);
+        CASE(HIPRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION);
+        CASE(HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID);
         CASE(HIPRTC_ERROR_INTERNAL_ERROR);
     default:
         return "HIPRTC_ERROR_UNKNOWN";

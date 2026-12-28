@@ -15,6 +15,7 @@
 int main(int argc, char** argv) {
     hipModule_t module;
     std::vector<char> code;
+    std::string bucketName;
     CHECK(hipModuleLoadData(&module, "bad image") == hipErrorInvalidValue);
     CHECK(hipModuleLoadData(&module, "AURORA_HIP_1\ninvalid p deadbeef\n") == hipErrorInvalidValue);
     // Reject overlapping width masks and bits beyond the final pointer.
@@ -26,7 +27,8 @@ int main(int argc, char** argv) {
               &module,
               "AURORA_HIP_6\nk p 0 0 0 0 0 0 0 2 0723020300000000000000000000000000000000\n") ==
           hipErrorInvalidValue);
-    if (argc == 2) {
+    if (argc == 3) {
+        bucketName = argv[2];
         CHECK(hipModuleLoad(&module, argv[1]) == hipSuccess);
     } else {
         hiprtcProgram prog;
@@ -43,9 +45,13 @@ int main(int argc, char** argv) {
 #include "rtc_source.inc"
             ;
         CHECK(!hiprtcCreateProgram(&prog, source, "affine.hip", 0, nullptr, nullptr));
+        CHECK(!hiprtcAddNameExpression(prog, "bucket<7>"));
         const char* option = "--unsupported";
         CHECK(hiprtcCompileProgram(prog, 1, &option) == HIPRTC_ERROR_INVALID_OPTION);
         CHECK(!hiprtcCompileProgram(prog, 0, nullptr));
+        const char* lowered;
+        CHECK(!hiprtcGetLoweredName(prog, "bucket<7>", &lowered));
+        bucketName = lowered;
         CHECK(!hiprtcGetCodeSize(prog, &size));
         code.resize(size);
         CHECK(!hiprtcGetCode(prog, code.data()));
@@ -200,7 +206,7 @@ int main(int argc, char** argv) {
     // Workgroup votes are independent of subgroup support. Validate
     // specialization for several widths using the same module function.
     hipFunction_t bucket;
-    CHECK(!hipModuleGetFunction(&bucket, module, "bucket"));
+    CHECK(!hipModuleGetFunction(&bucket, module, bucketName.c_str()));
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, bucket));
     CHECK(limit == 4);
     unsigned seed = 0xcafef00du;
@@ -229,7 +235,7 @@ int main(int argc, char** argv) {
     // A newly loaded image can reuse every underlying allocation. It must
     // never make an old module or kernel handle valid again.
     hipModule_t fresh;
-    CHECK((argc == 2 ? hipModuleLoad(&fresh, argv[1]) : hipModuleLoadData(&fresh, code.data())) ==
+    CHECK((argc == 3 ? hipModuleLoad(&fresh, argv[1]) : hipModuleLoadData(&fresh, code.data())) ==
           hipSuccess);
     hipFunction_t current;
     CHECK(!hipModuleGetFunction(&current, fresh, "twice"));

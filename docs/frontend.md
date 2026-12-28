@@ -125,9 +125,10 @@ independent of template values, so the caller must match them. See
   in an expression. Dimensions such as `tile[Width + 1]` remain unsupported.
 - Give each template a unique name. Defaults, constant
   expressions as template arguments, explicit specialization definitions
-  and templated device helpers are unsupported. The translator needs at
-  least one visible launch for each template, so a standalone HIPRTC
-  kernel definition cannot request a specialization.
+  and templated device helpers are unsupported. For source files the translator needs
+  at least one visible launch for each template. HIPRTC callers may
+  register an explicit specialization using `hiprtcAddNameExpression`
+  before compilation. See [runtime compilation](runtime.md).
 
 ## Vector buffers and local components
 

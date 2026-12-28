@@ -1021,7 +1021,7 @@ def deduction_wrappers(name, param, params, inferred):
     return result
 
 
-def specialize_templates(source, masked, preprocessed):
+def specialize_templates(source, masked, preprocessed, expressions=None):
     """Resolve launch types before the normal kernel and host passes."""
     edits = []
     headers = re.compile(r'\btemplate\s*<([^;{}]*?)>\s*(?=__global__\b)')
@@ -1065,6 +1065,16 @@ def specialize_templates(source, masked, preprocessed):
                 inferred[values[0]] = instance
                 instance = dispatcher
             edits.append((*call.span('target'), instance))
+        for expression in expressions or ():
+            request = re.fullmatch(rf'{name}\s*<([^<>]*)>', expression)
+            if request:
+                values = template_arguments(name, parameters, request[1])
+                suffix = '_'.join(value.lstrip('_') for value in values)
+                expressions[expression] = instances.setdefault(values, f'hipvk_spec_{name}_{suffix}')
+        if not instances and expressions:
+            # Runtime compilation can include other, unrequested templates.
+            edits.append((header.start(), end, ''))
+            continue
         if not instances:
             raise ValueError(f'{name}: kernel template requires an explicit launch in the same file')
         # Keep comments and literals intact so normal validation still sees
@@ -1104,10 +1114,10 @@ def mask_source(source):
 
 
 def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allow_host_only=False,
-                    preprocessed=False):
+                    preprocessed=False, expressions=None):
     """Visit compiled kernels in source order, optionally retaining host spans."""
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
-    source, masked = specialize_templates(source, mask_source(source), preprocessed)
+    source, masked = specialize_templates(source, mask_source(source), preprocessed, expressions)
     names = set()
     helpers = {}
     declarations = []

@@ -79,6 +79,28 @@ Source directives, virtual headers or macro flags invoke the host `c++` preproce
 required header. Treat source and options as trusted input, as for any
 compiler. See [the specialization test](../tests/rtc_headers.cpp).
 
+For an explicit template specialization, register the expression before
+compiling and retrieve the generated name afterwards. For example, with
+a program containing a `template<class T, int N>` kernel named `plus_n`,
+check each call for success in this sequence.
+
+```cpp
+const char* expression = "plus_n<float, 7>";
+const char* symbol = nullptr;
+hiprtcAddNameExpression(program, expression);
+hiprtcCompileProgram(program, 0, nullptr);
+hiprtcGetLoweredName(program, expression, &symbol);
+```
+
+Pass the returned symbol to `hipModuleGetFunction` after loading the image.
+The program owns this string. Copy it before recompiling or destroying
+the program. Lookup requires the exact registered spelling. Plain kernel
+names and explicit [template arguments](frontend.md) are supported,
+optionally prefixed by `&` and global scope `::`. Namespace members,
+variables, overload resolution and arbitrary C++ expressions are outside
+the supported subset. The [name lookup client](../tests/rtc_names.cpp)
+runs on both the Aurora and AMD implementations.
+
 Load an image with `hipModuleLoadData`, look up a kernel by source name,
 and pass an array of addresses of argument values to
 `hipModuleLaunchKernel`. Alternatively, pass null for the argument array

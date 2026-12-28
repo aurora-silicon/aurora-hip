@@ -25,6 +25,8 @@ ctest --test-dir build --output-on-failure
 ./build/poisson
 ./build/diffusion
 ./build/spectral
+./build/pagerank
+./build/intervals
 ./build/ridge
 ./build/bf_projection  # requires 16-bit storage
 tools/hipcc examples/vector_add.hip -o build/add
@@ -52,6 +54,11 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 ./build/train
 ```
 
+[Personalized PageRank](examples/pagerank.cpp) solves four directed graph
+queries with one pivoted LU factorization. The [interval example](examples/intervals.hip)
+compresses a sampled trace, scans run lengths and counts mismatches using
+a block-wide vote.
+
 ## Supported paths
 
 - [Driver](docs/driver.md) and [kernel language](docs/frontend.md).
@@ -65,10 +72,10 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
   and triangular solves, plus FP16, BF16, FP32 and complex FP32 matrix products.
-- [hipSOLVER](docs/solver.md) for FP32 Cholesky factorization and solves
+- [hipSOLVER](docs/solver.md) for FP32 Cholesky and pivoted LU factorizations and solves
   with multiple right-hand sides up to matrix order 256.
 - [MIOpen](docs/miopen.md) for FP32 grouped convolutions, pooling, activations, softmax and their gradients.
-- [rocPRIM](docs/scan.md) for device-wide scans, reductions and stable selection.
+- [rocPRIM](docs/scan.md) for scans, reductions, selection, consecutive duplicate removal and run-length encoding.
 - [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, attention and gradients.
 - [hipFFT](docs/fft.md) for batched 1D and 2D real and complex transforms
   with power-of-two dimensions.
@@ -93,6 +100,7 @@ attention through `torch.compile` on CPU tensors. The training examples
 compare a [convolution classifier](examples/train_conv.py),
 [causal attention model](examples/train_attention.py),
 [Gaussian process](examples/train_gp.py),
+[PageRank parameter fit](examples/train_pagerank.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)
