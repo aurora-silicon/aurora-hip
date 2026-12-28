@@ -296,7 +296,11 @@ static int mipmaps() {
 
 // Read a descriptor as a kernel does, from the handle and its own texels.
 static unsigned word(const void* handle, unsigned at) {
-    return static_cast<const unsigned*>(handle)[at];
+    unsigned value = 0;
+    const auto* src = static_cast<const unsigned*>(handle) + at;
+    if (hipMemcpy(&value, src, sizeof(value), hipMemcpyDeviceToHost) != hipSuccess)
+        return UINT32_MAX;
+    return value;
 }
 
 static int textureObjects() {
@@ -325,8 +329,11 @@ static int textureObjects() {
     CHECK(word(object, image::Flags) == (image::Normalized | image::Linear | image::Srgb));
     CHECK(word(object, image::Border + 3) == 0x3f800000u);
     CHECK(!hipDeviceSynchronize());
-    CHECK(!std::memcmp(reinterpret_cast<char*>(object) + word(object, image::Texels), texels.data(),
-                       128));
+    std::vector<unsigned> readback(32);
+    CHECK(!hipMemcpy(readback.data(),
+                     reinterpret_cast<const char*>(object) + word(object, image::Texels), 128,
+                     hipMemcpyDeviceToHost));
+    CHECK(!std::memcmp(readback.data(), texels.data(), 128));
     hipResourceDesc gotRes{};
     hipTextureDesc gotTex{};
     CHECK(!hipGetTextureObjectResourceDesc(&gotRes, object) && gotRes.res.array.array == array);

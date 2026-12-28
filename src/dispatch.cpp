@@ -82,6 +82,7 @@ struct Batch {
     VkCommandPool commands{};
     VkCommandBuffer cmd{};
     VkFence fence{};
+    ArgumentRing args;
     VkDescriptorPool descriptors{};
     uint32_t descriptorSetsCap{};
     uint32_t descriptorBuffersCap{};
@@ -103,6 +104,7 @@ struct Batch {
     std::future<VkResult> deferred;
 
     void resetMetadata() {
+        args.used = 0;
         firstSerial = 0;
         lastSerial = 0;
         ops = 0;
@@ -247,27 +249,29 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     auto pending =
         std::make_shared<Pipeline>(device, block, count, push, code, bytes, dynamicWords);
     auto& entry = *pending;
-    std::vector<VkDescriptorSetLayoutBinding> bindings(count);
-    for (uint32_t i = 0; i < count; ++i)
-        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
-                       nullptr};
-    VkDescriptorSetLayoutCreateInfo set_info{};
-    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    set_info.bindingCount = count;
-    set_info.pBindings = bindings.data();
-    auto status = vkCreateDescriptorSetLayout(device, &set_info, nullptr, &entry.set_layout);
-    if (status != VK_SUCCESS) {
-        entry.set_layout = VK_NULL_HANDLE;
-        return result(status);
+    if (count) {
+        std::vector<VkDescriptorSetLayoutBinding> bindings(count);
+        for (uint32_t i = 0; i < count; ++i)
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                           nullptr};
+        VkDescriptorSetLayoutCreateInfo set_info{};
+        set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        set_info.bindingCount = count;
+        set_info.pBindings = bindings.data();
+        auto status = vkCreateDescriptorSetLayout(device, &set_info, nullptr, &entry.set_layout);
+        if (status != VK_SUCCESS) {
+            entry.set_layout = VK_NULL_HANDLE;
+            return result(status);
+        }
     }
 
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layout_info.setLayoutCount = 1;
+    layout_info.setLayoutCount = count ? 1 : 0;
     layout_info.pSetLayouts = &entry.set_layout;
     layout_info.pushConstantRangeCount = push.size ? 1 : 0;
     layout_info.pPushConstantRanges = &push;
-    status = vkCreatePipelineLayout(device, &layout_info, nullptr, &entry.layout);
+    auto status = vkCreatePipelineLayout(device, &layout_info, nullptr, &entry.layout);
     if (status != VK_SUCCESS) {
         entry.layout = VK_NULL_HANDLE;
         return result(status);
@@ -449,7 +453,8 @@ hipError_t ensureDescriptorPool(VkDevice device, Batch& batch, uint32_t needSets
 
 // Acquire or reuse an open recording batch with capacity for one operation
 // needing `needBuffers` storage buffer descriptors (0 if none).
-hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t needBuffers) try {
+hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t needBuffers,
+                        size_t argumentBytes = 0) try {
     if (!state)
         state = new QueueState;
     state->queue = queue;
@@ -462,7 +467,8 @@ hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t
             (cur.descriptorSetsUsed + needSets > cur.descriptorSetsCap ||
              cur.descriptorBuffersUsed + needBuffers > cur.descriptorBuffersCap);
         const bool needsNewPool = needSets && !cur.descriptors;
-        if (cur.family != family || cur.ops >= max_batch_ops || poolFull) {
+        const bool ringFull = cur.args.used && argumentBytes > cur.args.capacity - cur.args.used;
+        if (cur.family != family || cur.ops >= max_batch_ops || poolFull || ringFull) {
             if (auto rc = flushOpen(device))
                 return rc;
         } else if (needsNewPool) {
@@ -808,28 +814,37 @@ hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim
     return hipSuccess;
 }
 
-hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
-                    const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
-                    const uint32_t* code, size_t bytes,
-                    const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) try {
-    if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
-        return e;
+static hipError_t recordDispatch(VkDevice device, VkQueue queue, uint32_t family, dim3 grid, dim3 block,
+                                  const uint32_t* code, size_t bytes,
+                                  const std::vector<VkDescriptorBufferInfo>& buffers,
+                                  const void* data, size_t size, bool indirect, uint32_t dynamicWords) try {
     if (!state)
         state = new QueueState;
     state->queue = queue;
 
     const auto count = static_cast<uint32_t>(buffers.size());
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                   static_cast<uint32_t>(scalars.size() * sizeof(uint32_t))};
+                                   indirect ? 8u : static_cast<uint32_t>(size)};
     if (auto rc = preparePipeline(device, block, count, push, code, bytes, dynamicWords))
         return rc;
     auto pipeline = state->cache.front();
     const auto& entry = *pipeline;
 
-    if (auto rc = acquireOpen(device, queue, family, count))
+    if (auto rc = acquireOpen(device, queue, family, count, indirect ? size : 0))
         return rc;
     auto& batch = state->open.front();
+    VkDeviceAddress address{};
+    if (indirect) {
+        auto& ring = batch.args;
+        const size_t stride = (size + 15) & ~size_t(15);
+        if (stride > ring.capacity) {
+            if (auto rc = allocateArgumentRing(ring, std::max<size_t>(256 * 1024, stride))) return rc;
+        }
+        std::memcpy(static_cast<char*>(ring.mapping.get()) + ring.used, data, size);
+        address = ring.address + ring.used;
+        ring.used += stride;
+        data = &address;
+    }
 
     VkDescriptorSet set{};
     if (count) {
@@ -874,12 +889,50 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
         vkCmdBindDescriptorSets(batch.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.layout, 0, 1, &set,
                                 0, nullptr);
     if (push.size)
-        vkCmdPushConstants(batch.cmd, entry.layout, push.stageFlags, 0, push.size, scalars.data());
+        vkCmdPushConstants(batch.cmd, entry.layout, push.stageFlags, 0, push.size, data);
     vkCmdDispatch(batch.cmd, grid.x, grid.y, grid.z);
     commitOp(batch, true, false, false);
     return hipSuccess;
 } catch (const std::bad_alloc&) {
     return hipErrorOutOfMemory;
+}
+
+hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
+                    const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                    const uint32_t* code, size_t bytes,
+                    const std::vector<VkDescriptorBufferInfo>& buffers,
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords) {
+    if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
+        return e;
+    return recordDispatch(device, queue, family, grid, block, code, bytes, buffers, scalars.data(),
+                          scalars.size() * sizeof(uint32_t), false, dynamicWords);
+}
+
+hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                       const uint32_t* code, size_t bytes, size_t argBytes, bool indirect) {
+    if (!fits(limits, grid, block)) return hipErrorInvalidConfiguration;
+    if (!code || bytes < 5 * sizeof(uint32_t) || bytes % 4 || code[0] != 0x07230203 ||
+        argBytes > UINT32_MAX - 15 || (indirect ? !argBytes : argBytes > limits.maxPushConstantsSize))
+        return hipErrorInvalidValue;
+    return hipSuccess;
+}
+
+hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
+                       const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                       const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
+                       bool indirect, uint32_t dynamicWords) {
+    if (auto rc = validateBda(limits, grid, block, code, bytes, argBytes, indirect)) return rc;
+    // Only a partial final word needs a padded copy. Never read past argData.
+    std::vector<uint32_t> padded;
+    if (!indirect && argBytes % 4) {
+        const auto size = static_cast<uint32_t>(argBytes);
+        padded.resize((size + 3) / 4);
+        std::memcpy(padded.data(), argData, size);
+        argData = padded.data();
+        argBytes = padded.size() * 4;
+    }
+    return recordDispatch(device, queue, family, grid, block, code, bytes, {}, argData,
+                          argBytes, indirect, dynamicWords);
 }
 
 } // namespace aurora

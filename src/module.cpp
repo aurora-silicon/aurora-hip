@@ -27,6 +27,11 @@ struct ihipFunction_t {
     bool dynamic{}, subviews{};
     int dynamicLimit{-1}; // Set by hipKernelSetAttribute.
     std::vector<uint32_t> words;
+    bool bda{}, indirect{}, needsDouble{}, needsAtomics64{};
+    uint32_t argBytes{};
+    std::vector<aurora::KernelArgSpec> specs;
+    std::vector<aurora::KernelPtrPatch> patches;
+    std::vector<uint32_t> symbolOffsets;
     // Device globals bound after the explicit pointers, in binding order.
     std::vector<std::string> globals;
     std::vector<const void*> globalAddresses;
@@ -82,11 +87,73 @@ bool parseGlobal(std::istringstream& fields, ihipModule_t& module) {
     it->second.init = std::move(init);
     return true;
 }
+// v9 keeps the v8 fields, then describes the packed argument block before
+// the shader words. Legacy functions in a mixed bundle have empty lists.
+bool number(std::string_view token, uint32_t& result) {
+    auto end = token.data() + token.size();
+    auto parsed = std::from_chars(token.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+template<class F> bool parseList(std::string_view text, F append) {
+    if (text == "-") return true;
+    for (;;) {
+        auto comma = text.find(',');
+        if (!append(text.substr(0, comma))) return false;
+        if (comma == text.npos) return true;
+        text.remove_prefix(comma + 1);
+    }
+}
+bool parseBda(std::istream& fields, ihipFunction_t& fn) {
+    std::string specs, patches, symbols;
+    if (!(fields >> fn.bda >> fn.indirect >> fn.argBytes >> fn.needsDouble >> fn.needsAtomics64
+                 >> specs >> patches >> symbols)) return false;
+    if (!fn.bda)
+        return !fn.indirect && !fn.argBytes && !fn.needsDouble && !fn.needsAtomics64 &&
+               specs == "-" && patches == "-" && symbols == "-";
+    if (!fn.layout.empty() || (fn.indirect && !fn.argBytes) || fn.argBytes > UINT32_MAX - 15)
+        return false;
+    uint32_t end = 0;
+    if (!parseList(specs, [&](std::string_view token) {
+        auto first = token.find(':'), last = token.rfind(':');
+        uint32_t offset, size, kind;
+        if (first == last || !number(token.substr(0, first), offset) ||
+            !number(token.substr(first + 1, last - first - 1), size) ||
+            !number(token.substr(last + 1), kind) || kind > 1 || (kind && size != 8) ||
+            !size || offset < end || offset > fn.argBytes || size > fn.argBytes - offset)
+            return false;
+        fn.specs.push_back({offset, size, uint8_t(kind)});
+        end = offset + size;
+        return true;
+    })) return false;
+    // The compiler walks pointer fields in argument order. Each patch must
+    // fit entirely in a by-value argument without overlapping another patch.
+    size_t index = 0;
+    if (!parseList(patches, [&](std::string_view token) {
+        uint32_t offset;
+        if (!number(token, offset) || (!fn.patches.empty() && offset < fn.patches.back().offset + 8))
+            return false;
+        while (index < fn.specs.size() && fn.specs[index].offset + fn.specs[index].size <= offset)
+            ++index;
+        if (index == fn.specs.size()) return false;
+        const auto& spec = fn.specs[index];
+        if (spec.kind || offset < spec.offset || spec.offset + spec.size - offset < 8) return false;
+        fn.patches.push_back({offset});
+        return true;
+    })) return false;
+    return parseList(symbols, [&](std::string_view token) {
+        uint32_t offset;
+        if (!number(token, offset) || offset < end || offset > fn.argBytes || fn.argBytes - offset < 8)
+            return false;
+        fn.symbolOffsets.push_back(offset);
+        end = offset + 8;
+        return true;
+    }) && fn.symbolOffsets.size() == fn.globals.size();
+}
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
     constexpr std::string_view prefix = "AURORA_HIP_";
     if (!std::getline(in, line) || in.eof() || line.size() != prefix.size() + 1 ||
-        line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '8')
+        line.compare(0, prefix.size(), prefix) != 0 || line.back() < '1' || line.back() > '9')
         return false;
     const unsigned version = line.back() - '0';
     while (std::getline(in, line)) {
@@ -116,8 +183,7 @@ bool parse(std::istream& in, ihipModule_t& module) {
             (version >= 5 && !(fields >> subgroupOps >> minWarpSize)) ||
             (version >= 6 && !(fields >> vec2Mask >> vec4Mask)) ||
             (version >= 7 && (!(fields >> maxThreads) || maxThreads < 0)) ||
-            (version >= 8 && !(fields >> globals)) || !(fields >> hex) ||
-            fields >> extra || hex.size() % 8 || hex.size() < 40)
+            (version >= 8 && !(fields >> globals)))
             return false;
         if (layout == "-")
             layout.clear();
@@ -150,6 +216,8 @@ bool parse(std::istream& in, ihipModule_t& module) {
             }
             if (fn.globals.empty()) return false;
         }
+        if ((version >= 9 && !parseBda(fields, fn)) || !(fields >> hex) ||
+            fields >> extra || hex.size() % 8 || hex.size() < 40) return false;
         fn.words.resize(hex.size() / 8);
         auto p = hex.data();
         for (auto& word : fn.words) {
@@ -258,9 +326,11 @@ bool linkBundles(const std::vector<std::string>& inputs, std::string& output) {
     }
     // Version 7 adds the launch bound and version 8 adds device globals.
     // Older unbounded kernels carry zero.
-    const bool globals = !module.globals.empty();
+    const bool v9 = std::any_of(module.functions.begin(), module.functions.end(),
+                                [](const auto& item) { return item.second.bda; });
+    const bool globals = v9 || !module.globals.empty();
     std::ostringstream result;
-    result << (globals ? "AURORA_HIP_8\n" : "AURORA_HIP_7\n") << std::setfill('0');
+    result << (v9 ? "AURORA_HIP_9\n" : globals ? "AURORA_HIP_8\n" : "AURORA_HIP_7\n") << std::setfill('0');
     for (const auto& [name, global] : module.globals)
         result << "global " << name << ' ' << global.bytes << ' ' << global.kind << ' '
                << (global.init.empty() ? "-" : global.init) << '\n';
@@ -277,6 +347,21 @@ bool linkBundles(const std::vector<std::string>& inputs, std::string& output) {
                 separator = ",";
             }
             result << (fn.globals.empty() ? "- " : " ");
+        }
+        if (v9) {
+            result << fn.bda << ' ' << fn.indirect << ' ' << fn.argBytes << ' '
+                   << fn.needsDouble << ' ' << fn.needsAtomics64 << ' ';
+            auto list = [&](const auto& values, auto emit) {
+                if (values.empty()) result << '-';
+                for (size_t i = 0; i < values.size(); ++i) {
+                    if (i) result << ',';
+                    emit(values[i]);
+                }
+                result << ' ';
+            };
+            list(fn.specs, [&](auto s) { result << s.offset << ':' << s.size << ':' << unsigned(s.kind); });
+            list(fn.patches, [&](auto p) { result << p.offset; });
+            list(fn.symbolOffsets, [&](auto offset) { result << offset; });
         }
         result << std::hex;
         for (auto word : fn.words) result << std::setw(8) << word;
@@ -548,12 +633,7 @@ size_t parameterOffset(size_t offset, char kind) {
 }
 } // namespace
 
-hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra,
-                                   std::vector<const void*>& pointers, std::vector<uint32_t>& scalars) {
-    if (std::strcmp(layout, "-") == 0) ++layout;
-    if ((args && extra) || (!args && !extra && *layout)) return hipErrorInvalidValue;
-    const unsigned char* buffer = nullptr;
-    size_t size = 0, offset = 0;
+hipError_t aurora::packedArguments(void** extra, const unsigned char*& buffer, size_t& size) {
     if (extra) {
         // Read two distinct key/value pairs, in either order. A short
         // list terminates at the first unexpected key.
@@ -570,6 +650,16 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
         if (extra[4] != HIP_LAUNCH_PARAM_END)
             return hipErrorInvalidValue;
     }
+    return hipSuccess;
+}
+
+hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra,
+                                   std::vector<const void*>& pointers, std::vector<uint32_t>& scalars) {
+    if (std::strcmp(layout, "-") == 0) ++layout;
+    if ((args && extra) || (!args && !extra && *layout)) return hipErrorInvalidValue;
+    const unsigned char* buffer = nullptr;
+    size_t size = 0, offset = 0;
+    if (auto rc = packedArguments(extra, buffer, size)) return rc;
     for (size_t i = 0; layout[i]; ++i) {
         const size_t bytes = parameterSize(layout[i]);
         if (!bytes) return hipErrorInvalidValue;
@@ -615,6 +705,25 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
         const auto* fn = it->second;
         if (fn->maxThreads && !aurora::fitsLaunchBounds({bx, by, bz}, fn->maxThreads))
             return hipErrorInvalidConfiguration;
+        if (fn->bda) {
+            aurora::KernelInfo k{fn->words.data(), fn->words.size() * sizeof(uint32_t), "-",
+                                 fn->staticBytes, fn->dynamic, fn->needsHalf, uint32_t(fn->maxThreads),
+                                 0, fn->subgroupOps, fn->minWarpSize, 0, 0, fn->name};
+            k.symbols = fn->globalAddresses.data();
+            k.symbolCount = fn->globalAddresses.size();
+            k.bda = true;
+            k.indirectArgs = fn->indirect;
+            k.argBytes = fn->argBytes;
+            k.argSpecs = fn->specs.data();
+            k.argSpecCount = fn->specs.size();
+            k.ptrPatches = fn->patches.data();
+            k.ptrPatchCount = fn->patches.size();
+            k.symbolOffsets = fn->symbolOffsets.data();
+            k.needsDouble = fn->needsDouble;
+            k.needsAtomics64 = fn->needsAtomics64;
+            return aurora::launchModuleBda(k, {gx, gy, gz}, {bx, by, bz}, shared, stream,
+                                           args, extra, start, stop);
+        }
         std::vector<const void*> pointers;
         std::vector<uint32_t> scalars;
         if (auto rc = aurora::decodeArguments(fn->layout.c_str(), args, extra, pointers, scalars))
@@ -819,6 +928,13 @@ hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offse
     std::lock_guard guard(mutex);
     auto it = kernels.find(kernel);
     if (it == kernels.end()) return aurora::recordError(hipErrorInvalidResourceHandle);
+    if (it->second->bda) {
+        if (index >= it->second->specs.size()) return aurora::recordError(hipErrorInvalidValue);
+        auto spec = it->second->specs[index];
+        *offset = spec.offset;
+        if (size) *size = spec.size;
+        return hipSuccess;
+    }
     const auto& layout = it->second->layout;
     if (index >= layout.size()) return aurora::recordError(hipErrorInvalidValue);
     size_t position = 0;

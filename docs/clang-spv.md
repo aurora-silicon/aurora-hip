@@ -8,7 +8,10 @@ a build. CUDA inputs and `--genco` continue to use the default backend.
 Use matching LLVM 23 tools (`clang++`, `opt`,
 `libLLVM.so`, Python `clang.cindex` and libclang), ROCm headers under
 `/opt/rocm` and SPIRV-Tools. Build the host with the Aurora headers and
-runtime. From the repository root, run
+runtime. Clang targets Vulkan 1.2 and SPIR-V 1.5 by default. The adapter
+must support buffer device addresses and shader Int64, plus the scalar
+and subgroup features used by the kernel. Set `ROCM_PATH` to use another
+ROCm installation. From the repository root, run
 
 ```sh
 cmake -S . -B build
@@ -64,13 +67,14 @@ python3 -B tests/test_clang_spv.py build "$(command -v spirv-val)"
 ```
 
 The suite builds the programs in `tests/clang_spv/`, selected top-level
-tests and seven examples. It checks flag forwarding, mutable global and
-64-bit atomic diagnostics and the FP16, vote and ballot launch guards.
+tests and seven examples. It checks device addresses, graph replay, HIPRTC
+module metadata, flag forwarding, globals, 64-bit atomics, the descriptor
+fallback and the FP16, vote and ballot launch guards.
 When `/opt/rocm/bin/hipcc` is present, it repeats the FP16/struct,
 C++17/vote, special math and host-only cases on native ROCm for gfx1151.
 It compiles up to three programs concurrently and runs them serially.
 
-## Compatibility sweep
+## Earlier compatibility sweep with the descriptor backend
 
 On 2026-12-28, `tools/hipcc --clang-spv -O3` on a Radeon 8060S with RADV
 compiled all 65 top-level `tests/*.hip` programs. **64 of 65 passed** their
@@ -129,7 +133,7 @@ specializations. Clang's indexer also visits implicit instantiations
 inside templated host functions, including Catch2 `TEMPLATE_TEST_CASE`.
 Each concrete specialization forwards to a separately registered shader.
 The existing Aurora host wrapper generator handles launch syntax,
-registration and buffer subviews.
+registration and argument packing.
 
 Dominators identify natural loops. Each loop becomes a structured loop with
 a dedicated continue block and merge. Within a region the compiler schedules
@@ -140,8 +144,57 @@ compares both words before switching on a 32-bit case index. Blocks that
 some paths skip have selection guards.
 Phi nodes carry live values across guards and loop backedges. This supports
 nested loops, break, continue and early return. The compiler assembles and
-optimizes every shader, then runs `spirv-val` for both Vulkan 1.1 and 1.2
-before writing the host file.
+optimizes each shader, then runs `spirv-val --target-env vulkan1.2` before
+writing the host file.
+
+## Buffer device addresses
+
+The default Clang backend emits `OpMemoryModel PhysicalStorageBuffer64 GLSL450`
+and `PhysicalStorageBufferAddresses`. Global and constant pointers travel
+through arithmetic, comparisons, selects and loop phis as 64-bit byte
+addresses. Null is zero. GEP sign-extends narrow indices and applies the
+LLVM data layout for array strides and record offsets. At a memory access
+`OpConvertUToPtr` creates a typed physical pointer. Loads and stores carry
+an explicit alignment, splitting underaligned values when necessary.
+Workgroup and private memory keep their logical storage classes. A choice
+between these classes still needs a branch at the access.
+
+Kernels have no storage buffer descriptor bindings. The host packs explicit
+parameters in declaration order at their device ABI alignment, preserving
+record padding. Each referenced device symbol adds an aligned eight-byte
+address after the explicit parameters. The block size rounds up to a
+multiple of four bytes. Through 128 bytes the shader reads push constants
+as a word array so it can index records dynamically. Larger blocks live
+in a per-batch argument buffer. Only its 64-bit address is pushed. Graph
+replay uses a fresh slot for each indirect launch.
+
+The wrapper translates top-level pointers and pointer fields in by-value
+records, including nested records and fixed arrays, with
+`aurora::deviceAddress`. It passes the original pointers to the runtime for
+allocation tracking. The same offsets and field patches are registered
+for `hipLaunchKernel` and graph nodes. Pointers stored **in device memory**
+must already be device addresses. For example, a table of `hipMalloc`
+pointers can be copied with `hipMemcpy`. Copying bytes does not recursively
+translate host or managed pointers or extend the lifetime of allocations
+reachable only through a table.
+
+The Clang path in `hiprtc-compile` writes `AURORA_HIP_9` bundles. After
+the v8 globals list each kernel records the BDA and indirect flags, block
+size, FP64 and 64-bit atomic requirements, argument specs
+(`offset:size:kind`, with kind 1 for a pointer), pointer patch offsets and
+hidden symbol offsets. Lists use commas and an empty list is `-`. The
+legacy layout field is `-` for BDA kernels. The fast `hipvk` path keeps
+its existing bundle format.
+
+### Vulkan 1.1 fallback
+
+Set `AURORA_HIP_DISABLE_BDA=1` when compiling and running to use logical
+storage buffer descriptors. The standalone translator also accepts
+`--no-bda`. Recompile existing shaders when switching modes. The legacy
+path validates for both Vulkan 1.1 and 1.2. It uses 32-bit byte offsets
+within each descriptor, one push constant word per pointer, and a fixed
+push constant budget. It cannot dereference pointers stored in records
+or buffers.
 
 ## Device support
 
@@ -152,28 +205,27 @@ before writing the host file.
   may be unnamed. A `void*` buffer can be cast to a typed device pointer.
   Device `printf` evaluates its arguments, discards output and returns zero.
   Host printing is unchanged.
-- Read-only globals with constant initializers in LLVM address spaces 1
-  and 4, including `constexpr` lookup tables, become initialized private
-  arrays. A pointer to an empty functor needs no device binding when
-  Clang eliminates all uses of the object.
+- Named device, constant, external and managed globals use hidden
+  arguments. Compiler-local constant tables can use initialized private
+  arrays. Clang can eliminate all uses of an empty functor.
 - All three axes of `threadIdx`, `blockIdx`, `blockDim` and `gridDim` use
   Vulkan invocation IDs, workgroup IDs, workgroup size and workgroup count.
-- Small POD structs passed by value. The host copies the object representation
-  into consecutive 32-bit push constants, preserving padding. Clang may pass
-  a single field as a scalar. For an LLVM `byref` argument the shader indexes
-  those words at the byte offsets computed from the device data layout.
+- POD structs passed by value. Clang may pass a single field as a scalar.
+  For an LLVM `byref` argument the shader indexes the argument block
+  at the field offsets computed from the device data layout.
 - `__half`, `half` and `_Float16` buffer loads, stores, arithmetic and
   conversions including `__half2float`, `__float2half` and `__float2half_rn`.
-  The shader declares `SPV_KHR_16bit_storage`, `StorageBuffer16BitAccess`
-  and `Float16`. With `AURORA_HIP_DISABLE_FP16=1` the runtime rejects an
+  Half arithmetic requires `Float16`, and half storage uses
+  `StorageBuffer16BitAccess`. With `AURORA_HIP_DISABLE_FP16=1` the runtime rejects an
   FP16 launch with `hipErrorNotSupported`. Ordinary kernels in the same
   translation unit remain usable.
 - `__hip_bfloat16` buffers use the same 16-bit storage and launch guard as
   half buffers. FP32 narrowing rounds to nearest even and preserves NaNs.
   Widening places the BF16 bits in the high half of an FP32 word.
-- Signed and unsigned 8- and 16-bit integers use bit fields in 32-bit words.
-  Shared and storage-buffer subword stores retry a compare-and-swap so
-  adjacent lanes can update different parts of the same word.
+- Global byte and halfword accesses use native 8- and 16-bit storage.
+  Narrow atomic updates retry a compare-and-swap on the aligned containing
+  word to preserve adjacent lanes. Shared subword stores use the same
+  read-modify-write strategy.
 - Static shared memory and aliased `extern __shared__` arrays. Specialization
   IDs 0–2 set the block dimensions. ID 3 sets the dynamic size in words.
   Each kernel has its own specialization. Supply a positive multiple of
@@ -211,23 +263,15 @@ before writing the host file.
 - Paired 32-bit words implement 64-bit integer loads, stores, add, subtract,
   multiply, shifts, comparisons, bitwise operations and signed and unsigned
   division and remainder. Division uses a 64-step restoring loop. These
-  instructions require no Vulkan `Int64` capability.
+  integer operations coexist with native 64-bit address arithmetic.
+- FP64 and 64-bit atomics require the corresponding device features.
 
 ## Limits
 
-Pointers, integer scalars through 64 bits, FP32, half values and POD
-structs must fit the device's push constant budget,
-counting one subview word per pointer. 64-bit integers take two words.
-Structs require matching host and device layouts and cannot contain
-device pointers. Use direct launches or `hipLaunchKernelGGL` for packed
-parameters. The address-based launch ABI cannot describe their layout.
-Buffer offsets are 32-bit byte offsets. Half and BF16 buffers accept
-two-byte-aligned subviews. Other subviews need word alignment and a full
-word for byte and halfword loads and stores. Pointer merges must stay within
-one allocation. Unsupported cases include irreducible control flow,
-non-inlined device functions, arbitrary vector operations, volatile memory,
-mutable module-scope `__device__` or `__constant__` symbols and FP64.
-Pass mutable state in a kernel buffer. The runtime does not enable Vulkan 64-bit
-atomics, so the compiler diagnoses 64-bit `atomicAdd` and `atomicCAS` at
-translation time. Host code must parse with ROCm headers and compile with
-Aurora headers. Unsupported LLVM instructions produce a translation diagnostic.
+Host and device record layouts must agree. Unions with pointer fields
+have no reliable active-member information and are rejected. Device
+symbol initializers cannot relocate pointers to other symbols. Irreducible
+control flow, non-inlined device calls and some vector operations remain
+unsupported. Host code must parse with ROCm headers and compile with
+Aurora headers. Unsupported LLVM instructions produce a translation
+diagnostic.

@@ -1,4 +1,5 @@
 #include "handles.hpp"
+#include "internal.hpp"
 #include <algorithm>
 #include <climits>
 #include <fcntl.h>
@@ -53,6 +54,7 @@ struct Allocation {
 };
 struct Reservation {
     void* buffer;
+    char* mapping;
     size_t size;
     Handle deferred = nullptr;
 };
@@ -86,6 +88,11 @@ template <class Map> auto containing(Map& ranges, uintptr_t addr) {
     return ranges.end();
 }
 
+char* hostAddress(uintptr_t addr) {
+    auto it = containing(reservations, addr);
+    return it->second.mapping + (addr - it->first);
+}
+
 bool validRange(uintptr_t addr, size_t size) {
     if (!addr || addr % page || !size || size % page)
         return false;
@@ -115,7 +122,7 @@ void saveDeferred(Reservation& r) {
     if (!r.deferred)
         return;
     auto& a = allocations.at(r.deferred);
-    std::memcpy(a.saved.get(), reinterpret_cast<void*>(a.deferred), r.size);
+    std::memcpy(a.saved.get(), r.mapping, r.size);
     a.savedSize = std::max(a.savedSize, r.size);
     a.deferred = 0;
     r.deferred = nullptr;
@@ -310,18 +317,21 @@ hipError_t hipMemAddressReserve(void** out, size_t size, size_t alignment, void*
     // A hint is advisory. Vulkan chooses the address. Prefer an exact-size allocation for normal
     // page alignment so hipMemGetAddressRange reports the reservation size.
     void* buffer = nullptr;
-    if (auto rc = hipMalloc(&buffer, size))
+    if (auto rc = aurora::allocateVmm(&buffer, size))
         return rc;
     if (uintptr_t(buffer) % alignment) {
         if (auto rc = aurora::freeVmm(buffer))
             return rc;
-        if (auto rc = hipMalloc(&buffer, size + alignment - 1))
+        if (auto rc = aurora::allocateVmm(&buffer, size + alignment - 1))
             return rc;
     }
     uintptr_t addr = (uintptr_t(buffer) + alignment - 1) & ~(alignment - 1);
+    // Cache the CPU mapping before taking the registry lock. The runtime
+    // calls resolveVmm under its device lock, so the reverse order deadlocks.
+    auto* mapping = static_cast<char*>(aurora::hostMapping(reinterpret_cast<void*>(addr)));
     try {
         std::lock_guard lock(mutex);
-        reservations.emplace(addr, Reservation{buffer, size});
+        reservations.emplace(addr, Reservation{buffer, mapping, size});
         active.store(true, std::memory_order_release);
         *out = reinterpret_cast<void*>(addr);
         return hipSuccess;
@@ -387,7 +397,7 @@ hipError_t hipMemMap(void* ptr, size_t size, size_t offset, Handle h, unsigned l
     if (!a.primary) {
         a.primary = addr;
         if (a.savedSize)
-            std::memcpy(ptr, a.saved.get(), std::min(a.savedSize, size));
+            std::memcpy(hostAddress(addr), a.saved.get(), std::min(a.savedSize, size));
     }
     return hipSuccess;
 }
@@ -420,11 +430,11 @@ hipError_t hipMemUnmap(void* ptr, size_t size) {
                                 return entry.second.handle == h &&
                                        (entry.first < addr || entry.first >= addr + size);
                             });
-            auto* data = reinterpret_cast<void*>(a.primary);
+            auto* data = hostAddress(a.primary);
             if (alias != mappings.end()) {
                 a.primary = alias->first;
                 if (!a.shared)
-                    std::memcpy(reinterpret_cast<void*>(a.primary), data, first->second.size);
+                    std::memcpy(hostAddress(a.primary), data, first->second.size);
             } else {
                 a.primary = 0;
                 auto r = reservations.find(first->first);

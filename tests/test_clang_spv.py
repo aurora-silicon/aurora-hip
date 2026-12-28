@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ def check(build, validator):
     env = dict(os.environ, AURORA_HIP_BUILD_DIR=str(build.resolve()),
                AURORA_HIP_SPIRV_VAL=validator)
     env.pop('AURORA_HIP_CLANG_SPV', None)
-    for feature in ('FP16', 'VOTE', 'BALLOT'):
+    for feature in ('FP16', 'VOTE', 'BALLOT', 'BDA'):
         env.pop('AURORA_HIP_DISABLE_' + feature, None)
 
     def run(*args, **extra):
@@ -24,6 +25,7 @@ def check(build, validator):
 
     with tempfile.TemporaryDirectory(prefix='clang spv ') as tmp:
         work = Path(tmp)
+        bda = CASES / 'clang_spv_bda.hip'
         fp16 = CASES / 'clang_spv_fp16_structs.hip'
         cpp17 = CASES / 'clang_spv_cpp17_vote.hip'
         vote = ROOT / 'tests/vote.hip'
@@ -31,7 +33,7 @@ def check(build, validator):
         registration = CASES / 'clang_spv_registration.hip'
         host = CASES / 'clang_spv_host.cc'
         launches = CASES / 'clang_spv_launches.cpp'
-        sources = [CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
+        sources = [bda, CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
                    CASES / 'clang_spv_math.hip', special, host, launches, registration,
                    *(CASES / f'clang_spv_{x}.hip' for x in ('wide', 'globals', 'lowering', 'library_math')),
                    ROOT / 'tests/half.hip', ROOT / 'tests/special_math.hip',
@@ -57,10 +59,45 @@ def check(build, validator):
         # Overlap independent compiler invocations. Keep GPU runs serial.
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(build_case, sources))
+        # Force the Clang module path with a global, then check both the
+        # serialized v9 ABI and the physical addressing model in the binary.
+        module = work / 'bda.code'
+        image = subprocess.check_output([ROOT / 'tools/hiprtc-compile', '--headers=0'],
+                                        text=True, env=env, input="""
+struct View { float* data; long long stride; int n; };
+__device__ int bias = 5;
+extern "C" __global__ void lookup(View view, float* out) {
+    *out = view.data[view.stride] + bias;
+}
+struct Small { int data[30]; };
+struct Large { int data[31]; };
+extern "C" __global__ void at_limit(int* out, Small s) { *out = s.data[29]; }
+extern "C" __global__ void past_limit(int* out, Large s) { *out = s.data[30]; }
+""")
+        version, _, *kernels = image.splitlines()
+        rows = {line.split()[0]: line.split() for line in kernels}
+        if rows['at_limit'][12:15] != ['1', '0', '128'] or rows['past_limit'][12:15] != ['1', '1', '132']:
+            raise RuntimeError('expected indirect arguments only above 128 bytes')
+        fields = rows['lookup']
+        if version != 'AURORA_HIP_9' or fields[11:-1] != [
+                'bias', '1', '0', '40', '0', '0', '0:24:0,24:8:1', '0', '32']:
+            raise RuntimeError(f'unexpected BDA metadata: {fields[:-1]}')
+        code = b''.join(struct.pack('<I', int(fields[-1][i:i+8], 16))
+                        for i in range(0, len(fields[-1]), 8))
+        asm = subprocess.check_output(['spirv-dis', '-'], input=code).decode()
+        if (struct.unpack_from('<I', code, 4)[0] != 0x00010500 or
+                'OpMemoryModel PhysicalStorageBuffer64 GLSL450' not in asm or
+                'OpConvertUToPtr' not in asm or 'DescriptorSet' in asm or 'Binding' in asm):
+            raise RuntimeError('expected descriptor-free SPIR-V 1.5 device addresses')
+        module.write_text(image)
+
         for source in sources:
             print(f'Checking {source.name}', flush=True)
             exe = work / source.stem
-            run(exe)
+            if source == bda:
+                run(exe, module)
+            else:
+                run(exe)
             if source == vote:
                 run(exe, AURORA_HIP_DISABLE_VOTE='1')
                 run(exe, AURORA_HIP_DISABLE_BALLOT='1')
@@ -104,6 +141,13 @@ int main() {
         run(work / 'flags')
         run(ROOT / 'tools/hip_clang_spv.py', *flags,
             '--clang-arg', '-Werror', source, work / 'flags.cpp')
+
+        # Keep both ways of selecting the legacy ABI covered.
+        run(ROOT / 'tools/hip_clang_spv.py', '--no-bda', *flags, source, work / 'legacy.cpp')
+        if 'aurora::launch(' not in (work / 'legacy.cpp').read_text():
+            raise RuntimeError('expected descriptor-based launch with --no-bda')
+        run(DRIVER, '--clang-spv', source, *flags, '-o', work / 'legacy', AURORA_HIP_DISABLE_BDA='1')
+        run(work / 'legacy', AURORA_HIP_DISABLE_BDA='1')
 
         # Storage defined by another object resolves when the program links.
         source.write_text('''

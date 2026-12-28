@@ -1724,6 +1724,23 @@ hipError_t hipLaunchKernelEx(const hipLaunchConfig_t* config,
 
 namespace aurora {
 hipError_t recordError(hipError_t error);
+// Device allocations already carry this address. Host-visible HIP pointers
+// (including registered ranges) need translation before packing shader arguments.
+uint64_t deviceAddress(const void* ptr);
+struct KernelArgSpec {
+    uint32_t offset, size;
+    uint8_t kind; // 0 = value bytes, 1 = pointer.
+};
+struct KernelPtrPatch {
+    uint32_t offset; // Absolute byte offset of a pointer inside a value argument.
+};
+hipError_t launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
+                     const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
+                     const void* const* trackedPointers, size_t trackedCount,
+                     size_t staticBytes, bool dynamic, bool indirectArgs, bool needsHalf,
+                     bool needsDouble, bool needsAtomics64, uint32_t subgroupOps, uint32_t minWarpSize,
+                     hipEvent_t start = nullptr, hipEvent_t stop = nullptr);
+
 // Generated wrappers publish their shader layout for HIP's untyped void**
 // interface. Constructing this metadata does not create a Vulkan device.
 struct KernelInfo {
@@ -1742,6 +1759,16 @@ struct KernelInfo {
     // Binding i accepts a null pointer when bit i is set. Its subview word is
     // then UINT32_MAX and the kernel must not access the binding.
     uint32_t nullMask = 0;
+    bool bda = false;
+    bool indirectArgs = false;
+    uint32_t argBytes = 0;
+    const KernelArgSpec* argSpecs = nullptr;
+    uint32_t argSpecCount = 0;
+    const KernelPtrPatch* ptrPatches = nullptr;
+    uint32_t ptrPatchCount = 0;
+    const uint32_t* symbolOffsets = nullptr;
+    bool needsDouble = false;
+    bool needsAtomics64 = false;
 };
 struct KernelRegistration {
     const void* address;

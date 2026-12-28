@@ -421,6 +421,19 @@ if(BUILD_TESTING)
   target_link_libraries(test_vmm PRIVATE aurora_hip)
   add_test(NAME vmm COMMAND test_vmm)
   set_tests_properties(vmm PROPERTIES ENVIRONMENT "AURORA_HIPRTC_COMPILER=${PROJECT_SOURCE_DIR}/tools/hiprtc-compile")
+  # Compile both PhysicalStorageBuffer64 entry points directly from the
+  # test so they exercise the runtime independently of either HIP frontend.
+  foreach(mode DIRECT INDIRECT)
+    set(shader "${CMAKE_CURRENT_BINARY_DIR}/bda_${mode}.inc")
+    add_custom_command(OUTPUT "${shader}"
+      COMMAND "${GLSLC}" -fshader-stage=compute -std=460core --target-env=vulkan1.2
+              -DBDA_SHADER -DBDA_${mode} -mfmt=c "${PROJECT_SOURCE_DIR}/tests/bda.cpp" -o "${shader}"
+      DEPENDS tests/bda.cpp VERBATIM)
+  endforeach()
+  add_executable(test_bda tests/bda.cpp bda_DIRECT.inc bda_INDIRECT.inc)
+  target_include_directories(test_bda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(test_bda PRIVATE aurora_hip Vulkan::Vulkan)
+  add_test(NAME bda COMMAND test_bda)
   add_executable(test_runtime tests/runtime.cpp)
   target_link_libraries(test_runtime PRIVATE aurora_hip Vulkan::Vulkan)
   add_test(NAME runtime COMMAND test_runtime)

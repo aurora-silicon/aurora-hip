@@ -202,17 +202,25 @@ def main():
         symbols.add(name)
         widths = {0: 's', 1: 'b', 2: 'w', 4: 's', 8: 'q'}
         layout = ''
-        for arg in args:
+        bda = getattr(info, 'bda', False)
+        for arg in (() if bda else args):
             size = getattr(arg, 'packed_size', 0)
             if size not in widths:
                 raise ValueError(f'unsupported packed parameter size {size}')
             layout += 'p' if arg.pointer else widths[size]
         layout = layout or '-'
+        extra = None
+        if bda:
+            specs = ','.join(f'{a.offset}:{a.size}:{int(a.pointer)}' for a in args) or '-'
+            patches = ','.join(str(x) for a in args for x in a.patches) or '-'
+            offsets = ','.join(map(str, info.symbol_offsets)) or '-'
+            extra = (f'1 {int(info.indirect)} {info.arg_bytes} {int(info.needs_double)} '
+                     f'{int(info.atomics64)} {specs} {patches} {offsets}')
         code = ''.join(f'{word:08x}' for word in words)
         rows.append((f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
                      f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} '
                      f'{info.vec2_mask} {info.vec4_mask}', info.max_threads,
-                     tuple(getattr(info, 'symbols', ())), code))
+                     tuple(getattr(info, 'symbols', ())), extra, code))
 
     try:
         with tempfile.TemporaryDirectory(prefix='hiprtc-') as tmp:
@@ -249,17 +257,20 @@ def main():
                     raise
                 except ImportError as exc:
                     raise ValueError(f'{error} (Clang backend unavailable: {exc})') from exc
-        for _, _, used, _ in rows:
+        for _, _, used, _, _ in rows:
             for symbol in used:
                 emit_global(symbol)
-        bounded = any(limit for _, limit, _, _ in rows)
-        version = 8 if variables else 7 if bounded else 6
+        bounded = any(limit for _, limit, _, _, _ in rows)
+        bda = any(extra for _, _, _, extra, _ in rows)
+        version = 9 if bda else 8 if variables else 7 if bounded else 6
         lines = lowered + [f'AURORA_HIP_{version}', *variables.values()]
-        for metadata, limit, used, code in rows:
+        for metadata, limit, used, extra, code in rows:
             if version >= 7:
                 metadata += f' {limit}'
             if version >= 8:
                 metadata += ' ' + (','.join(symbol.name for symbol in used) or '-')
+            if version >= 9:
+                metadata += ' ' + (extra or '0 0 0 0 0 - - -')
             lines.append(f'{metadata} {code}')
         # Publish only complete bundles. A later kernel can still fail.
         sys.stdout.write('\n'.join(lines) + '\n')

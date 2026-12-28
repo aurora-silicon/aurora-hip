@@ -871,7 +871,7 @@ hipError_t memoryImage(Image& img, Words& w, char*& base, bool aligned) {
     const size_t rows = shape.rows(), stride = pitch ? pitch : shape.pitch();
     // The launch copies only what the caller's allocation holds.
     if (empty || shape.pitch() > left || (left - shape.pitch()) / stride < rows - 1)
-        std::memset(texels, 0, shape.bytes());
+        std::memset(aurora::hostMapping(texels), 0, shape.bytes());
     if (!empty)
         img.copy = {ptr, texels, stride, shape.pitch(), shape.pitch(), rows};
     describeImage(w, shape, img.texture);
@@ -889,7 +889,7 @@ hipError_t createImage(uintptr_t& out, Image img, bool aligned = true,
     if (auto rc = memory ? memoryImage(img, words, base, aligned) : arrayImage(img, words, format))
         return rc;
     char* slot = memory ? base : img.storage->base + size_t(img.slot) * image::slotBytes;
-    std::memcpy(slot, words, sizeof(words));
+    std::memcpy(aurora::hostMapping(slot), words, sizeof(words));
     std::lock_guard guard(imageMutex);
     out = uintptr_t(slot);
     if (img.copy.source)

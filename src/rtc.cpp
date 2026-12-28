@@ -130,7 +130,8 @@ hiprtcResult compile(_hiprtcProgram& program, const std::vector<std::string>& op
     // Native LLVM bitcode has no executable image until an external link.
     program.relocatable = bundle.compare(0, 4, "BC\xc0\xde") == 0;
     if (!program.relocatable && bundle.find("AURORA_HIP_6\n") != 0 &&
-        bundle.find("AURORA_HIP_7\n") != 0 && bundle.find("AURORA_HIP_8\n") != 0)
+        bundle.find("AURORA_HIP_7\n") != 0 && bundle.find("AURORA_HIP_8\n") != 0 &&
+        bundle.find("AURORA_HIP_9\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;

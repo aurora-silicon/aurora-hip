@@ -46,7 +46,7 @@ static int checkSymbols() {
     REQUIRE(!hipGraphAddMemcpyNodeFromSymbol(&node, graph, nullptr, 0, out, &shadow, sizeof(int), 0,
                                             hipMemcpyDeviceToDevice));
     REQUIRE(!hipGraphInstantiate(&exec, graph) && !hipGraphLaunch(exec, nullptr));
-    REQUIRE(!hipDeviceSynchronize() && *out == 41);
+    REQUIRE(!hipMemcpy(&value, out, sizeof(value), hipMemcpyDeviceToHost) && value == 41);
     REQUIRE(!hipGraphExecDestroy(exec) && !hipGraphDestroy(graph) && !hipFree(out));
 
     // Unloading the last registration retires the storage with its key.
@@ -161,7 +161,9 @@ static int checkGraphCopies() {
     REQUIRE(!hipGraphLaunch(exec, nullptr) && !hipDeviceSynchronize());
     for (unsigned i = 1; i < 6; ++i) host[i] = host[i + 9] = 0xab;
     REQUIRE(!hipMemcpy(a, b, 64, hipMemcpyDeviceToDevice) && !hipDeviceSynchronize());
-    REQUIRE(!std::memcmp(a, host, 64) && !std::memcmp(out, host + 16, 16));
+    unsigned char result[64];
+    REQUIRE(!hipMemcpy(result, a, 64, hipMemcpyDeviceToHost));
+    REQUIRE(!std::memcmp(result, host, 64) && !std::memcmp(out, host + 16, 16));
     REQUIRE(!hipGraphExecDestroy(exec) && !hipGraphDestroy(graph));
     REQUIRE(!hipFreeArray(array) && !hipFree(a) && !hipFree(b));
     return 0;

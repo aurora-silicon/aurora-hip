@@ -84,6 +84,8 @@ struct Allocation {
     VkDevice device;
     VkBuffer buffer{};
     VkDeviceMemory memory{};
+    VkDeviceAddress deviceAddress{};
+    uintptr_t key{}; // Public HIP base, independent of the coherent CPU mapping.
     void* data{};
     void* staging{};
     size_t size{};
@@ -183,6 +185,23 @@ struct KernelParams {
     // follows an odd number of push-constant words.
     std::vector<uint64_t> scalars;
     std::vector<void*> args;
+    // Keep the original host ABI, including pointers inside by-value records.
+    std::vector<unsigned char> packed;
+    KernelParams(const aurora::KernelRegistration& entry, dim3 grid, dim3 block, size_t shared,
+                 const void* data, const void* const* tracked)
+        : name(entry.info.name ? entry.info.name : ""), packed(entry.info.argBytes) {
+        const auto& k = entry.info;
+        if (k.argBytes) std::memcpy(packed.data(), data, k.argBytes);
+        size_t n = 0, patch = 0;
+        for (uint32_t i = 0; i < k.argSpecCount; ++i) {
+            const auto& spec = k.argSpecs[i];
+            args.push_back(packed.data() + spec.offset);
+            if (spec.kind) std::memcpy(args.back(), &tracked[n++], sizeof(void*));
+            while (patch < k.ptrPatchCount && k.ptrPatches[patch].offset < spec.offset + spec.size)
+                std::memcpy(packed.data() + k.ptrPatches[patch++].offset, &tracked[n++], sizeof(void*));
+        }
+        params = {block, nullptr, const_cast<void*>(entry.address), grid, args.data(), unsigned(shared)};
+    }
     KernelParams(const aurora::KernelRegistration& entry, dim3 grid, dim3 block, size_t shared,
                  const std::vector<const void*>& ptrs, const std::vector<uint32_t>& words)
         : name(entry.info.name ? entry.info.name : ""), pointers(ptrs) {
@@ -262,9 +281,8 @@ struct Graph {
     std::map<uintptr_t, uint64_t> allocations;
     std::set<hipEvent_t> events;
     void remember(Command& cmd, const Allocation* a) {
-        cmd.refs.emplace_back(reinterpret_cast<uintptr_t>(a->data), a->id);
-
-        allocations.emplace(reinterpret_cast<uintptr_t>(a->data), a->id);
+        cmd.refs.emplace_back(a->key, a->id);
+        allocations.emplace(a->key, a->id);
     }
 };
 
@@ -348,7 +366,9 @@ struct Runtime {
             break;
         }
     }
-    bool hasBudget{};
+    bool hasBudget{}, hasBda{}, hasStorage8{}, hasScalarLayout{};
+    VkDeviceSize maxBufferSize{};
+    PFN_vkGetBufferDeviceAddress getAddress{};
     bool hasHalf{}, hasDouble{}, bufferAtomics64{}, sharedAtomics64{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -633,6 +653,9 @@ struct Runtime {
                 const bool core =
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
                 bool advertised = core, hasPci = false, hasCores = false;
+                const bool core13 = std::min(app.apiVersion, props.apiVersion) >= VK_API_VERSION_1_3;
+                bool bdaAvailable = core, storage8Available = core, scalarAvailable = core;
+                bool maintenance4Available = core13;
                 bool hasCoopExt = false;
                 bool hasCoop2Ext = false;
                 bool hasBfloatExt = false;
@@ -643,6 +666,10 @@ struct Runtime {
                     if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions,
                                                               list.data()))
                         for (const auto& ext : list) {
+                            bdaAvailable |= !std::strcmp(ext.extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+                            storage8Available |= !std::strcmp(ext.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+                            scalarAvailable |= !std::strcmp(ext.extensionName, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+                            maintenance4Available |= !std::strcmp(ext.extensionName, VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
                             hasPci |= std::strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
                             hasCores |= std::strcmp(ext.extensionName, VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0;
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
@@ -654,7 +681,7 @@ struct Runtime {
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[7]{};
+                const char* enabled[10]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -671,13 +698,44 @@ struct Runtime {
                 VkPhysicalDeviceShaderAtomicInt64Features atomics{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
                 VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                VkPhysicalDeviceBufferDeviceAddressFeatures bda{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+                VkPhysicalDeviceScalarBlockLayoutFeatures scalar{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
+                VkPhysicalDevice8BitStorageFeatures storage8{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
                 if (hasAtomic64) supported.pNext = &atomics;
+                if (bdaAvailable) {
+                    bda.pNext = supported.pNext;
+                    supported.pNext = &bda;
+                }
+                if (scalarAvailable) {
+                    scalar.pNext = supported.pNext;
+                    supported.pNext = &scalar;
+                }
+                if (storage8Available) {
+                    storage8.pNext = supported.pNext;
+                    supported.pNext = &storage8;
+                }
                 vkGetPhysicalDeviceFeatures2(gpu, &supported);
                 VkPhysicalDeviceFeatures base{};
                 base.shaderFloat64 = supported.features.shaderFloat64;
                 base.shaderInt64 = supported.features.shaderInt64;
+                base.shaderInt16 = supported.features.shaderInt16;
                 dc.pEnabledFeatures = &base;
                 hasDouble = base.shaderFloat64;
+                const bool enableBda = !std::getenv("AURORA_HIP_DISABLE_BDA");
+                hasBda = enableBda && bda.bufferDeviceAddress;
+                hasScalarLayout = enableBda && scalar.scalarBlockLayout;
+                if (hasBda) {
+                    bda.bufferDeviceAddressCaptureReplay = bda.bufferDeviceAddressMultiDevice = VK_FALSE;
+                    appendFeature(&bda);
+                    if (!core) enabled[dc.enabledExtensionCount++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+                }
+                if (hasScalarLayout) {
+                    appendFeature(&scalar);
+                    if (!core) enabled[dc.enabledExtensionCount++] = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
+                }
                 bufferAtomics64 = base.shaderInt64 && atomics.shaderBufferInt64Atomics;
                 sharedAtomics64 = base.shaderInt64 && atomics.shaderSharedInt64Atomics;
                 if (bufferAtomics64 || sharedAtomics64) {
@@ -689,22 +747,19 @@ struct Runtime {
                 VkPhysicalDevice16BitStorageFeatures storage{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
                 bool int8Arithmetic = false;
-                if (advertised) {
+                if (advertised || hasBda) {
                     VkPhysicalDeviceFeatures2 features{
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                     features.pNext = &storage;
-                    storage.pNext = &arithmetic;
+                    if (advertised) storage.pNext = &arithmetic;
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
                     int8Arithmetic = arithmetic.shaderInt8;
                     hasHalf = storage.storageBuffer16BitAccess && arithmetic.shaderFloat16 &&
                               !std::getenv("AURORA_HIP_DISABLE_FP16");
-                    if (hasHalf) {
+                    if (hasHalf || (hasBda && storage.storageBuffer16BitAccess)) {
                         storage.uniformAndStorageBuffer16BitAccess = storage.storageInputOutput16 =
                             storage.storagePushConstant16 = VK_FALSE;
-                        arithmetic.shaderInt8 = VK_FALSE;
                         appendFeature(&storage);
-                        appendFeature(&arithmetic);
-                        if (!core) enabled[dc.enabledExtensionCount++] = extension;
                     }
                 }
                 // Query optional VK_KHR_cooperative_matrix shapes for hipBLAS GEMM.
@@ -714,8 +769,6 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
                 VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
-                VkPhysicalDevice8BitStorageFeatures storage8{
-                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
                 VkPhysicalDeviceCooperativeMatrix2FeaturesNV tensor{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
                 uint32_t detectedCoopMask = 0;
@@ -737,10 +790,6 @@ struct Runtime {
                     if (hasHalf && hasBfloatExt) {
                         bfloat.pNext = coopFeat.pNext;
                         coopFeat.pNext = &bfloat;
-                    }
-                    if (core && int8Arithmetic) {
-                        storage8.pNext = coopFeat.pNext;
-                        coopFeat.pNext = &storage8;
                     }
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
                     VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopProps{
@@ -778,7 +827,8 @@ struct Runtime {
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                                         detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
-                                    if (storage8.storageBuffer8BitAccess && !s.saturatingAccumulation &&
+                                    if (core && int8Arithmetic && storage8.storageBuffer8BitAccess &&
+                                        !s.saturatingAccumulation &&
                                         s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
                                         s.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
                                         s.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
@@ -801,15 +851,6 @@ struct Runtime {
                         coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
                         appendFeature(&vmm);
                         appendFeature(&coopFeat);
-                        if (detectedCoopMask & aurora::CoopMatINT8_16x16x16_I32) {
-                            if (!hasHalf) {
-                                arithmetic.shaderFloat16 = VK_FALSE;
-                                appendFeature(&arithmetic);
-                            }
-                            arithmetic.shaderInt8 = VK_TRUE;
-                            storage8.uniformAndStorageBuffer8BitAccess = storage8.storagePushConstant8 = VK_FALSE;
-                            appendFeature(&storage8);
-                        }
                         if (tensor.cooperativeMatrixTensorAddressing) {
                             tensor = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
                             tensor.cooperativeMatrixTensorAddressing = VK_TRUE;
@@ -829,8 +870,27 @@ struct Runtime {
                                 VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
                     }
                 }
+                // INT8 cooperative matrices also use this feature without BDA.
+                hasStorage8 = storage8.storageBuffer8BitAccess &&
+                              (enableBda || (detectedCoopMask & aurora::CoopMatINT8_16x16x16_I32));
+                arithmetic.shaderFloat16 = hasHalf;
+                arithmetic.shaderInt8 = hasStorage8 && int8Arithmetic;
+                if (hasHalf || arithmetic.shaderInt8) {
+                    appendFeature(&arithmetic);
+                    if (!core) enabled[dc.enabledExtensionCount++] = extension;
+                }
+                if (hasStorage8) {
+                    storage8.uniformAndStorageBuffer8BitAccess = storage8.storagePushConstant8 = VK_FALSE;
+                    appendFeature(&storage8);
+                    if (!core) enabled[dc.enabledExtensionCount++] = VK_KHR_8BIT_STORAGE_EXTENSION_NAME;
+                }
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
                     return hipErrorInitializationError;
+                if (hasBda) {
+                    getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(vkGetDeviceProcAddr(
+                        device, core ? "vkGetBufferDeviceAddress" : "vkGetBufferDeviceAddressKHR"));
+                    if (!getAddress) return hipErrorInitializationError;
+                }
                 coopMatrixMask = detectedCoopMask;
                 timestampBits = families[family].timestampValidBits;
                 vkGetDeviceQueue(device, family, 0, &queue);
@@ -845,8 +905,20 @@ struct Runtime {
                     ids.pNext = &cores;
                 }
                 subgroups.pNext = &ids;
-                properties.pNext = &subgroups;
+                VkPhysicalDeviceMaintenance3Properties maintenance3{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+                VkPhysicalDeviceMaintenance4Properties maintenance4{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+                properties.pNext = &maintenance3;
+                maintenance3.pNext = &subgroups;
+                if (maintenance4Available) {
+                    maintenance4.pNext = properties.pNext;
+                    properties.pNext = &maintenance4;
+                }
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
+                maxBufferSize = maintenance3.maxMemoryAllocationSize;
+                if (maintenance4.maxBufferSize)
+                    maxBufferSize = std::min(maxBufferSize, maintenance4.maxBufferSize);
                 if (hasPci) readTopology();
                 static_assert(sizeof(uuid.bytes) == VK_UUID_SIZE);
                 std::memcpy(uuid.bytes, ids.deviceUUID, VK_UUID_SIZE);
@@ -879,15 +951,15 @@ struct Runtime {
         return hipErrorNoDevice;
     }
 
-    // Coherent mappings double as device pointers. Keep the requested size
-    // separate from the driver's rounded allocation to validate subranges.
+    // Keep requested bounds separate from Vulkan's rounded allocation size.
     hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags,
-                        MemoryPool* pool = nullptr) {
+                        MemoryPool* pool = nullptr, bool hostKey = false) {
         // Reject impossible sizes before the driver rounds them up to
         // its allocation granularity (SIZE_MAX wraps to zero on RADV).
-        if (bytes > totalGlobalMem || bytes > SIZE_MAX - 3) return hipErrorOutOfMemory;
+        if (bytes > totalGlobalMem || (maxBufferSize && bytes > maxBufferSize) || bytes > SIZE_MAX - 3)
+            return hipErrorOutOfMemory;
         bool limited = false;
-        auto rc = createBuffer(ptr, bytes, type, flags, pool, limited);
+        auto rc = createBuffer(ptr, bytes, type, flags, pool, limited, hostKey);
         if (rc != hipErrorOutOfMemory || limited) return rc;
         bool released = false;
         for (auto& entry : pools) {
@@ -895,11 +967,11 @@ struct Runtime {
             entry.second.releaseTo(0);
             released = true;
         }
-        return released ? createBuffer(ptr, bytes, type, flags, pool, limited) : rc;
+        return released ? createBuffer(ptr, bytes, type, flags, pool, limited, hostKey) : rc;
     }
 
     hipError_t createBuffer(void** ptr, size_t bytes, hipMemoryType type, unsigned allocationFlags,
-                            MemoryPool* pool, bool& limited) {
+                            MemoryPool* pool, bool& limited, bool hostKey, aurora::ArgumentRing* ring = nullptr) {
         auto a = std::make_unique<Allocation>(device);
         a->size = bytes;
         a->id = ++nextAllocation;
@@ -911,6 +983,7 @@ struct Runtime {
         bc.size = (bytes + 3) & ~VkDeviceSize(3);
         bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (hasBda) bc.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         if (vkCreateBuffer(device, &bc, nullptr, &a->buffer))
             return hipErrorOutOfMemory;
         VkMemoryRequirements req;
@@ -938,6 +1011,9 @@ struct Runtime {
                 (memory.memoryTypes[i].propertyFlags & wanted) != wanted)
                 continue;
             VkMemoryAllocateInfo mc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+            addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            if (hasBda) mc.pNext = &addressFlags;
             mc.memoryTypeIndex = i;
             mc.allocationSize = req.size;
             if (vkAllocateMemory(device, &mc, nullptr, &a->memory))
@@ -948,10 +1024,25 @@ struct Runtime {
             a->heap = memory.memoryTypes[i].heapIndex;
             a->uncached = !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             a->reserved = req.size;
-            auto data = a->data;
-            resetAddresses.erase(reinterpret_cast<uintptr_t>(data));
-            allocations.emplace(reinterpret_cast<uintptr_t>(data), std::move(a));
-            *ptr = data;
+            if (hasBda) {
+                VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                info.buffer = a->buffer;
+                a->deviceAddress = getAddress(device, &info);
+                if (!a->deviceAddress) return hipErrorOutOfMemory;
+            }
+            if (ring) {
+                // Private dispatch storage never enters the public pointer map.
+                std::shared_ptr<Allocation> owner(std::move(a));
+                *ring = {std::shared_ptr<void>(owner, owner->data), owner->deviceAddress, bytes};
+                return hipSuccess;
+            }
+            const uintptr_t key = type == hipMemoryTypeDevice && hasBda && !hostKey
+                                    ? a->deviceAddress : uintptr_t(a->data);
+            if (overlaps(key, bytes)) return hipErrorOutOfMemory;
+            a->key = key;
+            allocations.emplace(key, std::move(a));
+            resetAddresses.erase(key);
+            *ptr = reinterpret_cast<void*>(key);
             return hipSuccess;
         }
         return hipErrorOutOfMemory;
@@ -995,9 +1086,11 @@ struct Runtime {
         }
         auto it = pool.idle.find(bytes);
         if (it != pool.idle.end()) {
+            const auto key = it->second->key;
+            if (overlaps(key, bytes)) return hipErrorOutOfMemory;
             auto node = pool.idle.extract(it);
-            *ptr = node.mapped()->data;
-            node.key() = reinterpret_cast<uintptr_t>(*ptr);
+            *ptr = reinterpret_cast<void*>(key);
+            node.key() = key;
             node.mapped()->id = ++nextAllocation;
             allocations.insert(std::move(node));
         } else {
@@ -1017,17 +1110,31 @@ struct Runtime {
         return hipSuccess;
     }
 
+    // CPU and Vulkan address spaces can overlap numerically. Reject an
+    // ambiguous range without replacing either allocation or its generation.
+    bool overlaps(uintptr_t key, size_t bytes) {
+        auto next = allocations.lower_bound(key);
+        if (bytes > UINTPTR_MAX - key || (next != allocations.end() && next->first < key + bytes))
+            return true;
+        if (next == allocations.begin()) return false;
+        const auto& prev = *std::prev(next)->second;
+        return key - prev.key < prev.size;
+    }
     struct Span {
         Allocation* alloc;
         size_t offset;
         size_t remaining;
+        char* host(const void* fallback = nullptr) const {
+            return alloc ? static_cast<char*>(alloc->data) + offset
+                         : static_cast<char*>(const_cast<void*>(fallback));
+        }
     };
     Span find(const void* ptr) {
         auto addr = reinterpret_cast<uintptr_t>(ptr);
         auto it = allocations.upper_bound(addr);
         if (it != allocations.begin()) {
             --it;
-            auto offset = addr - it->first;
+            auto offset = addr - it->second->key;
             if (offset < it->second->size)
                 return {it->second.get(), offset, it->second->size - offset};
         }
@@ -1126,6 +1233,7 @@ template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION(
         r.instance = std::exchange(fresh.instance, VK_NULL_HANDLE);
         r.device = std::exchange(fresh.device, VK_NULL_HANDLE);
         r.physical = fresh.physical;
+        r.getAddress = fresh.getAddress;
         r.queue = fresh.queue;
     }
     r.recording = nullptr;
@@ -1144,6 +1252,36 @@ template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION(
     }
 }
 } // namespace
+
+hipError_t aurora::allocateArgumentRing(ArgumentRing& ring, size_t bytes) {
+    // Called under the queue lock, just before recording an indirect launch.
+    bool limited = false;
+    return runtime().createBuffer(nullptr, bytes, hipMemoryTypeHost, 0, nullptr, limited, true, &ring);
+}
+void* aurora::hostMapping(const void* ptr) {
+    void* mapping = nullptr;
+    locked([&](Runtime& r) {
+        mapping = r.find(ptr).host();
+        return hipSuccess;
+    });
+    return mapping;
+}
+
+static uint64_t deviceAddressLocked(Runtime& r, const void* ptr) {
+    if (!ptr) return 0;
+    if (aurora::resolveVmm(ptr, 1, false)) return 0;
+    auto s = r.find(ptr);
+    return s.alloc && s.alloc->deviceAddress ? s.alloc->deviceAddress + s.offset : uintptr_t(ptr);
+}
+uint64_t aurora::deviceAddress(const void* ptr) {
+    if (!ptr) return 0;
+    uint64_t address = 0;
+    locked([&](Runtime& r) {
+        address = deviceAddressLocked(r, ptr);
+        return hipSuccess;
+    });
+    return address;
+}
 
 int auroraHasHalf() { return runtime().status == hipSuccess && runtime().hasHalf; }
 hipError_t hipInit(unsigned flags) {
@@ -1516,6 +1654,12 @@ hipError_t release(void* ptr, bool host, bool vmm = false) {
     });
 }
 } // namespace
+hipError_t aurora::allocateVmm(void** ptr, size_t bytes) {
+    // A reservation can gain host access after creation via hipMemSetAccess.
+    return locked([&](Runtime& r) {
+        return r.allocate(ptr, bytes, hipMemoryTypeDevice, 0, nullptr, true);
+    });
+}
 hipError_t hipMalloc(void** ptr, size_t bytes) {
     return allocate(ptr, bytes, hipMemoryTypeDevice, 0);
 }
@@ -1748,13 +1892,12 @@ hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned flags) {
     if (!ptr || !bytes || bytes > UINTPTR_MAX - base || (flags & ~allowed))
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
-        auto next = r.allocations.lower_bound(base);
-        if ((next != r.allocations.end() && next->first < base + bytes) || r.find(ptr).alloc)
-            return hipErrorHostMemoryAlreadyRegistered;
+        if (r.overlaps(base, bytes)) return hipErrorHostMemoryAlreadyRegistered;
         void* mapped{};
         if (auto rc = r.allocate(&mapped, bytes, hipMemoryTypeHost, flags)) return rc;
         auto node = r.allocations.extract(reinterpret_cast<uintptr_t>(mapped));
-        node.key() = base;
+        node.key() = node.mapped()->key = base;
+        r.resetAddresses.erase(base);
         node.mapped()->staging = mapped;
         node.mapped()->data = ptr;
         r.allocations.insert(std::move(node));
@@ -1847,7 +1990,7 @@ hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attr
             case HIP_POINTER_ATTRIBUTE_BUFFER_ID: return emit(unsigned(a->id));
             case HIP_POINTER_ATTRIBUTE_IS_MANAGED: return emit(a->type == hipMemoryTypeManaged);
             case HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL: return emit(0);
-            case HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR: return emit(a->data);
+            case HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR: return emit(reinterpret_cast<void*>(a->key));
             case HIP_POINTER_ATTRIBUTE_RANGE_SIZE:
                 if (a->size > UINT32_MAX) return hipErrorNotSupported;
                 return emit(unsigned(a->size));
@@ -1923,7 +2066,7 @@ hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
         if (!a)
             return hipErrorNotFound;
         if (base)
-            *base = a->data;
+            *base = reinterpret_cast<void*>(a->key);
         if (size)
             *size = a->size;
         return hipSuccess;
@@ -2101,8 +2244,8 @@ hipError_t hipMemRangeGetAttribute(void* data, size_t size, hipMemRangeAttribute
 }
 
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags) {
-    // Mapped coherent allocations already expose identical addresses to the
-    // host and kernel wrappers. Host access still requires completion.
+    // Keep the CPU mapping as the HIP pointer. Wrappers translate it when
+    // packing physical shader addresses. Host access still requires completion.
     if (flags != hipMemAttachGlobal && flags != hipMemAttachHost)
         return record(hipErrorInvalidValue);
     return allocate(ptr, bytes, hipMemoryTypeManaged, flags);
@@ -2247,7 +2390,7 @@ struct Volume {
         end = span.offset + (pos.z + e.depth - 1) * slice + tail;
         size_t start = pos.z * slice + row;
         span.offset += start;
-        data = static_cast<char*>(p.ptr) + start;
+        data = span.alloc ? span.host() : static_cast<char*>(p.ptr) + start;
         return true;
     }
     bool aligned(hipExtent e) const {
@@ -2323,7 +2466,7 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
                 if (!fill) cmd.params = std::make_shared<NodeParams>(p);
                 else if (e.depth == 1 || e.height == p.dstPtr.ysize)
                     cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
-                        d.data, 1, e.height * e.depth, d.pitch, unsigned(value) & 255u, e.width});
+                        reinterpret_cast<void*>(d.span.alloc->key + d.span.offset), 1, e.height * e.depth, d.pitch, unsigned(value) & 255u, e.width});
                 r.capture->data->remember(cmd, d.span.alloc);
                 if (!fill) r.capture->data->remember(r.capture->data->commands.back(), s.span.alloc);
                 return hipSuccess;
@@ -2483,8 +2626,7 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
         if (auto e = aurora::synchronize(r.device))
             return e;
         for (size_t row = 0; row < height; ++row)
-            copyRow(static_cast<char*>(dst) + row * dpitch,
-                    static_cast<const char*>(src) + row * spitch, width, s.alloc);
+            copyRow(d.host(dst) + row * dpitch, s.host(src) + row * spitch, width, s.alloc);
         return hipSuccess;
     });
 }
@@ -2666,10 +2808,11 @@ hipError_t allocateSymbol(Runtime& r, void*& out, size_t bytes, const void* init
     void* data{};
     if (auto rc = r.allocate(&data, bytes, type, type == hipMemoryTypeManaged ? hipMemAttachGlobal : 0))
         return rc;
-    r.allocations.at(reinterpret_cast<uintptr_t>(data))->symbol = true;
+    auto* a = r.find(data).alloc;
+    a->symbol = true;
     // No submission can reference this fresh coherent mapping yet.
-    if (init) std::memcpy(data, init, bytes);
-    else std::memset(data, 0, bytes);
+    if (init) std::memcpy(a->data, init, bytes);
+    else std::memset(a->data, 0, bytes);
     out = data;
     return hipSuccess;
 }
@@ -3023,6 +3166,57 @@ static hipError_t recordEvent(Runtime& r, hipStream_t stream, hipEvent_t event) 
     return hipSuccess;
 }
 
+static hipError_t checkLaunch(Runtime& r, Graph* capture, size_t staticBytes, size_t shared,
+                              bool dynamic, bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
+                              hipEvent_t start, hipEvent_t stop) {
+    if ((start && !r.events.count(start)) || (stop && !r.events.count(stop)))
+        return hipErrorInvalidResourceHandle;
+    if (capture && (start || stop)) return hipErrorStreamCaptureUnsupported;
+    if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
+        return hipErrorNotSupported;
+    if (needsHalf && !r.hasHalf)
+        return hipErrorNotSupported;
+    if (shared && !dynamic)
+        return hipErrorNotSupported;
+    const size_t limit = r.props.limits.maxComputeSharedMemorySize;
+    if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
+        shared > limit - staticBytes)
+        return hipErrorInvalidConfiguration;
+    return hipSuccess;
+}
+
+static hipError_t prepareLaunch(Runtime& r, const std::vector<Allocation*>& staged,
+                                const std::vector<aurora::TextureCopy>& textures) {
+    for (auto a : staged) std::memcpy(a->staging, a->data, a->size);
+    // Linear and pitched textures sample a copy taken in stream order.
+    for (auto t : textures) {
+        if (auto rc = aurora::resolveVmm(t.source, 1, false)) return rc;
+        auto src = r.find(t.source), dst = r.find(t.texels);
+        if (!src.alloc || !dst.alloc) return hipErrorInvalidDevicePointer;
+        if (src.remaining < t.width) t.width = src.remaining, t.height = 1;
+        t.height = std::min(t.height, (src.remaining - t.width) / t.sourcePitch + 1);
+        if (src.alloc->staging) {
+            if (auto rc = aurora::synchronize(r.device)) return rc;
+            std::memcpy(src.alloc->staging, src.alloc->data, src.alloc->size);
+        }
+        if (auto rc = aurora::transfer(r.device, r.queue, r.family, dst.alloc->buffer, dst.offset,
+                                       src.alloc->buffer, src.offset, t.width, 0, t.height,
+                                       t.pitch, t.sourcePitch))
+            return rc;
+    }
+    return hipSuccess;
+}
+
+static hipError_t finishLaunch(Runtime& r, const std::vector<Allocation*>& staged) {
+    if (!staged.empty()) {
+        if (auto rc = aurora::synchronize(r.device)) return rc;
+        for (auto a : staged)
+            if (!(a->allocationFlags & hipHostRegisterReadOnly))
+                std::memcpy(a->data, a->staging, a->size);
+    }
+    return hipSuccess;
+}
+
 static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
@@ -3031,19 +3225,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                           uint32_t vec2Mask, uint32_t vec4Mask, uint32_t nullMask,
                           const aurora::KernelRegistration* entry = nullptr,
                           hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
-    if ((start && !r.events.count(start)) || (stop && !r.events.count(stop)))
-        return hipErrorInvalidResourceHandle;
-    if (capture && (start || stop)) return hipErrorStreamCaptureUnsupported;
-    if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
-        return hipErrorNotSupported;
-    if ((needsHalf || halfMask) && !r.hasHalf)
-        return hipErrorNotSupported;
-    if (shared && !dynamic)
-        return hipErrorNotSupported;
-    const size_t limit = r.props.limits.maxComputeSharedMemorySize;
-    if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
-        shared > limit - staticBytes)
-        return hipErrorInvalidConfiguration;
+    if (auto rc = checkLaunch(r, capture, staticBytes, shared, dynamic, needsHalf || halfMask,
+                              subgroupOps, minWarpSize, start, stop)) return rc;
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
     if (capture) refs.reserve(pointers.size());
     std::vector<Allocation*> staged;
@@ -3093,7 +3276,7 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         }
         if (range > r.props.limits.maxStorageBufferRange)
             return hipErrorNotSupported;
-        if (capture) refs.emplace_back(reinterpret_cast<uintptr_t>(s.alloc->data), s.alloc->id);
+        if (capture) refs.emplace_back(s.alloc->key, s.alloc->id);
         buffers.push_back({s.alloc->buffer, s.offset - prefix, range});
     }
     if (capture) {
@@ -3143,33 +3326,12 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
             return rc;
         if (auto rc = recordEvent(r, stream, start)) return rc;
     }
-    for (auto a : staged) std::memcpy(a->staging, a->data, a->size);
-    // Linear and pitched textures sample a copy taken in stream order.
-    for (auto& t : textures) {
-        if (auto rc = aurora::resolveVmm(t.source, 1, false)) return rc;
-        auto src = r.find(t.source), dst = r.find(t.texels);
-        if (!src.alloc || !dst.alloc) return hipErrorInvalidDevicePointer;
-        if (src.remaining < t.width) t.width = src.remaining, t.height = 1;
-        t.height = std::min(t.height, (src.remaining - t.width) / t.sourcePitch + 1);
-        if (src.alloc->staging) {
-            if (auto rc = aurora::synchronize(r.device)) return rc;
-            std::memcpy(src.alloc->staging, src.alloc->data, src.alloc->size);
-        }
-        if (auto rc = aurora::transfer(r.device, r.queue, r.family, dst.alloc->buffer, dst.offset,
-                                       src.alloc->buffer, src.offset, t.width, 0, t.height,
-                                       t.pitch, t.sourcePitch))
-            return rc;
-    }
+    if (auto rc = prepareLaunch(r, staged, textures)) return rc;
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
                            bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
     if (result) return result;
     r.mark(stream);
-    if (!staged.empty()) {
-        if (auto rc = aurora::synchronize(r.device)) return rc;
-        for (auto a : staged)
-            if (!(a->allocationFlags & hipHostRegisterReadOnly))
-                std::memcpy(a->data, a->staging, a->size);
-    }
+    if (auto rc = finishLaunch(r, staged)) return rc;
     return stop ? recordEvent(r, stream, stop) : hipSuccess;
 }
 
@@ -3191,6 +3353,183 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
     });
 }
 
+static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared,
+                                  hipStream_t stream, const uint32_t* code, size_t bytes,
+                                  const void* argData, size_t argBytes, const void* const* tracked,
+                                  size_t count, size_t staticBytes, bool dynamic, bool indirect,
+                                  bool needsHalf, bool needsDouble, bool needsAtomics64,
+                                  uint32_t subgroupOps, uint32_t minWarpSize, hipEvent_t start,
+                                  hipEvent_t stop, const aurora::KernelRegistration* entry = nullptr) {
+    if (!r.hasBda || (needsDouble && !r.hasDouble) ||
+        (needsAtomics64 && !(r.bufferAtomics64 && r.sharedAtomics64))) return hipErrorNotSupported;
+    if ((argBytes && !argData) || (count && !tracked)) return hipErrorInvalidValue;
+    if (auto rc = checkLaunch(r, capture, staticBytes, shared, dynamic, needsHalf,
+                              subgroupOps, minWarpSize, start, stop)) return rc;
+    if (auto rc = aurora::validateBda(r.props.limits, grid, block, code, bytes, argBytes, indirect))
+        return rc;
+
+    std::vector<Allocation*> staged;
+    std::vector<aurora::TextureCopy> textures;
+    std::vector<std::pair<uintptr_t, uint64_t>> refs;
+    for (size_t i = 0; i < count; ++i) {
+        auto ptr = tracked[i];
+        if (!ptr) continue;
+        if (auto rc = aurora::resolveVmm(ptr, 1, false)) return rc;
+        auto* a = r.find(ptr).alloc;
+        if (!a) return hipErrorInvalidDevicePointer;
+        if (capture) refs.emplace_back(a->key, a->id);
+        if (a->staging) staged.push_back(a);
+        aurora::TextureCopy texture;
+        if (aurora::textureCopy(ptr, texture)) {
+            if (capture) {
+                if (auto rc = aurora::resolveVmm(texture.source, 1, false)) return rc;
+                auto* src = r.find(texture.source).alloc;
+                if (!src) return hipErrorInvalidDevicePointer;
+                refs.emplace_back(src->key, src->id);
+            }
+            textures.push_back(texture);
+        }
+    }
+    if (capture) {
+        std::shared_ptr<const NodeParams> params;
+        {
+            auto& table = registry();
+            std::unique_lock lock(table.mutex, std::defer_lock);
+            if (!entry) {
+                lock.lock();
+                entry = table.head;
+                while (entry && (!entry->info.bda || entry->info.code != code)) entry = entry->next;
+            }
+            if (entry) {
+                const auto& k = entry->info;
+                if (argBytes != k.argBytes || (k.argSpecCount && !k.argSpecs) ||
+                    (k.ptrPatchCount && !k.ptrPatches)) return hipErrorInvalidValue;
+                size_t required = size_t(k.ptrPatchCount) + k.symbolCount;
+                for (uint32_t i = 0; i < k.argSpecCount; ++i) {
+                    const auto& spec = k.argSpecs[i];
+                    if (!spec.size || spec.offset > argBytes || spec.size > argBytes - spec.offset ||
+                        (spec.kind && spec.size != 8)) return hipErrorInvalidValue;
+                    required += spec.kind != 0;
+                }
+                for (uint32_t i = 0; i < k.ptrPatchCount; ++i)
+                    if (argBytes < 8 || k.ptrPatches[i].offset > argBytes - 8) return hipErrorInvalidValue;
+                if (required > count) return hipErrorInvalidValue;
+                params = std::make_shared<NodeParams>(std::in_place_type<KernelParams>,
+                                                       *entry, grid, block, shared, argData, tracked);
+            }
+        }
+        std::vector<uint32_t> words(code, code + bytes / 4);
+        std::vector<unsigned char> args(argBytes);
+        if (argBytes) std::memcpy(args.data(), argData, argBytes);
+        // Replay allocates its own batch slot. Neither a wrapper's stack nor
+        // the original recording's ring is live at graph execution time.
+        auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel,
+            [grid, block, shared, indirect, words = std::move(words), args = std::move(args),
+             staged = std::move(staged), textures = std::move(textures)](Runtime& ctx) {
+                if (auto rc = prepareLaunch(ctx, staged, textures)) return rc;
+                if (auto rc = aurora::dispatchBda(ctx.device, ctx.queue, ctx.family, ctx.props.limits,
+                        grid, block, words.data(), words.size() * 4, args.data(), args.size(),
+                        indirect, shared / 4)) return rc;
+                return finishLaunch(ctx, staged);
+            });
+        cmd.params = std::move(params);
+        capture->allocations.insert(refs.begin(), refs.end());
+        cmd.refs = std::move(refs);
+        return hipSuccess;
+    }
+    if (start) {
+        if (auto rc = recordEvent(r, stream, start)) return rc;
+    }
+    if (auto rc = prepareLaunch(r, staged, textures)) return rc;
+    if (auto rc = aurora::dispatchBda(r.device, r.queue, r.family, r.props.limits, grid, block,
+                                     code, bytes, argData, argBytes, indirect, shared / 4)) return rc;
+    r.mark(stream);
+    if (auto rc = finishLaunch(r, staged)) return rc;
+    return stop ? recordEvent(r, stream, stop) : hipSuccess;
+}
+
+hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
+                             const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
+                             const void* const* tracked, size_t count, size_t staticBytes, bool dynamic,
+                             bool indirect, bool needsHalf, bool needsDouble, bool needsAtomics64,
+                             uint32_t subgroupOps, uint32_t minWarpSize, hipEvent_t start, hipEvent_t stop) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        return launchBdaLocked(r, r.capture ? r.capture->data.get() : nullptr, grid, block, shared,
+                               stream, code, bytes, argData, argBytes, tracked, count, staticBytes,
+                               dynamic, indirect, needsHalf, needsDouble, needsAtomics64,
+                               subgroupOps, minWarpSize, start, stop);
+    });
+}
+
+// The module and registered-function entry points share one packing ABI.
+// Module globals are already allocated. Registered globals use shadow keys.
+static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& k, dim3 grid,
+                          dim3 block, size_t shared, hipStream_t stream, void** args, void** extra,
+                          hipEvent_t start, hipEvent_t stop, const aurora::KernelRegistration* entry) {
+    if (!r.hasBda) return hipErrorNotSupported;
+    if ((args && extra) || (!args && !extra && k.argSpecCount) || (k.argSpecCount && !k.argSpecs) ||
+        (k.ptrPatchCount && !k.ptrPatches) || (k.symbolCount && (!k.symbols || !k.symbolOffsets)))
+        return hipErrorInvalidValue;
+    const unsigned char* buffer = nullptr;
+    size_t size = 0;
+    if (auto rc = aurora::packedArguments(extra, buffer, size)) return rc;
+    std::vector<unsigned char> data(k.argBytes);
+    std::vector<const void*> tracked;
+    auto patch = [&](uint32_t offset) {
+        const void* ptr;
+        std::memcpy(&ptr, data.data() + offset, sizeof(ptr));
+        tracked.push_back(ptr);
+        uint64_t address = deviceAddressLocked(r, ptr);
+        std::memcpy(data.data() + offset, &address, sizeof(address));
+    };
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < k.argSpecCount; ++i) {
+        auto spec = k.argSpecs[i];
+        if (!spec.size || spec.offset > k.argBytes || spec.size > k.argBytes - spec.offset ||
+            (spec.kind && (spec.kind != 1 || spec.size != 8)) ||
+            (buffer && (spec.offset > size || spec.size > size - spec.offset))) return hipErrorInvalidValue;
+        const void* src = buffer ? buffer + spec.offset : args[i];
+        if (!src) return hipErrorInvalidValue;
+        std::memcpy(data.data() + spec.offset, src, spec.size);
+        if (spec.kind) patch(spec.offset);
+        while (next < k.ptrPatchCount && k.ptrPatches[next].offset < spec.offset + spec.size) {
+            auto offset = k.ptrPatches[next++].offset;
+            if (spec.kind || offset < spec.offset || spec.offset + spec.size - offset < 8)
+                return hipErrorInvalidValue;
+            patch(offset);
+        }
+    }
+    if (next != k.ptrPatchCount) return hipErrorInvalidValue;
+    for (uint32_t i = 0; i < k.symbolCount; ++i) {
+        auto offset = k.symbolOffsets[i];
+        if (offset > k.argBytes || k.argBytes - offset < 8) return hipErrorInvalidValue;
+        const void* ptr = k.symbols[i];
+        if (entry) {
+            void* resolved;
+            if (auto rc = resolveSymbol(r, ptr, resolved)) return rc;
+            ptr = resolved;
+        } else if (auto image = aurora::boundTexture(ptr)) ptr = image;
+        std::memcpy(data.data() + offset, &ptr, sizeof(ptr));
+        patch(offset);
+    }
+    return launchBdaLocked(r, capture, grid, block, shared, stream, k.code, k.bytes,
+                           data.data(), data.size(), tracked.data(), tracked.size(), k.staticBytes,
+                           k.dynamic, k.indirectArgs, k.needsHalf, k.needsDouble, k.needsAtomics64,
+                           k.subgroupOps, k.minWarpSize, start, stop, entry);
+}
+
+hipError_t aurora::launchModuleBda(const KernelInfo& k, dim3 grid, dim3 block, size_t shared,
+                                   hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        return packBda(r, r.capture ? r.capture->data.get() : nullptr, k, grid, block, shared,
+                       stream, args, extra, start, stop, nullptr);
+    });
+}
+
 namespace {
 hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid, dim3 block,
                          void** args, size_t shared, hipStream_t stream,
@@ -3206,6 +3545,9 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     const auto& k = entry->info;
     if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads))
         return hipErrorInvalidConfiguration;
+    if (k.bda)
+        return packBda(r, capture, k, grid, block, shared, stream, args, extra, start, stop, entry);
+    if (extra && !handle) return hipErrorNotSupported;
     std::vector<const void*> pointers;
     std::vector<uint32_t> scalars;
     if (auto rc = aurora::decodeArguments(k.layout, args, extra, pointers, scalars)) return rc;
@@ -3409,6 +3751,7 @@ hipError_t hipExtMallocWithFlags(void** ptr, size_t bytes, unsigned flags) {
 
 namespace {
 struct StreamValue {
+    Allocation* allocation;
     void* address;
     uint64_t value, mask;
     unsigned flags;
@@ -3447,12 +3790,13 @@ hipError_t decodeValues(Runtime& r, unsigned count, const hipStreamBatchMemOpPar
             return hipErrorInvalidValue;
         auto& arg = wait ? params[i].waitValue : params[i].writeValue;
         unsigned width = wide ? 8 : 4;
-        if (uintptr_t(arg.address) % width || r.find(arg.address).remaining < width)
+        auto span = r.find(arg.address);
+        if (uintptr_t(arg.address) % width || span.remaining < width)
             return hipErrorInvalidValue;
         if (wait ? arg.flags > hipStreamWaitValueNor :
             arg.flags && arg.flags != hipExtStreamWriteValueIncrement &&
                          arg.flags != hipExtStreamWriteValueDecrement) return hipErrorInvalidValue;
-        ops.push_back({arg.address, wide ? arg.value64 : arg.value, mask, arg.flags, wait, wide});
+        ops.push_back({span.alloc, span.host(), wide ? arg.value64 : arg.value, mask, arg.flags, wait, wide});
         writesOnly &= !wait;
     }
     return hipSuccess;
@@ -3462,7 +3806,7 @@ hipError_t enqueueValues(Runtime& r, hipStream_t stream, const std::shared_ptr<S
         for (auto& op : *static_cast<StreamValues*>(data)) op.run();
     };
     if (auto rc = aurora::enqueueHost(r.device, r.queue, {run, ops.get()}, nullptr, stream, ops)) return rc;
-    for (auto& op : *ops) r.find(op.address).alloc->signalUse = aurora::submitted();
+    for (auto& op : *ops) op.allocation->signalUse = aurora::submitted();
     return hipSuccess;
 }
 hipError_t streamValues(hipStream_t stream, unsigned count, const hipStreamBatchMemOpParams* params,
@@ -3601,15 +3945,13 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
             p.dstPtr = make_hipPitchedPtr(dst, dpitch, width, height);
             p.extent = make_hipExtent(width, height, 1);
             p.kind = kind;
-            prepareHostCopy(graph, cmd, p, {d, static_cast<char*>(dst), dpitch},
-                            {s, static_cast<char*>(p.srcPtr.ptr), spitch});
+            prepareHostCopy(graph, cmd, p, {d, d.host(dst), dpitch}, {s, s.host(src), spitch});
             return hipSuccess;
         }
         if (auto e = aurora::synchronize(r.device))
             return e;
         for (size_t row = 0; row < height; ++row)
-            copyRow(static_cast<char*>(dst) + row * dpitch,
-                    static_cast<const char*>(src) + row * spitch, width, s.alloc);
+            copyRow(d.host(dst) + row * dpitch, s.host(src) + row * spitch, width, s.alloc);
         return hipSuccess;
     });
 }
@@ -3706,7 +4048,7 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
             cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
                 dst, sizeof(T), height, pitch, unsigned(value), count});
             graph.remember(cmd, d.alloc);
-            prepareHostFill(cmd, static_cast<char*>(dst), pitch, width, height, word);
+            prepareHostFill(cmd, d.host(), pitch, width, height, word);
             return hipSuccess;
         }
         if (!async) {
@@ -3714,7 +4056,7 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
         }
         if (auto e = aurora::synchronize(r.device)) return e;
         for (size_t row = 0; row < height; ++row) {
-            char* ptr = static_cast<char*>(dst) + row * pitch;
+            char* ptr = d.host() + row * pitch;
             if constexpr (sizeof(T) == 1)
                 std::memset(ptr, value, width);
             else
@@ -4853,9 +5195,8 @@ hipError_t readParams(hipGraphNode_t node, hipGraphNodeType kind, T* out) {
 static auto prepareKernel(const hipKernelNodeParams* params) {
     return [params](Runtime& r, Graph& inputs, Command& command) {
         if (!params) return hipErrorInvalidValue;
-        if (params->extra) return hipErrorNotSupported;
         auto rc = launchAddress(r, &inputs, params->func, params->gridDim, params->blockDim,
-                                params->kernelParams, params->sharedMemBytes, nullptr);
+                                params->kernelParams, params->sharedMemBytes, nullptr, nullptr, params->extra);
         if (rc == hipSuccess) command = std::move(inputs.commands.front());
         return rc;
     };
@@ -4884,7 +5225,7 @@ static auto prepareMemset(const hipMemsetParams* params) {
         command.params = std::make_shared<NodeParams>(p);
         inputs.remember(command, d.alloc);
         if (d.alloc->staging || ((bytes | pitch | d.offset) & 3)) {
-            prepareHostFill(command, static_cast<char*>(p.dst), pitch, bytes, p.height, word);
+            prepareHostFill(command, d.host(), pitch, bytes, p.height, word);
             return hipSuccess;
         }
         command.run = [=](Runtime& ctx) {
@@ -5137,7 +5478,7 @@ static auto prepareBatch(const hipBatchMemOpNodeParams* params) {
         bool writesOnly;
         if (auto rc = decodeValues(r, params->count, params->paramArray, UINT64_MAX, *ops, writesOnly)) return rc;
         command.params = std::make_shared<NodeParams>(std::in_place_type<BatchParams>, *params);
-        for (auto& op : *ops) inputs.remember(command, r.find(op.address).alloc);
+        for (auto& op : *ops) inputs.remember(command, op.allocation);
         command.run = [ops](Runtime& ctx) { return enqueueValues(ctx, nullptr, ops); };
         return hipSuccess;
     };

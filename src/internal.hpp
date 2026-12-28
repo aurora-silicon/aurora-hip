@@ -6,6 +6,11 @@
 
 namespace aurora {
 hipError_t recordError(hipError_t error);
+void* hostMapping(const void* devPtr);
+hipError_t allocateVmm(void** ptr, size_t bytes);
+hipError_t packedArguments(void** extra, const unsigned char*& buffer, size_t& size);
+hipError_t launchModuleBda(const KernelInfo& k, dim3 grid, dim3 block, size_t shared,
+                           hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop);
 hipError_t decodeArguments(const char* layout, void** args, void** extra,
                            std::vector<const void*>& pointers, std::vector<uint32_t>& scalars);
 hipError_t launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
@@ -53,6 +58,19 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
                     size_t spitch, size_t depth = 1, size_t dslice = 0, size_t sslice = 0);
+// A batch owns the mapped argument storage until its fence retires.
+struct ArgumentRing {
+    std::shared_ptr<void> mapping;
+    VkDeviceAddress address{};
+    size_t capacity{}, used{};
+};
+hipError_t allocateArgumentRing(ArgumentRing& ring, size_t bytes);
+hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                       const uint32_t* code, size_t bytes, size_t argBytes, bool indirect);
+hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
+                       const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
+                       const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
+                       bool indirect, uint32_t dynamicWords);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,
