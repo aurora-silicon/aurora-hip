@@ -94,6 +94,25 @@ python3 examples/triton_softmax.py --export build-shared/softmax.bundle
 build-shared/triton_softmax build-shared/softmax.bundle
 ```
 
+## Masked RMS normalization
+
+[The RMSNorm and ReLU kernel](../examples/triton_rmsnorm.py) loads up to
+128 half values per row. Masked lanes contribute zero to the squared sum.
+The kernel divides by the actual column count, computes a reciprocal
+square root in FP32 and uses `tl.where` to clamp negative values to zero.
+The [native client](../examples/triton_rmsnorm.cpp) checks four row widths,
+including an odd FP16 allocation offset, zero rows and small values.
+
+```sh
+python3 examples/triton_rmsnorm.py --export build-shared/rms.bundle
+build-shared/triton_rmsnorm build-shared/rms.bundle
+```
+
+FP32 math lowering covers exponential and logarithm in natural and
+base-two forms, square root and reciprocal square root. The adapter also
+accepts integer-to-FP32 conversions and numeric selection with supported
+comparisons. The launcher still requires one invocation per block element.
+
 ## Limits
 
 Use `aurora_triton.Kernel` explicitly. The adapter does not install a

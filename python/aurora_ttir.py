@@ -16,6 +16,10 @@ from triton.compiler import ASTSource
 _TYPES = {'fp32': 'float', 'i32': 'int', 'u32': 'unsigned'}
 _POINTER_TYPES = {**_TYPES, 'fp16': '__half'}
 _LOCAL_TYPES = {'f16': '__half', 'f32': 'float', 'i32': 'int'}
+_MATH = {
+    'math.exp': 'expf', 'math.rsqrt': 'rsqrtf', 'math.sqrt': 'sqrtf',
+    'math.exp2': 'exp2f', 'math.log': 'logf', 'math.log2': 'log2f',
+}
 _BINARY = {
     'arith.addi': '+', 'arith.subi': '-', 'arith.muli': '*',
     'arith.addf': '+', 'arith.subf': '-', 'arith.mulf': '*', 'arith.divf': '/',
@@ -182,8 +186,8 @@ def _emit(module, runtime):
             value = 'int(blockIdx.x)'
         elif name == 'tt.reduce':
             value = _reduce(lines, op, bodies[op.get_region(0).id()], args[0], kind, block, tmp)
-        elif name == 'math.exp' and kind == 'f32':
-            lines.append(f'    float {tmp} = expf({args[0]});')
+        elif name in _MATH and kind == 'f32':
+            lines.append(f'    float {tmp} = {_MATH[name]}({args[0]});')
             value = tmp
         elif name == 'tt.make_range':
             if op.get_int_attr('start') != 0:
@@ -200,6 +204,21 @@ def _emit(module, runtime):
             base, offset = args
             index = f'({base.index}) + ({offset})' if base.index else offset
             value = _Pointer(base.name, base.element, index)
+        elif name == 'arith.cmpf':
+            # MLIR ordered comparisons and unordered not-equal match C++
+            # relational operators, including their behavior for NaNs.
+            predicate = op.get_int_attr('predicate')
+            relation = {1: '==', 2: '>', 3: '>=', 4: '<', 5: '<=', 13: '!='}.get(predicate)
+            if relation is None:
+                raise ValueError(f'unsupported TTIR floating predicate {predicate}')
+            value = f'({args[0]} {relation} {args[1]})'
+        elif name == 'arith.select' and kind in _LOCAL_TYPES:
+            lines.append(f'    {_LOCAL_TYPES[kind]} {tmp} = {args[0]} ? {args[1]} : {args[2]};')
+            value = tmp
+        elif name in ('arith.sitofp', 'arith.uitofp') and kind == 'f32':
+            arg = args[0] if name == 'arith.sitofp' else f'unsigned({args[0]})'
+            lines.append(f'    float {tmp} = float({arg});')
+            value = tmp
         elif name == 'arith.cmpi':
             predicate = op.get_int_attr('predicate')
             if predicate not in range(10):

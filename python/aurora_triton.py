@@ -1,4 +1,4 @@
-"""Explicit adapter from a pointwise Triton JIT function to Aurora Vulkan."""
+"""Explicit adapter from a one-dimensional Triton JIT function to Aurora Vulkan."""
 import ctypes as c
 from contextlib import ExitStack
 import operator

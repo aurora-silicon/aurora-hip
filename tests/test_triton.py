@@ -5,6 +5,11 @@ import triton
 import triton.language as tl
 from aurora_triton import Kernel, has_half
 from aurora_ttir import lower
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+from triton_rmsnorm import rms_relu
 
 
 @triton.jit
@@ -60,6 +65,13 @@ def centered(x, out, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     a = tl.load(x + i)
     tl.store(out + i, a - tl.min(a, axis=0))
+
+
+@triton.jit
+def transcendental(x, out, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    a = tl.load(x + i)
+    tl.store(out + i, tl.sqrt(a) + tl.log(a) + tl.log2(a) + tl.exp2(a))
 
 
 @triton.jit
@@ -174,6 +186,32 @@ class TestTriton(unittest.TestCase):
         np.testing.assert_array_equal(out, x - x.min(axis=1, keepdims=True))
         with self.assertRaisesRegex(ValueError, 'unsupported TTIR reduction'):
             lower(unsupported_product, sig, {'BLOCK': 64})
+
+    def test_masked_rms_relu(self):
+        for kind, dtype in [('fp32', np.float32), ('fp16', np.float16)]:
+            if kind == 'fp16' and not has_half():
+                continue
+            sig = dict(x='*' + kind, out='*fp32', cols='i32', BLOCK='constexpr')
+            with Kernel(rms_relu, sig, {'BLOCK': 128}) as kernel:
+                for cols in (1, 17, 97, 128):
+                    x = np.random.default_rng(27).normal(size=(13, cols)).astype(dtype)
+                    x[0] = 0
+                    expected = x.astype(np.float64)
+                    expected /= np.sqrt(np.mean(expected**2, axis=1, keepdims=True) + 1.e-5)
+                    y = np.full(x.size + 1, -3, np.float32)
+                    kernel.run(len(x), x, y, cols)
+                    np.testing.assert_allclose(y[:-1], np.maximum(expected, 0).ravel(),
+                                               atol=1.e-6, rtol=2.e-6)
+                    self.assertEqual(y[-1], -3)
+
+    def test_math(self):
+        sig = dict(x='*fp32', out='*fp32', BLOCK='constexpr')
+        x = np.linspace(0.125, 4, 64, dtype=np.float32)
+        y = np.zeros_like(x)
+        with Kernel(transcendental, sig, {'BLOCK': 64}) as kernel:
+            kernel.run(1, x, y)
+        expected = np.sqrt(x) + np.log(x) + np.log2(x) + np.exp2(x)
+        np.testing.assert_allclose(y, expected, atol=2.e-6, rtol=2.e-6)
 
     def test_unsupported_axis(self):
         sig = dict(x='*i32', BLOCK='constexpr')
