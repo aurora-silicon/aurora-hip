@@ -32,6 +32,7 @@ ctest --test-dir build --output-on-failure
 ./build/intervals
 ./build/voxelize
 ./build/normalize
+./build/channel_gate
 ./build/token_norm
 ./build/noise
 ./build/restore
@@ -116,6 +117,9 @@ It checks every circular shift against a direct spatial calculation.
   [rocSOLVER](docs/rocsolver.md) for selected FP32 factorizations and solves.
   See [signal restoration](examples/restore.cpp) and [sampled recommendations](examples/recommend.cpp).
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
+  The [mapped decoder](docs/mapped_attention.md) trains a causal transformer
+  block with rotary embeddings and grouped-query attention on the GPU.
+  It needs NumPy and the shared libraries.
 
 ## Scope
 

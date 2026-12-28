@@ -383,3 +383,8 @@ it in an empty temporary directory on the destination machine and run
 `./run` there. The destination needs a compatible Vulkan driver, Python
 and NumPy. It needs no HIP compiler, PyTorch or system library changes.
 Remove the temporary directory after the checks.
+
+See [normalization and activation gradients](mapped_norm.md) and the
+[mapped attention guide](mapped_attention.md) for a complete captured
+training step. The portable mapped suite runs the decoder after the
+unit tests.
