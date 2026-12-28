@@ -138,3 +138,23 @@ second fixture validates the exact exported words for Vulkan 1.1 and
 checks FP16 and subgroup capabilities against the module metadata
 before the native client loads the file. The RMSNorm client skips
 execution on devices without FP16.
+
+## Reusing mapped buffers
+
+Use `kernel.enqueue(grid, *args)` with [mapped arrays](array.md) for every
+pointer argument. This submits asynchronously without the per-call copies
+of the NumPy launcher. Call `ar.synchronize()` before CPU access.
+The same operations can be captured together with hipBLAS calls.
+
+```python
+with ar.capture() as graph:
+    ar.gemm(a, b, scores)
+    kernel.enqueue(11, scores, out)
+graph.replay()
+ar.synchronize()
+graph.close()
+```
+
+The [integration test](../tests/test_triton.py) changes the inputs between
+three replays and checks results after closing the module and intermediate
+array. As with the copying launcher, provide valid bounds for every access.

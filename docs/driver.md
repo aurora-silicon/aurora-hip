@@ -152,7 +152,7 @@ ctest --test-dir build -R '^native_hip$' --output-on-failure
 ```
 
 This test compiles and runs the vector addition, attention and vector
-component clients without any Aurora headers or libraries. It also
-syntax-checks the rocPRIM and MIOpen clients against the SDK. Their
+component and kernel template clients without any Aurora headers or libraries. It also
+syntax-checks the rocPRIM, MIOpen and captured attention clients against the SDK. Their
 negative tests concern Aurora's own argument checking and are excluded
 from native execution. The Apple GPU runtime has no ROCm SDK dependency.

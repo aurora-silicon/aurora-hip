@@ -56,3 +56,11 @@ block of output features recomputes the row's scores.
 The example assumes positive dimensions, at least as many keys as queries
 in causal mode, finite FP32 dot products and sizes that fit unsigned 32-bit
 indices. It omits dropout, arbitrary masks and gradients.
+
+## Captured library calls
+
+Run `./build/attention_graph` to check [cross-attention](../examples/attention_graph.cpp)
+using two strided batched hipBLAS matrix products and an in-place MIOpen
+softmax. Six heads each process 17 queries and 137 keys with 31 features
+and 23 output channels. This variant stores the score matrix. It reuses
+the captured graph for three inputs and checks each result on the CPU.

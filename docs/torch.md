@@ -174,3 +174,12 @@ convolution, a grouped convolution and a linear layer. Every step compares
 output logits, loss, input and parameter gradients and updated weights to
 eager CPU execution. The test counts calls to the shared libraries and
 checks the final classifier on 30 new examples.
+
+## Softmax
+
+`from aurora_softmax import softmax` exposes `softmax(x, dim, log=False)`
+for nonempty CPU FP32 tensors. The operator folds the dimensions before
+and after the selected axis into batch and spatial dimensions for MIOpen
+channel normalization. The compiler backend also recognizes eligible
+softmax and log-softmax calls. First-order backward uses the saved output
+with MIOpen. Higher derivatives use differentiable PyTorch expressions.

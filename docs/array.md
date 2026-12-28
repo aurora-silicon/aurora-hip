@@ -42,7 +42,7 @@ The second call reads the first result on the GPU. NumPy operations on
 - `Array(shape, dtype=np.float32)` allocates uninitialized row-major storage
   with `hipMallocManaged`. Use positive dimensions, at most 2,147,483,647
   elements and a total allocation within the device's storage buffer limit.
-  Native-endian `np.float16` and `np.float32` are supported.
+  Supported types are native float16, float32, int32 and uint32.
 - `array.numpy()` returns a zero-copy CPU view and does not wait. **Call
   `ar.synchronize()` before reading or writing any array used by queued
   GPU work.** Synchronization waits for the whole device. Do not mutate
@@ -86,3 +86,31 @@ reductions wait for their result and return a Python float.
 [The tests](../tests/test_array.py) check these results against NumPy,
 verify the mapped addresses passed to both GEMM entry points, and retain
 views across wrapper closure and deletion.
+
+## Sharing and replay
+
+`np.from_dlpack(array)` and `torch.from_dlpack(array)` share the CPU
+mapping. Export waits for pending GPU work. The consumer retains the
+allocation and reports a CPU device. Synchronize again before accessing
+that view after later submissions. In addition to the floating point
+types, mapped arrays support native int32 and uint32 for custom kernels.
+
+```python
+with ar.capture() as graph:
+    ar.gemm(a, b, out)
+    ar.scal(0.5, out)
+try:
+    for batch in batches:
+        a.numpy()[:] = batch
+        graph.replay()
+        ar.synchronize()
+        consume(out.numpy())
+finally:
+    graph.close()
+```
+
+Capture records GPU operations without executing them. Allocate arrays
+before capture, avoid nested captures and keep host reads, scalar
+reductions and waits outside the block. Replay uses the default stream.
+The executable retains captured storage even if an intermediate array's
+wrapper closes. Closing the graph releases those references.

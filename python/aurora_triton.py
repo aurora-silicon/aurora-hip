@@ -96,6 +96,33 @@ class Kernel:
     def __exit__(self, *exc):
         self.close()
 
+    def enqueue(self, grid, *args):
+        """Launch asynchronously using only persistent aurora_array.Array pointers."""
+        import aurora_array as ar
+
+        groups = operator.index(grid)
+        if not 0 < groups < 2**32 or len(args) != len(self._kinds):
+            raise ValueError('invalid grid or argument count')
+        with self._lock:
+            if not self._module:
+                raise RuntimeError('kernel is closed')
+            values = []
+            owners = []
+            for kind, arg in zip(self._kinds, args):
+                if kind.startswith('*'):
+                    storage = ar._storage(arg)
+                    if storage.dtype != _DTYPES[kind]:
+                        raise ValueError(f'expected mapped allocation of type {kind}')
+                    owners.append(storage)
+                    values.append(storage.ptr)
+                else:
+                    values.append(_scalar(kind, arg))
+            params = (_P * len(values))(*(c.addressof(v) for v in values))
+            graph = ar._context().capture
+            stream = graph._stream if graph is not None else None
+            _check(self._lib.hipModuleLaunchKernel(self._fn, groups, 1, 1, self.block, 1, 1,
+                                                   0, stream, params, None))
+
     def run(self, grid, *args):
         """Launch a 1D grid against contiguous, writable NumPy arrays."""
         groups = operator.index(grid)

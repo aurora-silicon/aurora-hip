@@ -21,6 +21,7 @@ ctest --test-dir build --output-on-failure
 ./build/vector_add
 ./build/mlp
 ./build/attention
+./build/attention_graph
 tools/hipcc examples/vector_add.hip -o build/add
 ./build/add
 ```
@@ -55,14 +56,14 @@ hipcc examples/mlp.hip -lhipblas -o build/train
   exchange, subtraction, min, max and bitwise updates.
 - [hipBLAS](docs/blas.md) for FP32 vector operations, strided batched GEMV
   and FP16/FP32 matrix products.
-- [MIOpen](docs/miopen.md) for FP32 grouped convolutions and their gradients.
-- [rocPRIM](docs/scan.md) for inclusive and exclusive device-wide integer scans.
-- [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution and gradients.
+- [MIOpen](docs/miopen.md) for FP32 grouped convolutions, softmax and their gradients.
+- [rocPRIM](docs/scan.md) for device-wide scans and reductions.
+- [PyTorch bridge](docs/torch.md) for matrix multiplication, convolution, softmax and gradients.
 - [hipFFT](docs/fft.md) for batched 1D real and complex transforms
   and 2D complex transforms with power-of-two dimensions.
 - [hipRAND](docs/rand.md) for reproducible numerical initialization.
 - [hipSPARSE](docs/sparse.md) for FP32 CSR matrix–vector products.
-- [Mapped NumPy arrays](docs/array.md) with persistent storage shared by the CPU and GPU.
+- [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
 
 ## Scope
 

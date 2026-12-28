@@ -3,6 +3,7 @@
 Call synchronize() before accessing a NumPy view after a GPU operation.
 All writes target caller-owned arrays. No array is uploaded or downloaded.
 """
+from contextlib import contextmanager
 import ctypes as c
 import math
 import operator
@@ -40,6 +41,17 @@ class _Context:
         directory = Path(os.environ.get('AURORA_HIP_BUILD_DIR', default)).resolve()
         runtime = c.CDLL(str(directory / 'libaurora_hip.so'))
         blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
+        ref = c.POINTER(_P)
+        self.stream_create = _bind(runtime, 'hipStreamCreate', ref)
+        self.stream_destroy = _bind(runtime, 'hipStreamDestroy', _P)
+        self.set_stream = _bind(blas, 'hipblasSetStream', _P, _P)
+        self.begin = _bind(runtime, 'hipStreamBeginCapture', _P, _I)
+        self.end = _bind(runtime, 'hipStreamEndCapture', _P, ref)
+        self.instantiate = _bind(runtime, 'hipGraphInstantiate', ref, _P, ref, _P, c.c_size_t)
+        self.graph_free = _bind(runtime, 'hipGraphDestroy', _P)
+        self.exec_free = _bind(runtime, 'hipGraphExecDestroy', _P)
+        self.launch = _bind(runtime, 'hipGraphLaunch', _P, _P)
+        self.capture = None
         self.malloc = _bind(runtime, 'hipMallocManaged', c.POINTER(_P), c.c_size_t, c.c_uint)
         self.free = _bind(runtime, 'hipFree', _P)
         self.sync = _bind(runtime, 'hipDeviceSynchronize')
@@ -107,8 +119,8 @@ class Array:
         if not shape or any(d <= 0 for d in shape) or math.prod(shape) > 2**31 - 1:
             raise ValueError('expected positive dimensions and at most 2**31-1 elements')
         dtype = np.dtype(dtype)
-        if dtype not in (np.float32, np.float16):
-            raise TypeError('expected float32 or float16')
+        if dtype not in (np.float32, np.float16, np.int32, np.uint32):
+            raise TypeError('expected float32, float16, int32 or uint32')
         self._storage = _Storage(shape, dtype)
 
     def _get(self):
@@ -128,6 +140,16 @@ class Array:
         """Return a writable, shared CPU view. No implicit synchronization."""
         return np.asarray(self._get())
 
+    def __dlpack_device__(self):
+        # A coherent host address is a CPU allocation for DLPack consumers.
+        return self.numpy().__dlpack_device__()
+
+    def __dlpack__(self, stream=None, **kwargs):
+        """Finish outstanding work before handing a CPU view to a consumer."""
+        view = self.numpy()
+        synchronize()
+        return view.__dlpack__(stream=stream, **kwargs)
+
     def close(self):
         """Wait for GPU work, then release this reference. Existing views stay valid."""
         if self._storage is not None:
@@ -145,7 +167,11 @@ class Array:
 def _storage(array):
     if not isinstance(array, Array):
         raise TypeError('expected an Aurora Array')
-    return array._get()
+    storage = array._get()
+    graph = _context().capture
+    if graph is not None:
+        graph._refs.add(storage)
+    return storage
 
 
 def _vectors(*arrays):
@@ -223,6 +249,8 @@ def _half(value):
 def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
     """Queue out = alpha * op(a) @ op(b) + beta * out and return out."""
     x, y, z = map(_storage, (a, b, out))
+    if x.dtype not in (np.float16, np.float32):
+        raise TypeError('matrix products require float16 or float32')
     if not x.dtype == y.dtype == z.dtype:
         raise TypeError('matrix dtypes must match')
     if z is x or z is y:
@@ -245,3 +273,66 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False):
             n, m, k, c.byref(scalar(alpha)), y.ptr, y.shape[1], x.ptr, x.shape[1],
             c.byref(scalar(beta)), z.ptr, n)
     return out
+
+
+class Graph:
+    """An executable sequence captured by capture(). Release it with close()."""
+
+    def __init__(self):
+        self._refs = set()
+        self._exec = _P()
+        self._stream = _P()
+        self._release = None
+
+    def replay(self):
+        """Queue the recorded operations on the default stream."""
+        if self._release is None or not self._release.alive:
+            raise RuntimeError('graph is not executable')
+        _context().launch(self._exec, None)
+
+    def close(self):
+        if self._release is not None and self._release.alive:
+            self._release()
+            self._refs.clear()
+
+
+@contextmanager
+def capture():
+    """Record mapped-array launches, retaining their storage until graph.close()."""
+    ctx = _context()
+    if ctx.capture is not None:
+        raise RuntimeError('cannot nest graph captures')
+    graph = Graph()
+    raw = _P()
+    ctx.stream_create(c.byref(graph._stream))
+    try:
+        ctx.set_stream(ctx.handle, graph._stream)
+        try:
+            ctx.begin(graph._stream, 0)
+            ctx.capture = graph
+            try:
+                yield graph
+            except BaseException:
+                # Always end global capture even when the Python body fails.
+                # An invalidated native capture can return an error here.
+                try:
+                    ctx.end(graph._stream, c.byref(raw))
+                except RuntimeError:
+                    pass
+                raise
+            else:
+                ctx.end(graph._stream, c.byref(raw))
+                ctx.instantiate(c.byref(graph._exec), raw, None, None, 0)
+                graph._release = weakref.finalize(graph, ctx.exec_free, graph._exec)
+            finally:
+                ctx.capture = None
+        finally:
+            ctx.set_stream(ctx.handle, None)
+    finally:
+        try:
+            if raw:
+                ctx.graph_free(raw)
+        finally:
+            ctx.stream_destroy(graph._stream)
+            if graph._release is None:
+                graph._refs.clear()

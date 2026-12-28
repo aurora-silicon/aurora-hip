@@ -213,6 +213,53 @@ class TestTriton(unittest.TestCase):
         expected = np.sqrt(x) + np.log(x) + np.log2(x) + np.exp2(x)
         np.testing.assert_allclose(y, expected, atol=2.e-6, rtol=2.e-6)
 
+    def test_mapped_graph(self):
+        from unittest.mock import patch
+        import aurora_array as ar
+        from triton_softmax import softmax, signature
+        rng = np.random.default_rng(21)
+        with ar.Array((11, 19)) as a, ar.Array((19, 128)) as b, ar.Array((11, 128)) as scores, \
+                ar.Array((11, 128)) as out:
+            b.numpy()[:] = rng.normal(size=b.shape)
+            out.numpy().fill(-1)
+            with Kernel(softmax, signature, {'BLOCK': 128}) as kernel:
+                with patch.object(kernel._lib, 'hipMemcpy', side_effect=AssertionError), \
+                        patch.object(kernel._lib, 'hipMalloc', side_effect=AssertionError), \
+                        patch.object(kernel._lib, 'hipDeviceSynchronize', side_effect=AssertionError):
+                    with ar.capture() as graph:
+                        ar.gemm(a, b, scores)
+                        kernel.enqueue(11, scores, out)
+                with self.assertRaises(TypeError):
+                    kernel.enqueue(11, scores.numpy(), out)
+            # The executable owns the shader words after module unload.
+            scores.close()
+            np.testing.assert_array_equal(out.numpy(), -1)
+            for _ in range(3):
+                a.numpy()[:] = rng.normal(size=a.shape)
+                expected = a.numpy().astype(np.float64) @ b.numpy()
+                expected = np.exp(expected - expected.max(axis=1, keepdims=True))
+                expected /= expected.sum(axis=1, keepdims=True)
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_allclose(out.numpy(), expected, rtol=1.e-5, atol=1.e-6)
+            graph.close()
+
+    def test_mapped_integer(self):
+        import aurora_array as ar
+        sig = dict(x='*u32', n='i32', BLOCK='constexpr')
+        with Kernel(increment, sig, {'BLOCK': 32}) as kernel, ar.Array(65, np.uint32) as x:
+            x.numpy().fill(4)
+            kernel.enqueue(2, x, 63)
+            kernel.enqueue(2, x, 64)
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy()[:63], 6)
+            np.testing.assert_array_equal(x.numpy()[63:], [5, 4])
+            with ar.Array(65) as wrong, self.assertRaisesRegex(ValueError, 'u32'):
+                kernel.enqueue(2, wrong, 64)
+            x.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                kernel.enqueue(1, x, 1)
+
     def test_unsupported_axis(self):
         sig = dict(x='*i32', BLOCK='constexpr')
         with self.assertRaisesRegex(ValueError, 'program_id'):

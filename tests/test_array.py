@@ -106,6 +106,65 @@ class MappedArrays(unittest.TestCase):
             self.skipTest('Vulkan FP16 unavailable')
         self.check_gemm(np.float16)
 
+    def test_dlpack_owns_mapping(self):
+        for dtype in (np.float32, np.float16, np.int32, np.uint32):
+            with ar.Array((7, 5), dtype) as array:
+                array.numpy().fill(3)
+                if dtype == np.float32:
+                    ar.scal(4, array)
+                remote = np.from_dlpack(array)
+                self.assertEqual(remote.ctypes.data, array.numpy().ctypes.data)
+                self.assertEqual(array.__dlpack_device__(), (1, 0))
+            gc.collect()
+            np.testing.assert_array_equal(remote, 12 if dtype == np.float32 else 3)
+
+    def test_graph_lifetime(self):
+        with ar.Array((9, 3)) as a, ar.Array((3, 7)) as b, ar.Array((9, 7)) as out:
+            a.numpy().fill(3)
+            b.numpy().fill(2)
+            out.numpy().fill(-1)
+            with ar.capture() as graph:
+                ar.gemm(a, b, out)
+                ar.scal(2, out)
+            np.testing.assert_array_equal(out.numpy(), -1)
+            ref = weakref.ref(b.numpy().base)
+            b.close()
+            gc.collect()
+            self.assertIsNotNone(ref())
+            for value in (3, -1, 2):
+                a.numpy().fill(value)
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), value * 12)
+            graph.close()
+            graph.close()
+            gc.collect()
+            self.assertIsNone(ref())
+            with self.assertRaisesRegex(RuntimeError, 'executable'):
+                graph.replay()
+
+    def test_capture_cleanup(self):
+        with ar.Array(4) as a:
+            a.numpy().fill(2)
+            with self.assertRaisesRegex(ValueError, 'body failed'):
+                with ar.capture() as aborted:
+                    ar.scal(5, a)
+                    raise ValueError('body failed')
+            with self.assertRaises(RuntimeError):
+                aborted.replay()
+            with self.assertRaisesRegex(RuntimeError, 'nest'):
+                with ar.capture(), ar.capture():
+                    pass
+            with self.assertRaisesRegex(RuntimeError, 'hipDeviceSynchronize'):
+                with ar.capture():
+                    ar.synchronize()
+            with ar.capture() as ok:
+                ar.scal(2, a)
+            ok.replay()
+            ar.synchronize()
+            np.testing.assert_array_equal(a.numpy(), 4)
+            ok.close()
+
     def test_invalid(self):
         for shape in [0, (), (7, -1), (2**20, 2**20)]:
             with self.assertRaises(ValueError):
