@@ -215,9 +215,21 @@ def main():
                 weights[name] -= rate * grads[name]
                 compare(decoder.weights[name], weights[name])
             errors.append(np.mean((decoder.output.numpy() - target) ** 2))
+        # Restart and submit every update before the first host read. This
+        # catches dependencies that only held because the oracle synchronized.
+        for name, host in initial.items():
+            decoder.weights[name].numpy()[:] = host
+        for _ in range(steps):
+            decoder.graph.replay()
+        ar.synchronize()
+        compare(decoder.output, y)
+        compare(decoder.dx, dx)
+        for name, value in weights.items():
+            compare(decoder.grad[name], grads[name])
+            compare(decoder.weights[name], value)
     if errors[-1] >= .5 * errors[0]:
         raise AssertionError(errors)
-    print(f'Mapped decoder {steps} graph replays, training MSE {errors[0]:.7f} to '
+    print(f'Mapped decoder {steps} checked + {steps} queued replays, training MSE {errors[0]:.7f} to '
           f'{errors[-1]:.7f}, max difference {worst:.3g}')
 
 
