@@ -71,7 +71,18 @@ compiler. See [the specialization test](../tests/rtc_headers.cpp).
 
 Load an image with `hipModuleLoadData`, look up a kernel by source name,
 and pass an array of addresses of argument values to
-`hipModuleLaunchKernel`. Packed extra parameters are unsupported.
+`hipModuleLaunchKernel`. Alternatively, pass null for the argument array
+and supply an `extra` list containing `HIP_LAUNCH_PARAM_BUFFER_POINTER`
+and the buffer address, `HIP_LAUNCH_PARAM_BUFFER_SIZE` and a pointer to
+a `size_t`, then `HIP_LAUNCH_PARAM_END`. The two pairs may be reversed.
+Pack fields in declaration order with the native alignment of a pointer
+or 32-bit scalar, as in a C struct. The runtime copies values at launch.
+
+Use `hipModuleGetFunctionCount` to count entry points. `hipFuncGetAttribute`
+reports the device thread limit, static and available dynamic shared bytes,
+and zero user constant bytes. Register counts and vendor binary details
+are unavailable.
+
 `hipModuleLoad` reads a text bundle produced by redirecting the helper's
 standard output. Use only trusted compiler output. Module unloading
 invalidates its function handles while already submitted work retains

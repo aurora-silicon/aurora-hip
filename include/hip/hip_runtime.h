@@ -51,6 +51,21 @@ enum hipStreamCaptureStatus {
 };
 using hipModule_t = struct ihipModule_t*;
 using hipFunction_t = struct ihipFunction_t*;
+#define HIP_LAUNCH_PARAM_BUFFER_POINTER ((void*)0x01)
+#define HIP_LAUNCH_PARAM_BUFFER_SIZE ((void*)0x02)
+#define HIP_LAUNCH_PARAM_END ((void*)0x03)
+enum hipFunction_attribute {
+    HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+    HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+    HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES,
+    HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+    HIP_FUNC_ATTRIBUTE_NUM_REGS,
+    HIP_FUNC_ATTRIBUTE_PTX_VERSION,
+    HIP_FUNC_ATTRIBUTE_BINARY_VERSION,
+    HIP_FUNC_ATTRIBUTE_CACHE_MODE_CA,
+    HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+};
 using hipEvent_t = struct ihipEvent_t*;
 constexpr unsigned hipEventDefault = 0, hipEventBlockingSync = 1, hipEventDisableTiming = 2;
 using hipStream_t = struct ihipStream_t*;
@@ -111,6 +126,8 @@ hipError_t hipGraphExecDestroy(hipGraphExec_t exec);
 hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
 hipError_t hipModuleLoad(hipModule_t* module, const char* path);
 hipError_t hipModuleUnload(hipModule_t module);
+hipError_t hipModuleGetFunctionCount(unsigned* count, hipModule_t module);
+hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFunction_t function);
 hipError_t hipModuleGetFunction(hipFunction_t* func, hipModule_t module, const char* name);
 hipError_t hipModuleLaunchKernel(hipFunction_t func, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,

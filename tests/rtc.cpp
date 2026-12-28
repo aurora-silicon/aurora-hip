@@ -55,6 +55,13 @@ int main(int argc, char** argv) {
     hipFunction_t fn;
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
+    unsigned count = 0;
+    CHECK(!hipModuleGetFunctionCount(&count, module) && count == 4);
+    int limit = -1;
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) && limit >= 64);
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) &&
+          limit == 0);
+    CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) == hipErrorNotSupported);
     float *x, *y, scale = 0.5f, bias = 7.25f;
     CHECK(!hipMallocManaged(&x, 65 * sizeof(float)));
     CHECK(!hipMallocManaged(&y, 67 * sizeof(float)));
@@ -64,8 +71,41 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 64; ++i)
         x[i] = float(i);
     void* args[] = {&scale, &x, &bias, &y};
+    struct Packed {
+        float factor;
+        float* input;
+        float offset;
+        float* output;
+    } packed{-2.f, x, 5.f, y};
+    // Layout is relative to the buffer start. The storage itself need not
+    // be pointer aligned and can be discarded immediately after launch.
+    unsigned char raw[sizeof(Packed) + 1];
+    std::memcpy(raw + 1, &packed, sizeof(packed));
+    size_t bytes = sizeof(packed);
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_SIZE, &bytes, HIP_LAUNCH_PARAM_BUFFER_POINTER, raw + 1,
+                     HIP_LAUNCH_PARAM_END};
+    auto launch = [&](void** params, void** config) {
+        return hipModuleLaunchKernel(fn, 2, 1, 1, 32, 1, 1, 0, nullptr, params, config);
+    };
+    CHECK(launch(args, extra) == hipErrorInvalidValue);
+    CHECK(launch(nullptr, nullptr) == hipErrorInvalidValue);
+    --bytes;
+    CHECK(launch(nullptr, extra) == hipErrorInvalidValue);
+    ++bytes;
+    void* shortList[] = {HIP_LAUNCH_PARAM_END};
+    CHECK(launch(nullptr, shortList) == hipErrorInvalidValue);
+    extra[2] = HIP_LAUNCH_PARAM_BUFFER_SIZE;
+    CHECK(launch(nullptr, extra) == hipErrorInvalidValue);
+    extra[2] = HIP_LAUNCH_PARAM_BUFFER_POINTER;
+    CHECK(!launch(nullptr, extra));
+    std::memset(raw, 0, sizeof(raw));
+    CHECK(!hipDeviceSynchronize());
+    for (int i = 0; i < 64; ++i)
+        CHECK(y[i] == 5.f - 2.f * x[i]);
     CHECK(!hipModuleLaunchKernel(fn, 2, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr));
     CHECK(!hipModuleGetFunction(&fn, module, "twice"));
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) &&
+          limit >= 256);
     void* args2[] = {&y};
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidConfiguration);
@@ -120,6 +160,9 @@ int main(int argc, char** argv) {
     }
     CHECK(!hipFree(lanes));
     CHECK(!hipModuleUnload(module));
+    CHECK(hipModuleGetFunctionCount(&count, module) == hipErrorInvalidResourceHandle);
+    CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) ==
+          hipErrorInvalidResourceHandle);
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);
     // A newly loaded image can reuse every underlying allocation. It must

@@ -142,6 +142,51 @@ hipError_t hipModuleUnload(hipModule_t module) {
     modules.erase(it);
     return hipSuccess;
 }
+hipError_t hipModuleGetFunctionCount(unsigned* count, hipModule_t module) {
+    if (!count)
+        return aurora::recordError(hipErrorInvalidValue);
+    std::lock_guard guard(mutex);
+    auto it = modules.find(module);
+    if (it == modules.end())
+        return aurora::recordError(hipErrorInvalidResourceHandle);
+    *count = static_cast<unsigned>(it->second->functions.size());
+    return hipSuccess;
+}
+
+hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFunction_t function) {
+    return api([&] {
+        if (!value)
+            return hipErrorInvalidValue;
+        std::lock_guard guard(mutex);
+        auto it = functions.find(function);
+        if (it == functions.end())
+            return hipErrorInvalidResourceHandle;
+        const auto& fn = *it->second;
+        hipDeviceProp_t props{};
+        if (auto e = hipGetDeviceProperties(&props, 0))
+            return e;
+        switch (attr) {
+        case HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
+            *value = props.maxThreadsPerBlock;
+            break;
+        case HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES:
+            *value = fn.staticBytes;
+            break;
+        case HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
+            *value = fn.dynamic && props.sharedMemPerBlock > fn.staticBytes
+                         ? int(props.sharedMemPerBlock - fn.staticBytes)
+                         : 0;
+            break;
+        case HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:
+            *value = 0;
+            break;
+        default:
+            return hipErrorNotSupported;
+        }
+        return hipSuccess;
+    });
+}
+
 hipError_t hipModuleGetFunction(hipFunction_t* fn, hipModule_t module, const char* name) {
     return api([&] {
         if (!fn || !name)
@@ -162,27 +207,56 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra) {
     return api([&] {
-        if (extra)
-            return hipErrorNotSupported;
-        if (!args)
+        if (bool(args) == bool(extra))
             return hipErrorInvalidValue;
         std::lock_guard guard(mutex);
         auto it = functions.find(handle);
         if (it == functions.end())
             return hipErrorInvalidResourceHandle;
         const auto* fn = it->second;
+        const unsigned char* buffer = nullptr;
+        size_t size = 0, offset = 0;
+        if (extra) {
+            // Read two distinct key/value pairs, in either order. A short
+            // list terminates at the first unexpected key.
+            bool haveSize = false;
+            for (unsigned i : {0u, 2u}) {
+                if (extra[i] == HIP_LAUNCH_PARAM_BUFFER_POINTER && !buffer && extra[i + 1])
+                    buffer = static_cast<const unsigned char*>(extra[i + 1]);
+                else if (extra[i] == HIP_LAUNCH_PARAM_BUFFER_SIZE && !haveSize && extra[i + 1]) {
+                    std::memcpy(&size, extra[i + 1], sizeof(size));
+                    haveSize = true;
+                } else
+                    return hipErrorInvalidValue;
+            }
+            if (extra[4] != HIP_LAUNCH_PARAM_END)
+                return hipErrorInvalidValue;
+        }
         std::vector<const void*> pointers;
         std::vector<uint32_t> scalars;
         for (size_t i = 0; i < fn->layout.size(); ++i) {
-            if (!args[i])
-                return hipErrorInvalidValue;
-            if (fn->layout[i] == 'p') {
+            const bool pointer = fn->layout[i] == 'p';
+            const void* address;
+            if (buffer) {
+                const size_t alignment = pointer ? alignof(void*) : alignof(uint32_t);
+                const size_t bytes = pointer ? sizeof(void*) : sizeof(uint32_t);
+                offset = (offset + alignment - 1) & ~(alignment - 1);
+                if (offset > size || bytes > size - offset)
+                    return hipErrorInvalidValue;
+                address = buffer + offset;
+                offset += bytes;
+            } else {
+                address = args[i];
+                if (!address)
+                    return hipErrorInvalidValue;
+            }
+            if (pointer) {
                 const void* ptr;
-                std::memcpy(&ptr, args[i], sizeof(ptr));
+                std::memcpy(&ptr, address, sizeof(ptr));
                 pointers.push_back(ptr);
             } else {
                 uint32_t bits;
-                std::memcpy(&bits, args[i], sizeof(bits));
+                std::memcpy(&bits, address, sizeof(bits));
                 scalars.push_back(bits);
             }
         }
