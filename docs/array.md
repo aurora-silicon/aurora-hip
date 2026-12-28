@@ -120,7 +120,7 @@ wrapper closes. Closing the graph releases those references.
 ## Sparse products
 
 Build the shared `aurora_hipsparse` target as well as hipBLAS.
-`from aurora_sparse import csr` provides a mapped CSR operation.
+Import the mapped operations with `from aurora_sparse import csr, sampled`.
 
 ```python
 with ar.capture() as graph:
@@ -137,6 +137,17 @@ Use rank-one int32 offsets and columns, flat FP32 values and either two
 FP32 vectors or two row-major FP32 matrices for x and out. The dense
 input matrix can be transposed. Set base to 1 for one-based indices.
 For an entirely empty matrix, use None for both columns and values.
+
+`sampled(offsets, columns, values, left, right, *, alpha=1, beta=0, base=0)`
+updates and returns `values` in place. Use row-major FP32 matrices of shapes
+`(M, K)` and `(N, K)` for an M × N CSR pattern. For each stored slot p at
+row i and column j, the GPU computes
+`values[p] = alpha * dot(left[i], right[j]) + beta * values[p]`.
+It leaves the indices unchanged and skips reading old values when beta is
+zero. Duplicate entries retain separate beta terms. You can capture
+`sampled` followed by `csr` to apply the updated weights without allocating
+an M × N dense product. The same index types, base and empty matrix
+convention apply to both operations.
 
 Supply valid [CSR indices](sparse.md) for every replay. Shape and dtype
 checks happen on submission. Index contents are not read back for

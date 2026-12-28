@@ -253,9 +253,13 @@ Pass CPU int32 or int64 indices and FP32 values. The dense operand can
 be a vector or a matrix. CPU checks precede narrowing indices to int32.
 Inputs are copied into mapped storage. The result retains its mapping
 through CPU DLPack. The dense gradient uses a second hipSPARSE product
-with a transpose assembled on the CPU. Value gradients use PyTorch
-gathers and products, preserving a gradient per stored entry even when
-columns repeat. This explicit operator works inside `torch.compile`.
+with a transpose assembled on the CPU. Value gradients use hipSPARSE
+SDDMM to compute one inner product per stored entry, including duplicate
+columns. Call `aurora_csr.sampled_product(offsets, columns, left, right)`
+directly to sample `left @ right.T` at those positions. Both inputs
+are FP32 feature matrices with the same feature count. Its backward
+pass uses two sparse products. Both explicit operators work inside
+`torch.compile` and support higher derivatives.
 General PyTorch sparse tensor operations have no automatic rewrite.
 
 [The graph training example](../examples/train_graph.py) applies two
@@ -452,3 +456,19 @@ accelerometer gains from 13 synthetic motion records. It integrates
 each axis twice and compares with an independent double-precision
 impulse response. Each of 18 updates performs two forward scans and
 two reverse scans on Vulkan.
+
+### Sampled matrix multiplication
+
+For a canonical CPU FP32 CSR tensor, use
+`aurora_csr.sampled_addmm(pattern, a, b, alpha=1., beta=1.)`.
+It returns a CSR tensor with the same pattern as the input.
+The GPU computes the dot products. PyTorch combines them with the
+original values and constructs the result on the CPU. As with the
+tested PyTorch CPU implementation, a stored NaN propagates at zero beta.
+For repeated or unsorted entries use the component operator instead.
+
+[The collaborative filtering example](../examples/train_recommend.py)
+fits two factor matrices to 2,330 synthetic ratings. It starts from a
+perturbed version of the generating factors and compares every prediction,
+gradient and update against a dense reference. Its error measures training
+fit on the observed entries only.

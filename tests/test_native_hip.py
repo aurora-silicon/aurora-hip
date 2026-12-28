@@ -20,6 +20,7 @@ def main():
                    'tests/pooling.cpp', 'tests/spmm.cpp', 'tests/cgemm.cpp',
                    'tests/reduce_key.cpp', 'tests/geam.cpp', 'tests/scan_key.cpp',
                    'tests/fft3.cpp', 'tests/cvector.cpp',
+                   'tests/sddmm.cpp', 'tests/rocsolver.cpp', 'tests/spmv_v2.cpp', 'tests/rocsparse.cpp',
                    'tests/qr.cpp', 'tests/syrk.cpp',
                    'tests/trsm.cpp', 'tests/solver.cpp', 'tests/run_length.cpp', 'tests/lu.cpp',
                    'tests/radix.cpp', 'tests/batchnorm.cpp'):

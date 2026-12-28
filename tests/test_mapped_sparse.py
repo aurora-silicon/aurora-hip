@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 import aurora_array as ar
-from aurora_sparse import csr
+from aurora_sparse import csr, sampled
 
 
 class Sparse(unittest.TestCase):
@@ -40,6 +40,58 @@ class Sparse(unittest.TestCase):
                 ar.synchronize()
                 np.testing.assert_allclose(out.numpy(), -2 * expected + 1.5, atol=3.e-6)
 
+    def test_sampled(self):
+        left, right = self.array((5, 7)), self.array((4, 7))
+        for base in (0, 1):
+            rows, cols, vals = self.matrix(base)
+            offsets, indices = rows.numpy().copy(), cols.numpy().copy()
+            ii = np.repeat(np.arange(5), np.diff(offsets))
+            jj = indices - base
+            for buf in (left, right):
+                buf.numpy()[:] = self.rng.integers(-3, 4, buf.shape)
+            product = (left.numpy() @ right.numpy().T)[ii, jj]
+            expected = -1.25 * product + 0.5 * vals.numpy()
+            result = sampled(rows, cols, vals, left, right, alpha=-1.25, beta=0.5, base=base)
+            self.assertIs(result, vals)
+            ar.synchronize()
+            np.testing.assert_array_equal(vals.numpy(), expected)
+            np.testing.assert_array_equal(rows.numpy(), offsets)
+            np.testing.assert_array_equal(cols.numpy(), indices)
+
+    def test_sampled_graph(self):
+        rows, cols, vals = self.matrix(0)
+        left, right = self.array((5, 3)), self.array((4, 3))
+        ii = np.repeat(np.arange(5), np.diff(rows.numpy()))
+        jj = cols.numpy().copy()
+        with ar.capture() as graph:
+            sampled(rows, cols, vals, left, right)
+        self.stack.callback(graph.close)
+        rows.close()
+        cols.close()
+        for _ in range(2):
+            vals.numpy().fill(np.nan)
+            for buf in (left, right):
+                buf.numpy()[:] = self.rng.integers(-5, 6, buf.shape)
+            expected = (left.numpy() @ right.numpy().T)[ii, jj]
+            graph.replay()
+            np.testing.assert_array_equal(np.from_dlpack(vals), expected)
+
+    def test_sampled_invalid(self):
+        mat = self.matrix(0)
+        left, right = self.array((5, 7)), self.array((4, 7))
+        with self.assertRaises(ValueError):
+            sampled(*mat, right, left)
+        with self.assertRaises(ValueError):
+            sampled(*mat, left, self.array((4, 5)))
+        with self.assertRaises(ValueError):
+            sampled(*mat, left, self.array(7))
+        with self.assertRaises(TypeError):
+            sampled(*mat, left, self.array((4, 7), np.int32))
+        with self.assertRaises(ValueError):
+            sampled(*mat, left, right, base=-1)
+        with self.assertRaises(ValueError):
+            sampled(mat[0], mat[1], self.array(7), left, right)
+
     def test_graph(self):
         rows, cols, vals = self.matrix(0)
         x, tmp, w, y = [self.array(shape) for shape in [(4, 7), (5, 7), (7, 3), (5, 3)]]
@@ -62,6 +114,7 @@ class Sparse(unittest.TestCase):
     def test_empty_and_invalid(self):
         rows = self.array(5, np.int32)
         rows.numpy().fill(0)
+        self.assertIsNone(sampled(rows, None, None, self.array((4, 2)), self.array((3, 2))))
         for shape in ((4,), (4, 2)):
             x, y = self.array(shape), self.array(shape)
             y.numpy().fill(3)

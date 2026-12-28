@@ -305,6 +305,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(training_gp "${AURORA_TORCH_PYTHON}" examples/train_gp.py)
     aurora_python_test(training_spectral "${AURORA_TORCH_PYTHON}" examples/train_spectral.py)
     aurora_python_test(training_graph "${AURORA_TORCH_PYTHON}" examples/train_graph.py)
+    aurora_python_test(training_recommend "${AURORA_TORCH_PYTHON}" examples/train_recommend.py)
     aurora_python_test(training_attention "${AURORA_TORCH_PYTHON}" examples/train_attention.py)
     aurora_python_test(torch_qr "${AURORA_TORCH_PYTHON}" tests/test_qr.py)
     aurora_python_test(training_qr "${AURORA_TORCH_PYTHON}" examples/train_qr.py)
