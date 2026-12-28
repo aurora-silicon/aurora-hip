@@ -31,6 +31,10 @@ class Frontend(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         self.assertRegex(result.stdout, r'^AURORA_HIP_3\nscale sp 0 0 07230203(?:[0-9a-f]{8})+\n'
                                         r'copy pps 24 1 07230203(?:[0-9a-f]{8})+\n\Z')
+        result = compile_source((Path(__file__).parent / 'device.hip').read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[:2] for line in result.stdout.splitlines()[1:]],
+                         [['fill', 'pss'], ['update', 'psss']])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
             (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
@@ -65,6 +69,45 @@ class Frontend(unittest.TestCase):
             with self.subTest(declaration=declaration), self.assertRaises(ValueError):
                 hipvk.translate('__global__ void f(float* out) {' + declaration + '}')
         self.assertEqual(compile_shader.call_count, 3)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_helper_order_and_abi(self, compile_shader):
+        text = (Path(__file__).parent / 'device.hip').read_text()
+        host = hipvk.translate(text)
+        self.assertEqual(host.count('inline hipError_t '), 2)
+        self.assertNotIn('__device__', host)
+        self.assertNotIn('distance_squared', host)
+        first, second = [call.args[0] for call in compile_shader.call_args_list]
+        self.assertLess(first.index('float hipvk_fn_square('),
+                        first.index('float hipvk_fn_distance_squared('))
+        self.assertIn('hipvk_fn_square(float(hipvk_fn_centered(v_i, v_pivot)))', first)
+        self.assertNotIn('hipvk_fn_weighted', first)
+        self.assertLess(second.index('float hipvk_fn_weighted('), second.index('layout(std430'))
+        self.assertIn('hipvk_fn_weighted(v_values[hipvk_offset_0 + (v_i)]', second)
+        self.assertIn('{values}, {aurora::bits(weight), aurora::bits(n), aurora::bits(pivot)}', host)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[0x07230203])
+    def test_invalid_helpers(self, compile_shader):
+        helper = '__device__ float f(float x) { return x; }'
+        kernel = '__global__ void g(float* a) { a[0] = f(a[0]); }'
+        for definition in [
+            '__device__ float* f(float x) { return &x; }',
+            '__device__ float f(float* x) { return x[0]; }',
+            '__device__ float f(float& x) { return x; }',
+            '__device__ void f(float x) {}',
+            '__device__ float f(float x);',
+            '__device__ float f(float x) { return f(x); }',
+            '__device__ float f(float x) { __shared__ float a[1]; return x; }',
+            '__device__ float f(float x) { __syncthreads(); return x; }',
+            '__device__ float f(float x) { return; }',
+            '__host__ ' + helper,
+            'template <typename T> ' + helper,
+            helper + helper,
+        ]:
+            with self.subTest(definition=definition), self.assertRaises(ValueError):
+                hipvk.translate(definition + '\n' + kernel)
+        with self.assertRaisesRegex(ValueError, 'defined before use'):
+            hipvk.translate(kernel + '\n' + helper)
 
     def test_pointer_subscripts(self):
         args = hipvk.arguments('int* out, unsigned n, const int* idx, unsigned* bins')
@@ -173,8 +216,11 @@ class Frontend(unittest.TestCase):
     @patch.object(hipvk, 'compile_shader', return_value=[1])
     def test_clang_validation(self, compile_shader):
         for name in ['examples/vector_add.hip', 'src/blas.hip', 'tests/reduce.hip',
-                     'tests/dynamic.hip', 'tests/subview.hip']:
+                     'tests/dynamic.hip', 'tests/subview.hip', 'tests/device.hip']:
             hipvk.translate((Path(__file__).resolve().parents[1] / name).read_text(), validate=True)
+        with self.assertRaisesRegex(ValueError, 'Clang rejected'):
+            hipvk.translate('__device__ float fail(float x) { return missing; }'
+                            '__global__ void k(float* out) { out[0] = 0.0f; }', validate=True)
         for body, message in [
             ('const int i = 0; i = 1;', 'Clang rejected'),
             ('a[0] = unknown;', 'Clang rejected'),

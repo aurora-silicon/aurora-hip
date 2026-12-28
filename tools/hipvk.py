@@ -21,6 +21,11 @@ NON_CODE = re.compile(
 IDENT = r'[a-zA-Z_]\w*'
 SIGNATURE = re.compile(rf'__global__\s+void\s+({IDENT})\s*\(([^()]*)\)\s*\{{')
 TYPE = r'float|int|unsigned(?:\s+int)?|uint32_t'
+DEVICE_MARKER = r'(?:(?:inline|static|__forceinline__)\s+)*__device__'
+DEVICE_SIGNATURE = re.compile(
+    rf'{DEVICE_MARKER}\s+(?:(?:inline|static|__forceinline__)\s+)*'
+    rf'({TYPE})\s+({IDENT})\s*\(([^()]*)\)\s*\{{'
+)
 SHARED = re.compile(
     rf'\b(extern\s+)?__shared__\s+({TYPE})\s+({IDENT})'
     rf'((?:\s*\[\s*(?:[1-9]\d*)?\s*\])+)\s*;'
@@ -55,7 +60,9 @@ def shader_type(kind):
     return kind if kind in ('float', 'int') else 'uint'
 
 
-def arguments(params):
+def arguments(params, *, helper=False):
+    if helper and not params.strip():
+        return []
     result = []
     for declaration in params.split(','):
         declaration = declaration.strip()
@@ -67,7 +74,9 @@ def arguments(params):
             raise ValueError(f'duplicate or reserved argument name {name!r}')
         result.append(Argument(declaration, name, shader_type(kind),
                                bool(pointer), bool(const)))
-    if not any(a.pointer for a in result):
+    if helper and any(a.pointer for a in result):
+        raise ValueError('device helpers accept only scalar arguments')
+    if not helper and not any(a.pointer for a in result):
         raise ValueError('a kernel needs at least one buffer')
     return result
 
@@ -119,6 +128,7 @@ def clang_preamble():
         '#define __global__ __attribute__((global))',
         '#define __shared__ __attribute__((shared))',
         '#define __device__ __attribute__((device))',
+        '#define __forceinline__ inline',
         'using uint32_t = unsigned int;',
         'struct hipvk_dim { unsigned x, y, z; };',
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
@@ -129,7 +139,7 @@ def clang_preamble():
     for name in MATH:
         arity = {'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
         lines.append(f'__device__ float {name}({", ".join(["float"] * arity)});')
-    return '\n'.join(lines) + '\n#line 1 "kernel.hip"\n'
+    return '\n'.join(lines) + '\n'
 
 
 def check_ast(node):
@@ -137,7 +147,7 @@ def check_ast(node):
     children = node.get('inner', [])
     if kind not in {
         None, 'FunctionDecl', 'ParmVarDecl', 'CompoundStmt', 'DeclStmt', 'VarDecl',
-        'CUDAGlobalAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
+        'CUDAGlobalAttr', 'CUDADeviceAttr', 'CUDASharedAttr', 'NoDebugAttr', 'ImplicitCastExpr',
         'CXXFunctionalCastExpr', 'ArraySubscriptExpr', 'DeclRefExpr', 'MemberExpr',
         'UnaryOperator', 'BinaryOperator', 'CompoundAssignOperator', 'ParenExpr',
         'IntegerLiteral', 'FloatingLiteral', 'ConditionalOperator', 'CallExpr',
@@ -162,23 +172,27 @@ def check_ast(node):
         check_ast(child)
 
 
-def validate_clang(kernel, name):
+def validate_clang(kernel, name, previous, helper):
+    # Parsing each definition with only its predecessors in scope also
+    # enforces C++ declaration order for nested calls.
+    prefix = clang_preamble() + '\n'.join(previous) + '\n#line 1 "kernel.hip"\n'
+    attr = 'CUDADeviceAttr' if helper else 'CUDAGlobalAttr'
     result = subprocess.run(
         ['clang++', '-std=c++17', '-x', 'hip', '--cuda-host-only', '-nogpuinc',
-         '-nogpulib', '-fsyntax-only', '-Xclang', '-ast-dump=json', '-'],
-        input=clang_preamble() + kernel, capture_output=True, text=True)
+         '-nogpulib', '-Werror=return-type', '-fsyntax-only', '-Xclang', '-ast-dump=json', '-'],
+        input=prefix + kernel, capture_output=True, text=True)
     if result.returncode:
         raise ValueError('Clang rejected HIP kernel\n' + result.stderr.strip())
     ast = json.loads(result.stdout)
     for node in ast['inner']:
         if node.get('kind') == 'FunctionDecl' and node.get('name') == name and any(
-                item.get('kind') == 'CUDAGlobalAttr' for item in node.get('inner', [])):
+                item.get('kind') == attr for item in node.get('inner', [])):
             check_ast(node)
             return
     raise ValueError('Clang did not find a HIP kernel definition')
 
 
-def lower_body(body, offsets):
+def lower_body(body, offsets, helpers=()):
     # Give user identifiers a prefix so GLSL keywords such as "out" are
     # available as ordinary HIP argument and variable names.
     body = re.sub(r'\bunsigned\s+int\b', 'unsigned', body)
@@ -224,6 +238,8 @@ def lower_body(body, offsets):
             value = 'atomicAdd('
         elif value == '__syncthreads':
             value = 'barrier'
+        elif value in helpers and re.match(r'\s*\(', body[match.end():]):
+            value = 'hipvk_fn_' + value
         elif value in MATH and re.match(r'\s*\(', body[match.end():]):
             value = MATH[value]
         elif value in ('unsigned', 'uint32_t'):
@@ -242,9 +258,26 @@ def lower_body(body, offsets):
     return ''.join(output)
 
 
-def shader(args, body):
+def lower_helper(name, result, args, body, helpers):
+    if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name == 'atomicAdd':
+        raise ValueError('reserved device helper name')
+    if re.search(r'\b(?:__shared__|__syncthreads|atomicAdd)\b', body):
+        raise ValueError('device helpers do not support shared memory, barriers or atomics')
+    if not re.search(r'\breturn\b', body) or re.search(r'\breturn\s*;', body):
+        raise ValueError('device helpers must return a scalar value')
+    parameters = ', '.join(('const ' if arg.readonly else '') +
+                           f'{arg.shader_type} v_{arg.name}' for arg in args)
+    return (f'{shader_type(result)} hipvk_fn_{name}({parameters}) {{\n'
+            + lower_body(body, {}, helpers) + '\n}')
+
+
+def shader(args, body, helpers=None):
     lines = ['#version 450',
              'layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;']
+    # Emit helpers before all bindings so they cannot capture a kernel's
+    # buffers, scalars or shared storage through an accidental name match.
+    helpers = helpers or {}
+    lines.extend(helpers.values())
     scalars = []
     offsets = {}
     for arg in args:
@@ -287,7 +320,7 @@ def shader(args, body):
         return ''
 
     body = SHARED.sub(declare_shared, body)
-    lines.extend(['void main() {', lower_body(body, offsets), '}'])
+    lines.extend(['void main() {', lower_body(body, offsets, helpers), '}'])
     return '\n'.join(lines) + '\n', static_bytes, dynamic
 
 
@@ -356,15 +389,27 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
     validate = validate or os.environ.get('AURORA_HIP_VALIDATE_CLANG') == '1'
     masked = NON_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
     names = set()
+    helpers = {}
+    declarations = []
+    helper_names = {m[2] for m in DEVICE_SIGNATURE.finditer(masked)}
     start = 0
-    for marker in re.finditer(r'\b__global__\b', masked):
-        signature = SIGNATURE.match(masked, marker.start())
+    for marker in re.finditer(rf'\b(?:__global__|{DEVICE_MARKER})\b', masked):
+        helper = marker[0] != '__global__'
+        pattern = DEVICE_SIGNATURE if helper else SIGNATURE
+        signature = pattern.match(masked, marker.start())
         if not signature or marker.start() < start:
+            if helper:
+                raise ValueError('expected __device__ scalar name(scalar arguments) { ... }')
             raise ValueError('expected __global__ void name(arguments) { ... }')
-        name, params = signature.groups()
-        if name in names:
-            raise ValueError(f'duplicate kernel name {name}')
-        names.add(name)
+        if helper:
+            result, name, params = signature.groups()
+            if re.search(r'(?:\b__host__|\bconstexpr|\btemplate\s*<[^;{}]*>)\s*$', masked[:marker.start()]):
+                raise ValueError(f'{name}: unsupported device helper qualifier or template')
+        else:
+            name, params = signature.groups()
+        if name in names or name in helpers:
+            label = 'device helper' if helper else 'kernel name'
+            raise ValueError(f'duplicate {label} {name}')
         depth = 1
         end = signature.end()
         while end < len(masked) and depth:
@@ -378,18 +423,28 @@ def compile_kernels(source, emit_kernel, *, emit_host=None, validate=False, allo
                     raise ValueError('kernel strings and character constants are unsupported')
             kernel = masked[marker.start():end]
             validate_source(masked[:marker.start()], kernel)
-            args = arguments(params)
+            args = arguments(params, helper=helper)
+            body = masked[signature.end():end-1]
+            for call in re.findall(rf'\b({IDENT})\s*\(', body):
+                if call in helper_names and call not in helpers:
+                    raise ValueError(f'device helper {call} must be defined before use')
             if validate:
-                validate_clang(kernel, name)
-            glsl, static_bytes, dynamic = shader(args, masked[signature.end():end-1])
-            words = compile_shader(glsl)
+                validate_clang(kernel, name, declarations, helper)
+            if helper:
+                helpers[name] = lower_helper(name, result, args, body, helpers)
+                declarations.append(kernel)
+            else:
+                names.add(name)
+                glsl, static_bytes, dynamic = shader(args, body, helpers)
+                words = compile_shader(glsl)
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc
         if emit_host:
             emit_host(source[start:marker.start()], masked[start:marker.start()])
-        emit_kernel(name, args, words, static_bytes, dynamic)
+        if not helper:
+            emit_kernel(name, args, words, static_bytes, dynamic)
         start = end
-    if not names and not allow_host_only:
+    if not names and (helpers or not allow_host_only):
         raise ValueError('no __global__ kernels found')
     if emit_host:
         emit_host(source[start:], masked[start:])

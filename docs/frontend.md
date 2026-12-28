@@ -59,6 +59,34 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
   commas. Check `hipGetLastError()` after launch and synchronize before
   reading results on the host.
 
+## Scalar device functions
+
+Define a helper before its first use in the same input file. Helpers can
+call earlier helpers and read indexing built-ins. For example, two
+kernels can share the arithmetic in `energy`.
+
+```cpp
+__device__ inline float square(float x) { return x * x; }
+__device__ float energy(float x, float y) { return square(x) + square(y); }
+
+__global__ void magnitude_squared(const float* x, const float* y, float* out, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = energy(x[i], y[i]);
+}
+```
+
+Functions take zero or more named scalar arguments by value and return
+a scalar. Supported types are `float`, `int`, `unsigned`, `unsigned int`
+and `uint32_t`. The optional `static`, `inline` and `__forceinline__`
+qualifiers are accepted. The shader compiler controls inlining. Pass
+individual elements to a helper and store the result in the kernel.
+Pointers, references, shared storage, barriers, atomics, recursion,
+forward declarations and overloading are unsupported in helpers.
+
+Helper definitions appear only in shader source, in declaration order.
+They add no launch arguments or entries to HIPRTC bundles. See
+[the two-kernel test](../tests/device.hip) for nested calls and reuse.
+
 ## Passing a view of a device allocation
 
 Pass a four-byte-aligned pointer inside an allocation, such as
@@ -111,14 +139,14 @@ Both entry points honor `AURORA_HIP_VALIDATE_CLANG=1`. The check needs
 `clang++` with HIP support on PATH. It runs in host-only syntax mode
 with a small set of declarations for the built-ins listed above. It
 requires no AMD headers, libraries or hardware. Diagnostics use line
-numbers relative to each kernel definition.
+numbers relative to each function or kernel definition.
 
 Clang catches undeclared variables, invalid calls and writes to constants.
 The frontend then checks Clang's syntax tree for unsupported operations,
 including pointer arithmetic and ambiguous implicit conversions. Use
 `float(threadIdx.x)` for an explicit conversion and `1.0f` for a float
 literal. Validation is opt-in and deliberately conservative. Clang checks
-the kernel in isolation. GLSL and `glslc` still determine its executable
+each definition with earlier device helpers in scope. GLSL and `glslc` still determine its executable
 semantics.
 
 ## Boundaries
@@ -130,8 +158,7 @@ Conventional header guards around a file are accepted. Macros from
 headers or command-line definitions remain invisible during translation.
 Use host compiler flags only for host code.
 
-Avoid device helper
-functions, templates, overloaded names, pointer arithmetic, block-scoped
+Avoid templates, overloaded names, pointer arithmetic, block-scoped
 shared names, macros and conditional compilation of device code. Keep
 kernel names and arguments free of the reserved `hipvk_` prefix. There
 is no linking of device code across files or loading of AMD binaries.
