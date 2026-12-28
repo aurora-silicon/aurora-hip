@@ -63,6 +63,7 @@ def main():
             ('tests/ldg.hip', []),
             ('tests/mixed_templates.hip', []),
             ('tests/typed_fill.cpp', []),
+            ('tests/driver_memory.cpp', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/recommend.cpp', ['-lhipsparse']),
             ('examples/restore.cpp', ['-lrocsparse', '-lrocsolver', '-lrocblas']),

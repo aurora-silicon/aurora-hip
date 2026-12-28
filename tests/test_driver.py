@@ -104,6 +104,7 @@ int main() {
             ('tests/ldg.hip', []),
             ('tests/mixed_templates.hip', []),
             ('tests/typed_fill.cpp', []),
+            ('tests/driver_memory.cpp', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),

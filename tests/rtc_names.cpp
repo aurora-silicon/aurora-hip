@@ -14,6 +14,11 @@ int main() {
     const char* source = R"(
 template<class T, int N>
 __global__ void plus_n(T* x) { x[threadIdx.x] += T(N); }
+template<class Input, int Scale, class Output>
+__global__ void convert(const Input* src, Output* dst) {
+    unsigned i = threadIdx.x;
+    dst[i] = static_cast<Output>(__ldg(src + i) * static_cast<Input>(Scale));
+}
 template<class T>
 __global__ void unused(T* x) { x[0] = T(0); }
 extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; }
@@ -21,6 +26,8 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     hiprtcProgram p;
     CHECK(!hiprtcCreateProgram(&p, source, "names.hip", 0, nullptr, nullptr));
     const char* names[] = {"plus_n<float, 7>", "plus_n<float, 3>", "negate"};
+    const char* conversion = "convert<float, 3, int>";
+    CHECK(!hiprtcAddNameExpression(p, conversion));
     const char* symbol = nullptr;
     for (auto name : names) CHECK(!hiprtcAddNameExpression(p, name));
 #ifndef __HIP_PLATFORM_AMD__
@@ -52,7 +59,16 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
         CHECK(!hipModuleGetFunction(&fn, module, symbol));
         CHECK(!hipModuleLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr));
     }
+    int* y;
+    CHECK(!hipMallocManaged(&y, 32 * sizeof(int)));
+    void* converted[] = {&x, &y};
+    CHECK(!hiprtcGetLoweredName(p, conversion, &symbol));
+    hipFunction_t convert;
+    CHECK(!hipModuleGetFunction(&convert, module, symbol));
+    CHECK(!hipModuleLaunchKernel(convert, 1, 1, 1, 32, 1, 1, 0, nullptr, converted, nullptr));
     CHECK(!hipDeviceSynchronize());
+    for (int i = 0; i < 32; ++i) CHECK(y[i] == -3 * (i + 10));
+    CHECK(!hipFree(y));
     for (int i = 0; i < 32; ++i) CHECK(x[i] == -(i + 10.f));
     CHECK(!hipFree(x));
     CHECK(!hipModuleUnload(module));
@@ -70,5 +86,5 @@ extern "C" __global__ void negate(float* x) { x[threadIdx.x] = -x[threadIdx.x]; 
     CHECK(hiprtcGetCodeSize(p, &size) == HIPRTC_ERROR_INVALID_PROGRAM);
 #endif
     CHECK(!hiprtcDestroyProgram(&p));
-    std::puts("HIPRTC resolved two template instances and one plain kernel");
+    std::puts("HIPRTC resolved three template instances and one plain kernel");
 }

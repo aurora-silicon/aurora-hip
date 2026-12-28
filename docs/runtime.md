@@ -230,3 +230,14 @@ Use `hipStreamCreateWithFlags` with `hipStreamNonBlocking` to omit the
 default stream's implicit dependency from that stream's queries and waits.
 Device-wide synchronization still waits for all outstanding commands.
 The queue itself remains ordered and may complete unrelated work.
+
+## Driver-style memory operations
+
+`hipDeviceptr_t` is a device address represented as `void*`.
+`hipMemAllocPitch` accepts element sizes 4, 8 and 16 with a requested
+width in bytes. `hipMemPtrGetInfo` returns the full allocation size,
+including when given an interior address. `hipMemcpyHtoD`, `hipMemcpyDtoH`
+and `hipMemcpyDtoD` and their `Async` variants share validation and
+ordering with the corresponding explicit `hipMemcpyKind` calls. The
+[driver-memory example](../tests/driver_memory.cpp) reorders rows in
+a captured graph while checking the untouched bytes at each row end.

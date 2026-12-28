@@ -198,6 +198,10 @@ there and remove the directory afterwards. The runner requires GNU
 unsupported features. Its checksums detect accidental file changes.
 It also reruns the vote and module clients with vote, ballot, FP16 and
 shuffle support disabled individually.
+Pass `--live-rtc` to also package the translator and two HIPRTC clients.
+The target needs Python 3, c++ and glslc on PATH. The runner compiles
+the module fixture locally in addition to loading the bundled image,
+then checks virtual headers and runtime template name resolution.
 
 The [spectral example](../examples/spectral.cpp) uses AMD hipFFT and
 hipBLAS to check batched 2D real transforms and complex products.

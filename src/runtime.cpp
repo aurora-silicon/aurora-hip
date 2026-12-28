@@ -724,6 +724,41 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
     });
 }
 
+hipError_t hipMemAllocPitch(hipDeviceptr_t* dst, size_t* pitch, size_t width, size_t height,
+                            unsigned elementSizeBytes) {
+    if (elementSizeBytes != 4 && elementSizeBytes != 8 && elementSizeBytes != 16)
+        return record(hipErrorInvalidValue);
+    return hipMallocPitch(dst, pitch, width, height);
+}
+hipError_t hipMemPtrGetInfo(void* ptr, size_t* size) {
+    if (!ptr || !size) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto a = r.find(ptr).alloc;
+        if (!a) return hipErrorInvalidValue;
+        *size = a->size;
+        return hipSuccess;
+    });
+}
+
+hipError_t hipMemcpyHtoD(hipDeviceptr_t dst, const void* src, size_t bytes) {
+    return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+}
+hipError_t hipMemcpyHtoDAsync(hipDeviceptr_t dst, const void* src, size_t bytes, hipStream_t stream) {
+    return hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
+}
+hipError_t hipMemcpyDtoH(void* dst, hipDeviceptr_t src, size_t bytes) {
+    return hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost);
+}
+hipError_t hipMemcpyDtoHAsync(void* dst, hipDeviceptr_t src, size_t bytes, hipStream_t stream) {
+    return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream);
+}
+hipError_t hipMemcpyDtoD(hipDeviceptr_t dst, hipDeviceptr_t src, size_t bytes) {
+    return hipMemcpy(dst, src, bytes, hipMemcpyDeviceToDevice);
+}
+hipError_t hipMemcpyDtoDAsync(hipDeviceptr_t dst, hipDeviceptr_t src, size_t bytes, hipStream_t stream) {
+    return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream);
+}
+
 namespace {
 // Count and width use elements, while pitch and Vulkan transfer sizes use
 // bytes. Keep byte fills and typed fills on the same capture/ordering path.
