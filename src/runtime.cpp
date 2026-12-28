@@ -50,6 +50,8 @@ struct Command {
     hipGraphNodeType type;
     std::function<hipError_t(Runtime&)> run;
     std::shared_ptr<const Graph> child;
+    // Replacing a node must retire only its own buffer references.
+    std::vector<std::pair<uintptr_t, uint64_t>> refs;
     Command(hipGraphNodeType type, std::function<hipError_t(Runtime&)> fn)
         : type(type), run(std::move(fn)) {}
 };
@@ -60,6 +62,10 @@ struct Graph {
     std::vector<std::pair<size_t, size_t>> edges;
     std::vector<size_t> roots;
     std::map<uintptr_t, uint64_t> allocations;
+    void remember(Command& cmd, const Allocation* a) {
+        cmd.refs.emplace_back(reinterpret_cast<uintptr_t>(a->data), a->id);
+        use(a);
+    }
     void use(const Allocation* a) {
         allocations.emplace(reinterpret_cast<uintptr_t>(a->data), a->id);
     }
@@ -587,9 +593,9 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
                     e.depth, d.slice, s.slice);
             };
             if (r.capture) {
-                r.capture->use(d.span.alloc);
-                if (!fill) r.capture->use(s.span.alloc);
                 r.capture->commands.emplace_back(fill ? hipGraphNodeTypeMemset : hipGraphNodeTypeMemcpy, submit);
+                r.capture->remember(r.capture->commands.back(), d.span.alloc);
+                if (!fill) r.capture->remember(r.capture->commands.back(), s.span.alloc);
                 return hipSuccess;
             }
             auto rc = submit(r);
@@ -760,8 +766,6 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         }
         if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
             return hipErrorNotSupported;
-        if (capture)
-            capture->use(s.alloc);
         buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
     }
     if (capture) {
@@ -777,6 +781,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                             words.data(), words.size() * 4, buffers, scalars,
                             static_cast<uint32_t>(shared / 4));
         });
+        for (auto ptr : pointers)
+            capture->remember(capture->commands.back(), r.find(ptr).alloc);
         return hipSuccess;
     }
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
@@ -928,9 +934,9 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
                                         dpitch, spitch);
             };
             if (r.capture) {
-                r.capture->use(d.alloc);
-                r.capture->use(s.alloc);
                 r.capture->commands.emplace_back(hipGraphNodeTypeMemcpy, submit);
+                r.capture->remember(r.capture->commands.back(), d.alloc);
+                r.capture->remember(r.capture->commands.back(), s.alloc);
                 return hipSuccess;
             }
             auto e = submit(r);
@@ -1014,8 +1020,8 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
                                         word, height, pitch, 0);
             };
             if (r.capture) {
-                r.capture->use(d.alloc);
                 r.capture->commands.emplace_back(hipGraphNodeTypeMemset, submit);
+                r.capture->remember(r.capture->commands.back(), d.alloc);
                 return hipSuccess;
             }
             auto e = submit(r);
@@ -1487,19 +1493,132 @@ hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags) {
     });
 }
 
-hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
-                                 const hipGraphNode_t* deps, size_t count,
-                                 const hipKernelNodeParams* params) {
-    if (!params) return record(hipErrorInvalidValue);
-    if (params->extra) return record(hipErrorNotSupported);
-    return appendNode(node, graph, deps, count, hipGraphNodeTypeKernel,
-                      [&](Runtime& r, Graph& inputs, Command& command) {
+namespace {
+// Rebuild the preflight table before publishing a replacement. Other
+// executables, clones and child snapshots can still reference the old data.
+template<class Prepare>
+hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
+                       hipGraphNodeType type, Prepare prepare) {
+    return locked([&](Runtime& r) {
+        Executable* target = nullptr;
+        if (exec) {
+            auto it = r.executables.find(*exec);
+            if (it == r.executables.end()) return hipErrorInvalidValue;
+            target = &it->second;
+        }
+        for (auto& [handle, view] : r.graphs) {
+            if (target && handle != target->source) continue;
+            auto i = view.index(node);
+            if (i == SIZE_MAX) continue;
+            const Graph& old = target ? *target->data : *view.data;
+            if (i >= old.commands.size() || old.commands[i].type != type)
+                return hipErrorInvalidValue;
+            Command command(type, {});
+            Graph inputs;
+            if (auto rc = prepare(r, inputs, command)) return rc;
+            auto next = std::make_shared<Graph>(old);
+            next->commands[i] = std::move(command);
+            next->allocations.clear();
+            for (const auto& cmd : next->commands) {
+                for (auto [address, id] : cmd.refs) {
+                    auto [entry, added] = next->allocations.emplace(address, id);
+                    if (!added && entry->second != id) return hipErrorInvalidDevicePointer;
+                }
+            }
+            if (target) target->data = std::move(next);
+            else view.data = std::move(next);
+            return hipSuccess;
+        }
+        return hipErrorInvalidValue;
+    });
+}
+
+static auto prepareKernel(const hipKernelNodeParams* params) {
+    return [params](Runtime& r, Graph& inputs, Command& command) {
+        if (!params) return hipErrorInvalidValue;
+        if (params->extra) return hipErrorNotSupported;
         auto rc = launchAddress(r, &inputs, params->func, params->gridDim, params->blockDim,
                                 params->kernelParams, params->sharedMemBytes, nullptr);
         if (rc == hipSuccess) command = std::move(inputs.commands.front());
         return rc;
-    });
+    };
 }
+
+static auto prepareMemset(const hipMemsetParams* params) {
+    return [params](Runtime& r, Graph& inputs, Command& command) {
+        if (!params) return hipErrorInvalidValue;
+        const auto p = *params;
+        if ((p.elementSize != 1 && p.elementSize != 2 && p.elementSize != 4) ||
+            !p.width || !p.height || p.width > SIZE_MAX / p.elementSize)
+            return hipErrorInvalidValue;
+        size_t bytes = p.width * p.elementSize;
+        size_t pitch = p.height == 1 ? bytes : p.pitch;
+        auto d = r.find(p.dst);
+        if (!d.alloc || !fitsRows(pitch, bytes, p.height, d)) return hipErrorInvalidValue;
+        if ((bytes | pitch | d.offset) & 3) return hipErrorNotSupported;
+        unsigned word = p.value;
+        if (p.elementSize == 1) word = (word & 255u) * 0x01010101u;
+        if (p.elementSize == 2) word = (word & 65535u) * 0x00010001u;
+        inputs.remember(command, d.alloc);
+        command.run = [=](Runtime& ctx) {
+            return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
+                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0);
+        };
+        return hipSuccess;
+    };
+}
+
+static auto prepareMemcpy(const hipMemcpy3DParms* params) {
+    return [params](Runtime& r, Graph& inputs, Command& command) {
+        if (!params) return hipErrorInvalidValue;
+        const auto p = *params;
+        if (p.srcArray || p.dstArray) return hipErrorNotSupported;
+        Volume d, s;
+        auto e = p.extent;
+        if (!e.width || !e.height || !e.depth || !d.bind(r, p.dstPtr, p.dstPos, e) ||
+            !s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
+        if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
+        if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4)
+            return hipErrorNotSupported;
+        if (d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
+            return hipErrorInvalidValue;
+        inputs.remember(command, d.span.alloc);
+        inputs.remember(command, s.span.alloc);
+        command.run = [=](Runtime& ctx) {
+            return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
+                                    d.span.offset, s.span.alloc->buffer, s.span.offset,
+                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice);
+        };
+        return hipSuccess;
+    };
+}
+
+hipMemcpy3DParms linearCopy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    hipMemcpy3DParms p{};
+    p.srcPtr = make_hipPitchedPtr(const_cast<void*>(src), bytes, bytes, 1);
+    p.dstPtr = make_hipPitchedPtr(dst, bytes, bytes, 1);
+    p.extent = make_hipExtent(bytes, 1, 1);
+    p.kind = kind;
+    return p;
+}
+} // namespace
+
+hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
+                                 const hipGraphNode_t* deps, size_t count,
+                                 const hipKernelNodeParams* params) {
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeKernel, prepareKernel(params));
+}
+
+hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
+                                        const hipKernelNodeParams* params) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeKernel, prepareKernel(params));
+}
+
+hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        const hipKernelNodeParams* params) {
+    return replaceNode(&exec, node, hipGraphNodeTypeKernel, prepareKernel(params));
+}
+
 
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                                 const hipGraphNode_t* deps, size_t count) {
@@ -1516,6 +1635,7 @@ hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
         if (it == r.graphs.end()) return hipErrorInvalidValue;
         command.child = it->second.data;
         inputs.allocations = command.child->allocations;
+        command.refs.assign(inputs.allocations.begin(), inputs.allocations.end());
         return hipSuccess;
     });
 }
@@ -1523,66 +1643,53 @@ hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
 hipError_t hipGraphAddMemsetNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipMemsetParams* params) {
-    if (!params) return record(hipErrorInvalidValue);
-    const auto p = *params;
-    return appendNode(node, graph, deps, count, hipGraphNodeTypeMemset,
-                      [&](Runtime& r, Graph& inputs, Command& command) {
-        if ((p.elementSize != 1 && p.elementSize != 2 && p.elementSize != 4) ||
-            !p.width || !p.height || p.width > SIZE_MAX / p.elementSize)
-            return hipErrorInvalidValue;
-        size_t bytes = p.width * p.elementSize;
-        size_t pitch = p.height == 1 ? bytes : p.pitch;
-        auto d = r.find(p.dst);
-        if (!d.alloc || !fitsRows(pitch, bytes, p.height, d)) return hipErrorInvalidValue;
-        if ((bytes | pitch | d.offset) & 3) return hipErrorNotSupported;
-        unsigned word = p.value;
-        if (p.elementSize == 1) word = (word & 255u) * 0x01010101u;
-        if (p.elementSize == 2) word = (word & 65535u) * 0x00010001u;
-        inputs.use(d.alloc);
-        command.run = [=](Runtime& ctx) {
-            return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
-                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0);
-        };
-        return hipSuccess;
-    });
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeMemset, prepareMemset(params));
 }
+
+hipError_t hipGraphMemsetNodeSetParams(hipGraphNode_t node,
+                                        const hipMemsetParams* params) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeMemset, prepareMemset(params));
+}
+
+hipError_t hipGraphExecMemsetNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        const hipMemsetParams* params) {
+    return replaceNode(&exec, node, hipGraphNodeTypeMemset, prepareMemset(params));
+}
+
 
 hipError_t hipGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipMemcpy3DParms* params) {
-    if (!params) return record(hipErrorInvalidValue);
-    const auto p = *params;
-    return appendNode(node, graph, deps, count, hipGraphNodeTypeMemcpy,
-                      [&](Runtime& r, Graph& inputs, Command& command) {
-        if (p.srcArray || p.dstArray) return hipErrorNotSupported;
-        Volume d, s;
-        auto e = p.extent;
-        if (!e.width || !e.height || !e.depth || !d.bind(r, p.dstPtr, p.dstPos, e) ||
-            !s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
-        if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
-        if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4)
-            return hipErrorNotSupported;
-        if (d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
-            return hipErrorInvalidValue;
-        inputs.use(d.span.alloc);
-        inputs.use(s.span.alloc);
-        command.run = [=](Runtime& ctx) {
-            return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
-                                    d.span.offset, s.span.alloc->buffer, s.span.offset,
-                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice);
-        };
-        return hipSuccess;
-    });
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
 }
+
+hipError_t hipGraphMemcpyNodeSetParams(hipGraphNode_t node,
+                                        const hipMemcpy3DParms* params) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
+}
+
+hipError_t hipGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        hipMemcpy3DParms* params) {
+    return replaceNode(&exec, node, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
+}
+
 hipError_t hipGraphAddMemcpyNode1D(hipGraphNode_t* node, hipGraph_t graph,
                                    const hipGraphNode_t* deps, size_t count, void* dst,
                                    const void* src, size_t bytes, hipMemcpyKind kind) {
-    hipMemcpy3DParms p{};
-    p.srcPtr = make_hipPitchedPtr(const_cast<void*>(src), bytes, bytes, 1);
-    p.dstPtr = make_hipPitchedPtr(dst, bytes, bytes, 1);
-    p.extent = make_hipExtent(bytes, 1, 1);
-    p.kind = kind;
+    auto p = linearCopy(dst, src, bytes, kind);
     return hipGraphAddMemcpyNode(node, graph, deps, count, &p);
+}
+
+hipError_t hipGraphMemcpyNodeSetParams1D(hipGraphNode_t node,
+                                        void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    auto p = linearCopy(dst, src, bytes, kind);
+    return hipGraphMemcpyNodeSetParams(node, &p);
+}
+
+hipError_t hipGraphExecMemcpyNodeSetParams1D(hipGraphExec_t exec, hipGraphNode_t node,
+                                        void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    auto p = linearCopy(dst, src, bytes, kind);
+    return hipGraphExecMemcpyNodeSetParams(exec, node, &p);
 }
 
 hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNode_t* errorNode,

@@ -186,6 +186,22 @@ hipError_t hipGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream);
 hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
                            size_t shared = 0, hipStream_t stream = nullptr);
+hipError_t hipGraphKernelNodeSetParams(hipGraphNode_t node,
+                                        const hipKernelNodeParams* params);
+hipError_t hipGraphExecKernelNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        const hipKernelNodeParams* params);
+hipError_t hipGraphMemsetNodeSetParams(hipGraphNode_t node,
+                                        const hipMemsetParams* params);
+hipError_t hipGraphExecMemsetNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        const hipMemsetParams* params);
+hipError_t hipGraphMemcpyNodeSetParams(hipGraphNode_t node,
+                                        const hipMemcpy3DParms* params);
+hipError_t hipGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                        hipMemcpy3DParms* params);
+hipError_t hipGraphMemcpyNodeSetParams1D(hipGraphNode_t node,
+                                        void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
+hipError_t hipGraphExecMemcpyNodeSetParams1D(hipGraphExec_t exec, hipGraphNode_t node,
+                                        void* dst, const void* src, size_t bytes, hipMemcpyKind kind);
 hipError_t hipGraphAddKernelNode(hipGraphNode_t* node, hipGraph_t graph,
                                  const hipGraphNode_t* deps, size_t count,
                                  const hipKernelNodeParams* params);

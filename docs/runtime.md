@@ -312,3 +312,20 @@ A [pitched graph client](../tests/graph_volume.cpp) fills a tall 2D
 allocation and interprets the rows as seven planes for a 3D subregion
 copy. It verifies all row padding and reuses the same executable for
 three different inputs.
+
+### Changing a node between launches
+
+Use `hipGraphKernelNodeSetParams`, `hipGraphMemsetNodeSetParams`,
+`hipGraphMemcpyNodeSetParams` or `hipGraphMemcpyNodeSetParams1D` to change
+the graph used for future instantiations. The corresponding `hipGraphExec`
+functions take an executable first and affect only its subsequent launches.
+Pass the node from the live graph used to instantiate that executable.
+The parameter rules match the add functions. Argument values are copied
+during the call. Existing clones, other executables and submitted work keep
+their previous parameters.
+
+Updates preserve edges and enable flags. A failed update leaves the old
+command intact. Replacing the last use of an allocation removes it from
+that snapshot's preflight checks. Any remaining use, even in a nested
+graph, still requires the original allocation to be live. See the
+[parameter update client](../tests/graph_params.hip).
