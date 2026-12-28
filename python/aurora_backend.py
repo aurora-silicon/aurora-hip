@@ -35,6 +35,20 @@ def _square(a):
             and a.size(0) == a.size(1))
 
 
+def _linear_solve(A, B, *, left=True):
+    if (_square(A) and _eligible(B) and B.numel()
+            and (B.ndim == 2 or (left and B.ndim == 1))
+            and B.size(0 if left else 1) == A.size(0)):
+        return la.solve(A, B, left=left)
+    return torch.linalg.solve(A, B, left=left)
+
+
+def _inverse(A):
+    if _square(A):
+        return la.solve(A, torch.eye(A.size(0), dtype=A.dtype, device=A.device))
+    return torch.linalg.inv(A)
+
+
 def _cholesky(input, *, upper=False):
     if _square(input):
         return la.cholesky(input, upper)
@@ -239,6 +253,8 @@ def _aten_log_softmax(self, dim, half_to_float):
 # as out_dtype and unrecognized overloads keep their native implementation.
 _FUNCTIONS = {
     **FFT_FUNCTIONS,
+    torch.linalg.solve: _linear_solve, torch.ops.aten.linalg_solve.default: _linear_solve,
+    torch.linalg.inv: _inverse, torch.inverse: _inverse, torch.ops.aten.linalg_inv.default: _inverse,
     torch.linalg.cholesky: _cholesky, torch.ops.aten.linalg_cholesky.default: _cholesky,
     torch.cholesky_solve: _solve, torch.ops.aten.cholesky_solve.default: _solve,
     torch.linalg.solve_triangular: _triangular,
@@ -268,6 +284,7 @@ _METHODS = {'sigmoid': _sigmoid, 'tanh': _tanh, 'relu': _relu,
             'softmax': _softmax, 'log_softmax': _log_softmax,
             'mm': _mm, 'bmm': _bmm, 'matmul': _matmul, 'addmm': _addmm}
 _KEYWORDS = {
+    _linear_solve: {'A', 'B', 'left'}, _inverse: {'A'},
     _cholesky: {'input', 'upper'}, _solve: {'input', 'input2', 'upper'},
     _triangular: {'A', 'B', 'upper', 'left', 'unitriangular'},
     **{fn: {"input", "dim", "norm", "s" if fn.__name__.endswith("2") else "n"}

@@ -26,7 +26,7 @@ Pass host-only C++ files and object files directly. Link the Aurora HIP
 runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
 -lcufft for FFT, -lhiprand or -lcurand for random numbers, and
 -lhipsparse or -lcusparse for sparse matrix operations.
-Use -lhipsolver for Cholesky factorization and solves.
+Use -lhipsolver or -lcusolver for dense Cholesky and LU solves.
 Use -lMIOpen for convolutions and -lrocprim for scans.
 -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
@@ -43,7 +43,8 @@ WITH_VALUE = {
 }
 LIBRARIES = {
     'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim',
-    'hipsolver': 'hipsolver', 'hipblas': 'hipblas', 'cublas': 'hipblas',
+    'hipsolver': 'hipsolver', 'cusolver': 'hipsolver',
+    'hipblas': 'hipblas', 'cublas': 'hipblas',
     'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',
     'hiprand': 'hiprand', 'curand': 'hiprand',
     'hipfft': 'hipfft', 'cufft': 'hipfft',

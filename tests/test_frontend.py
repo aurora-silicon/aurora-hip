@@ -526,6 +526,45 @@ class Frontend(unittest.TestCase):
             with self.subTest(call=call), self.assertRaisesRegex(ValueError, 'atomic|address|pointer'):
                 hipvk.shader(args, '__shared__ int scratch[2][2]; int local[2]; ' + call + ';')
 
+    def test_integer_products(self):
+        source = (Path(__file__).parent / 'bits.hip').read_text()
+        kernels = []
+
+        def inspect(name, args, words, info):
+            kernels.append(name)
+            # OpCapability Int64 (11) would require another device feature.
+            pos = 5
+            while pos < len(words):
+                if words[pos] & 0xffff == 17:
+                    self.assertNotEqual(words[pos + 1], 11)
+                pos += words[pos] >> 16
+
+        hipvk.compile_kernels(source, inspect)
+        self.assertIn('products', kernels)
+        args = hipvk.arguments('int* out, unsigned x, unsigned y')
+        code, _ = hipvk.shader(args, """
+            int i = 1;
+            out[0] = __mulhi(++i, -2);
+            out[1] = int(__umulhi(x, y));
+            out[2] = __mul24(int(x), int(y));
+            out[3] = __umul24(x, y);
+        """)
+        self.assertIn('imulExtended(a, b, hi, lo); return hi;', code)
+        self.assertIn('umulExtended(a, b, hi, lo); return hi;', code)
+        self.assertEqual(code.count('bitfieldExtract('), 2)
+        self.assertEqual(code.count('& 0xffffffu'), 2)
+        self.assertEqual(code.count('++v_i'), 1)
+        plain, _ = hipvk.shader(args, 'out[0] = 0;')
+        self.assertNotIn('mulExtended', plain)
+        self.assertNotIn('bitfieldExtract', plain)
+
+    def test_integer_product_arity(self):
+        args = hipvk.arguments('int* out')
+        for name in hipvk.MULTIPLIES:
+            for params in ['', '1', '1,', '1, 2, 3']:
+                with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'two arguments'):
+                    hipvk.shader(args, f'out[0] = {name}({params});')
+
     def test_workgroup_and_integer_operations(self):
         args = hipvk.arguments('const int* in, unsigned int* out, uint32_t n')
         source, info = hipvk.shader(args, '''

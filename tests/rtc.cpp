@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
     unsigned count = 0;
-    CHECK(!hipModuleGetFunctionCount(&count, module) && count == 5);
+    CHECK(!hipModuleGetFunctionCount(&count, module) && count == 6);
     int limit = -1;
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) &&
           limit >= 64);
@@ -196,6 +196,30 @@ int main(int argc, char** argv) {
         CHECK(shuffled == hipErrorNotSupported);
     }
     CHECK(!hipFree(lanes));
+
+    // Workgroup votes are independent of subgroup support. Validate
+    // specialization for several widths using the same module function.
+    hipFunction_t bucket;
+    CHECK(!hipModuleGetFunction(&bucket, module, "bucket"));
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, bucket));
+    CHECK(limit == 4);
+    unsigned seed = 0xcafef00du;
+    int* histogram;
+    CHECK(!hipMallocManaged(&histogram, 21 * sizeof(int)));
+    void* bucketArgs[] = {&seed, &histogram};
+    for (unsigned width : {1u, 37u, 128u}) {
+        CHECK(!hipModuleLaunchKernel(bucket, 3, 1, 1, width, 1, 1, 0, nullptr, bucketArgs, nullptr));
+        CHECK(!hipDeviceSynchronize());
+        int expected[21]{};
+        for (unsigned i = 0; i < 3 * width; ++i) {
+            unsigned random = seed + 2654435769u * i;
+            unsigned bin = unsigned((uint64_t(random) * 7) >> 32);
+            ++expected[i / width * 7 + bin];
+        }
+        for (int i = 0; i < 21; ++i) CHECK(histogram[i] == expected[i]);
+        ++seed;
+    }
+    CHECK(!hipFree(histogram));
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleGetFunctionCount(&count, module) == hipErrorInvalidResourceHandle);
     CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) ==

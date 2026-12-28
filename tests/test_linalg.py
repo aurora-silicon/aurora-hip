@@ -62,7 +62,35 @@ class Dense(unittest.TestCase):
             torch.testing.assert_close(compiled(a, b), predict(a, b))
         self.assertFalse(any(f.called for f in calls))
 
+    def test_general_solve(self):
+        # A row permutation forces nontrivial pivoting. The perturbation
+        # ensures that the coefficient matrix is not symmetric.
+        a = (torch.eye(13) * 3 + .1 * torch.randn(13, 13)).roll(4, 0).requires_grad_()
+        for left, b in [(True, self.b), (True, self.b[:, 1]), (False, self.b.T)]:
+            ref = torch.linalg.solve(a, b, left=left)
+            self.check(la.solve(a, b, left=left), ref, (a, b))
+
+    def test_lu_reuse(self):
+        def model(a, b):
+            return torch.linalg.solve(a, b) + torch.linalg.inv(a) @ b
+        solver = la._solver()
+        calls = [self.enterContext(patch.object(solver, name, wraps=getattr(solver, name)))
+                 for name in ('getrf', 'getrs')]
+        compiled = torch.compile(model, backend=backend, fullgraph=True)
+        a, b = self.a.roll(3, 0), self.b
+        expected, actual = model(a, b), compiled(a, b)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, (a, b), grad),
+                                   torch.autograd.grad(expected, (a, b), grad))
+        self.assertEqual([f.call_count for f in calls], [2, 4])
+        for x, y in [(a.double(), b.double()), (a[None], b[None])]:
+            torch.testing.assert_close(compiled(x, y), model(x, y))
+        self.assertEqual([f.call_count for f in calls], [2, 4])
+
     def test_failure(self):
+        with self.assertRaisesRegex(torch.linalg.LinAlgError, 'pivot 2'):
+            la.solve(torch.diag(torch.tensor([1., 0., 2.])), torch.ones(3))
         with self.assertRaisesRegex(torch.linalg.LinAlgError, 'minor 2'):
             la.cholesky(torch.diag(torch.tensor([1., -1., 2.])), False)
         with self.assertRaises(ValueError):

@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 import aurora_array as ar
-from aurora_solver import cholesky, cholesky_solve, triangular
+from aurora_solver import cholesky, cholesky_solve, triangular, lu_factor, lu_solve
 
 
 class Solver(unittest.TestCase):
@@ -39,6 +39,38 @@ class Solver(unittest.TestCase):
             cholesky(a, info)
             ar.synchronize()
             self.assertEqual(status[0], 7)
+
+    def test_lu(self):
+        n = 31
+        a, b, c = self.array((n, n)), self.array((4, n)), self.array(n)
+        piv = self.array(n, np.int32)
+        statuses = [self.array(1, np.int32) for _ in range(3)]
+        rng = np.random.default_rng(37)
+        with ar.capture() as graph:
+            lu_factor(a, piv, statuses[0])
+            lu_solve(a, piv, b, statuses[1])
+            lu_solve(a, piv, c, statuses[2], transpose=True)
+        self.addCleanup(graph.close)
+        for shift in (1, 13, 7):
+            matrix = np.roll(5 * np.eye(n) + rng.normal(scale=.15, size=a.shape), shift, axis=0)
+            x, y = rng.normal(size=b.shape), rng.normal(size=c.shape)
+            a.numpy()[:] = matrix
+            b.numpy()[:] = x @ matrix.T
+            c.numpy()[:] = matrix.T @ y
+            graph.replay()
+            ar.synchronize()
+            for info in statuses:
+                self.assertEqual(info.numpy()[0], 0)
+            np.testing.assert_allclose(x, b.numpy(), atol=3.e-6)
+            np.testing.assert_allclose(y, c.numpy(), atol=3.e-6)
+        graph.close()
+        a.numpy()[:] = np.eye(n)
+        a.numpy()[4, 4] = 0
+        lu_factor(a, piv, statuses[0])
+        ar.synchronize()
+        self.assertEqual(statuses[0].numpy()[0], 5)
+        with self.assertRaises(ValueError):
+            lu_solve(a, piv, self.array((n, 3)), statuses[1])
 
     def test_modes(self):
         rng = np.random.default_rng(329)

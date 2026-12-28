@@ -40,7 +40,7 @@ def pack(build, images, scratch):
         subprocess.run([ROOT / 'tools/hipcc', *args, '-L' + str(build), '-o', programs[name]],
                        env=env, stdout=sys.stderr, check=True)
 
-    for lib in ('cublas', 'cufft', 'curand', 'cusparse'):
+    for lib in ('cublas', 'cufft', 'curand', 'cusparse', 'cusolver'):
         probe('test_' + lib, ROOT / 'tests' / (lib + '.cu'), '-l' + lib)
     for width in (32, 128):
         probe(f'test_rmsnorm_{width}', '-x', 'hip', f'-DROW_THREADS={width}',

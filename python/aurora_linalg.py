@@ -8,16 +8,69 @@ import torch
 from aurora_torch import _backend, _bind, mm, P, I, F
 
 
+class _Buffers:
+    def __init__(self, rt, scope):
+        self.rt = rt
+        self.scope = scope
+
+    def allocate(self, size):
+        ptr = P()
+        self.rt.malloc(c.byref(ptr), size)
+        self.scope.callback(self.rt.free, ptr)
+        return ptr
+
+    def upload(self, t):
+        data = (t.T if t.ndim == 2 else t).resolve_neg().contiguous()
+        ptr = self.allocate(data.nbytes)
+        self.rt.copy(ptr, data.data_ptr(), data.nbytes, 1)
+        return ptr
+
+
 class _Solver:
     def __init__(self):
         self.rt = rt = _backend()
         lib = c.CDLL(str(rt.directory / 'libaurora_hipsolver.so'))
         self.create = _bind(lib, 'hipsolverCreate', c.POINTER(P))
         self.destroy = _bind(lib, 'hipsolverDestroy', P)
+        self.getrf = _bind(lib, 'hipsolverDnSgetrf', P, I, I, P, I, P, P, P)
+        self.getrs = _bind(lib, 'hipsolverDnSgetrs', P, I, I, I, P, I, P, P, I, P)
         self.factor = _bind(lib, 'hipsolverSpotrf', P, I, I, P, I, P, I, P)
         self.solve = _bind(lib, 'hipsolverDnSpotrs', P, I, I, I, P, I, P, I, P)
         self.trsm = _bind(rt.blas, 'hipblasStrsm', P, I, I, I, I, I, I,
                           c.POINTER(F), P, I, P, I)
+
+    def linear(self, a, b, pivots=None, transpose=False):
+        """Use a new factorization or reuse the one saved by autograd."""
+        n, nrhs = b.shape
+        result = _output(b)
+        with ExitStack() as scope:
+            buffers = _Buffers(self.rt, scope)
+            h = P()
+            self.create(c.byref(h))
+            scope.callback(self.destroy, h)
+            x, y = buffers.upload(a), buffers.upload(b)
+            info = buffers.allocate(c.sizeof(I))
+            code = I()
+            if pivots is None:
+                lu = _output(a)
+                piv = a.new_empty(n, dtype=torch.int32)
+                ipiv = buffers.allocate(piv.nbytes)
+                self.getrf(h, n, n, x, n, None, ipiv, info)
+                self.rt.copy(c.byref(code), info, c.sizeof(I), 2)
+                if code.value:
+                    raise torch.linalg.LinAlgError(f'Singular matrix at pivot {code.value}')
+            else:
+                ipiv = buffers.upload(pivots)
+            self.getrs(h, 112 if transpose else 111, n, nrhs, x, n, ipiv, y, n, info)
+            self.rt.copy(c.byref(code), info, c.sizeof(I), 2)
+            if code.value:
+                raise RuntimeError(f'LU solve returned info {code.value}')
+            self.rt.copy(result.data_ptr(), y, result.nbytes, 2)
+            if pivots is not None:
+                return result
+            self.rt.copy(lu.data_ptr(), x, lu.nbytes, 2)
+            self.rt.copy(piv.data_ptr(), ipiv, piv.nbytes, 2)
+            return result, lu, piv
 
     def run(self, a, upper, b=None, left=None, unit=False):
         rt = self.rt
@@ -26,22 +79,11 @@ class _Solver:
         if not result.numel():
             return result
         with ExitStack() as scope:
-            def allocate(size):
-                ptr = P()
-                rt.malloc(c.byref(ptr), size)
-                scope.callback(rt.free, ptr)
-                return ptr
-
-            def upload(t):
-                data = t.T.resolve_neg().contiguous()
-                ptr = allocate(data.nbytes)
-                rt.copy(ptr, data.data_ptr(), data.nbytes, 1)
-                return ptr
-
+            buffers = _Buffers(rt, scope)
             h = P()
             uplo = 121 if upper else 122
-            x = upload(a)
-            y = x if b is None else upload(b)
+            x = buffers.upload(a)
+            y = x if b is None else buffers.upload(b)
             if left is not None:
                 rt.create(c.byref(h))
                 scope.callback(rt.destroy, h)
@@ -50,7 +92,7 @@ class _Solver:
             else:
                 self.create(c.byref(h))
                 scope.callback(self.destroy, h)
-                info = allocate(c.sizeof(I))
+                info = buffers.allocate(c.sizeof(I))
                 if b is None:
                     self.factor(h, uplo, n, x, n, None, 0, info)
                 else:
@@ -170,3 +212,48 @@ def _grad_solve(ctx, grad):
 
 
 cholesky_solve.register_autograd(_grad_solve, setup_context=_save_solve)
+
+
+@torch.library.custom_op('aurora_hip::solve_lu', mutates_args=())
+def _solve_lu(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check(a, b)
+    if not b.numel():
+        raise ValueError('expected nonempty linear system')
+    return _solver().linear(a, b)
+
+
+@_solve_lu.register_fake
+def _fake_lu(a, b):
+    _check(a, b)
+    return _output(b), _output(a), a.new_empty(a.size(0), dtype=torch.int32)
+
+
+def _save_lu(ctx, inputs, output):
+    x, lu, piv = output
+    ctx.mark_non_differentiable(lu, piv)
+    ctx.save_for_backward(inputs[0], x, lu, piv)
+
+
+def _grad_lu(ctx, grad, _lu, _piv):
+    a, x, lu, piv = ctx.saved_tensors
+    # Use the saved pivoted factors for first derivatives. Higher derivatives
+    # need a differentiable dependence on A, including the adjoint solve.
+    if torch.is_grad_enabled():
+        db = _solve_lu(a.T, grad)[0]
+    else:
+        db = _solver().linear(lu, grad, piv, transpose=True)
+    return -mm(db, x.T) if ctx.needs_input_grad[0] else None, db
+
+
+_solve_lu.register_autograd(_grad_lu, setup_context=_save_lu)
+
+
+def solve(a, b, *, left=True):
+    """Solve AX=B or XA=B with partial pivoting. Vector RHS requires left=True."""
+    if not left:
+        if b.ndim != 2:
+            raise ValueError('right solve requires a matrix')
+        return _solve_lu(a.T, b.T)[0].T
+    if b.ndim == 1:
+        return _solve_lu(a, b[:, None])[0][:, 0]
+    return _solve_lu(a, b)[0]

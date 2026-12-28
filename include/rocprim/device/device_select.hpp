@@ -2,6 +2,8 @@
 
 #include <hip/hip_runtime.h>
 #include <rocprim/config.hpp>
+#include <rocprim/device/device_run_length_encode.hpp>
+#include <rocprim/functional.hpp>
 #include <type_traits>
 
 namespace rocprim {
@@ -36,5 +38,31 @@ inline hipError_t select(void* temporary_storage, size_t& storage_size, InputIte
     return detail::selectFlags(temporary_storage, storage_size, input, flags, output,
                                selected_count_output, sizeof(Count), size, stream,
                                debug_synchronous);
+}
+
+template <class Config = default_config, class InputIterator, class OutputIterator,
+          class UniqueCountOutputIterator,
+          class EqualityOp = equal_to<std::remove_pointer_t<OutputIterator>>,
+          bool UsingOrderedBlockId = false>
+inline hipError_t unique(void* temporary_storage, size_t& storage_size, InputIterator input,
+                         OutputIterator output, UniqueCountOutputIterator unique_count_output,
+                         size_t size, EqualityOp = {}, hipStream_t stream = nullptr,
+                         bool debug_synchronous = false) {
+    using Key = std::remove_pointer_t<OutputIterator>;
+    static_assert(std::is_same_v<Config, default_config>, "only default_config is supported");
+    static_assert(std::is_same_v<OutputIterator, int*> || std::is_same_v<OutputIterator, unsigned*>,
+                  "unique requires int or unsigned keys");
+    static_assert(std::is_same_v<InputIterator, Key*> || std::is_same_v<InputIterator, const Key*>,
+                  "unique requires matching input and output keys");
+    static_assert(std::is_same_v<EqualityOp, equal_to<Key>> ||
+                      std::is_same_v<EqualityOp, equal_to<>>,
+                  "unique supports rocprim::equal_to");
+    static_assert(detail::runCountPointer<UniqueCountOutputIterator>,
+                  "unique requires a writable 32-bit or 64-bit count pointer");
+    if (size > UINT32_MAX)
+        return hipErrorInvalidValue;
+    return detail::encodeRuns(temporary_storage, storage_size, input, static_cast<unsigned>(size),
+                              output, nullptr, 0, unique_count_output, sizeof(*unique_count_output),
+                              stream, debug_synchronous);
 }
 } // namespace rocprim

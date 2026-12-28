@@ -219,6 +219,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(torch_activation "${AURORA_TORCH_PYTHON}" tests/test_activation.py)
     aurora_python_test(torch_attention "${AURORA_TORCH_PYTHON}" tests/test_attention.py)
     aurora_python_test(torch_softmax "${AURORA_TORCH_PYTHON}" tests/test_softmax.py)
+    aurora_python_test(training_pagerank "${AURORA_TORCH_PYTHON}" examples/train_pagerank.py)
     aurora_python_test(training_gp "${AURORA_TORCH_PYTHON}" examples/train_gp.py)
     aurora_python_test(training_spectral "${AURORA_TORCH_PYTHON}" examples/train_spectral.py)
     aurora_python_test(training_graph "${AURORA_TORCH_PYTHON}" examples/train_graph.py)

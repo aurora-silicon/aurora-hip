@@ -122,6 +122,17 @@ BIT_OPS = {
     '__int_as_float': ('float', 'int', 'intBitsToFloat({})'),
     '__uint_as_float': ('float', 'unsigned', 'uintBitsToFloat({})'),
 }
+# The AMD HIP SDK returns int for both low-word 24-bit products. Use
+# unsigned multiplication after extraction to retain the low 32 bits even
+# when a signed product would overflow. bitfieldExtract extends the sign
+# of bit 23 when its first argument is a signed integer.
+MULTIPLIES = {
+    '__mulhi': ('int', 'int', 'int hi, lo; imulExtended(a, b, hi, lo); return hi;'),
+    '__umulhi': ('unsigned', 'unsigned', 'uint hi, lo; umulExtended(a, b, hi, lo); return hi;'),
+    '__mul24': ('int', 'int', 'return int(uint(bitfieldExtract(a, 0, 24)) * '
+                             'uint(bitfieldExtract(b, 0, 24)));'),
+    '__umul24': ('int', 'unsigned', 'return int((a & 0xffffffu) * (b & 0xffffffu));'),
+}
 MATH = {
     '__fsub_rn': 'hipvk_fsub_rn',
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
@@ -330,6 +341,8 @@ def clang_preamble():
             lines.append(f'template<class I, class W> __device__ {kind} {name}({kind}, I, W);')
     for name, (result, arg, _) in BIT_OPS.items():
         lines.append(f'__device__ {result} {name}({arg});')
+    for name, (result, arg, _) in MULTIPLIES.items():
+        lines.append(f'__device__ {result} {name}({arg}, {arg});')
     lines.append('__device__ int __ffs(unsigned);')
     for name in MATH:
         arity = {'__fsub_rn': 2, 'fmaf': 3, 'powf': 2, 'fminf': 2, 'fmaxf': 2}.get(name, 1)
@@ -631,6 +644,14 @@ def lower_body(body, storage, helpers=(), masks=None):
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
             value = 'hipvk_fn_' + value
+        elif value in MULTIPLIES:
+            args, pos = call_arguments(body, match.end(), value)
+            if len(args) != 2 or not all(args):
+                raise ValueError(f'{value} requires two arguments')
+            kind = shader_type(MULTIPLIES[value][1])
+            operands = [f'{kind}({lower_body(arg, storage, helpers, masks)})' for arg in args]
+            output.append(f'hipvk_{value[2:]}({", ".join(operands)})')
+            continue
         elif value in BIT_OPS:
             args, pos = call_arguments(body, match.end(), value)
             if len(args) != 1 or not args[0]:
@@ -776,6 +797,11 @@ def shader(args, body, helpers=None):
         # Preserve ordinary float constructors in mixed expressions via overloads.
         lines = [re.sub(r'\bfloat\s*\(', 'hipvk_bf_float(', line) for line in lines]
         lines.insert(2, BFLOAT_GLSL)
+    for name, (result, operand, expr) in MULTIPLIES.items():
+        function = 'hipvk_' + name[2:]
+        if any(function + '(' in line for line in lines):
+            kind = shader_type(operand)
+            lines.insert(2, f'{shader_type(result)} {function}({kind} a, {kind} b) {{ {expr} }}')
     packed = {op for line in lines for op in re.findall(r'\bhipvk_pack_(\w+)\s*\(', line)}
     for op in sorted(packed):
         result, params, expr = PACKED_OPS['__' + op]

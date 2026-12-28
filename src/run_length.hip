@@ -29,7 +29,8 @@ __global__ void scatter_runs(const unsigned* input, const unsigned* ranks, unsig
         unsigned rank = ranks[i];
         if (rank <= capacity && (i == 0u || ranks[i - 1u] != rank)) {
             keys[rank - 1u] = input[i];
-            counts[(rank - 1u) * step] = i;
+            if (step != 0u)
+                counts[(rank - 1u) * step] = i;
         }
         if (i + 1u == size) {
             total[0] = rank;
@@ -71,6 +72,8 @@ struct Span {
     size_t bytes;
 
     bool overlaps(Span other) const {
+        if (!bytes || !other.bytes)
+            return false;
         const auto a = reinterpret_cast<uintptr_t>(ptr);
         const auto b = reinterpret_cast<uintptr_t>(other.ptr);
         return a <= b ? b - a < bytes : a - b < other.bytes;
@@ -104,8 +107,9 @@ hipError_t rocprim::detail::encodeRuns(void* temporary, size_t& bytes, const voi
 
     // The API permits compact output allocations if the caller knows
     // how many runs fit. Bound both stores by the shorter allocation.
-    const size_t capacity = std::min<size_t>(
-        {size, remaining(keys, 4) / 4, remaining(counts, countBytes) / countBytes});
+    size_t capacity = std::min<size_t>(size, remaining(keys, 4) / 4);
+    if (countBytes)
+        capacity = std::min(capacity, remaining(counts, countBytes) / countBytes);
     if (!capacity || remaining(input, 4) < span)
         return hipErrorInvalidValue;
     const Span ranges[] = {
@@ -120,7 +124,9 @@ hipError_t rocprim::detail::encodeRuns(void* temporary, size_t& bytes, const voi
     const dim3 grid((groups + rows - 1) / rows, rows);
     auto* ranks = static_cast<unsigned*>(temporary);
     auto* data = static_cast<const unsigned*>(input);
-    auto* lengths = static_cast<unsigned*>(counts);
+    // unique supplies no length array. Bind a valid unused descriptor for
+    // its zero stride and omit the entire tail pass.
+    auto* lengths = static_cast<unsigned*>(countBytes ? counts : keys);
     const unsigned step = unsigned(countBytes / 4);
     err = hipLaunchKernelGGL(mark_runs, grid, 128, 0, stream, data, ranks, size);
     if (err != hipSuccess)
@@ -137,6 +143,8 @@ hipError_t rocprim::detail::encodeRuns(void* temporary, size_t& bytes, const voi
         return err;
     if (debug && (err = hipStreamSynchronize(stream)) != hipSuccess)
         return err;
+    if (!countBytes)
+        return hipSuccess;
     err = hipLaunchKernelGGL(finish_runs, grid, 128, 0, stream, ranks, lengths, size, step,
                              unsigned(capacity));
     return debug && err == hipSuccess ? hipStreamSynchronize(stream) : err;

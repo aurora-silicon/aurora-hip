@@ -4,6 +4,7 @@
 
 namespace rocprim {
 template <class T = void> struct plus : std::plus<T> {};
+template <class T = void> struct equal_to : std::equal_to<T> {};
 
 template <class T = void> struct minimum {
     constexpr T operator()(const T& a, const T& b) const { return a < b ? a : b; }

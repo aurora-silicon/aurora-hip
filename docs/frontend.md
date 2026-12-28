@@ -35,8 +35,11 @@ roots<<<(n + 63) / 64, 64>>>(input, output, n);
 - Use `threadIdx`, `blockIdx`, `blockDim` and `gridDim` with `.x`, `.y` and
   `.z`. Workgroup dimensions use specialization IDs 0, 1 and 2.
 - The body supports indexed loads and stores, local arithmetic, comparisons,
-  ternaries, `if`, `else`, `for` and `return`. Use unsigned indices and
-  constructor-style conversions such as `float(i)` and `int(threadIdx.x)`.
+  ternaries, `if`, `else`, `for`, `while`, `do … while`, `break`, `continue`
+  and `return`. Conditions can use comparisons, local `bool` variables,
+  `true` and `false`. Compare integer results with zero when using them
+  as conditions. Use unsigned indices and constructor-style conversions
+  such as `float(i)` and `int(threadIdx.x)`.
 - Declare static workgroup arrays at kernel scope with positive decimal
   literal dimensions, for example `__shared__ float tile[8][8];`. One
   additional array may take its length from the launch configuration
@@ -186,6 +189,38 @@ a block must finish initializing shared memory before concurrent access.
 The [atomic test](../tests/atomics.hip) checks both CAS outcomes, signed
 and unsigned limits, subviews and concurrent ticket allocation. The
 [reduction test](../tests/reduce.hip) combines partial sums across blocks.
+
+## Block-wide votes
+
+Each thread supplies an integer predicate. Zero is false and every
+nonzero value is true. Each call evaluates its predicate once, waits for
+the entire block and returns the same `int` to every thread.
+
+| Call | Result |
+| --- | --- |
+| `__syncthreads_count(predicate)` | Number of threads with a true predicate |
+| `__syncthreads_and(predicate)` | 1 if every predicate is true, otherwise 0 |
+| `__syncthreads_or(predicate)` | 1 if any predicate is true, otherwise 0 |
+
+```cpp
+__global__ void positives(const int* data, unsigned n, int* counts) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    int count = __syncthreads_count(i < n && data[i] > 0);
+    if (threadIdx.x == 0u)
+        counts[blockIdx.x] = count;
+}
+```
+
+All threads in a block must reach the same votes in the same order.
+Keep out-of-range threads in the vote with a false predicate. A loop
+containing votes must execute them uniformly, including paths through
+`break`, `continue` or early returns. Divergent barriers can hang a kernel.
+
+The vote synchronizes earlier shared and device buffer writes within
+the block. Kernels using these calls reserve four extra bytes of static
+shared memory for one counter, reused across votes and loop iterations.
+There is no subgroup feature requirement. The [block vote test](../tests/block_vote.hip)
+checks multidimensional blocks, side effects and memory visibility.
 
 ## Warp shuffles
 
@@ -483,3 +518,22 @@ Use `__clz(int(x))` for an unsigned input with Clang validation.
 The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
+
+### Integer products
+
+| Call | Operands | Result |
+| --- | --- | --- |
+| `__mulhi(a, b)` | Signed 32-bit | High 32 bits of the signed product |
+| `__umulhi(a, b)` | Unsigned 32-bit | High 32 bits of the unsigned product |
+| `__mul24(a, b)` | Low 24 bits, sign-extended from bit 23 | Low 32 bits of the product |
+| `__umul24(a, b)` | Low 24 bits, zero-extended | Low 32 bits of the product |
+
+Use `int` for signed operands and `unsigned` for unsigned operands.
+The AMD HIP SDK returns `int` from both 24-bit intrinsics. Write
+`unsigned(__umul24(a, b))` to interpret that word as unsigned.
+For example, the low 24 bits of `0x00ffffff` represent −1 for
+`__mul24` and 16777215 for `__umul24`.
+
+High-word products use GLSL extended multiplication, so the shader
+requires no 64-bit integer feature. The [bit operations test](../tests/bits.hip)
+checks signed and unsigned boundary cases against CPU references.

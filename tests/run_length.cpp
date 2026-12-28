@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <vector>
 
 #define CHECK(expr)                                                                                \
@@ -52,6 +53,9 @@ template <class Key, class Count, class Total> void check(unsigned size, hipStre
     size_t bytes = 0;
     CHECK(rocprim::run_length_encode(nullptr, bytes, input, size, keys, counts, total.data + 1) ==
           hipSuccess);
+    size_t uniqueBytes = 0;
+    CHECK(rocprim::unique(nullptr, uniqueBytes, input, keys, total.data + 1, size) == hipSuccess);
+    CHECK(uniqueBytes > 0 && uniqueBytes <= bytes);
     CHECK(bytes >= 4 && bytes % 4 == 0);
     Buffer<unsigned> scratch(bytes / 4 + 2);
     scratch.data[0] = scratch.data[bytes / 4 + 1] = 0xcafef00du;
@@ -86,6 +90,19 @@ template <class Key, class Count, class Total> void check(unsigned size, hipStre
             CHECK(unique.data[i] == Key(51));
             CHECK(lengths.data[i] == Count(-1));
         }
+        std::vector<Key> expected;
+        std::unique_copy(values.begin(), values.end(), std::back_inserter(expected));
+        std::fill_n(unique.data, size + 2, Key(51));
+        total.data[1] = Total(-1);
+        CHECK(rocprim::unique(scratch.data + 1, uniqueBytes, input, keys, total.data + 1, size,
+                              rocprim::equal_to<Key>{}, stream, debug) == hipSuccess);
+        if (debug)
+            CHECK(hipStreamQuery(stream) == hipSuccess);
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        CHECK(total.data[1] == Total(expected.size()));
+        CHECK(std::equal(expected.begin(), expected.end(), unique.data + 1));
+        CHECK(unique.data[0] == Key(51) && unique.data[expected.size() + 1] == Key(51));
+        CHECK(total.data[0] == Total(-1) && total.data[2] == Total(-1));
         CHECK(scratch.data[0] == 0xcafef00du && scratch.data[bytes / 4 + 1] == 0xcafef00du);
     }
 }
@@ -119,6 +136,20 @@ void replay(hipStream_t stream) {
     CHECK(rocprim::run_length_encode(nullptr, bytes, input.data, UINT32_MAX, keys.data, counts.data,
                                      total.data) == hipErrorInvalidValue);
 
+    Buffer<int> compact(6);
+    Buffer<size_t> compactTotal(1);
+    size_t uniqueBytes = 0;
+    CHECK(rocprim::unique(nullptr, uniqueBytes, input.data, compact.data, compactTotal.data,
+                          size) == hipSuccess);
+    CHECK(uniqueBytes > 0 && uniqueBytes <= bytes);
+    size_t shortBytes = uniqueBytes - 1;
+    CHECK(rocprim::unique(scratch.data, shortBytes, input.data, compact.data, compactTotal.data,
+                          size) == hipErrorInvalidValue);
+    CHECK(rocprim::unique(scratch.data, uniqueBytes, input.data, input.data, compactTotal.data,
+                          size) == hipErrorInvalidValue);
+    CHECK(rocprim::unique(nullptr, shortBytes, input.data, compact.data, compactTotal.data,
+                          SIZE_MAX) == hipErrorInvalidValue);
+
     hipGraph_t graph{};
     hipGraphExec_t exec{};
     Buffer<size_t> emptyTotal(1);
@@ -130,6 +161,8 @@ void replay(hipStream_t stream) {
           hipSuccess);
     CHECK(rocprim::run_length_encode(scratch.data, bytes, empty, 0, empty, empty, emptyTotal.data,
                                      stream) == hipSuccess);
+    CHECK(rocprim::unique(scratch.data, uniqueBytes, input.data, compact.data, compactTotal.data,
+                          size, rocprim::equal_to<>{}, stream) == hipSuccess);
     CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
     CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
     CHECK(hipGraphDestroy(graph) == hipSuccess);
@@ -149,6 +182,8 @@ void replay(hipStream_t stream) {
         CHECK(hipStreamSynchronize(stream) == hipSuccess);
         CHECK(total.data[0] == int(runs) && emptyTotal.data[0] == 0);
         verify(input.data, size, keys.data, counts.data, total.data[0]);
+        CHECK(compactTotal.data[0] == runs);
+        CHECK(std::equal(keys.data, keys.data + runs, compact.data));
     }
     CHECK(hipGraphExecDestroy(exec) == hipSuccess);
 }
@@ -163,5 +198,5 @@ int main() {
     }
     replay(stream);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
-    std::puts("rocPRIM run lengths and graph replay matched stable CPU encoding");
+    std::puts("rocPRIM run lengths, unique and replay matched CPU encoding");
 }

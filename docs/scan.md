@@ -197,3 +197,32 @@ the current input and recomputes the number of runs without a host wait.
 [The run-length tests](../tests/run_length.cpp) compare against sequential
 CPU encoding. They check long runs, alternating keys, empty inputs and
 replay with compact output buffers across scan boundaries.
+
+## Remove consecutive duplicates
+
+Use `rocprim::unique` to obtain only the run keys and their total count.
+For example, `[7, 7, -1, 7, 7, 7]` becomes `[7, -1, 7]`. The output
+preserves input order, including repeated keys from separate runs. Include
+`<rocprim/device/device_select.hpp>` or `<rocprim/rocprim.hpp>`.
+
+```cpp
+// input and output are separate device int arrays. total points to a
+// device size_t. Supply room for size output keys in the worst case.
+size_t bytes = 0;
+void* scratch = nullptr;
+auto status = rocprim::unique(nullptr, bytes, input, output, total, size);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::unique(scratch, bytes, input, output, total, size,
+                             rocprim::equal_to<int>{}, stream);
+```
+
+The size argument has type `size_t` and follows the count pointer.
+The same integer key types, count widths, storage limits and stream
+rules apply as for run-length encoding. The equality operator defaults
+to `rocprim::equal_to<Key>`. Explicit `rocprim::equal_to<>` is also
+supported. Each run start writes its key to the output position given
+by the scan. This operation skips the length calculation and needs no
+length array. [The tests](../tests/run_length.cpp) compare against
+`std::unique_copy` and replay both operations with shared scratch.

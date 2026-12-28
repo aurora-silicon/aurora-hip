@@ -33,7 +33,7 @@ Use separate compile steps for sources with conflicting local header names.
 | Link flag | Aurora implementation |
 | --- | --- |
 | `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
-| `-lhipsolver` | `libaurora_hipsolver` |
+| `-lhipsolver`, `-lcusolver` | `libaurora_hipsolver` |
 | `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
 | `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
 | `-lhipsparse`, `-lcusparse` | `libaurora_hipsparse` |

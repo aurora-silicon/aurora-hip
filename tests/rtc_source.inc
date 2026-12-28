@@ -25,4 +25,13 @@ extern "C" __global__ void pack(const float2* pairs, unsigned n, float4* out) {
         out[i] = make_float4(a.x, a.y, a.x + a.y, a.x - a.y);
     }
 }
+extern "C" __global__ void bucket(unsigned seed, int* counts) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned random = seed + 2654435769u * i;
+    unsigned bin = __umulhi(random, 7u);
+    for (unsigned j = 0u; j < 7u; ++j) {
+        int hits = __syncthreads_count(bin == j);
+        if (threadIdx.x == 0u) counts[blockIdx.x * 7u + j] = hits;
+    }
+}
 )"
