@@ -1,4 +1,4 @@
-// Concurrent streams share a pool. Preserve a distinct copy of every fill
+// Concurrent streams alternate shared and private pools. Preserve a distinct copy of every fill
 // so that reusing a block before its last reader retires becomes visible.
 #include <hip/hip_runtime.h>
 #include <array>
@@ -32,16 +32,32 @@ int main() {
             OK(hipSetDevice(0));
             hipStream_t stream{};
             OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+            hipMemPoolProps props{};
+            props.allocType = hipMemAllocationTypePinned;
+            props.location = {hipMemLocationTypeDevice, 0};
+            hipMemPool_t local{};
+            OK(hipMemPoolCreate(&local, &props));
+            uint64_t keep = 4u << 20;
+            OK(hipMemPoolSetAttribute(local, hipMemPoolAttrReleaseThreshold, &keep));
             for (unsigned i = 0; i < rounds; ++i) {
+                auto selected = (i & 1u) ? local : pool;
                 unsigned char* block{};
-                OK(hipMallocFromPoolAsync(&block, width, pool, stream));
+                OK(hipMallocFromPoolAsync(&block, width, selected, stream));
                 OK(hipMemsetAsync(block, pattern(t, i), width, stream));
                 auto dst = history + (t * rounds + i) * width;
                 OK(hipMemcpyAsync(dst, block, width, hipMemcpyDeviceToDevice, stream));
                 OK(hipFreeAsync(block, stream));
-                if (i % 17 == 0) OK(hipMemPoolTrimTo(pool, 0));
+                if (i % 17 == 0) OK(hipMemPoolTrimTo(selected, 0));
             }
+            // Exercise teardown with outstanding work on Aurora. The native
+            // AMD runtime on gfx1151 crashed when workers did this together.
+#ifndef __HIP_PLATFORM_AMD__
+            OK(hipMemPoolDestroy(local));
+#endif
             OK(hipStreamSynchronize(stream));
+#ifdef __HIP_PLATFORM_AMD__
+            OK(hipMemPoolDestroy(local));
+#endif
             OK(hipStreamDestroy(stream));
         });
     }
@@ -64,5 +80,5 @@ int main() {
             }
         }
     }
-    std::puts("Shared pool passed four concurrent streams with interleaved trims");
+    std::puts("Shared pool and four private pools passed concurrent allocation and trimming");
 }

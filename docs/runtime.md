@@ -66,7 +66,10 @@ to order both the first use and the final free. The [two-stream client](../tests
 sends a buffer to a consumer and waits for the consumer's copy before
 freeing the source. No CPU wait is required between those operations.
 The [concurrent pool client](../tests/pool_threads.cpp) uses four host threads
-with independent streams and checks every copied byte while trimming idle blocks.
+with independent streams. They alternate between the default pool and four
+private pools and trim idle blocks. On Aurora they destroy their own pools before waiting
+for the final copies. The native AMD test waits before pool destruction.
+The client checks every copied byte.
 
 Aurora allocates coherent Vulkan storage on the host and returns the
 pointer immediately. Free removes the pointer from the live allocation
