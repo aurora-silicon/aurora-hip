@@ -23,6 +23,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasScnrm2` | Real Euclidean norm of a complex vector | Positive, otherwise returns zero |
 | `hipblasSger` | A = αxyᵀ + A | Signed, nonzero |
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
+| `hipblasSsymm` | Multiply a general matrix by a symmetric matrix on either side | Column-major matrices |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
 | `hipblasSsyr2` | Update one triangle of A with α(xyᵀ + yxᵀ) | Signed, nonzero |
@@ -63,7 +64,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMV,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYR2K, SYMM, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -127,6 +128,38 @@ workspace. Keep that handle alive until the last replay completes and
 serialize use of the workspace or use a separate handle per concurrent
 graph. [The extrema test](../tests/extrema.cpp) checks both modes and
 replays graphs with different winning indices.
+
+## FP32 symmetric matrix multiplication
+
+`hipblasSsymm` multiplies a symmetric matrix A and an M × N matrix B,
+then combines the product with an M × N destination C. Choose the
+side to specify the order of the multiplication.
+
+| Side | Shape of A | Update |
+| --- | --- | --- |
+| `HIPBLAS_SIDE_LEFT` | M × M | C = αAB + βC |
+| `HIPBLAS_SIDE_RIGHT` | N × N | C = αBA + βC |
+
+Store A in column-major form with a leading dimension at least its
+order. Only the requested triangle of A and its diagonal are read.
+Use leading dimensions at least M for B and C. For example, compute
+BA using the upper triangle of A and host coefficients.
+
+```cpp
+const float alpha = 1, beta = 0;
+auto status = hipblasSsymm(handle, HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_UPPER,
+                          m, n, &alpha, a, lda, b, ldb, &beta, c, ldc);
+```
+
+Keep C separate from A, B and any device coefficients. Zero alpha
+skips both inputs and zero beta skips the old contents of C. Graph
+capture fixes host coefficients by value. When using device scalars,
+provide valid matrix buffers during capture, since each replay reads
+the current coefficients.
+
+[The SYMM test](../tests/symm.cpp) checks both sides and triangles
+against dense CPU products. It fills the unused triangle with NaNs
+and checks the padding, including for matrices of order one.
 
 ## FP32 symmetric matrix–vector products
 

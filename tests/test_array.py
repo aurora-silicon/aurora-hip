@@ -11,6 +11,74 @@ import aurora_array as ar
 
 
 class MappedArrays(unittest.TestCase):
+    def test_trsm_graph(self):
+        rng = np.random.default_rng(254)
+        ctx = ar._context()
+        n = 11
+        for upper, left, trans, unit in itertools.product((False, True), repeat=4):
+            with self.subTest(upper=upper, left=left, transpose=trans, unit=unit):
+                shape = (n, 5) if left else (5, n)
+                with ar.Array((n, n)) as a, ar.Array(shape) as b:
+                    with (patch.object(ctx, 'trsm', wraps=ctx.trsm) as calls,
+                          patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                          ar.capture() as graph):
+                        result = ar.trsm(a, b, upper=upper, left=left, transpose=trans,
+                                         unit=unit, alpha=-.5)
+                        self.assertIs(result, b)
+                    self.addCleanup(graph.close)
+                    calls.assert_called_once()
+                    self.assertEqual(calls.call_args.args[8].value, a.numpy().ctypes.data)
+                    self.assertEqual(calls.call_args.args[10].value, b.numpy().ctypes.data)
+                    for _ in range(2):
+                        # Form a RHS from a known solution in float64. Unused
+                        # triangle and implicit diagonal are deliberately NaN.
+                        raw = rng.integers(-8, 9, a.shape) / 128.
+                        mat = np.triu(raw) if upper else np.tril(raw)
+                        np.fill_diagonal(mat, 1 if unit else 1.25)
+                        mask = np.tri(n, k=-int(unit), dtype=bool)
+                        stored = np.where(mask.T if upper else mask, mat, np.nan)
+                        a.numpy()[:] = stored
+                        op = mat.T if trans else mat
+                        expected = rng.normal(size=shape)
+                        b.numpy()[:] = (op @ expected if left else expected @ op) / -.5
+                        graph.replay()
+                        ar.synchronize()
+                        np.testing.assert_allclose(b.numpy(), expected, rtol=2.e-6, atol=1.e-6)
+                        np.testing.assert_array_equal(a.numpy(), stored)
+                    graph.close()
+
+    def test_trsm_vector(self):
+        with ar.Array((3, 3)) as a, ar.Array(3) as b:
+            a.numpy()[:] = [[2, np.nan, np.nan], [1, 4, np.nan], [-3, 2, 1]]
+            for left in (False, True):
+                matrix = np.tril(a.numpy())
+                b.numpy()[:] = [1, 2, -3]
+                expected = np.linalg.solve(matrix if left else matrix.T, b.numpy())
+                self.assertIs(ar.trsm(a, b, left=left), b)
+                ar.synchronize()
+                np.testing.assert_allclose(b.numpy(), expected, atol=1.e-6)
+            a.numpy().fill(np.nan)
+            b.numpy().fill(np.nan)
+            ar.trsm(a, b, alpha=0)
+            ar.synchronize()
+            np.testing.assert_array_equal(b.numpy(), 0)
+
+    def test_trsm_invalid(self):
+        with (ar.Array((3, 3)) as a, ar.Array(3) as v, ar.Array(2) as short,
+              ar.Array((3, 2)) as b, ar.Array((3, 1, 2)) as batch,
+              ar.Array((3, 3), np.float16) as half):
+            for mat, rhs in ((a, a), (a, short), (a, batch), (b, v), (v, b)):
+                with self.assertRaises(ValueError):
+                    ar.trsm(mat, rhs)
+            with self.assertRaises(ValueError):
+                ar.trsm(a, b, left=False)
+            for mat, rhs in ((half, b), (a, half)):
+                with self.assertRaises(TypeError):
+                    ar.trsm(mat, rhs)
+            v.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.trsm(a, v)
+
     def test_gemv(self):
         rng = np.random.default_rng(276)
         ctx = ar._context()
@@ -144,6 +212,33 @@ class MappedArrays(unittest.TestCase):
                 ar.syr2k(a, b, a)
             with self.assertRaisesRegex(ValueError, 'distinct'):
                 ar.syr2k(a, a, a)
+
+    def test_symm(self):
+        rng = np.random.default_rng(431)
+        for left, upper in itertools.product((False, True), repeat=2):
+            shape = (17, 23)
+            n = shape[0 if left else 1]
+            with ar.Array((n, n)) as a, ar.Array(shape) as b, ar.Array(shape) as out:
+                with ar.capture() as graph:
+                    ar.symm(a, b, out, left=left, upper=upper, alpha=-.25, beta=.5)
+                self.addCleanup(graph.close)
+                out.numpy()[:] = rng.integers(-8, 8, shape)
+                for _ in range(3):
+                    data = rng.integers(-5, 5, (n, n))
+                    full = data + data.T
+                    mask = np.tri(n, dtype=bool)
+                    a.numpy()[:] = np.where(mask.T if upper else mask, full, np.nan)
+                    b.numpy()[:] = rng.integers(-9, 9, shape)
+                    product = full @ b.numpy() if left else b.numpy() @ full
+                    expected = .5 * out.numpy() - .25 * product
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                graph.close()
+                with self.assertRaises(ValueError):
+                    ar.symm(a, b, b, left=left)
+                with self.assertRaises(ValueError):
+                    ar.symm(a, b, out, left=not left)
 
     def test_syrk(self):
         rng = np.random.default_rng(352)

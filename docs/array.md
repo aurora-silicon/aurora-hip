@@ -101,6 +101,45 @@ with ar.Array((3, 5)) as a, ar.Array(5) as x, ar.Array(3) as out:
     np.testing.assert_array_equal(out.numpy(), [5, 17.5, 30])
 ```
 
+#### Symmetric matrix products
+
+`ar.symm(a, b, out, left=True, upper=False, alpha=1, beta=0)` computes
+`alpha * a @ b + beta * out` or, with `left=False`,
+`alpha * b @ a + beta * out`. Store only the selected triangle of the
+square FP32 matrix `a`. The operation reflects the other triangle while
+reading. Supply separate FP32 matrices of identical shape for `b` and
+`out`. Host coefficients are copied during capture.
+
+## In-place triangular solves
+
+`ar.trsm(a, b, *, upper=False, left=True, transpose=False, unit=False, alpha=1)`
+queues a triangular solve with FP32 arrays and returns `b`. It overwrites
+the original right-hand side with the solution X and leaves A unchanged.
+Use a square N × N coefficient matrix and a distinct right-hand side.
+
+| Setting | Equation | Shape of b |
+| --- | --- | --- |
+| `left=True` | `op(A) @ X = alpha * B` | `(N,)` or `(N, K)` |
+| `left=False` | `X @ op(A) = alpha * B` | `(N,)` or `(K, N)` |
+
+Select the stored triangle with `upper` before applying `transpose`.
+The default uses the lower triangle. With `unit=True` every diagonal
+element is implicitly one and the stored diagonal is ignored. Otherwise
+supply nonzero diagonal entries. hipBLAS does not report singular pivots.
+
+```python
+with ar.Array((2, 2)) as a, ar.Array(2) as b:
+    a.numpy()[:] = [[2, np.nan], [1, 3]]
+    b.numpy()[:] = [4, 5]
+    ar.trsm(a, b)
+    ar.synchronize()
+    np.testing.assert_allclose(b.numpy(), [2, 1])
+```
+
+Graph capture records the scalar and solve options. Supply fresh
+right-hand sides before each replay. The call uses `hipblasStrsm`
+directly and requires no hipSOLVER library.
+
 ### Vector operations
 
 Level 1 calls flatten real or complex FP32 arrays in row-major order with unit increments.
@@ -273,8 +312,8 @@ with ar.Array((2, 2)) as a, ar.Array(2) as b, ar.Array(1, np.int32) as info:
 
 For multiple right-hand sides, use an N × K array. Two hipBLAS
 triangular solves overwrite the right-hand side while retaining the
-factor. The lower-level `triangular` call also supports right-side
-systems, transposition, unit diagonal and scaling by a host scalar.
+factor. The existing `aurora_solver.triangular` name is an alias for
+[`ar.trsm`](#in-place-triangular-solves).
 
 Graph replay executes the entire captured sequence. Only capture the
 factor and solve together for known positive definite systems. Refresh

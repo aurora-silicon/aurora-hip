@@ -14,7 +14,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
 | Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
-| Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
+| Matrices | `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
 New handles select the default stream and `rocblas_pointer_mode_host`.
@@ -34,6 +34,12 @@ length or increment yields zero. Use device pointer mode during graph
 capture and keep the handle alive through replay. See the
 [hipBLAS magnitude extrema notes](blas.md#fp32-magnitude-extrema)
 for tie handling and workspace lifetime.
+
+`rocblas_ssymm` multiplies on the left with `rocblas_side_left` or on
+the right with `rocblas_side_right`. Specify `rocblas_fill_upper` or
+`rocblas_fill_lower` to select the stored triangle of A. See the
+[symmetric matrix multiplication example](blas.md#fp32-symmetric-matrix-multiplication)
+for shapes, leading dimensions and graph replay rules.
 
 `rocblas_ssymv` applies a symmetric matrix using only the specified
 triangle, either `rocblas_fill_upper` or `rocblas_fill_lower`. Both vectors

@@ -15,6 +15,11 @@ struct _rocblas_handle {
 using rocblas_handle = _rocblas_handle*;
 using rocblas_int = int32_t;
 using rocblas_stride = int64_t;
+enum rocblas_side : int {
+    rocblas_side_left = 141,
+    rocblas_side_right = 142,
+    rocblas_side_both = 143
+};
 enum rocblas_fill : int {
     rocblas_fill_upper = 121,
     rocblas_fill_lower = 122,
@@ -324,6 +329,23 @@ inline rocblas_status rocblas_ssyr2k(rocblas_handle h, rocblas_fill uplo, rocbla
         return rocblas_status_invalid_size;
     auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
     return status(hipblasSsyr2k(native(h), fill, op, n, k, alpha, a, lda, b, ldb, beta, c, ldc));
+}
+inline rocblas_status rocblas_ssymm(rocblas_handle h, rocblas_side side, rocblas_fill uplo,
+                                    rocblas_int m, rocblas_int n, const float* alpha,
+                                    const float* a, rocblas_int lda, const float* b, rocblas_int ldb,
+                                    const float* beta, float* c, rocblas_int ldc) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if ((side != rocblas_side_left && side != rocblas_side_right) ||
+        (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper))
+        return rocblas_status_invalid_value;
+    const bool right = side == rocblas_side_right;
+    if (m < 0 || n < 0 || !validLd(lda, right ? n : m) || !validLd(ldb, m) || !validLd(ldc, m))
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    auto which = right ? HIPBLAS_SIDE_RIGHT : HIPBLAS_SIDE_LEFT;
+    return status(hipblasSsymm(native(h), which, fill, m, n, alpha, a, lda, b, ldb, beta, c, ldc));
 }
 inline rocblas_status rocblas_sgeam(rocblas_handle h, rocblas_operation opA, rocblas_operation opB,
                                     rocblas_int m, rocblas_int n, const float* alpha,

@@ -4,15 +4,12 @@ import weakref
 
 import numpy as np
 
-from aurora_array import _bind, _context, _storage, _P, _F, _I, copy, gemm
+from aurora_array import _bind, _context, _storage, _P, _F, _I, copy, gemm, trsm as triangular
 
 
 class _Solver:
     def __init__(self, directory):
         solver = c.CDLL(str(directory / 'libaurora_hipsolver.so'))
-        blas = c.CDLL(str(directory / 'libaurora_hipblas.so'))
-        self.trsm = _bind(blas, 'hipblasStrsm', _P, _I, _I, _I, _I, _I, _I,
-                          c.POINTER(_F), _P, _I, _P, _I)
         self.geqrf = _bind(solver, "hipsolverDnSgeqrf", _P, _I, _I, _P, _I, _P, _P, _I, _P)
         self.orgqr = _bind(solver, "hipsolverDnSorgqr", _P, _I, _I, _I, _P, _I, _P, _P, _I, _P)
         self.getrf = _bind(solver, 'hipsolverDnSgetrf', _P, _I, _I, _P, _I, _P, _P, _P)
@@ -50,25 +47,6 @@ def cholesky(a, info, *, upper=False):
     # The column-major view is transposed, so the triangle is reversed.
     api.factor(api.handle, 122 if upper else 121, n, mat.ptr, n, None, 0, status.ptr)
     return a
-
-
-def triangular(a, b, *, upper=False, left=True, transpose=False, unit=False, alpha=1):
-    """Queue an in-place left or right solve for alpha * B."""
-    ctx, mat = _matrix(a)
-    rhs = _storage(b)
-    if rhs.dtype != np.float32:
-        raise TypeError('expected float32 right-hand side')
-    if len(rhs.shape) not in (1, 2) or mat is rhs:
-        raise ValueError('expected a distinct vector or matrix')
-    n = mat.shape[0]
-    rows, cols = rhs.shape if len(rhs.shape) == 2 else ((n, 1) if left else (1, n))
-    if rows * cols != rhs.size or (rows if left else cols) != n:
-        raise ValueError('incompatible right-hand side')
-    # Transposing the equation exchanges sides while retaining op(A).
-    ctx.solver.trsm(ctx.handle, 142 if left else 141, 122 if upper else 121,
-                    112 if transpose else 111, 132 if unit else 131, cols, rows,
-                    c.byref(_F(alpha)), mat.ptr, n, rhs.ptr, cols)
-    return b
 
 
 def cholesky_solve(factor, b, *, upper=False):
@@ -137,6 +115,6 @@ def lstsq(at, b, out, qt, tau, info):
     gemm(qt, b, out)
     # The physical layout is column-major X.T. Solve X.T R.T = B.T Q
     # using the upper triangle of the original packed matrix with lda=m.
-    api.trsm(ctx.handle, 142, 121, 112, 131, p, n, c.byref(_F(1)),
+    ctx.trsm(ctx.handle, 142, 121, 112, 131, p, n, c.byref(_F(1)),
              packed.ptr, m, x.ptr, p)
     return out

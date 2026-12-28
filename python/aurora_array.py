@@ -104,10 +104,14 @@ class _Context:
 
         mv = (_FP, _P, _I, _P, _I, _FP, _P, _I)
         self.gemv = _bind(blas, 'hipblasSgemv', _P, _I, _I, _I, *mv)
+        self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
+                          _P, _I, _P, _I, _FP, _P, _I)
         self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
+        self.trsm = _bind(blas, 'hipblasStrsm', _P, _I, _I, _I, _I, _I, _I,
+                          _FP, _P, _I, _P, _I)
         self.geam = _bind(blas, 'hipblasSgeam', _P, _I, _I, _I, _I,
                           _FP, _P, _I, _FP, _P, _I, _P, _I)
         self.syr = _bind(blas, 'hipblasSsyr', _P, _I, _I, _FP, _P, _I, _P, _I)
@@ -385,6 +389,48 @@ def symv(a, x, out, *, upper=False, alpha=1, beta=0):
     ctx.symv(ctx.handle, 122 if upper else 121, n, c.byref(_F(alpha)), matrix.ptr, n,
              src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
     return out
+
+
+def symm(a, b, out, *, left=True, upper=False, alpha=1, beta=0):
+    """Multiply b by the symmetric matrix a using its selected triangle."""
+    mat, src, dst = map(_storage, (a, b, out))
+    if any(t.dtype != np.float32 for t in (mat, src, dst)):
+        raise TypeError('expected float32 matrices')
+    if len(src.shape) != 2 or src.shape != dst.shape:
+        raise ValueError('expected matching input and output matrices')
+    m, n = src.shape
+    order = m if left else n
+    if mat.shape != (order, order):
+        raise ValueError('incompatible symmetric matrix shape')
+    if dst is src or dst is mat:
+        raise ValueError('output must be distinct from inputs')
+    ctx = _context()
+    # Transpose the row-major equation, reversing both side and triangle.
+    ctx.symm(ctx.handle, 142 if left else 141, 122 if upper else 121, n, m,
+             c.byref(_F(alpha)), mat.ptr, order, src.ptr, n, c.byref(_F(beta)), dst.ptr, n)
+    return out
+
+
+def trsm(a, b, *, upper=False, left=True, transpose=False, unit=False, alpha=1):
+    """Solve op(a) @ X = alpha * b or X @ op(a) = alpha * b, overwriting b."""
+    mat, rhs = map(_storage, (a, b))
+    if mat.dtype != np.float32 or rhs.dtype != np.float32:
+        raise TypeError('expected float32 matrix and right-hand side')
+    if len(mat.shape) != 2 or mat.shape[0] != mat.shape[1]:
+        raise ValueError('expected square matrix')
+    if mat is rhs or len(rhs.shape) not in (1, 2):
+        raise ValueError('expected a distinct vector or matrix')
+    n = mat.shape[0]
+    if rhs.shape[0 if left else -1] != n:
+        raise ValueError('incompatible right-hand side')
+    rows, cols = rhs.shape if len(rhs.shape) == 2 else ((n, 1) if left else (1, n))
+    # Column-major BLAS sees A.T and B.T. Transposing the equation swaps
+    # sides and reverses the stored triangle while preserving the op flag.
+    ctx = _context()
+    ctx.trsm(ctx.handle, 142 if left else 141, 122 if upper else 121,
+             112 if transpose else 111, 132 if unit else 131, cols, rows,
+             c.byref(_F(alpha)), mat.ptr, n, rhs.ptr, cols)
+    return b
 
 
 def geam(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1, beta=1):

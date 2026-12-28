@@ -594,6 +594,42 @@ __global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigne
     }
 }
 
+// For AB each output uses a column of B. For BA it uses a row of B
+// and symmetry lets us read the corresponding row of A in either case.
+__global__ void ssymm_kernel(unsigned m, unsigned n, unsigned order, unsigned right, unsigned upper,
+                             const float* a, unsigned a0, unsigned lda, const float* b, unsigned b0,
+                             unsigned ldb, float* c, unsigned c0, unsigned ldc, float hostAlpha,
+                             float hostBeta, const float* alphaPtr, unsigned p0,
+                             const float* betaPtr, unsigned q0, unsigned device) {
+    float alpha = hostAlpha;
+    float beta = hostBeta;
+    if (device != 0u) {
+        if (order != 0u) alpha = alphaPtr[p0];
+        beta = betaPtr[q0];
+    }
+    if (alpha == 0.0f && beta == 1.0f) return;
+    unsigned step = right != 0u ? ldb : 1u;
+    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+            float value = 0.0f;
+            if (alpha != 0.0f) {
+                unsigned i = right != 0u ? col : row;
+                unsigned start = b0 + (right != 0u ? row : col * ldb);
+                float sum = 0.0f;
+                for (unsigned k = 0u; k < order; ++k) {
+                    bool stored = upper != 0u ? i <= k : i >= k;
+                    unsigned pos = stored ? i + k * lda : k + i * lda;
+                    sum += a[a0 + pos] * b[start + k * step];
+                }
+                value = alpha * sum;
+            }
+            unsigned dest = c0 + row + col * ldc;
+            if (beta != 0.0f) value += beta * c[dest];
+            c[dest] = value;
+        }
+    }
+}
+
 // One writer per output element. For a legal in-place operand that same
 // lane is its only reader. Zero coefficients skip the corresponding loads.
 __global__ void sgeam_kernel(unsigned m, unsigned n, const float* a, unsigned a0, unsigned ar,
@@ -1228,6 +1264,58 @@ hipblasStatus_t hipblasSgemvStridedBatched(
                                      va.base, va.offset, ta ? lda : 1, ta ? 1 : lda,
                                      vx.base, vx.offset, incx, 0, scaleY, vy.base, vy.offset, incy, 0,
                                      batchCount, strideA, strideX, strideY));
+}
+
+hipblasStatus_t hipblasSsymm(hipblasHandle_t handle, hipblasSideMode_t side, hipblasFillMode_t uplo,
+                             int m, int n, const float* alpha, const float* a, int lda,
+                             const float* b, int ldb, const float* beta, float* c, int ldc) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if ((side != HIPBLAS_SIDE_LEFT && side != HIPBLAS_SIDE_RIGHT) ||
+        (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER))
+        return HIPBLAS_STATUS_INVALID_ENUM;
+    const bool right = side == HIPBLAS_SIDE_RIGHT;
+    int order = right ? n : m;
+    if (m < 0 || n < 0 || lda < std::max(1, order) || ldb < std::max(1, m) ||
+        ldc < std::max(1, m)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    float scale = device ? 0.f : *alpha, scaleC = device ? 0.f : *beta;
+    if (!device && scale == 0) {
+        if (scaleC == 1) return HIPBLAS_STATUS_SUCCESS;
+        order = 0;
+    }
+    View vc;
+    const auto lastC = last_element(m, n, ldc);
+    if (!view(c, lastC, vc)) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto read_view = [&](const float* ptr, uint64_t last, View& v) {
+        return view(ptr, last, v) && (v.base != vc.base || v.offset > vc.offset + lastC ||
+                                     vc.offset > v.offset + last);
+    };
+    View va = vc, vb = vc, p = vc, q = vc;
+    if (device) {
+        if (!read_view(alpha, 0, p) || !read_view(beta, 0, q)) return HIPBLAS_STATUS_INVALID_VALUE;
+        if (!a || !b) {
+            // Only a known zero alpha can excuse a missing operand. Pin
+            // this launch to scaling C, even if the device scalar changes.
+            hipStreamCaptureStatus capture;
+            auto err = hipStreamIsCapturing(ctx->stream, &capture);
+            if (err != hipSuccess) return status(err);
+            if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+            auto rc = scalar(handle, alpha, scale);
+            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+            if (scale != 0) return HIPBLAS_STATUS_INVALID_VALUE;
+            order = 0;
+        }
+    }
+    if (order && (!read_view(a, last_element(order, order, lda), va) ||
+                  !read_view(b, last_element(m, n, ldb), vb))) return HIPBLAS_STATUS_INVALID_VALUE;
+    dim3 grid(groups(m, 16), groups(n, 8));
+    return status(hipLaunchKernelGGL(ssymm_kernel, grid, dim3(16, 8), 0, ctx->stream,
+        m, n, order, unsigned(right), unsigned(uplo == HIPBLAS_FILL_MODE_UPPER),
+        va.base, va.offset, lda, vb.base, vb.offset, ldb, vc.base, vc.offset, ldc,
+        scale, scaleC, p.base, p.offset, q.base, q.offset, unsigned(device)));
 }
 
 hipblasStatus_t hipblasSgeam(hipblasHandle_t handle, hipblasOperation_t transA,
