@@ -162,3 +162,31 @@ captured attention graph against AMD hipBLAS and MIOpen. Both clients
 check results against double-precision CPU calculations. Their native
 execution requires those libraries and a GPU supported by the installed
 ROCm stack. The test directs runtime caches to a temporary directory.
+
+## Packing ARM64 correctness tests
+
+Start with a static Linux AArch64 cross-build with testing enabled and
+an ARM64 Vulkan loader for linking. The host build needs Triton enabled.
+Build both trees, then generate the three Triton images and package the
+target executables on the build host.
+
+```sh
+ctest --test-dir build-shared -R '_load$' --output-on-failure
+AURORA_HIP_VALIDATE_CLANG=1 tools/portable-suite build-arm build-shared
+```
+
+[The packer](../tools/portable-suite) reads the executable list generated
+by CMake, builds four CUDA library probes and two RMSNorm variants with
+`CXX` (default `aarch64-linux-gnu-g++`), and compiles the HIPRTC fixture.
+It requires `spirv-val` and checks every module and the ELF architecture
+of each executable. Use a fresh build or rebuild all targets after source
+changes. The tool does not check build freshness.
+
+The resulting `build-arm/suite.tar` contains a shell runner, checksums,
+executables and module images. Extract a trusted archive in an empty
+temporary directory on an authorized ARM64 test machine. Run `./run`
+there and remove the directory afterwards. The runner requires GNU
+`sha256sum` and `timeout`. It fails on any nonzero status, including
+unsupported features. Its checksums detect accidental file changes.
+It also reruns the vote and module clients with vote, ballot, FP16 and
+shuffle support disabled individually.
