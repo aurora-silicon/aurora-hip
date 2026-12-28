@@ -91,6 +91,24 @@ int main() {
     pos.read(&cursor, 1);
     CHECK(cursor == steps);
     OK(hipGraphExecDestroy(exec));
+    // The tied maximum crosses a stripe boundary. Its lower index must
+    // win even though the other candidate lies in lane zero.
+    Buffer<float> scores(259), table(259 * 3), next(3);
+    Buffer<int> history(steps);
+    std::vector<float> logits(259, -10.f), embeddings(259 * 3);
+    logits[127] = logits[128] = -1.f;
+    for (int i = 0; i < 259 * 3; ++i) embeddings[i] = float(i);
+    scores.upload(logits.data(), logits.size());
+    table.upload(embeddings.data(), embeddings.size());
+    CHECK(auroraGreedy(scores.p, table.p, pos.p, history.p, table.p, 1, 259, 3, steps,
+                       stream) == hipErrorInvalidValue);
+    OK(auroraGreedy(scores.p, table.p, pos.p, history.p, next.p, 1, 259, 3, steps, stream));
+    OK(hipStreamSynchronize(stream));
+    int token;
+    OK(hipMemcpy(&token, history.p + steps - 1, sizeof(int), hipMemcpyDeviceToHost));
+    CHECK(token == 127);
+    next.read(y, 3);
+    for (int i = 0; i < 3; ++i) CHECK(y[i] == float(token * 3 + i));
     OK(hipStreamDestroy(stream));
     std::printf("Cached attention %d tokens, %d slots, max error %.3g\n", steps, capacity, worst);
     CHECK(worst < 1.e-5);

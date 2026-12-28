@@ -105,6 +105,47 @@ __global__ void advance_positions(int* positions, unsigned batch) {
         positions[i] += 1;
 }
 
+// Each lane scans a stripe of the vocabulary. Resolve ties by index even
+// when the first maximum belongs to a later lane in the reduction tree.
+__global__ void greedy_kernel(const float* logits, const float* embeddings,
+    const int* positions, int* history, float* next, unsigned vocab,
+    unsigned width, unsigned steps) {
+    unsigned b = blockIdx.x;
+    int pos = positions[b];
+    if (pos <= 0 || unsigned(pos) > steps) return;
+    unsigned lane = threadIdx.x;
+    __shared__ float scores[128];
+    __shared__ unsigned indices[128];
+    float best = 0.0f;
+    unsigned index = vocab;
+    for (unsigned j = lane; j < vocab; j += 128u) {
+        float x = logits[b * vocab + j];
+        if (x == x && (index == vocab || x > best)) {
+            index = j;
+            best = x;
+        }
+    }
+    scores[lane] = best;
+    indices[lane] = index;
+    __syncthreads();
+    for (unsigned stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            unsigned other = indices[lane + stride];
+            float score = scores[lane + stride];
+            if (other < vocab && (indices[lane] == vocab || score > scores[lane] ||
+                    (score == scores[lane] && other < indices[lane]))) {
+                indices[lane] = other;
+                scores[lane] = score;
+            }
+        }
+        __syncthreads();
+    }
+    unsigned token = indices[0] == vocab ? 0u : indices[0];
+    if (lane == 0u) history[b * steps + unsigned(pos) - 1u] = int(token);
+    for (unsigned j = lane; j < width; j += 128u)
+        next[b * width + j] = embeddings[token * width + j];
+}
+
 struct Range {
     const void* ptr;
     size_t length;
@@ -122,6 +163,14 @@ struct Range {
     }
 };
 } // namespace
+
+// Aurora returns the launch status directly. Reading its sticky last error
+// here would attribute unrelated caller failures to a successful enqueue.
+#if defined(__HIP_PLATFORM_AMD__)
+#define DECODE_LAUNCH(...) ([&]() { hipLaunchKernelGGL(__VA_ARGS__); return hipGetLastError(); }())
+#else
+#define DECODE_LAUNCH(...) hipLaunchKernelGGL(__VA_ARGS__)
+#endif
 
 extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* v,
     float* keys, float* values, int* positions, const float* frequencies, float* out,
@@ -144,13 +193,6 @@ extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* 
                 if (spans[j].length && spans[i].overlaps(spans[j])) return hipErrorInvalidValue;
     }
     const float* freq = pairs ? frequencies : q;
-    // Aurora returns the launch status directly. Reading its sticky last error
-    // here would attribute unrelated caller failures to a successful enqueue.
-#if defined(__HIP_PLATFORM_AMD__)
-#define DECODE_LAUNCH(...) ([&]() { hipLaunchKernelGGL(__VA_ARGS__); return hipGetLastError(); }())
-#else
-#define DECODE_LAUNCH(...) hipLaunchKernelGGL(__VA_ARGS__)
-#endif
     auto rc = DECODE_LAUNCH(append_kv, batch * kvHeads, 64, 0, stream, k, v, positions,
                             freq, keys, values, kvHeads, capacity, width, pairs);
     if (rc != hipSuccess) return rc;
@@ -158,5 +200,27 @@ extern "C" hipError_t auroraDecode(const float* q, const float* k, const float* 
                        positions, freq, out, heads, heads / kvHeads, capacity, width, pairs, scale);
     if (rc != hipSuccess) return rc;
     return DECODE_LAUNCH(advance_positions, (batch + 63) / 64, 64, 0, stream, positions, batch);
-#undef DECODE_LAUNCH
 }
+
+extern "C" hipError_t auroraGreedy(const float* logits, const float* embeddings,
+    const int* positions, int* history, float* next, int batch, int vocab,
+    int width, int steps, hipStream_t stream) {
+    if (batch < 1 || batch > 65535 || vocab < 1 || width < 1 || steps < 1 ||
+        batch > INT32_MAX / vocab || batch > INT32_MAX / width ||
+        batch > INT32_MAX / steps || vocab > INT32_MAX / width)
+        return hipErrorInvalidValue;
+    const Range spans[] = {{logits, size_t(batch) * vocab * sizeof(float)},
+                           {embeddings, size_t(vocab) * width * sizeof(float)},
+                           {positions, size_t(batch) * sizeof(int)},
+                           {history, size_t(batch) * steps * sizeof(int)},
+                           {next, size_t(batch) * width * sizeof(float)}};
+    for (int i = 0; i < 5; ++i) {
+        if (!spans[i].valid()) return hipErrorInvalidDevicePointer;
+        if (i >= 3)
+            for (int j = 0; j < i; ++j)
+                if (spans[i].overlaps(spans[j])) return hipErrorInvalidValue;
+    }
+    return DECODE_LAUNCH(greedy_kernel, batch, 128, 0, stream, logits, embeddings,
+                         positions, history, next, vocab, width, steps);
+}
+#undef DECODE_LAUNCH

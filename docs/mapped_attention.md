@@ -88,7 +88,13 @@ same shared build. This example feeds two independent sequences of
 wraps twice. The CPU check uses full attention matrices with both the
 future and expired history masked. Every output is checked. The example
 synchronizes after each replay to replace the mapped input and read the
-output. It has no tokenizer, vocabulary projection or model checkpoint.
+output. A second pass adds a linear projection to 257 synthetic logits,
+selects the highest-scoring ID per row and gathers that embedding into
+the next input. Only the initial inputs come from the host. All 141
+replays queue before a single synchronization. The oracle reconstructs
+the inputs from the recorded IDs, recomputes the dense block and checks
+every decision from the seed onward. This exercises greedy generation
+with random weights. It has no tokenizer or model checkpoint.
 
 The [decode operation](../python/aurora_decode.py) accepts either packed
 FP32 projection matrices or explicit head axes. Each query head uses
@@ -114,3 +120,10 @@ and denominator a tile at a time. A new maximum rescales both running
 sums. After the window fills, the group scans physical slots directly
 because reordering key/value pairs preserves the weighted sum. Temporary
 storage per group stays fixed as the window grows.
+
+Call `greedy(logits, embeddings, positions, history, out)` after decode.
+The updated cursor chooses column `position - 1` in the int32 history.
+Positions outside the history leave the input row and history untouched.
+Size history for the full run even when the KV window is shorter.
+The maximum uses signed scores, chooses the lowest ID for a tie, skips
+NaNs and returns ID zero for a row of NaNs. No softmax is required.

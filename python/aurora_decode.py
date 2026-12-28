@@ -53,3 +53,31 @@ def decode(q, k, v, keys, values, positions, out, *, frequencies=None, scale=Non
                batch, heads, kv, capacity, width, pairs, factor,
                ctx.capture._stream if ctx.capture else None)
     return out
+
+
+def greedy(logits, embeddings, positions, history, out):
+    """Write each row's argmax at position - 1 and gather its next input.
+
+    Call after decode. Positions outside [1, history width] leave both outputs
+    unchanged. The lowest index wins ties. Ignore NaNs and use 0 for all NaNs.
+    """
+    scores, table, pos, tokens, dst = map(_storage, (logits, embeddings, positions, history, out))
+    if (pos.dtype != np.int32 or tokens.dtype != np.int32
+            or any(t.dtype != np.float32 for t in (scores, table, dst))):
+        raise TypeError('expected float32 data and int32 positions and history')
+    if any(len(t.shape) != 2 for t in (scores, table, tokens, dst)):
+        raise ValueError('expected matrices')
+    batch, vocab = scores.shape
+    width, steps = table.shape[1], tokens.shape[1]
+    if (table.shape[0] != vocab or pos.shape != (batch,) or tokens.shape[0] != batch
+            or dst.shape != (batch, width) or batch > 65535):
+        raise ValueError('incompatible greedy shapes')
+    if dst in (table, scores) or tokens is pos:
+        raise ValueError('outputs must be disjoint from inputs')
+    ctx = _context()
+    if not hasattr(ctx, 'greedy'):
+        lib = c.CDLL(str(ctx.directory / 'libaurora_miopen.so'))
+        ctx.greedy = _bind(lib, 'auroraGreedy', *([_P] * 5), *([_I] * 4), _P)
+    ctx.greedy(scores.ptr, table.ptr, pos.ptr, tokens.ptr, dst.ptr, batch, vocab, width,
+               steps, ctx.capture._stream if ctx.capture else None)
+    return out

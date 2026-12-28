@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 import aurora_array as ar
-from aurora_decode import decode
+from aurora_decode import decode, greedy
 
 
 class Decode(unittest.TestCase):
@@ -88,6 +88,27 @@ class Decode(unittest.TestCase):
         np.testing.assert_array_equal(pos.numpy(), 23)
         np.testing.assert_allclose(out.numpy(), 3, rtol=2.e-7)
         np.testing.assert_array_equal(vc.numpy(), 3)
+
+    def test_greedy(self):
+        logits, embeds = self.array((5, 259)), self.array((259, 137))
+        pos, ids = self.array(5, np.int32), self.array((5, 3), np.int32)
+        dst = self.array((5, 137))
+        logits.numpy().fill(-np.inf)
+        logits.numpy()[0, [127, 128]] = -2
+        logits.numpy()[1, 258] = np.inf
+        logits.numpy()[2].fill(np.nan)
+        embeds.numpy()[:] = np.arange(259)[:, None]
+        pos.numpy()[:] = [1, 3, 2, -1, 4]
+        ids.numpy().fill(-1)
+        dst.numpy().fill(-1)
+        greedy(logits, embeds, pos, ids, dst)
+        ar.synchronize()
+        ref = np.full((5, 3), -1)
+        ref[[0, 1, 2], [0, 2, 1]] = [127, 258, 0]
+        np.testing.assert_array_equal(ids.numpy(), ref)
+        np.testing.assert_array_equal(dst.numpy(), np.repeat([[127], [258], [0], [-1], [-1]], 137, 1))
+        with self.assertRaises(ValueError):
+            greedy(logits, embeds, pos, ids, logits)
 
     def test_invalid(self):
         args = self.buffers(1, 4, 2, 8, 16)
