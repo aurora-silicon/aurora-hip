@@ -97,6 +97,8 @@ def main():
             ('tests/packed_triangular.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/fences.hip', []), ('tests/child_view.cpp', []),
             ('tests/packed_rank_two.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/complex_math.hip', []), ('tests/user_objects.cpp', []),
+            ('tests/complex_gemv.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/generic_node.hip', []),
             ('tests/driver_graph.cpp', []),
             ('tests/shared_signed.hip', []), ('tests/driver_volume.cpp', []),

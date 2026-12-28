@@ -146,22 +146,22 @@ __global__ void rotation_kernel(unsigned n, float* x, unsigned x0, unsigned incx
 
 // Compare actual element addresses, so even and odd views of one allocation
 // can be rotated together. Validated view endpoints fit unsigned 32 bits.
-struct VectorRange {
-    float* base;
+template<class T> struct TypedVectorRange {
+    T* base;
     int64_t first, last, step;
 
-    VectorRange(View v, int n, int inc) : base(v.base) {
+    TypedVectorRange(BufferView<T> v, int n, int inc) : base(v.base) {
         int64_t end = v.offset + int64_t(n - 1) * inc;
         first = std::min<int64_t>(v.offset, end);
         last = std::max<int64_t>(v.offset, end);
         step = inc < 0 ? -int64_t(inc) : inc;
     }
 
-    bool contains(View v) const {
+    bool contains(BufferView<T> v) const {
         return base == v.base && first <= v.offset && v.offset <= last && (v.offset - first) % step == 0;
     }
 
-    bool overlaps(const VectorRange& b) const {
+    bool overlaps(const TypedVectorRange& b) const {
         if (base != b.base || first > b.last || b.first > last) return false;
         // Solve first + i*step = b.first (mod b.step) by extended Euclid.
         // Find the first solution in the intersecting address interval.
@@ -185,6 +185,8 @@ struct VectorRange {
         return pos <= std::min(last, b.last);
     }
 };
+
+using VectorRange = TypedVectorRange<float>;
 
 // The first launch writes one partial sum per block. A second launch
 // sums those partials without floating-point atomics or a CPU reduction.
@@ -911,6 +913,46 @@ __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
     }
 }
 
+// The matrix strides describe op(A). Only the matrix's imaginary
+// component changes sign for conjugate transpose.
+__global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, unsigned a0,
+    unsigned ar, unsigned ac, float signA, const float2* x, unsigned x0, unsigned incx,
+    float2* y, unsigned y0, unsigned incy, float ax, float ay, float bx, float by,
+    const float2* alphaPtr, unsigned p0, const float2* betaPtr, unsigned q0, unsigned device) {
+    float2 alpha = make_float2(ax, ay);
+    float2 beta = make_float2(bx, by);
+    if (device != 0u) {
+        alpha = alphaPtr[p0];
+        beta = betaPtr[q0];
+    }
+    bool product = alpha.x != 0.0f || alpha.y != 0.0f;
+    if (!product && beta.x == 1.0f && beta.y == 0.0f) return;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows; i += gridDim.x * blockDim.x) {
+        float real = 0.0f;
+        float imag = 0.0f;
+        if (product) {
+            float rx = 0.0f;
+            float ry = 0.0f;
+            for (unsigned j = 0u; j < inner; ++j) {
+                float2 u = a[a0 + i * ar + j * ac];
+                float2 v = x[x0 + j * incx];
+                float ui = signA * u.y;
+                rx += u.x * v.x - ui * v.y;
+                ry += u.x * v.y + ui * v.x;
+            }
+            real = alpha.x * rx - alpha.y * ry;
+            imag = alpha.x * ry + alpha.y * rx;
+        }
+        unsigned pos = y0 + i * incy;
+        if (beta.x != 0.0f || beta.y != 0.0f) {
+            float2 old = y[pos];
+            real += beta.x * old.x - beta.y * old.y;
+            imag += beta.x * old.y + beta.y * old.x;
+        }
+        y[pos] = make_float2(real, imag);
+    }
+}
+
 // Strides and offsets count complex elements. The signs encode conjugation
 // independently of the row and column strides that implement transposition.
 __global__ void cgemm_kernel(unsigned m, unsigned n, unsigned k, float ax, float ay,
@@ -1323,6 +1365,57 @@ hipblasStatus_t hipblasSsyr2(hipblasHandle_t handle, hipblasFillMode_t uplo, int
                              const float* alpha, const float* x, int incx, const float* y,
                              int incy, float* a, int lda) {
     return symmetric_update(handle, uplo, n, alpha, x, incx, y, incy, a, lda, true);
+}
+
+hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy) {
+    if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
+    if (!operation(trans)) return HIPBLAS_STATUS_INVALID_ENUM;
+    if (m < 0 || n < 0 || lda < std::max(1, m) || !incx || !incy)
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
+    auto ctx = static_cast<Context*>(handle);
+    const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
+    hipComplex scaleA = device ? hipComplex{} : *alpha;
+    hipComplex scaleY = device ? hipComplex{} : *beta;
+    if (!device && scaleA.x == 0 && scaleA.y == 0 && scaleY.x == 1 && scaleY.y == 0)
+        return HIPBLAS_STATUS_SUCCESS;
+    const bool transpose = trans != HIPBLAS_OP_N;
+    const int rows = transpose ? n : m;
+    const int inner = transpose ? m : n;
+    ComplexView vy;
+    if (!vector_view(y, rows, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    TypedVectorRange<hipComplex> out(vy, rows, incy);
+    ComplexView va = vy, vx = vy, p = vy, q = vy;
+    if (device && (!view(alpha, 0, p) || !view(beta, 0, q) || out.contains(p) || out.contains(q)))
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    bool product = device || scaleA.x != 0 || scaleA.y != 0;
+    if (device && (!a || !x)) {
+        // Verify a zero alpha before omitting an input. Replayed device
+        // coefficients can change, so capture requires both inputs.
+        hipStreamCaptureStatus capture;
+        auto err = hipStreamIsCapturing(ctx->stream, &capture);
+        if (err != hipSuccess) return status(err);
+        if (capture != hipStreamCaptureStatusNone) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        auto rc = scalar(handle, alpha, scaleA);
+        if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+        if (scaleA.x != 0 || scaleA.y != 0) return HIPBLAS_STATUS_INVALID_VALUE;
+        product = false;
+    }
+    if (product) {
+        const auto last = last_element(m, n, lda);
+        if (!view(a, last, va) || !vector_view(x, inner, incx, vx) ||
+            out.overlaps(TypedVectorRange<hipComplex>(vx, inner, incx)) ||
+            (va.base == vy.base && va.offset <= out.last && out.first <= int64_t(va.offset + last)))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    return status(hipLaunchKernelGGL(cgemv_kernel, groups(rows, 128), 128, 0, ctx->stream,
+        rows, product ? inner : 0, va.base, va.offset, transpose ? lda : 1, transpose ? 1 : lda,
+        trans == HIPBLAS_OP_C ? -1.f : 1.f, vx.base, vx.offset, incx, vy.base, vy.offset, incy,
+        scaleA.x, scaleA.y, scaleY.x, scaleY.y, p.base, p.offset, q.base, q.offset, unsigned(device)));
 }
 
 hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,

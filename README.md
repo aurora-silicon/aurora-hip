@@ -7,6 +7,11 @@ the system Vulkan driver. The project is experimental. It implements a
 source interface and its own module format. It cannot load AMD code
 objects or run an existing ROCm PyTorch wheel.
 
+[Complex HIP arithmetic](tests/complex_math.hip) and
+[complex GEMV](tests/complex_gemv.cpp) support single-precision signal
+processing. The [beamforming example](examples/complex_beam.py) captures
+forward and adjoint products and checks five source angles against NumPy.
+
 ## First run
 
 Use Linux with CMake 3.20+, a C++17 compiler, Python 3, glslc, Vulkan
@@ -120,6 +125,8 @@ It checks every circular shift against a direct spatial calculation.
   use tagged descriptors for graph construction and updates.
   [Embedded graphs](tests/child_view.cpp) expose nested nodes for edits
   while preserving earlier executable snapshots.
+  [User objects](tests/user_objects.cpp) retain resources across clones,
+  embedded graphs and pending GPU submissions.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
   nested graphs and optional launch parameters.
   [Stream-ordered allocation](tests/async_alloc.hip) shares temporary

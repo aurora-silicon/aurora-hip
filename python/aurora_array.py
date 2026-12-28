@@ -106,6 +106,8 @@ class _Context:
 
         mv = (_FP, _P, _I, _P, _I, _FP, _P, _I)
         self.gemv = _bind(blas, 'hipblasSgemv', _P, _I, _I, _I, *mv)
+        self.cgemv = _bind(blas, 'hipblasCgemv', _P, _I, _I, _I, cp, _P, _I,
+                           _P, _I, cp, _P, _I)
         self.gbmv = _bind(blas, 'hipblasSgbmv', _P, _I, _I, _I, _I, _I, *mv)
         self.dgmm = _bind(blas, 'hipblasSdgmm', _P, _I, _I, _I, _P, _I, _P, _I, _P, _I)
         self.symm = _bind(blas, 'hipblasSsymm', _P, _I, _I, _I, _I, _FP,
@@ -374,32 +376,46 @@ def gemm(a, b, out, *, alpha=1, beta=0, transpose_a=False, transpose_b=False,
     return out
 
 
-def _matvec(a, x, out):
+def _matvec(a, x, out, *, allow_complex=False):
     matrix, src, dst = map(_storage, (a, x, out))
-    if any(buf.dtype != np.float32 for buf in (matrix, src, dst)):
-        raise TypeError('matrix-vector products require float32 arrays')
+    allowed = (np.float32, np.complex64) if allow_complex else (np.float32,)
+    if matrix.dtype not in allowed or not matrix.dtype == src.dtype == dst.dtype:
+        raise TypeError('unsupported or mismatched matrix-vector dtypes')
     if dst is matrix or dst is src:
         raise ValueError('matrix-vector output must be distinct from inputs')
     return matrix, src, dst
 
 
-def gemv(a, x, out, *, transpose=False, alpha=1, beta=0):
-    """Queue out = alpha * op(a) @ x + beta * out, optionally for matching batches."""
-    matrix, src, dst = _matvec(a, x, out)
+def gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0):
+    """Queue out = alpha * op(a) @ x + beta * out. Batches require float32."""
+    matrix, src, dst = _matvec(a, x, out, allow_complex=True)
+    if transpose and adjoint:
+        raise ValueError('choose either transpose or adjoint')
     if len(matrix.shape) not in (2, 3):
         raise ValueError('expected a matrix or a batch of matrices')
     batch = matrix.shape[:-2]
     m, n = matrix.shape[-2:]
-    rows, inner = (n, m) if transpose else (m, n)
+    rows, inner = (n, m) if transpose or adjoint else (m, n)
     if src.shape != batch + (inner,) or dst.shape != batch + (rows,):
         raise ValueError('incompatible gemv shapes')
     ctx = _context()
-    # The same storage describes column-major A.T with leading dimension n.
-    args = (ctx.handle, 111 if transpose else 112, n, m, c.byref(_F(alpha)), matrix.ptr, n)
+    is_complex = matrix.dtype == np.complex64
+    if batch and is_complex:
+        raise ValueError('complex gemv requires a single matrix')
+    scalar = _Complex if is_complex else _F
+    scale, prior = c.byref(scalar(alpha)), c.byref(scalar(beta))
+    if is_complex and adjoint:
+        # BLAS sees B = A.T. GEMV cannot conjugate B without transposing it.
+        # Compute the row result (A.H @ x).T = x.T @ B.H instead.
+        ctx.cgemm(ctx.handle, 111, 113, 1, n, m, scale, src.ptr, 1, matrix.ptr, n,
+                  prior, dst.ptr, 1)
+        return out
+    args = (ctx.handle, 111 if transpose or adjoint else 112, n, m, scale, matrix.ptr, n)
     if batch:
-        ctx.gemv_batch(*args, m * n, src.ptr, 1, inner, c.byref(_F(beta)), dst.ptr, 1, rows, batch[0])
+        ctx.gemv_batch(*args, m * n, src.ptr, 1, inner, prior, dst.ptr, 1, rows, batch[0])
     else:
-        ctx.gemv(*args, src.ptr, 1, c.byref(_F(beta)), dst.ptr, 1)
+        product = ctx.cgemv if is_complex else ctx.gemv
+        product(*args, src.ptr, 1, prior, dst.ptr, 1)
     return out
 
 

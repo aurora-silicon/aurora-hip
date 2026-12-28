@@ -184,6 +184,10 @@ hipblasStatus_t hipblasSgemmStridedBatched(
     long long strideC, int batchCount);
 
 // Interleaved complex FP32 storage and coefficients.
+hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
+                             const hipComplex* alpha, const hipComplex* a, int lda,
+                             const hipComplex* x, int incx, const hipComplex* beta,
+                             hipComplex* y, int incy);
 hipblasStatus_t hipblasCgemm(hipblasHandle_t handle, hipblasOperation_t transA,
                              hipblasOperation_t transB, int m, int n, int k,
                              const hipComplex* alpha, const hipComplex* a, int lda,

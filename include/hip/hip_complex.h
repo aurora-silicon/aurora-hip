@@ -23,3 +23,12 @@ constexpr hipFloatComplex hipCsubf(hipFloatComplex a, hipFloatComplex b) {
 constexpr hipFloatComplex hipCmulf(hipFloatComplex a, hipFloatComplex b) {
     return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
 }
+
+inline hipFloatComplex hipCdivf(hipFloatComplex a, hipFloatComplex b) {
+    float norm = hipCsqabsf(b);
+    auto numerator = hipCmulf(a, hipConjf(b));
+    return {numerator.x / norm, numerator.y / norm};
+}
+inline hipComplex hipCfmaf(hipComplex a, hipComplex b, hipComplex c) {
+    return {(a.x * b.x + c.x) - a.y * b.y, (a.y * b.x + c.y) + a.x * b.y};
+}

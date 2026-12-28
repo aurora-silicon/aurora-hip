@@ -75,12 +75,24 @@ before requesting HGEMM. An unsupported call raises an error.
 
 ### Matrix-vector products
 
-`gemv(a, x, out, *, transpose=False, alpha=1, beta=0)` queues
+`gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0)` queues
 `out = alpha * op(a) @ x + beta * out`. For a row-major matrix of shape
 `(m, n)`, supply vectors of shape `(n,)` and `(m,)`. Set `transpose=True`
-to swap the required vector lengths and multiply by `a.T`. For strided
-batches, add a matching leading batch dimension to all three arrays.
-Each matrix uses its own vector.
+to swap the required vector lengths and multiply by `a.T`. Set
+`adjoint=True` to multiply by `a.conj().T` with the same swapped lengths.
+Choose at most one flag. For FP32 strided batches, add a matching leading
+batch dimension to all three arrays. Each matrix uses its own vector.
+
+A single matrix and both vectors may also use `np.complex64` with complex
+alpha and beta. Normal and transposed products use `hipblasCgemv`. For the
+adjoint, BLAS sees the row-major storage as `B = a.T`. The bridge uses one
+row of `hipblasCgemm` to compute `x.T @ B.conj().T` directly into the output.
+No conjugated copy is needed.
+
+Run `PYTHONPATH=python python3 -B examples/complex_beam.py` to simulate a
+37-sensor linear array. Five graph replays synthesize incoming waves and
+use the adjoint to steer 121 beams. A direct FP64 phase sum checks every
+complex amplitude and the example verifies each peak direction.
 
 `symv(a, x, out, *, upper=False, alpha=1, beta=0)` uses the same update
 with one symmetric `(n, n)` matrix and two length-n vectors. By default
@@ -88,8 +100,8 @@ it reads the lower triangle including the diagonal and reflects it across
 the diagonal. Select `upper=True` to read the upper triangle instead.
 The unused half can remain uninitialized.
 
-Both operations require FP32 arrays and return the supplied `out`, which
-must be distinct from the inputs. A zero beta ignores the previous output.
+`symv` requires FP32 arrays. Both operations return the supplied `out`,
+which must be distinct from the inputs. A zero beta ignores the previous output.
 Capture records the scalar values and the existing mapped addresses.
 These calls use hipBLAS directly without allocating transposed matrices
 or expanding a symmetric matrix.

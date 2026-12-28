@@ -36,12 +36,28 @@ SCALAR_TYPES = {
     'unsigned': 'unsigned', 'unsigned int': 'unsigned',
     'uint32_t': 'unsigned', 'std::uint32_t': 'unsigned',
 }
+COMPLEX_TYPES = ('hipFloatComplex', 'hipComplex')
 VECTORS = {
+    **{name: 'vec2' for name in COMPLEX_TYPES},
     'half2': 'f16vec2', '__half2': 'f16vec2',
     'float2': 'vec2', 'float4': 'vec4', 'int2': 'ivec2',
     'int4': 'ivec4', 'uint2': 'uvec2', 'uint4': 'uvec4',
 }
 VECTOR_TYPE = '|'.join(VECTORS)
+# AMD HIP represents x + iy as float2(x, y). Keep these as functions
+# so a component formula never evaluates the caller's indices twice.
+COMPLEX_OPS = {
+    'hipCrealf': ('float', 1, 'a.x'),
+    'hipCimagf': ('float', 1, 'a.y'),
+    'hipConjf': ('float2', 1, 'vec2(a.x, -a.y)'),
+    'hipCsqabsf': ('float', 1, 'dot(a, a)'),
+    'hipCabsf': ('float', 1, 'sqrt(dot(a, a))'),
+    'hipCaddf': ('float2', 2, 'a + b'),
+    'hipCsubf': ('float2', 2, 'a - b'),
+    'hipCmulf': ('float2', 2, 'vec2(a.x*b.x - a.y*b.y, a.y*b.x + a.x*b.y)'),
+    'hipCdivf': ('float2', 2, 'vec2(dot(a, b), a.y*b.x - a.x*b.y) / dot(b, b)'),
+    'hipCfmaf': ('float2', 3, 'vec2(-a.y*b.y + (a.x*b.x + c.x), a.x*b.y + (b.x*a.y + c.y))'),
+}
 # Packed half2 has the same four-byte stride as a scalar float.
 MASKED_VECTOR_TYPES = set(VECTORS.values()) - {'f16vec2'}
 HALF = ('half', '__half')
@@ -560,12 +576,19 @@ def clang_preamble():
     # Clang's extended vector type supports the same xyzw component
     # selections as the GLSL generated for device code.
     for name in VECTORS:
+        if name in COMPLEX_TYPES:
+            continue
         if name == '__half2':
             continue
         kind = 'unsigned' if name.startswith('uint') else name[:-1]
         count = int(name[-1])
         lines.append(f'typedef {kind} {name} __attribute__((ext_vector_type({count})));')
         lines.append(f'__device__ {name} make_{name}({", ".join([kind] * count)});')
+    for name in COMPLEX_TYPES:
+        lines.append(f'using {name} = float2;')
+        lines.append(f'__device__ {name} make_{name}(float, float);')
+    for name, (result, arity, _) in COMPLEX_OPS.items():
+        lines.append(f'__device__ {result} {name}({", ".join(["float2"] * arity)});')
     # Clang extended vectors have no two-argument C++ constructor. In
     # expressions the HIP constructor has the signature of make_half2.
     lines.extend(['using __half2 = half2;',
@@ -1520,11 +1543,17 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             value = MATH[value]
         elif value in PACKED_OPS and re.match(r'\s*\(', body[match.end():]):
             value = 'hipvk_pack_' + value[2:]
+        elif value in COMPLEX_OPS and re.match(r'\s*\(', body[match.end():]):
+            args, _ = call_arguments(body, match.end(), value)
+            arity = COMPLEX_OPS[value][1]
+            if len(args) != arity or not all(args):
+                raise ValueError(f'{value} expects {arity} complex operand(s)')
+            value = 'hipvk_complex_' + value
         elif value in VECTORS:
             value = VECTORS[value]
         elif value.startswith('make_') and value[5:] in VECTORS:
             args, pos = call_arguments(body, match.end(), value)
-            count = int(value[-1])
+            count = int(VECTORS[value[5:]][-1])
             if len(args) != count or not all(args):
                 raise ValueError(f'{value} requires {count} components')
             fields = [lower_body(arg, storage, helpers, masks) for arg in args]
@@ -1723,6 +1752,11 @@ def shader(args, body, helpers=None):
         if any(function + '(' in line for line in lines):
             fields = ', '.join(f'{shader_type(kind)} {var}' for kind, var in zip(params, 'abc'))
             lines.insert(2, f'{shader_type(result)} {function}({fields}) {{ {expr} }}')
+    complex_ops = {op for line in lines for op in re.findall(r'\bhipvk_complex_(\w+)\s*\(', line)}
+    for op in sorted(complex_ops):
+        result, arity, expr = COMPLEX_OPS[op]
+        fields = ', '.join(f'vec2 {var}' for var in 'abc'[:arity])
+        lines.insert(2, f'{shader_type(result)} hipvk_complex_{op}({fields}) {{ return {expr}; }}')
     packed = {op for line in lines for op in re.findall(r'\bhipvk_pack_(\w+)\s*\(', line)}
     for op in sorted(packed):
         result, params, expr = PACKED_OPS['__' + op]

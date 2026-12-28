@@ -69,6 +69,7 @@ with `cublasSdgmm`. It then applies a triangular matrix in place using
 The vector forms `cublasStrmv` and `cublasStrsv` apply the same operation
 to a reversed row using a negative increment. The `cublasSgbmv` call
 uses the packed lower band of a matrix to compute a transposed product.
+The complex case uses `cublasCgemv` with a conjugate transpose.
 The client also checks `cublasSsbmv` with the reflected triangle and
 `cublasStbmv` and `cublasStbsv` with the original lower band.
 The packed symmetric operations `cublasSspmv` and `cublasSspr` read

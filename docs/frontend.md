@@ -380,6 +380,40 @@ See [the vector test](../tests/vectors.hip) for host layout checks,
 component selection and integer operations. The [module test](../tests/rtc.cpp)
 checks rejection of misaligned launches.
 
+## FP32 complex numbers
+
+Include `<hip/hip_complex.h>`. Both `hipFloatComplex` and `hipComplex`
+use the `float2` layout, with the real part in `.x` and the imaginary
+part in `.y`. They share the vector alignment, pointer and subview rules
+above. Use them for local values and buffer elements.
+
+```cpp
+__global__ void product(const hipFloatComplex* a, const hipComplex* b,
+                        hipFloatComplex* out) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    out[i] = hipCmulf(a[i], hipConjf(b[i]));
+}
+```
+
+| Operation | Device calls |
+| --- | --- |
+| Construct from two floats | `make_hipFloatComplex`, `make_hipComplex` |
+| Extract real or imaginary part | `hipCrealf`, `hipCimagf` |
+| Conjugate, magnitude, squared magnitude | `hipConjf`, `hipCabsf`, `hipCsqabsf` |
+| Add, subtract, multiply, divide | `hipCaddf`, `hipCsubf`, `hipCmulf`, `hipCdivf` |
+| Multiply and add a third value | `hipCfmaf` |
+
+Use `hipCmulf` for a complex product. The vector operator `*` multiplies
+corresponding components. Each helper evaluates its operands once.
+Device magnitude and division follow the AMD HIP formulas using the
+FP32 sum of squares, which can overflow or underflow for extreme
+inputs. The local host `hipCabsf` uses `std::hypot`. The local header and frontend support
+`hipCdivf` and `hipCfmaf` in host and device code. The multiply-add formula
+does not guarantee a single rounding. Double complex types are unsupported.
+
+The [complex arithmetic test](../tests/complex_math.hip) compares
+offset buffer views with a `std::complex<double>` CPU reference.
+
 ## Integer atomics
 
 These operations act on writable 32-bit integers in device buffers

@@ -317,6 +317,13 @@ inline cublasStatus_t cublasSgemmStridedBatched(
         h, aurora::cublas::operation(ta), aurora::cublas::operation(tb), m, n, k, alpha,
         a, lda, strideA, b, ldb, strideB, beta, c, ldc, strideC, count));
 }
+inline cublasStatus_t cublasCgemv(cublasHandle_t h, cublasOperation_t op, int m, int n,
+                                  const cuComplex* alpha, const cuComplex* a, int lda,
+                                  const cuComplex* x, int incx, const cuComplex* beta,
+                                  cuComplex* y, int incy) {
+    return aurora::cublas::status(hipblasCgemv(h, aurora::cublas::operation(op), m, n,
+                                             alpha, a, lda, x, incx, beta, y, incy));
+}
 inline cublasStatus_t cublasCgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
                                   int m, int n, int k, const cuComplex* alpha, const cuComplex* a, int lda,
                                   const cuComplex* b, int ldb, const cuComplex* beta, cuComplex* c, int ldc) {

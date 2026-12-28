@@ -49,6 +49,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasStrsm` | Solve a triangular system and overwrite B with X | Column-major matrices |
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
+| `hipblasCgemv` | Complex FP32 y = α op(A)x + βy | Signed, nonzero |
 | `hipblasCgemm` | Complex FP32 matrix multiplication | Column-major matrices |
 | `hipblasCgemmStridedBatched` | One complex GEMM per batch | Strides count complex elements |
 | `hipblasHgemm` | FP16 matrices, FP32 accumulation | Column-major matrices |
@@ -690,6 +691,23 @@ The CUDA adapter exposes `cublasCscal`, `cublasCaxpy`, `cublasCdotu`,
 `cublasCdotc` and `cublasScnrm2`. [The vector tests](../tests/cvector.cpp)
 use double-precision CPU references, signed increments, padded storage,
 large and small norms, and graph replay with changing coefficients.
+
+## Complex FP32 matrix–vector products
+
+`hipblasCgemv` computes **y = α op(A)x + βy**. Supply the original
+column-major m × n matrix in all modes with `lda >= max(1, m)`.
+`HIPBLAS_OP_N` takes n input and m output elements. Both
+`HIPBLAS_OP_T` and `HIPBLAS_OP_C` reverse these lengths. Only
+`HIPBLAS_OP_C` conjugates the matrix entries. Both vector increments
+are signed and count whole complex values.
+
+Use separate output elements from x, the matrix span and the device
+coefficients. Host coefficients are captured by value. Device coefficients
+are read on every replay, so supply both A and x during device-mode
+capture even if α is currently zero. A zero α skips the matrix product.
+A zero β skips reading the old y. The [complex GEMV tests](../tests/complex_gemv.cpp)
+cover purely imaginary coefficients, NaN padding, negative increments
+and changed operands on replay.
 
 ## Complex FP32 matrix multiplication
 

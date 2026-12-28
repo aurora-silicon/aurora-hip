@@ -14,6 +14,7 @@ struct _rocblas_handle {
 };
 using rocblas_handle = _rocblas_handle*;
 using rocblas_int = int32_t;
+using rocblas_float_complex = hipFloatComplex;
 using rocblas_stride = int64_t;
 enum rocblas_diagonal : int { rocblas_diagonal_non_unit = 131, rocblas_diagonal_unit = 132 };
 enum rocblas_side : int {
@@ -346,6 +347,21 @@ inline rocblas_status rocblas_ssymv(rocblas_handle h, rocblas_fill uplo, rocblas
     auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
     return aurora::rocblas::status(
         hipblasSsymv(aurora::rocblas::native(h), fill, n, alpha, a, lda, x, ix, beta, y, iy));
+}
+inline rocblas_status rocblas_cgemv(rocblas_handle h, rocblas_operation op, rocblas_int m,
+                                    rocblas_int n, const rocblas_float_complex* alpha, const rocblas_float_complex* a,
+                                    rocblas_int lda, const rocblas_float_complex* x, rocblas_int ix,
+                                    const rocblas_float_complex* beta, rocblas_float_complex* y, rocblas_int iy) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t t;
+    if (!operation(op, t))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || !ix || !iy || !validLd(lda, m))
+        return rocblas_status_invalid_size;
+    return status(
+        hipblasCgemv(aurora::rocblas::native(h), t, m, n, alpha, a, lda, x, ix, beta, y, iy));
 }
 inline rocblas_status rocblas_sgemv(rocblas_handle h, rocblas_operation op, rocblas_int m,
                                     rocblas_int n, const float* alpha, const float* a,

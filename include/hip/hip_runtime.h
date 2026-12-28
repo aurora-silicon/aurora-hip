@@ -108,6 +108,10 @@ enum hipMemPoolAttr {
 };
 using hipStream_t = struct ihipStream_t*;
 using hipGraph_t = struct ihipGraph_t*;
+using hipUserObject_t = struct hipUserObject*;
+using hipHostFn_t = void (*)(void*);
+enum hipUserObjectFlags { hipUserObjectNoDestructorSync = 1 };
+enum hipUserObjectRetainFlags { hipGraphUserObjectMove = 1 };
 using hipGraphExec_t = struct ihipGraphExec_t*;
 using hipGraphNode_t = struct ihipGraphNode_t*;
 enum hipGraphDebugDotFlags {
@@ -440,6 +444,13 @@ hipError_t hipGraphAddNode(hipGraphNode_t* node, hipGraph_t graph,
                            const hipGraphNode_t* dependencies, size_t count, hipGraphNodeParams* params);
 hipError_t hipGraphNodeSetParams(hipGraphNode_t node, hipGraphNodeParams* params);
 hipError_t hipGraphExecNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node, hipGraphNodeParams* params);
+hipError_t hipUserObjectCreate(hipUserObject_t* out, void* ptr, hipHostFn_t destroy,
+                               unsigned initialRefcount, unsigned flags);
+hipError_t hipUserObjectRetain(hipUserObject_t object, unsigned count = 1);
+hipError_t hipUserObjectRelease(hipUserObject_t object, unsigned count = 1);
+hipError_t hipGraphRetainUserObject(hipGraph_t graph, hipUserObject_t object,
+                                    unsigned count = 1, unsigned flags = 0);
+hipError_t hipGraphReleaseUserObject(hipGraph_t graph, hipUserObject_t object, unsigned count = 1);
 hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags);
 hipError_t hipGraphAddEventRecordNode(hipGraphNode_t* out, hipGraph_t graph,
                                       const hipGraphNode_t* deps, size_t count, hipEvent_t event);

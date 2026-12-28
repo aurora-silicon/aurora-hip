@@ -566,6 +566,26 @@ The [nested graph test](../tests/child_view.cpp) edits a grandchild
 fill, changes the live allocation set, then checks sibling isolation
 and alternating replays after destroying the parent.
 
+### Keeping a resource alive across replay
+
+Create a user object with a positive initial count, a destructor and
+`hipUserObjectNoDestructorSync`. Each `hipUserObjectRetain` adds host
+references. `hipUserObjectRelease` drops only host references. A graph can
+acquire its own references with `hipGraphRetainUserObject` and drop them
+with `hipGraphReleaseUserObject`. Pass `hipGraphUserObjectMove` to transfer
+existing host references into the graph. Move outside active capture.
+A transfer into the graph being captured invalidates that capture because
+rollback would otherwise lose the transferred references.
+
+Clones, embedded graphs and executable snapshots keep their resources
+alive independently. After the last owner releases a resource, a worker
+waits for the last submission that used it, including the remainder of an
+enclosing graph launch. It invokes the destructor once outside the runtime
+lock. Keep callback data alive until that call and avoid HIP calls or
+exceptions in the destructor. Stream synchronization alone does not
+guarantee the callback has run. The [lifetime test](../tests/user_objects.cpp)
+checks the final GPU write after immediate executable destruction.
+
 ## Building a graph explicitly
 
 The [generic node test](../tests/generic_node.hip) builds a fill, kernel

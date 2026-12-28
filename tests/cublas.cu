@@ -113,6 +113,18 @@ int main() {
     CHECK(cudaMemcpy(out, x, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 2381 && out[1] == 4682 && out[2] == 8963 && out[3] == 4);
 
+    // A single conjugated column dotted with two complex values.
+    cuComplex column[] = {{1, 2}, {3, -1}}, vector[] = {{2, 1}, {-1, 2}};
+    cuComplex z{}, unit{1, 0}, clear{0, 0};
+    auto* a = reinterpret_cast<cuComplex*>(x);
+    auto* b = reinterpret_cast<cuComplex*>(gram);
+    CHECK(cudaMemcpy(a, column, sizeof(column), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(b, vector, sizeof(vector), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cublasCgemv(handle, CUBLAS_OP_C, 2, 1, &unit, a, 2, b, 1, &clear, a + 2, 1)
+          == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(&z, a + 2, sizeof(z), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(z.x == -1 && z.y == 2);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

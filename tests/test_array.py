@@ -764,6 +764,65 @@ class MappedArrays(unittest.TestCase):
                 ar.gemv(a, x, out, transpose=transpose)
                 ar.synchronize()
                 np.testing.assert_array_equal(out.numpy(), product)
+                if transpose:
+                    out.numpy().fill(np.nan)
+                    ar.gemv(a, x, out, adjoint=True)
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), product)
+
+    def test_complex_gemv_graph(self):
+        ctx = ar._context()
+        rng = np.random.default_rng(719)
+        alpha, beta = .25 - .5j, -.125 + .75j
+        m, n = 17, 137
+        for transpose, adjoint in ((False, False), (True, False), (False, True)):
+            opts = dict(transpose=transpose, adjoint=adjoint)
+            rows, inner = (n, m) if transpose or adjoint else (m, n)
+            name = 'cgemm' if adjoint else 'cgemv'
+            with (self.subTest(**opts), ar.Array((m, n), np.complex64) as a,
+                  ar.Array(inner, np.complex64) as x, ar.Array(rows, np.complex64) as out):
+                with (patch.object(ctx, name, wraps=getattr(ctx, name)) as calls,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.gemv(a, x, out, alpha=alpha, beta=beta, **opts), out)
+                self.addCleanup(graph.close)
+                calls.assert_called_once()
+                indices = (9, 7, 12) if adjoint else (5, 7, 10)
+                for slot, arr in zip(indices, (a, x, out)):
+                    self.assertEqual(calls.call_args.args[slot].value, arr.numpy().ctypes.data)
+                for _ in range(2):
+                    for buf in (a, x, out):
+                        buf.numpy()[:] = (rng.integers(-4, 5, buf.shape)
+                                          + 1j * rng.integers(-4, 5, buf.shape))
+                    mat = a.numpy().astype(np.complex128)
+                    op = mat.conj().T if adjoint else mat.T if transpose else mat
+                    product = op @ x.numpy()
+                    expected = alpha * product + beta * out.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(out.numpy(), expected)
+                graph.close()
+                out.numpy().fill(complex(np.nan, np.nan))
+                ar.gemv(a, x, out, **opts)
+                ar.synchronize()
+                np.testing.assert_array_equal(out.numpy(), product)
+
+    def test_complex_gemv_invalid(self):
+        with (ar.Array((3, 3), np.complex64) as a, ar.Array(3, np.complex64) as x,
+              ar.Array(3, np.complex64) as y, ar.Array(3) as real,
+              ar.Array((2, 3, 3), np.complex64) as batch, ar.Array((2, 3), np.complex64) as bx,
+              ar.Array((2, 3), np.complex64) as by):
+            with self.assertRaises(ValueError):
+                ar.gemv(a, x, y, transpose=True, adjoint=True)
+            with self.assertRaises(ValueError):
+                ar.gemv(a, x, x, adjoint=True)
+            with self.assertRaises(ValueError):
+                ar.gemv(batch, bx, by)
+            for args in ((a, real, y), (a, x, real)):
+                with self.assertRaises(TypeError):
+                    ar.gemv(*args)
+            with self.assertRaises(TypeError):
+                ar.symv(a, x, y)
 
     def test_symv(self):
         rng = np.random.default_rng(217)

@@ -144,6 +144,15 @@ inline constexpr auto cudaHostAllocMapped = hipHostMallocMapped;
 #define cudaHostGetFlags hipHostGetFlags
 #define cudaPointerGetAttributes hipPointerGetAttributes
 
+using cudaUserObject_t = hipUserObject_t;
+using cudaHostFn_t = hipHostFn_t;
+inline constexpr auto cudaUserObjectNoDestructorSync = hipUserObjectNoDestructorSync;
+inline constexpr auto cudaGraphUserObjectMove = hipGraphUserObjectMove;
+#define cudaUserObjectCreate hipUserObjectCreate
+#define cudaUserObjectRetain hipUserObjectRetain
+#define cudaUserObjectRelease hipUserObjectRelease
+#define cudaGraphRetainUserObject hipGraphRetainUserObject
+#define cudaGraphReleaseUserObject hipGraphReleaseUserObject
 using cudaGraph_t = hipGraph_t;
 using cudaGraphExec_t = hipGraphExec_t;
 using cudaGraphNode_t = hipGraphNode_t;

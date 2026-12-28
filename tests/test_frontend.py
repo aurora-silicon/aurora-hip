@@ -1185,6 +1185,44 @@ class Frontend(unittest.TestCase):
             with self.subTest(call=call), self.assertRaises(ValueError):
                 hipvk.shader(args, f'a[0] = {call};')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_complex_math(self, compile_shader):
+        source = (Path(__file__).parent / 'complex_math.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            host = hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('const hipFloatComplex* input, hipComplex* output', host)
+            self.assertIn('3u, 0u);', host)
+            self.assertIn('readonly buffer B0 { vec2 v_input[];', code)
+            self.assertIn('buffer B1 { vec2 v_output[];', code)
+            self.assertIn('vec2 v_b = vec2(1.5f, -0.75f);', code)
+            for name in hipvk.COMPLEX_OPS:
+                self.assertIn(f'hipvk_complex_{name}(vec2 a', code)
+            self.assertIn('sqrt(dot(a, a))', code)
+            self.assertIn('a.x*b.x - a.y*b.y', code)
+        args = hipvk.arguments('const hipComplex a[], hipFloatComplex* out')
+        code, info = hipvk.shader(args, """
+            unsigned i = 0u;
+            out[0] = hipCmulf(hipConjf(a[i++]), make_hipComplex(2.0f, 1.0f));
+        """)
+        self.assertEqual((info.vec2_mask, info.vec4_mask, info.needs_half), (3, 0, False))
+        self.assertEqual(code.count('v_i++'), 1)
+        self.assertNotIn('hipvk_complex_hipCdivf', code)
+        self.assertNotIn('hipvk_complex_hipCabsf', code)
+
+    def test_complex_rejections(self):
+        for signature in ('hipComplex x, float* out', 'hipDoubleComplex* x'):
+            with self.subTest(signature=signature), self.assertRaises(ValueError):
+                hipvk.arguments(signature)
+        args = hipvk.arguments('hipFloatComplex* a')
+        for call in ('hipCrealf()', 'hipCimagf(a[0], a[1])', 'hipConjf(a[0],)',
+                     'hipCaddf(a[0])', 'hipCmulf(a[0], a[1], a[2])', 'hipCfmaf(a[0], a[1])',
+                     'make_hipComplex(1.0f)', 'make_hipFloatComplex(1.0f, 2.0f, 3.0f)'):
+            with self.subTest(call=call), self.assertRaises(ValueError):
+                hipvk.shader(args, call + ';')
+        with self.assertRaisesRegex(ValueError, 'vector shared arrays'):
+            hipvk.shader(args, '__shared__ hipComplex tile[2];')
+
     def test_vector_layout_and_swizzles(self):
         args = hipvk.arguments('const float2* a, unsigned n, int4* b, uint2* c, half* h, float4* d')
         source, info = hipvk.shader(args, """

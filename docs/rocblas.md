@@ -13,6 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
+| Complex FP32 | `rocblas_cgemv` |
 | Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_sspr2`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_stpmv`, `rocblas_stpsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
@@ -34,6 +35,13 @@ length or increment yields zero. Use device pointer mode during graph
 capture and keep the handle alive through replay. See the
 [hipBLAS magnitude extrema notes](blas.md#fp32-magnitude-extrema)
 for tie handling and workspace lifetime.
+
+`rocblas_cgemv` accepts interleaved FP32 real and imaginary parts.
+Aurora aliases `rocblas_float_complex` to `hipFloatComplex`. For source
+that shares HIP and rocBLAS pointers with the AMD SDK, define
+`ROCM_MATHLIBS_API_USE_HIP_COMPLEX` before including its headers.
+See [complex GEMV](blas.md#complex-fp32-matrixvector-products) for the
+transpose, signed increment and graph capture rules.
 
 `rocblas_sgbmv` multiplies a band matrix by a vector. Supply the lower
 and upper bandwidths of the original matrix even when transposing.

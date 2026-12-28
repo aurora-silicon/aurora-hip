@@ -1,6 +1,8 @@
 #include "handles.hpp"
 #include "internal.hpp"
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <functional>
 #include <fstream>
@@ -82,6 +84,52 @@ struct MemoryPool {
 
 struct Runtime;
 struct Graph;
+
+// Host counts and graph counts are independent. The shared payload keeps
+// cloned graphs, child nodes and older executable snapshots alive together.
+struct UserPayload {
+    hipUserObject_t id;
+    hipHostFn_t destroy;
+    void* ptr;
+    uint64_t through{};
+    UserPayload* next{};
+};
+struct UserRefs {
+    std::shared_ptr<UserPayload> payload;
+    unsigned count{};
+};
+struct UserEntry {
+    std::weak_ptr<UserPayload> weak;
+    UserRefs host;
+};
+
+// The last snapshot can be released by a DOT writer outside the runtime
+// lock. Use a separate, allocation-free handoff to the callback thread.
+struct Destructors {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::thread worker;
+    UserPayload* first{};
+    UserPayload* last{};
+    bool stopping{};
+    void enqueue(UserPayload* p) {
+        std::lock_guard guard(mutex);
+        if (last) last->next = p;
+        else first = p;
+        last = p;
+        ready.notify_one();
+    }
+    void run(Runtime& r);
+    void stop() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard guard(mutex);
+            stopping = true;
+        }
+        ready.notify_one();
+        worker.join();
+    }
+};
 // A node query exposes graph-owned argument slots. Keep their addresses
 // stable across graph clones and edits to unrelated nodes. Dispatch has
 // its own packed values and never dereferences these host-facing slots.
@@ -114,6 +162,14 @@ struct Command {
         : type(type), run(std::move(fn)) {}
 };
 struct Graph {
+    std::map<hipUserObject_t, UserRefs> users;
+    // Commands own their child snapshots. Index the nested resources so
+    // their lifetime reaches the last operation of the whole parent launch.
+    std::set<UserPayload*> childUsers;
+    void includeUsers(const Graph& child) {
+        for (const auto& entry : child.users) childUsers.insert(entry.second.payload.get());
+        childUsers.insert(child.childUsers.begin(), child.childUsers.end());
+    }
     std::vector<Command> commands;
     // Node indices stay stable across dependency edits. Only a backward
     // edge needs a separate execution order. Further appends always follow
@@ -190,6 +246,8 @@ struct Runtime {
     std::map<hipStream_t, std::unique_ptr<ihipStream_t>> streams;
     std::map<hipEvent_t, std::unique_ptr<ihipEvent_t>> events;
     uint64_t nextAllocation{};
+    Destructors destructors;
+    std::map<hipUserObject_t, UserEntry> users;
     std::map<hipGraph_t, GraphView> graphs;
     std::map<hipGraphExec_t, Executable> executables;
     void retireGraph(hipGraph_t graph) {
@@ -271,6 +329,16 @@ struct Runtime {
         }
     }
     ~Runtime() {
+        if (destructors.worker.joinable()) {
+            {
+                std::lock_guard guard(mutex);
+                beforeCapture.reset();
+                graphs.clear();
+                executables.clear();
+                users.clear();
+            }
+            destructors.stop();
+        }
         if (device) {
             aurora::clearPipelines(device);
             events.clear();
@@ -541,6 +609,32 @@ struct Runtime {
         return {};
     }
 };
+
+void Destructors::run(Runtime& r) {
+    for (;;) {
+        std::unique_ptr<UserPayload> job;
+        {
+            std::unique_lock lock(mutex);
+            ready.wait(lock, [&] { return stopping || first; });
+            if (!first) return;
+            job.reset(first);
+            first = first->next;
+            if (!first) last = nullptr;
+        }
+        for (;;) {
+            {
+                std::lock_guard guard(r.mutex);
+                if (job->through <= aurora::completed() ||
+                    aurora::queryThrough(r.device, job->through) != hipErrorNotReady) {
+                    r.users.erase(job->id);
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (job->destroy) job->destroy(job->ptr);
+    }
+}
 
 Runtime& runtime() {
     static Runtime r;
@@ -2133,9 +2227,13 @@ hipError_t neighbors(hipGraphNode_t node, hipGraphNode_t* out, size_t* count, bo
 hipError_t rebuildInputs(Graph& next) {
     next.allocations.clear();
     next.events.clear();
+    next.childUsers.clear();
     for (const auto& cmd : next.commands) {
         if (cmd.event) next.events.insert(cmd.event);
-        if (cmd.child) next.events.insert(cmd.child->events.begin(), cmd.child->events.end());
+        if (cmd.child) {
+            next.events.insert(cmd.child->events.begin(), cmd.child->events.end());
+            next.includeUsers(*cmd.child);
+        }
         for (auto [address, id] : cmd.refs) {
             auto [entry, added] = next.allocations.emplace(address, id);
             if (!added && entry->second != id) return hipErrorInvalidDevicePointer;
@@ -2478,6 +2576,7 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
         for (size_t parent : parents) g.edges.emplace_back(parent, index);
         g.allocations.merge(inputs.allocations);
         g.events.merge(inputs.events);
+        g.childUsers.merge(inputs.childUsers);
         if (auto rc = publishEdit(r, view, std::move(next))) return rc;
         view.nodes.push_back(handle);
         *out = handle;
@@ -2518,6 +2617,94 @@ bool sameStructure(const Graph& a, const Graph& b) {
     return true;
 }
 } // namespace
+
+hipError_t hipUserObjectCreate(hipUserObject_t* out, void* ptr, hipHostFn_t destroy,
+                               unsigned count, unsigned flags) {
+    if (!out || !destroy || !count || count > INT32_MAX || flags != hipUserObjectNoDestructorSync)
+        return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto& queue = r.destructors;
+        if (!queue.worker.joinable()) {
+            try {
+                queue.worker = std::thread(&Destructors::run, &queue, std::ref(r));
+            } catch (const std::system_error&) {
+                return hipErrorOperatingSystem;
+            }
+        }
+        auto id = aurora::newHandle<hipUserObject_t>();
+        // Arm the callback only after the registry entry is published.
+        auto data = std::shared_ptr<UserPayload>(new UserPayload{id, nullptr, ptr},
+            [&queue](UserPayload* p) { if (p->destroy) queue.enqueue(p); else delete p; });
+        r.users.emplace(id, UserEntry{data, {data, count}});
+        data->destroy = destroy;
+        *out = id;
+        return hipSuccess;
+    });
+}
+
+static void releaseRefs(UserRefs& refs, unsigned count) {
+    refs.count -= count;
+    if (!refs.count) refs.payload.reset();
+}
+
+hipError_t hipUserObjectRetain(hipUserObject_t object, unsigned count) {
+    return locked([&](Runtime& r) {
+        auto it = r.users.find(object);
+        if (!count || it == r.users.end() || count > INT32_MAX - it->second.host.count)
+            return hipErrorInvalidValue;
+        auto& refs = it->second.host;
+        if (!refs.payload) refs.payload = it->second.weak.lock();
+        if (!refs.payload) return hipErrorInvalidValue;
+        refs.count += count;
+        return hipSuccess;
+    });
+}
+hipError_t hipUserObjectRelease(hipUserObject_t object, unsigned count) {
+    return locked([&](Runtime& r) {
+        auto it = r.users.find(object);
+        if (!count || it == r.users.end() || count > it->second.host.count)
+            return hipErrorInvalidValue;
+        releaseRefs(it->second.host, count);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipGraphRetainUserObject(hipGraph_t graph, hipUserObject_t object,
+                                    unsigned count, unsigned flags) {
+    return locked([&](Runtime& r) {
+        auto g = r.graphs.find(graph);
+        auto u = r.users.find(object);
+        if (!count || flags > hipGraphUserObjectMove || g == r.graphs.end() || u == r.users.end())
+            return hipErrorInvalidValue;
+        if (flags && count > u->second.host.count) return hipErrorInvalidValue;
+        // An aborted extension would roll back the graph but consume
+        // the caller's ownership. Require moves outside active capture.
+        if (flags && &g->second == r.capture) return r.invalidate();
+        auto payload = u->second.weak.lock();
+        if (!payload) return hipErrorInvalidValue;
+        auto next = std::make_shared<Graph>(*g->second.data);
+        auto& refs = next->users[object];
+        if (count > INT32_MAX - refs.count) return hipErrorInvalidValue;
+        refs.payload = std::move(payload);
+        refs.count += count;
+        if (auto rc = publishEdit(r, g->second, std::move(next))) return rc;
+        if (flags) releaseRefs(u->second.host, count);
+        return hipSuccess;
+    });
+}
+hipError_t hipGraphReleaseUserObject(hipGraph_t graph, hipUserObject_t object, unsigned count) {
+    return locked([&](Runtime& r) {
+        auto g = r.graphs.find(graph);
+        if (!count || g == r.graphs.end()) return hipErrorInvalidValue;
+        const auto& users = g->second.data->users;
+        auto it = users.find(object);
+        if (it == users.end() || count > it->second.count) return hipErrorInvalidValue;
+        auto next = std::make_shared<Graph>(*g->second.data);
+        if (count == it->second.count) next->users.erase(object);
+        else next->users.at(object).count -= count;
+        return publishEdit(r, g->second, std::move(next));
+    });
+}
 
 hipError_t hipGraphCreate(hipGraph_t* graph, unsigned flags) {
     if (!graph || flags) return record(hipErrorInvalidValue);
@@ -2602,6 +2789,7 @@ auto prepareChild(hipGraph_t child) {
         command.child = it->second.data;
         inputs.allocations = command.child->allocations;
         inputs.events = command.child->events;
+        inputs.includeUsers(*command.child);
         command.refs.assign(inputs.allocations.begin(), inputs.allocations.end());
         return hipSuccess;
     };
@@ -2999,6 +3187,15 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
             return hipErrorInvalidResourceHandle;
         if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
         const auto& instance = it->second;
+        // Record the submitted prefix even when a later command fails.
+        struct LastUse {
+            const Graph& graph;
+            ~LastUse() {
+                for (const auto& entry : graph.users)
+                    entry.second.payload->through = aurora::submitted();
+                for (auto* payload : graph.childUsers) payload->through = aurora::submitted();
+            }
+        } lastUse{*instance.data};
         return submitGraph(r, stream, *instance.data, instance.disabled);
     });
 }
