@@ -2,7 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
-// Source API for FP32 convolution, pooling, softmax and activation.
+// Source API for FP32 neural network operations.
 using miopenHandle_t = struct miopenHandle*;
 using miopenTensorDescriptor_t = struct miopenTensorDescriptor*;
 using miopenConvolutionDescriptor_t = struct miopenConvolutionDescriptor*;

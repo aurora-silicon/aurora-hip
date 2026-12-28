@@ -6,23 +6,39 @@
 #include <cstdint>
 
 namespace {
+// Convert to unsigned comparison bits only. The scatter preserves the
+// original representation, including the sign of each zero. The kind
+// values follow detail::RadixKey (u32, i32, fp32).
+__device__ unsigned radix_order(unsigned key, unsigned kind) {
+    if (kind == 0u)
+        return key;
+    if (kind == 2u) {
+        if ((key & 0x7fffffffu) == 0u)
+            return 0x80000000u;
+        if ((key & 0x80000000u) != 0u)
+            return key ^ 0xffffffffu;
+    }
+    return key ^ 0x80000000u;
+}
+
 __global__ void radix_flags(const unsigned* keys, unsigned* ranks, unsigned size, unsigned mask,
-                            unsigned first) {
+                            unsigned first, unsigned kind) {
     unsigned block = blockIdx.x + gridDim.x * blockIdx.y;
     unsigned i = block * 128u + threadIdx.x;
     if (i < size)
-        ranks[i] = (keys[i] & mask) == first ? 1u : 0u;
+        ranks[i] = (radix_order(keys[i], kind) & mask) == first ? 1u : 0u;
 }
 
 __global__ void radix_scatter(const unsigned* keys, const unsigned* values, const unsigned* ranks,
                               unsigned* outKeys, unsigned* outValues, unsigned size, unsigned mask,
-                              unsigned first, unsigned pairs) {
+                              unsigned first, unsigned kind, unsigned pairs) {
     unsigned block = blockIdx.x + gridDim.x * blockIdx.y;
     unsigned i = block * 128u + threadIdx.x;
     if (i < size) {
         unsigned key = keys[i];
         unsigned rank = ranks[i];
-        unsigned dst = (key & mask) == first ? rank - 1u : ranks[size - 1u] + i - rank;
+        unsigned dst =
+            (radix_order(key, kind) & mask) == first ? rank - 1u : ranks[size - 1u] + i - rank;
         outKeys[dst] = key;
         if (pairs != 0u)
             outValues[dst] = values[i];
@@ -51,10 +67,12 @@ struct Span {
 
 hipError_t rocprim::detail::radixSort(void* temporary, size_t& bytes, const void* keysInput,
                                       void* keysOutput, const void* valuesInput, void* valuesOutput,
-                                      bool pairs, bool signedKeys, size_t size, unsigned beginBit,
-                                      unsigned endBit, hipStream_t stream, bool debug) {
+                                      bool pairs, RadixKey keyKind, bool descending, size_t size,
+                                      unsigned beginBit, unsigned endBit, hipStream_t stream,
+                                      bool debug) {
     static_assert(sizeof(unsigned) == 4 && sizeof(int) == 4 && sizeof(float) == 4);
-    if (beginBit >= endBit || endBit > 32)
+    if (beginBit >= endBit || endBit > 32 ||
+        (keyKind == RadixKey::fp32 && (beginBit != 0 || endBit != 32)))
         return hipErrorInvalidValue;
     size_t scanBytes = 0;
     auto err = scan(nullptr, scanBytes, nullptr, nullptr, size, 0, true, stream, debug);
@@ -97,12 +115,13 @@ hipError_t rocprim::detail::radixSort(void* temporary, size_t& bytes, const void
     auto* tmpValues = multiple && pairs ? tmpKeys + size : nullptr;
     auto* keys = static_cast<const unsigned*>(keysInput);
     auto* values = static_cast<const unsigned*>(valuesInput);
+    const unsigned kind = static_cast<unsigned>(keyKind);
     for (unsigned bit = beginBit; bit < endBit; ++bit) {
-        // Signed integer order differs only in the final sign-bit pass.
+        // Reverse bucket priority, never the order of equal items.
         const unsigned mask = 1u << bit;
-        const unsigned first = signedKeys && bit == 31 ? mask : 0u;
-        err =
-            hipLaunchKernelGGL(radix_flags, grid, 128, 0, stream, keys, ranks, count, mask, first);
+        const unsigned first = descending ? mask : 0u;
+        err = hipLaunchKernelGGL(radix_flags, grid, 128, 0, stream, keys, ranks, count, mask, first,
+                                 kind);
         if (err != hipSuccess)
             return err;
         if (debug && (err = hipStreamSynchronize(stream)) != hipSuccess)
@@ -117,7 +136,8 @@ hipError_t rocprim::detail::radixSort(void* temporary, size_t& bytes, const void
         auto* dst = finalBuffer ? static_cast<unsigned*>(keysOutput) : tmpKeys;
         auto* dstValues = finalBuffer ? static_cast<unsigned*>(valuesOutput) : tmpValues;
         err = hipLaunchKernelGGL(radix_scatter, grid, 128, 0, stream, keys, pairs ? values : keys,
-                                 ranks, dst, pairs ? dstValues : dst, count, mask, first, pairs);
+                                 ranks, dst, pairs ? dstValues : dst, count, mask, first, kind,
+                                 pairs);
         if (err != hipSuccess)
             return err;
         if (debug && (err = hipStreamSynchronize(stream)) != hipSuccess)

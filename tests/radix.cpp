@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <type_traits>
@@ -30,7 +31,8 @@ template <class T> struct Buffer {
 };
 
 template <class T>
-std::vector<unsigned> order(const T* keys, unsigned n, unsigned begin, unsigned end) {
+std::vector<unsigned> order(const T* keys, unsigned n, unsigned begin, unsigned end,
+                            bool descending = false) {
     std::vector<unsigned> ids(n);
     std::iota(ids.begin(), ids.end(), 0u);
     const unsigned mask = unsigned((uint64_t(1) << (end - begin)) - 1);
@@ -41,6 +43,8 @@ std::vector<unsigned> order(const T* keys, unsigned n, unsigned begin, unsigned 
         return (bits >> begin) & mask;
     };
     std::stable_sort(ids.begin(), ids.end(), [&](unsigned a, unsigned b) {
+        if (descending)
+            std::swap(a, b);
         if (begin == 0 && end == 32)
             return keys[a] < keys[b];
         return digit(keys[a]) < digit(keys[b]);
@@ -49,6 +53,14 @@ std::vector<unsigned> order(const T* keys, unsigned n, unsigned begin, unsigned 
 }
 
 template <class T> T makeKey(unsigned i) {
+    if constexpr (std::is_same_v<T, float>) {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        constexpr float tiny = std::numeric_limits<float>::denorm_min();
+        constexpr float large = std::numeric_limits<float>::max();
+        constexpr float keys[] = {-0.0f, 1.25f, -3.5f,  inf,   +0.0f,  -tiny, tiny,  -inf,
+                                  1.25f, -0.0f, -large, large, -0.25f, +0.0f, -3.5f, -1.0f};
+        return keys[i % 16];
+    }
     if (i % 19 == 0)
         return std::numeric_limits<T>::min();
     if (i % 23 == 0)
@@ -57,7 +69,7 @@ template <class T> T makeKey(unsigned i) {
 }
 
 template <class Key, class Value>
-void check(unsigned n, unsigned begin, unsigned end, hipStream_t stream) {
+void check(unsigned n, unsigned begin, unsigned end, hipStream_t stream, bool descending = false) {
     Buffer<Key> x(n + 2), y(n + 2);
     Buffer<Value> values(n + 2), sorted(n + 2);
     std::vector<Key> input(n);
@@ -69,26 +81,32 @@ void check(unsigned n, unsigned begin, unsigned end, hipStream_t stream) {
     Key* result = n ? y.data + 1 : nullptr;
     const Value* source = n ? values.data + 1 : nullptr;
     Value* output = n ? sorted.data + 1 : nullptr;
-    const auto ids = order(keys, n, begin, end);
+    const auto ids = order(keys, n, begin, end, descending);
+    const bool debug = n == 257;
+    auto sort = [&](void* tmp, size_t& bytes, bool pairs) {
+        if (pairs) {
+            if (descending)
+                return rocprim::radix_sort_pairs_desc(tmp, bytes, keys, result, source, output,
+                                                      size_t(n), begin, end, stream, debug);
+            return rocprim::radix_sort_pairs<rocprim::default_config>(
+                tmp, bytes, keys, result, source, output, size_t(n), begin, end, stream, debug);
+        }
+        if (descending)
+            return rocprim::radix_sort_keys_desc(tmp, bytes, keys, result, n, begin, end, stream,
+                                                 debug);
+        return rocprim::radix_sort_keys(tmp, bytes, keys, result, n, begin, end, stream, debug);
+    };
     size_t keyBytes = 0, pairBytes = 0;
-    CHECK(rocprim::radix_sort_keys(nullptr, keyBytes, keys, result, n, begin, end) == hipSuccess);
-    CHECK(rocprim::radix_sort_pairs(nullptr, pairBytes, keys, result, source, output, size_t(n),
-                                    begin, end) == hipSuccess);
+    CHECK(sort(nullptr, keyBytes, false) == hipSuccess);
+    CHECK(sort(nullptr, pairBytes, true) == hipSuccess);
     CHECK(pairBytes >= keyBytes && keyBytes > 0 && pairBytes % 4 == 0);
     Buffer<unsigned> scratch(pairBytes / 4 + 2);
-    const bool debug = n == 257;
     for (bool pairs : {false, true}) {
         size_t bytes = pairs ? pairBytes : keyBytes;
         scratch.data[0] = scratch.data[bytes / 4 + 1] = 0xdeadbeefu;
         std::fill_n(y.data, n + 2, Key(83));
         std::fill_n(sorted.data, n + 2, Value(93));
-        if (pairs)
-            CHECK(rocprim::radix_sort_pairs<rocprim::default_config>(
-                      scratch.data + 1, bytes, keys, result, source, output, size_t(n), begin, end,
-                      stream, debug) == hipSuccess);
-        else
-            CHECK(rocprim::radix_sort_keys(scratch.data + 1, bytes, keys, result, n, begin, end,
-                                           stream, debug) == hipSuccess);
+        CHECK(sort(scratch.data + 1, bytes, pairs) == hipSuccess);
         if (debug)
             CHECK(hipStreamQuery(stream) == hipSuccess);
         CHECK(hipStreamSynchronize(stream) == hipSuccess);
@@ -97,7 +115,8 @@ void check(unsigned n, unsigned begin, unsigned end, hipStream_t stream) {
         CHECK(sorted.data[0] == Value(93) && sorted.data[n + 1] == Value(93));
         for (unsigned i = 0; i < n; ++i) {
             CHECK(keys[i] == input[i] && source[i] == Value(i));
-            CHECK(result[i] == input[ids[i]]);
+            // Compare the original bits too. Numeric equality hides a sign change on zero.
+            CHECK(std::memcmp(result + i, &input[ids[i]], sizeof(Key)) == 0);
             CHECK(output[i] == (pairs ? Value(ids[i]) : Value(93)));
         }
     }
@@ -140,6 +159,11 @@ void replay(hipStream_t stream) {
 void validation() {
     Buffer<int> x(4), y(4), v(4), w(4);
     size_t bytes = 0;
+    float* floats = nullptr;
+    CHECK(rocprim::radix_sort_keys(nullptr, bytes, floats, floats, 4, 0, 31) ==
+          hipErrorInvalidValue);
+    CHECK(rocprim::radix_sort_pairs_desc(nullptr, bytes, floats, floats, v.data, w.data, 4, 1,
+                                         32) == hipErrorInvalidValue);
     CHECK(rocprim::radix_sort_keys(nullptr, bytes, x.data, y.data, -1) == hipErrorInvalidValue);
     CHECK(rocprim::radix_sort_keys(nullptr, bytes, x.data, y.data, 4, 4, 4) ==
           hipErrorInvalidValue);
@@ -158,7 +182,7 @@ void validation() {
     CHECK(rocprim::radix_sort_pairs(scratch.data, bytes, x.data, y.data, v.data, y.data, 4) ==
           hipErrorInvalidValue);
     CHECK(rocprim::radix_sort_keys(scratch.data, bytes, x.data, x.data, 4) == hipErrorInvalidValue);
-    CHECK(rocprim::radix_sort_keys(scratch.data + 1, bytes, x.data, y.data, 4, 0, 33) ==
+    CHECK(rocprim::radix_sort_pairs(scratch.data + 1, bytes, x.data, y.data, v.data, w.data, 4) ==
           hipErrorInvalidValue);
     CHECK(rocprim::radix_sort_keys(scratch.data, bytes, scratch.data, scratch.data + 4, 4) ==
           hipErrorInvalidValue);
@@ -176,6 +200,10 @@ int main() {
     check<int, float>(259, 28, 32, stream);
     check<int, unsigned>(1025, 0, 32, stream);
     check<unsigned, float>(513, 0, 32, nullptr);
+    check<int, unsigned>(513, 0, 32, stream, true);
+    check<unsigned, int>(259, 4, 11, stream, true);
+    check<float, unsigned>(263, 0, 32, stream);
+    check<float, int>(263, 0, 32, stream, true);
     replay(stream);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
     std::puts("rocPRIM radix keys, pairs and replay matched stable CPU ordering");

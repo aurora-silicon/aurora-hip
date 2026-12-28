@@ -27,7 +27,7 @@ runtime by default. Use -lhipblas or -lcublas for BLAS, -lhipfft or
 -lcufft for FFT, -lhiprand or -lcurand for random numbers, and
 -lhipsparse or -lcusparse for sparse matrix operations.
 Use -lhipsolver or -lcusolver for dense Cholesky and LU solves.
-Use -lMIOpen for convolutions and -lrocprim for scans.
+Use -lMIOpen for neural networks and -lrocprim or -lhipcub for device primitives.
 -lhiprtc, -lamdhip64 and -lcudart use the built-in runtime.
 
 Environment:
@@ -42,7 +42,7 @@ WITH_VALUE = {
     '-Xcompiler', '-Xlinker', '-Xpreprocessor', '-Xassembler', '-target', '-B',
 }
 LIBRARIES = {
-    'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim',
+    'MIOpen': 'miopen', 'miopen': 'miopen', 'rocprim': 'rocprim', 'hipcub': 'rocprim',
     'hipsolver': 'hipsolver', 'cusolver': 'hipsolver',
     'hipblas': 'hipblas', 'cublas': 'hipblas',
     'hipsparse': 'hipsparse', 'cusparse': 'hipsparse',

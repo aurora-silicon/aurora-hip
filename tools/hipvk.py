@@ -113,6 +113,9 @@ SHARED = re.compile(
 # HIP's first-set position is one-based. GLSL returns -1 for zero in
 # both bit searches. Always search unsigned bits for the highest set bit.
 BIT_OPS = {
+    'isnan': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) > 0x7f800000u)'),
+    'isinf': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) == 0x7f800000u)'),
+    'isfinite': ('bool', 'float', '((floatBitsToUint({}) & 0x7fffffffu) < 0x7f800000u)'),
     '__popc': ('unsigned', 'unsigned', 'uint(bitCount(uint({})))'),
     '__clz': ('int', 'int', '(31 - findMSB(uint({})))'),
     '__ffs': ('int', 'int', '(findLSB(uint({})) + 1)'),
@@ -133,7 +136,16 @@ MULTIPLIES = {
                              'uint(bitfieldExtract(b, 0, 24)));'),
     '__umul24': ('int', 'unsigned', 'return int((a & 0xffffffu) * (b & 0xffffffu));'),
 }
+# Above 2^23 every finite binary32 value is already integral. Keep
+# infinity and NaN out of the arithmetic and preserve signed zero even
+# on implementations that return +0 from trunc or roundEven.
+ROUNDING = {
+    'truncf': 'float result = trunc(mag);',
+    'nearbyintf': 'float result = roundEven(mag);',
+    'roundf': 'float result = trunc(mag); if (mag - result >= 0.5) result += 1.0;',
+}
 MATH = {
+    **{name: 'hipvk_' + name for name in ROUNDING},
     '__fsub_rn': 'hipvk_fsub_rn',
     'sqrtf': 'sqrt', 'rsqrtf': 'inversesqrt', 'sinf': 'sin', 'cosf': 'cos',
     'tanf': 'tan', 'fabsf': 'abs', 'expf': 'exp', 'exp2f': 'exp2',
@@ -855,6 +867,15 @@ def shader(args, body, helpers=None):
         lines.insert(2, f'{shader_type(result)} hipvk_pack_{op}({fields}) {{ return {expr}; }}')
     if any(re.search(r'\bhipvk_half_rn\s*\(', line) for line in lines):
         lines.insert(2, HALF_RN)
+    for name, calculation in ROUNDING.items():
+        if any(MATH[name] + '(' in line for line in lines):
+            lines.insert(2, f'''float {MATH[name]}(float x) {{
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7fffffffu) >= 0x4b000000u) return x;
+    float mag = abs(x);
+    {calculation}
+    return uintBitsToFloat(floatBitsToUint(result) | (bits & 0x80000000u));
+}}''')
     if any('hipvk_fsub_rn(' in line for line in lines):
         lines.insert(2, 'float hipvk_fsub_rn(float a, float b) { precise float d = a - b; return d; }')
     needs_half = any(re.search(r'\b(?:float16_t|f16vec2)\b', line) for line in lines)

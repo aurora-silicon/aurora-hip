@@ -97,6 +97,8 @@ int main() {
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),
             ('examples/voxelize.hip', ['-lrocprim']),
+            ('tests/hipcub.cpp', ['-lhipcub']),
+            ('examples/normalize.cpp', ['-lMIOpen']),
             ('examples/intervals.hip', ['-lrocprim']),
             ('examples/ridge.cpp', ['-lhipblas', '-lhipsolver']),
             ('examples/poisson.cpp', ['-lhipsparse', '-lhipblas']),

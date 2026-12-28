@@ -538,6 +538,25 @@ subsequent operation. The generated GLSL uses a `precise` intermediate.
 This keeps the centering step of softmax intact before exponentiation.
 Subnormal handling still depends on the Vulkan device.
 
+## FP32 classification and rounding
+
+Use `isnan(x)`, `isinf(x)` and `isfinite(x)` on a float in a condition
+or convert the Boolean result to an integer with `int(...)`. These
+operations inspect the FP32 exponent and fraction bits, including for
+negative infinities and NaNs.
+
+| Function | Rule | Result for −2.5 |
+| --- | --- | --- |
+| `truncf(x)` | Toward zero | −2 |
+| `roundf(x)` | Nearest, ties away from zero | −3 |
+| `nearbyintf(x)` | Nearest, ties to even | −2 |
+
+The rounding functions preserve signed zero and pass through infinities
+and NaNs. Device `nearbyintf` always uses nearest-even rounding, independent
+of changes to the host floating-point environment. The [math test](../tests/math.hip)
+checks both neighbors of 0.5, the transition to integral FP32 values at
+2²³, and nonfinite inputs.
+
 ## 32-bit bit operations
 
 `__popc`, `__clz`, `__ffs` and `__brev` operate on one 32-bit word.

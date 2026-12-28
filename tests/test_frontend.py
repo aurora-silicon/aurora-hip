@@ -276,6 +276,36 @@ class Frontend(unittest.TestCase):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, error):
                 hipvk.translate(source)
 
+    def test_fp32_classification_and_rounding(self):
+        source = (Path(__file__).parent / 'math.hip').read_text()
+        self.assertIn('hipError_t classify_round', hipvk.translate(source))
+        args = hipvk.arguments('float* x, int* flags')
+        code, info = hipvk.shader(args, """
+            unsigned i = 0u;
+            flags[0] = int(isnan(x[i++])) + int(isinf(x[1])) + int(isfinite(x[2]));
+            x[0] = roundf(x[i++]);
+            x[1] = nearbyintf(x[1]);
+            x[2] = truncf(x[2]);
+        """)
+        self.assertEqual(code.count('v_i++'), 2)
+        self.assertEqual(code.count('0x7f800000u'), 3)
+        self.assertIn('mag - result >= 0.5', code)
+        self.assertIn('roundEven(mag)', code)
+        self.assertIn('bits & 0x80000000u', code)
+        self.assertFalse(info.needs_half)
+        plain, _ = hipvk.shader(args, 'x[0] = ceilf(x[1]) + floorf(x[2]);')
+        self.assertIn('ceil(', plain)
+        self.assertIn('floor(', plain)
+        self.assertNotIn('hipvk_roundf', plain)
+        self.assertNotIn('roundEven', plain)
+        self.assertNotIn('trunc(', plain)
+
+    def test_classification_arity(self):
+        args = hipvk.arguments('int* out')
+        for name in ['isnan', 'isinf', 'isfinite']:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'one argument'):
+                hipvk.shader(args, f'out[0] = int({name}(1.0f, 2.0f));')
+
     def test_centered_exp(self):
         args = hipvk.arguments('float* a, float b')
         code, _ = hipvk.shader(args, 'a[0] = expf(__fsub_rn(a[0], b));')

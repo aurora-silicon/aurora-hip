@@ -1,9 +1,9 @@
-# MIOpen convolution, pooling, softmax and activations
+# MIOpen neural network operations
 
 Include `<miopen/miopen.h>` and link the installed CMake target
 `AuroraHIP::miopen` or pass `-lMIOpen` or `-lmiopen` to Aurora's `hipcc`.
-FP32 convolution, pooling, softmax, activations and their gradients run on the HIP stream
-associated with the MIOpen handle.
+FP32 convolution, pooling, softmax, activations, spatial batch normalization
+and their gradients run on the HIP stream associated with the MIOpen handle.
 
 ## Convolution setup
 
@@ -218,3 +218,60 @@ Once work completes, free the workspace and destroy the descriptor with
 `miopenDestroyPoolingDescriptor`. [The pooling test](../tests/pooling.cpp)
 compares GPU gradients with a CPU scatter and checks both index formats
 across graph replays.
+
+## Spatial batch normalization
+
+Use `miopenBNSpatial` with packed FP32 input, output and gradient tensors
+of shape `[N,C,H,W]`. Create a second tensor descriptor with
+`miopenCreateTensorDescriptor`, then call
+`miopenDeriveBNTensorDescriptor(bnDesc, xDesc, miopenBNSpatial)`. This sets
+the descriptor to `[1,C,1,1]` for the scale, bias, statistics and parameter
+gradient vectors. The per-activation mode is unsupported.
+
+Each channel is normalized independently over M = N × H × W samples.
+The kernel centers the data before summing and accumulates squared
+deviations in a second pass. Supply a finite, positive epsilon that fits
+FP32. Scale and bias are device vectors. The separate output scaling
+coefficients are pointers to host floats. Keep all output spans disjoint
+from one another and from inputs.
+
+| Call | Statistics |
+| --- | --- |
+| `miopenBatchNormalizationForwardTraining` | Compute the batch mean and population variance. Optionally save mean and inverse standard deviation and update running estimates. |
+| `miopenBatchNormalizationForwardInference` | Use the supplied mean and variance. Recompute batch statistics if either estimate is missing. |
+| `miopenBatchNormalizationBackward` | Use saved mean and inverse standard deviation. Recompute both if either is missing. |
+
+Training normalizes with `invStd = 1 / sqrt(variance + epsilon)`. Despite
+its API name, `resultSaveInvVariance` holds this inverse standard deviation.
+The saved pair and the running pair are independent. Omitting either
+pointer in a pair disables that pair. The running update blends the old
+value with the batch estimate using
+`new = (1 - factor) * old + factor * estimate`. Choose a factor in [0, 1].
+The running variance uses the sample variance with divisor M − 1 for
+M > 1 and zero for a single sample.
+
+For example, given a configured handle, descriptors and allocated device
+buffers, these calls save the batch statistics for backward.
+
+```cpp
+float one = 1, zero = 0;
+double epsilon = 1e-5;
+auto status = miopenBatchNormalizationForwardTraining(
+    handle, miopenBNSpatial, &one, &zero, d, x, d, y, bnDesc, scale, bias,
+    0.1, runningMean, runningVariance, epsilon, savedMean, savedInvStd);
+if (status == miopenStatusSuccess)
+    status = miopenBatchNormalizationBackward(
+        handle, miopenBNSpatial, &one, &zero, &one, &zero, d, x, d, dy, d, dx,
+        bnDesc, scale, dScale, dBias, epsilon, savedMean, savedInvStd);
+```
+
+Backward accepts separate alpha and beta pairs for the input gradient
+and the two parameter gradients. Each destination receives
+`alpha * result + beta * old_destination`. A zero beta skips the old
+destination read.
+
+Each call enqueues one kernel and requires no workspace. The three calls
+support HIP stream capture. Replays update the running statistics at the
+captured device addresses. [The BatchNorm test](../tests/batchnorm.cpp)
+checks graph replay, running statistics, missing pairs and gradients
+against a double-precision Jacobian.

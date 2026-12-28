@@ -1,4 +1,4 @@
-# Device-wide scans, reductions, selection and run-length encoding
+# Device-wide rocPRIM operations
 
 For prefix sums, the Aurora rocPRIM subset provides `rocprim::inclusive_scan` and
 `rocprim::exclusive_scan` for addition over 32-bit `int` and `unsigned`
@@ -226,3 +226,65 @@ supported. Each run start writes its key to the output position given
 by the scan. This operation skips the length calculation and needs no
 length array. [The tests](../tests/run_length.cpp) compare against
 `std::unique_copy` and replay both operations with shared scratch.
+
+## Stable radix sorting
+
+`rocprim::radix_sort_keys` sorts 32-bit `int`, `unsigned` or `float` keys in
+ascending order. `rocprim::radix_sort_pairs` moves each associated
+32-bit `int`, `unsigned` or `float` value with its key. For descending order,
+use `rocprim::radix_sort_keys_desc` or `rocprim::radix_sort_pairs_desc`
+with the same arguments. Equal keys retain their original relative order
+in either direction. Include
+`<rocprim/device/device_radix_sort.hpp>` or `<rocprim/rocprim.hpp>`.
+
+For example, the keys `[5, -2, 5, 1]` and values `[0, 1, 2, 3]` produce
+`[-2, 1, 5, 5]` and `[1, 3, 0, 2]`. The two values associated with 5
+stay in order.
+
+```cpp
+// keys and sorted_keys point to int arrays. values and sorted_values
+// point to float arrays. Each array has count elements.
+size_t bytes = 0;
+void* scratch = nullptr;
+auto status = rocprim::radix_sort_pairs(nullptr, bytes, keys, sorted_keys,
+                                        values, sorted_values, count);
+if (status == hipSuccess)
+    status = hipMalloc(&scratch, bytes);
+if (status == hipSuccess)
+    status = rocprim::radix_sort_pairs(scratch, bytes, keys, sorted_keys,
+                                       values, sorted_values, count, 0, 32, stream);
+```
+
+For keys alone, omit both value pointers and query the workspace with
+`rocprim::radix_sort_keys`. Use disjoint four-byte-aligned device ranges
+for all arrays and scratch. The inputs remain unchanged. The supported
+overloads use plain pointers and the default configuration.
+
+For integer keys, `begin_bit` is inclusive and `end_bit` is exclusive. Choose
+`0 <= begin_bit < end_bit <= 32`. Bits are numbered from the least
+significant bit. Signed keys are compared as if their sign bit were
+flipped before selecting the bit range. For instance, sorting
+`[9, 1, 4, 0]` by bits `[0, 3)` gives `[0, 9, 1, 4]`. The keys 9 and 1
+share the same low three bits, so 9 stays first.
+
+For FP32 keys, use the full bit range `[0, 32)`. Partial float ranges
+return `hipErrorInvalidValue`. The sort compares negative and positive
+infinities in numeric order. Positive and negative zeros compare equal,
+so their original sign bits and relative order survive. For example,
+descending order turns `[-0.0, 2.0, +0.0, -1.0]` into
+`[2.0, -0.0, +0.0, -1.0]`. The GPU compares transformed integer bits,
+preserving subnormals. NaNs follow the transformed bit order. There is
+no separate NaN placement option.
+
+Each pass partitions by one bit. The GPU scans flags marking the first
+bucket, then scatters both buckets in order. Full-width sorting takes
+32 passes for two or more elements. Scratch holds one rank per item
+and the scan workspace. Multiple passes also require one temporary key
+array and, for pairs, one temporary value array. Passes alternate between
+scratch and output so the last pass always writes the supplied destination.
+The scan count limit, device storage-buffer limits and capture rules apply.
+
+[The radix tests](../tests/radix.cpp) compare against `std::stable_sort`
+using original positions as payloads. They cover both directions, signed
+extrema, duplicate keys, partial integer ranges, FP32 signed zeros and
+infinities, and graph replay on 65,537 items.
