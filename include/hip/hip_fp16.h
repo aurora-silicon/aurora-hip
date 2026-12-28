@@ -1,6 +1,9 @@
 #pragma once
 
 #include <hip/hip_vector_types.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 
 // The host toolchain and shader storage both use IEEE 754 binary16.
 #if !defined(__FLT16_MANT_DIG__) || __FLT16_MANT_DIG__ != 11
@@ -10,9 +13,39 @@ using __half = _Float16;
 using half = __half;
 static_assert(sizeof(__half) == 2);
 
+struct __half_raw {
+    unsigned short x;
+    constexpr __half_raw() : x(0) {}
+    constexpr __half_raw(unsigned short bits) : x(bits) {}
+    constexpr __half_raw(__half h) : x(__builtin_bit_cast(unsigned short, h)) {}
+    constexpr operator __half() const { return __builtin_bit_cast(__half, x); }
+};
+struct __half2_raw {
+    unsigned short x, y;
+};
+
 inline float __half2float(__half value) { return static_cast<float>(value); }
 inline __half __float2half(float value) { return static_cast<__half>(value); }
 inline __half __float2half_rn(float value) { return static_cast<__half>(value); }
+inline __half __float2half_rz(float value) { return static_cast<__half>(value); }
+inline __half __float2half_rd(float value) { return static_cast<__half>(value); }
+inline __half __float2half_ru(float value) { return static_cast<__half>(value); }
+inline __half __double2half(double value) { return static_cast<__half>(value); }
+inline short __half_as_short(__half h) { return __builtin_bit_cast(short, h); }
+inline unsigned short __half_as_ushort(__half h) { return __builtin_bit_cast(unsigned short, h); }
+inline __half __short_as_half(short v) { return __builtin_bit_cast(__half, v); }
+inline __half __ushort_as_half(unsigned short v) { return __builtin_bit_cast(__half, v); }
+inline bool __hisnan(__half h) { return std::isnan(static_cast<float>(h)); }
+inline int __hisinf(__half h) {
+    float f = static_cast<float>(h);
+    return std::isinf(f) ? (f < 0.0f ? -1 : 1) : 0;
+}
+inline bool __heq(__half a, __half b) { return a == b; }
+inline bool __hne(__half a, __half b) { return a != b; }
+inline bool __hlt(__half a, __half b) { return a < b; }
+inline bool __hle(__half a, __half b) { return a <= b; }
+inline bool __hgt(__half a, __half b) { return a > b; }
+inline bool __hge(__half a, __half b) { return a >= b; }
 
 struct alignas(4) __half2 {
     __half x, y;
@@ -51,3 +84,13 @@ inline half2 __hsub2(half2 a, half2 b) { return a - b; }
 inline half2 __hmul2(half2 a, half2 b) { return a * b; }
 inline half2 __h2div(half2 a, half2 b) { return a / b; }
 inline half2 __hneg2(half2 a) { return -a; }
+inline bool __hbeq2(half2 a, half2 b) { return a.x == b.x && a.y == b.y; }
+inline bool __hbne2(half2 a, half2 b) { return a.x != b.x || a.y != b.y; }
+inline half2 __hisnan2(half2 a) {
+    return {__hisnan(a.x) ? __half(1.0f) : __half(0.0f),
+            __hisnan(a.y) ? __half(1.0f) : __half(0.0f)};
+}
+inline half2 __hisinf2(half2 a) {
+    return {__hisinf(a.x) ? __half(1.0f) : __half(0.0f),
+            __hisinf(a.y) ? __half(1.0f) : __half(0.0f)};
+}

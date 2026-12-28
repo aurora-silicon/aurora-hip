@@ -188,10 +188,76 @@ static int volumes(hipStream_t stream) {
     return 0;
 }
 
+static int driverCopies(hipStream_t stream) {
+    auto desc = hipCreateChannelDesc<int>();
+    hipArray_t a{}, b{};
+    CHECK(!hipMallocArray(&a, &desc, 8, 2));
+    CHECK(!hipMallocArray(&b, &desc, 8, 2));
+    int input[] = {11, 22, 33, 44}, output[4]{};
+    void* device{};
+    CHECK(!hipMalloc(&device, sizeof(input)));
+    CHECK(!hipMemcpyHtoA(a, 4, input, sizeof(input)));
+    CHECK(!hipMemcpyAtoD(device, a, 4, sizeof(input)));
+    CHECK(!hipMemcpyDtoA(b, 8, device, sizeof(input)));
+    CHECK(!hipMemcpyAtoA(a, 12, b, 8, sizeof(input)));
+    CHECK(!hipMemcpyAtoHAsync(output, a, 12, sizeof(input), stream));
+    CHECK(!hipStreamSynchronize(stream));
+    CHECK(!std::memcmp(input, output, sizeof(input)));
+    CHECK(hipMemcpyHtoA(a, 20, input, sizeof(input)) == hipErrorInvalidValue);
+    CHECK(hipMemcpyDtoA(nullptr, 0, device, 4) == hipErrorInvalidValue);
+    CHECK(hipMemcpyAtoH(output, a, SIZE_MAX, 1) == hipErrorInvalidValue);
+    CHECK(!hipMemcpyHtoAAsync(a, 0, input, sizeof(input), stream));
+    CHECK(!hipMemcpy2DArrayToArrayAsync(b, 4, 1, a, 0, 0, sizeof(input), 1, hipMemcpyDeviceToDevice,
+                                        stream));
+    CHECK(!hipStreamSynchronize(stream));
+    hip_Memcpy2D copy{};
+    copy.srcMemoryType = hipMemoryTypeArray;
+    copy.srcArray = b;
+    copy.srcXInBytes = 8;
+    copy.srcY = 1;
+    copy.dstMemoryType = hipMemoryTypeHost;
+    copy.dstHost = output;
+    copy.dstPitch = sizeof(output);
+    copy.WidthInBytes = 8;
+    copy.Height = 1;
+    CHECK(!hipMemcpyParam2D(&copy));
+    CHECK(output[0] == 22 && output[1] == 33);
+    copy.srcXInBytes = 7;
+    CHECK(hipMemcpyParam2D(&copy) == hipErrorInvalidValue);
+    hipMemcpy3DPeerParms peer{};
+    peer.srcArray = b;
+    peer.srcPos = {1, 1, 0};
+    peer.dstArray = a;
+    peer.extent = {4, 1, 1};
+    CHECK(!hipMemcpy3DPeerAsync(&peer, stream));
+    CHECK(!hipStreamSynchronize(stream));
+    CHECK(!hipMemcpyAtoH(output, a, 0, sizeof(output)));
+    CHECK(!std::memcmp(input, output, sizeof(input)));
+    peer.dstDevice = 1;
+    CHECK(hipMemcpy3DPeer(&peer) == hipErrorInvalidDevice);
+    CHECK(!hipFree(device));
+    CHECK(!hipFreeArray(a));
+    CHECK(!hipFreeArray(b));
+    return 0;
+}
+
 static int mipmaps() {
     auto desc = hipCreateChannelDesc<float>();
     hipMipmappedArray_t mip{};
     hipArray_t level{};
+    HIP_ARRAY3D_DESCRIPTOR driver{8, 4, 0, HIP_AD_FORMAT_FLOAT, 2, 0};
+    CHECK(!hipMipmappedArrayCreate(&mip, &driver, 2));
+    hipArrayMemoryRequirements requirements{};
+    CHECK(!hipMipmappedArrayGetMemoryRequirements(&requirements, mip, 0));
+    CHECK(requirements.size == (8 * 4 + 4 * 2) * 8 && requirements.alignment == 8);
+    CHECK(!hipMipmappedArrayGetLevel(&level, mip, 1));
+    HIP_ARRAY3D_DESCRIPTOR queried{};
+    CHECK(!hipArray3DGetDescriptor(&queried, level));
+    CHECK(queried.Width == 4 && queried.Height == 2 && queried.NumChannels == 2);
+    CHECK(!hipMipmappedArrayDestroy(mip));
+    CHECK(hipMipmappedArrayDestroy(mip) == hipErrorContextIsDestroyed);
+    CHECK(hipMallocMipmappedArray(&mip, &desc, {8, 0, 0}, 1, hipArrayTextureGather) ==
+          hipErrorInvalidValue);
     CHECK(hipMallocMipmappedArray(&mip, &desc, {9, 4, 3}, 0) == hipErrorInvalidValue);
     CHECK(hipMallocMipmappedArray(&mip, &desc, {9, 4, 3}, 5) == hipErrorInvalidValue);
     CHECK(!hipMallocMipmappedArray(&mip, &desc, {9, 4, 3}, 4, hipArrayLayered));
@@ -234,6 +300,7 @@ int main() {
     CHECK(!descriptors());
     CHECK(!rectangles(stream));
     CHECK(!volumes(stream));
+    CHECK(!driverCopies(stream));
     CHECK(!mipmaps());
     CHECK(!hipStreamDestroy(stream));
     return 0;

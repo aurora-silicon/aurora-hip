@@ -38,6 +38,7 @@ struct Array {
 };
 struct Mipmap {
     hipMipmappedArray info;
+    size_t bytes;
     std::vector<hipArray_t> levels;
 };
 std::mutex mutex;
@@ -60,7 +61,12 @@ hipError_t checkLimits(hipExtent e, unsigned flags) {
     auto exceeds = [](size_t value, int limit) { return limit > 0 && value > size_t(limit); };
     bool tooLarge;
     if (flags & hipArrayCubemap) {
-        tooLarge = exceeds(e.width, surface ? p.maxSurfaceCubemap : p.maxTextureCubemap);
+        if (flags & hipArrayLayered) {
+            auto* limit = surface ? p.maxSurfaceCubemapLayered : p.maxTextureCubemapLayered;
+            tooLarge = exceeds(e.width, limit[0]) || exceeds(e.depth, limit[1]);
+        } else {
+            tooLarge = exceeds(e.width, surface ? p.maxSurfaceCubemap : p.maxTextureCubemap);
+        }
     } else if (flags & hipArrayLayered) {
         if (e.height) {
             auto* limit = surface ? p.maxSurface2DLayered : p.maxTexture2DLayered;
@@ -75,7 +81,9 @@ hipError_t checkLimits(hipExtent e, unsigned flags) {
         tooLarge =
             exceeds(e.width, limit[0]) || exceeds(e.height, limit[1]) || exceeds(e.depth, limit[2]);
     } else if (e.height) {
-        auto* limit = surface ? p.maxSurface2D : p.maxTexture2D;
+        auto* limit = flags & hipArrayTextureGather ? p.maxTexture2DGather
+                      : surface                     ? p.maxSurface2D
+                                                    : p.maxTexture2D;
         tooLarge = exceeds(e.width, limit[0]) || exceeds(e.height, limit[1]);
     } else {
         tooLarge = exceeds(e.width, surface ? p.maxSurface1D : p.maxTexture1D);
@@ -94,7 +102,7 @@ bool describe(Array& a, const hipChannelFormatDesc& d, hipExtent e, unsigned fla
     if ((flags & hipArrayCubemap) &&
         (e.width != e.height || !e.depth || (layered ? e.depth % 6 != 0 : e.depth != 6)))
         return false;
-    if ((flags & hipArrayTextureGather) && (e.depth || flags != hipArrayTextureGather))
+    if ((flags & hipArrayTextureGather) && (!e.height || e.depth || flags != hipArrayTextureGather))
         return false;
 
     if ((d.y && d.y != d.x) || (d.z && (!d.y || d.z != d.x)) || (d.w && d.w != d.x) ||
@@ -110,16 +118,14 @@ bool describe(Array& a, const hipChannelFormatDesc& d, hipExtent e, unsigned fla
     return false;
 }
 
-hipError_t fromDriver(hipArray_t* out, hipExtent e, hipArray_Format format, unsigned n,
-                      unsigned flags) {
+hipError_t driverChannel(hipChannelFormatDesc& d, hipArray_Format format, unsigned n) {
     if (n != 1 && n != 2 && n != 4)
         return recordError(hipErrorInvalidValue);
     for (const auto& f : formats) {
         if (f.driver != format)
             continue;
-        hipChannelFormatDesc d{f.bits, n >= 2 ? f.bits : 0, n == 4 ? f.bits : 0,
-                               n == 4 ? f.bits : 0, f.kind};
-        return hipMalloc3DArray(out, &d, e, flags);
+        d = {f.bits, n >= 2 ? f.bits : 0, n == 4 ? f.bits : 0, n == 4 ? f.bits : 0, f.kind};
+        return hipSuccess;
     }
     return recordError(hipErrorInvalidValue);
 }
@@ -220,12 +226,18 @@ hipError_t hipMallocArray(hipArray_t* out, const hipChannelFormatDesc* desc, siz
 hipError_t hipArrayCreate(hipArray_t* out, const HIP_ARRAY_DESCRIPTOR* d) {
     if (!d)
         return recordError(hipErrorInvalidValue);
-    return fromDriver(out, {d->Width, d->Height, 0}, d->Format, d->NumChannels, 0);
+    hipChannelFormatDesc channel{};
+    if (auto rc = driverChannel(channel, d->Format, d->NumChannels))
+        return rc;
+    return hipMallocArray(out, &channel, d->Width, d->Height);
 }
 hipError_t hipArray3DCreate(hipArray_t* out, const HIP_ARRAY3D_DESCRIPTOR* d) {
     if (!d)
         return recordError(hipErrorInvalidValue);
-    return fromDriver(out, {d->Width, d->Height, d->Depth}, d->Format, d->NumChannels, d->Flags);
+    hipChannelFormatDesc channel{};
+    if (auto rc = driverChannel(channel, d->Format, d->NumChannels))
+        return rc;
+    return hipMalloc3DArray(out, &channel, {d->Width, d->Height, d->Depth}, d->Flags);
 }
 hipError_t hipFreeArray(hipArray_t array) {
     if (!array)
@@ -332,10 +344,69 @@ hipError_t hipMemcpy2DArrayToArray(hipArray_t dst, size_t dx, size_t dy, hipArra
                 nullptr);
 }
 
+hipError_t hipMemcpy2DArrayToArrayAsync(hipArray_t dst, size_t dx, size_t dy, hipArray_const_t src,
+                                        size_t sx, size_t sy, size_t width, size_t height,
+                                        hipMemcpyKind kind, hipStream_t stream) {
+    return copy(region(dst, dx, dy), region(src, sx, sy), width, height, kind, false, true, stream);
+}
+
+namespace {
+// Driver Ato* and *toA offsets address bytes within the first row.
+hipError_t driverCopy(Endpoint dst, Endpoint src, size_t bytes, hipMemcpyKind kind,
+                      bool async = false, hipStream_t stream = nullptr) {
+    if ((dst.isArray && !dst.array) || (src.isArray && !src.array))
+        return recordError(hipErrorInvalidValue);
+    auto rc = copy(dst, src, bytes, 1, kind, false, async, stream);
+    if (rc == hipErrorInvalidMemcpyDirection || rc == hipErrorInvalidHandle)
+        return recordError(hipErrorInvalidValue);
+    return rc;
+}
+
+hipError_t peerCopy(const hipMemcpy3DPeerParms* p, bool async, hipStream_t stream) {
+    if (!p)
+        return recordError(hipErrorInvalidValue);
+    if (p->srcDevice || p->dstDevice)
+        return recordError(hipErrorInvalidDevice);
+    hipMemcpy3DParms copy{p->srcArray, p->srcPos, p->srcPtr, p->dstArray,
+                          p->dstPos,   p->dstPtr, p->extent, hipMemcpyDeviceToDevice};
+    return async ? hipMemcpy3DAsync(&copy, stream) : hipMemcpy3D(&copy);
+}
+} // namespace
+
+hipError_t hipMemcpy3DPeer(hipMemcpy3DPeerParms* p) { return peerCopy(p, false, nullptr); }
+hipError_t hipMemcpy3DPeerAsync(hipMemcpy3DPeerParms* p, hipStream_t stream) {
+    return peerCopy(p, true, stream);
+}
+hipError_t hipMemcpyAtoH(void* dst, hipArray_t src, size_t offset, size_t bytes) {
+    return driverCopy(buffer(dst, bytes), region(src, offset, 0), bytes, hipMemcpyDeviceToHost);
+}
+hipError_t hipMemcpyHtoA(hipArray_t dst, size_t offset, const void* src, size_t bytes) {
+    return driverCopy(region(dst, offset, 0), buffer(src, bytes), bytes, hipMemcpyHostToDevice);
+}
+hipError_t hipMemcpyAtoHAsync(void* dst, hipArray_t src, size_t offset, size_t bytes,
+                              hipStream_t stream) {
+    return driverCopy(buffer(dst, bytes), region(src, offset, 0), bytes, hipMemcpyDeviceToHost,
+                      true, stream);
+}
+hipError_t hipMemcpyHtoAAsync(hipArray_t dst, size_t offset, const void* src, size_t bytes,
+                              hipStream_t stream) {
+    return driverCopy(region(dst, offset, 0), buffer(src, bytes), bytes, hipMemcpyHostToDevice,
+                      true, stream);
+}
+hipError_t hipMemcpyAtoD(hipDeviceptr_t dst, hipArray_t src, size_t offset, size_t bytes) {
+    return driverCopy(buffer(dst, bytes), region(src, offset, 0), bytes, hipMemcpyDeviceToDevice);
+}
+hipError_t hipMemcpyDtoA(hipArray_t dst, size_t offset, hipDeviceptr_t src, size_t bytes) {
+    return driverCopy(region(dst, offset, 0), buffer(src, bytes), bytes, hipMemcpyDeviceToDevice);
+}
+hipError_t hipMemcpyAtoA(hipArray_t dst, size_t dx, hipArray_t src, size_t sx, size_t bytes) {
+    return driverCopy(region(dst, dx, 0), region(src, sx, 0), bytes, hipMemcpyDeviceToDevice);
+}
+
 // Convert array coordinates and width from elements to bytes exactly once.
 // The runtime's volume path then validates pitched endpoints and submits the
 // entire region through the same stream and capture path as pointer copies.
-hipError_t aurora::resolveArrayCopy(hipMemcpy3DParms& p) {
+static hipError_t resolveArrays(hipMemcpy3DParms& p, bool byteCoordinates) {
     auto lock = lockArrays();
     if (!lock)
         return recordError(hipErrorNotPermitted);
@@ -349,12 +420,16 @@ hipError_t aurora::resolveArrayCopy(hipMemcpy3DParms& p) {
         if (it == arrays.end())
             return hipErrorInvalidHandle;
         const auto& a = it->second;
-        if ((element && element != a.element()) || !fits(pos.x, p.extent.width, a.extent.width) ||
+        if (byteCoordinates && (pos.x % a.element() || p.extent.width % a.element()))
+            return hipErrorInvalidValue;
+        if ((element && element != a.element()) ||
+            !fits(pos.x, p.extent.width, byteCoordinates ? a.pitch() : a.extent.width) ||
             !fits(pos.y, p.extent.height, a.rows()) || !fits(pos.z, p.extent.depth, a.slices()))
             return hipErrorInvalidValue;
         element = a.element();
         ptr = make_hipPitchedPtr(a.data, a.pitch(), a.pitch(), a.rows());
-        pos.x *= element;
+        if (!byteCoordinates)
+            pos.x *= element;
         array = nullptr;
         return hipSuccess;
     };
@@ -362,10 +437,19 @@ hipError_t aurora::resolveArrayCopy(hipMemcpy3DParms& p) {
         return rc;
     if (auto rc = bind(p.dstArray, p.dstPtr, p.dstPos))
         return rc;
-    if (element)
+    if (element && !byteCoordinates) {
+        // A pitched view paired with an array can specify its logical width
+        // in elements. Its pitch and horizontal position are still in bytes.
+        for (auto* ptr : {&p.srcPtr, &p.dstPtr})
+            if (ptr->xsize == p.extent.width && ptr->xsize <= ptr->pitch / element)
+                ptr->xsize *= element;
         p.extent.width *= element;
+    }
     return hipSuccess;
 }
+
+hipError_t aurora::resolveArrayCopy(hipMemcpy3DParms& p) { return resolveArrays(p, false); }
+hipError_t aurora::resolveDriverArrayCopy(hipMemcpy3DParms& p) { return resolveArrays(p, true); }
 
 hipError_t hipMallocMipmappedArray(hipMipmappedArray_t* out, const hipChannelFormatDesc* desc,
                                    hipExtent e, unsigned levels, unsigned flags) {
@@ -407,6 +491,7 @@ hipError_t hipMallocMipmappedArray(hipMipmappedArray_t* out, const hipChannelFor
         auto lock = lockArrays();
         if (!lock)
             return recordError(hipErrorNotPermitted);
+        mip->bytes = total;
         auto it = mipmaps.emplace(id, std::move(mip)).first;
         if (auto rc = hipMalloc(&id->data, total)) {
             mipmaps.erase(it);
@@ -434,7 +519,7 @@ hipError_t hipFreeMipmappedArray(hipMipmappedArray_t mip) {
         return recordError(hipErrorNotPermitted);
     auto it = mipmaps.find(mip);
     if (it == mipmaps.end())
-        return recordError(hipErrorInvalidHandle);
+        return recordError(hipErrorContextIsDestroyed);
     auto& levels = it->second->levels;
     if (auto rc = hipFree(arrays.at(levels.front()).data))
         return rc;
@@ -456,5 +541,35 @@ hipError_t hipGetMipmappedArrayLevel(hipArray_t* out, hipMipmappedArray_const_t 
     if (level >= it->second->levels.size())
         return recordError(hipErrorInvalidValue);
     *out = it->second->levels[level];
+    return hipSuccess;
+}
+
+hipError_t hipMipmappedArrayCreate(hipMipmappedArray_t* out, HIP_ARRAY3D_DESCRIPTOR* d,
+                                   unsigned levels) {
+    if (!d)
+        return recordError(hipErrorInvalidValue);
+    hipChannelFormatDesc channel{};
+    if (auto rc = driverChannel(channel, d->Format, d->NumChannels))
+        return rc;
+    return hipMallocMipmappedArray(out, &channel, {d->Width, d->Height, d->Depth}, levels,
+                                   d->Flags);
+}
+hipError_t hipMipmappedArrayDestroy(hipMipmappedArray_t mip) { return hipFreeMipmappedArray(mip); }
+hipError_t hipMipmappedArrayGetLevel(hipArray_t* out, hipMipmappedArray_t mip, unsigned level) {
+    return hipGetMipmappedArrayLevel(out, mip, level);
+}
+hipError_t hipMipmappedArrayGetMemoryRequirements(hipArrayMemoryRequirements* out,
+                                                  hipMipmappedArray_t mip, hipDevice_t device) {
+    if (!out)
+        return recordError(hipErrorInvalidValue);
+    if (device)
+        return recordError(hipErrorInvalidDevice);
+    auto lock = lockArrays();
+    if (!lock)
+        return recordError(hipErrorNotPermitted);
+    auto it = mipmaps.find(mip);
+    if (it == mipmaps.end())
+        return recordError(hipErrorInvalidHandle);
+    *out = {arrays.at(it->second->levels.front()).element(), it->second->bytes};
     return hipSuccess;
 }

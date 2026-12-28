@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 HIPCC = Path(__file__).resolve().with_name("hipcc")
+RTC = HIPCC.with_name("hiprtc-compile")
 DEFAULT_SUITES = (
     "errorHandling,stream,event,device,context,synchronization,callback,memory,"
     "graph,kernel,atomics,syncthreads,threadfence,warp,math,rtc,module,occupancy,"
@@ -31,13 +32,50 @@ cmake_minimum_required(VERSION 3.20)
 set(HIP_PLATFORM amd)
 set(BUILD_SHARED_LIBS ON)
 set(OFFLOAD_ARCH_STR "--offload-arch=${arch}")
-foreach(cmd IN ITEMS add_custom_command add_custom_target add_dependencies add_library
+foreach(cmd IN ITEMS add_dependencies add_library
     add_test add_compile_definitions catch_discover_tests find_package find_library
-    find_path set_property set_source_files_properties set_target_properties
+    find_path set_property set_target_properties
     target_compile_definitions target_compile_options target_include_directories
     target_link_libraries target_link_options)
   cmake_language(EVAL CODE "function(${cmd})\nendfunction()")
 endforeach()
+# Record device compilation and shared-library commands without executing
+# them. Both OUTPUT commands and custom targets use the same -o syntax.
+function(set_source_files_properties)
+  if("-fgpu-default-stream=per-thread" IN_LIST ARGN)
+    foreach(file IN LISTS ARGN)
+      if(file STREQUAL "PROPERTIES")
+        break()
+      endif()
+      file(APPEND per_thread "${CMAKE_CURRENT_SOURCE_DIR}/${file}\n")
+    endforeach()
+  endif()
+endfunction()
+function(record_artifact)
+  set(previous "")
+  foreach(arg IN LISTS ARGN)
+    if(previous STREQUAL "-o" AND arg MATCHES "[.](code|co|hsaco|so|s)$")
+      get_filename_component(output "${arg}" NAME)
+    elseif(arg MATCHES "[.](cc|cpp|hip|cu)$")
+      get_filename_component(input "${arg}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    elseif(arg STREQUAL "COMMAND")
+      unset(input)
+      unset(output)
+    endif()
+    if(input AND output)
+      file(APPEND artifacts "${suite}|${output}|${input}\n")
+      unset(input)
+      unset(output)
+    endif()
+    set(previous "${arg}")
+  endforeach()
+endfunction()
+function(add_custom_command)
+  record_artifact(${ARGN})
+endfunction()
+function(add_custom_target)
+  record_artifact(${ARGN})
+endfunction()
 function(hip_add_exe_to_target)
   cmake_parse_arguments(t "" "NAME;TEST_TARGET_NAME;PLATFORM;COMPILE_OPTIONS"
     "TEST_SRC;LINKER_LIBS;COMMON_SHARED_SRC;PROPERTY" ${ARGN})
@@ -65,6 +103,8 @@ function(scan suite)
 endfunction()
 file(WRITE manifest "")
 file(WRITE companions "")
+file(WRITE artifacts "")
+file(WRITE per_thread "")
 foreach(s IN LISTS suites)
   scan("${s}")
 endforeach()
@@ -76,6 +116,7 @@ class Test:
     source: Path
     helpers: tuple[Path, ...]
     companions: tuple[tuple[str, Path], ...]
+    artifacts: tuple[tuple[str, Path], ...]
 
 
 def discover(unit, suites, limit, work):
@@ -90,6 +131,10 @@ def discover(unit, suites, limit, work):
     for line in (work / "companions").read_text().splitlines():
         suite, name, source = line.split("|")
         companions[suite][name] = unit / suite / source
+    artifacts = {suite: {} for suite in suites}
+    for line in (work / "artifacts").read_text().splitlines():
+        suite, name, source = line.split("|")
+        artifacts[suite][name] = Path(source)
     groups = {suite: {} for suite in suites}
     for line in (work / "manifest").read_text().splitlines():
         suite, sources, common = line.split("|")
@@ -101,6 +146,11 @@ def discover(unit, suites, limit, work):
             source = base / name
             helpers = [base / h for h in common.split(";") if h]
             code = source.read_text()
+            # A suite-local header may pull in another common implementation
+            # and mention module paths absent from the test itself.
+            for header in re.findall(r'^\s*#include\s*"([\w.]+\.hh)"', code, re.M):
+                if (base / header).is_file():
+                    code += (base / header).read_text()
             for stem in COMMON_IMPL:
                 if f"{stem}.hh" in code:
                     helpers.append(base / f"{stem}.cc")
@@ -110,7 +160,10 @@ def discover(unit, suites, limit, work):
                 helpers.append(unit.parent / "kernels/Set.cpp")
             children = tuple((target, src) for target, src in companions[suite].items()
                              if f'"{target}"' in code)
-            groups[suite][name] = Test(source, tuple(dict.fromkeys(helpers)), children)
+            references = code + "".join(src.read_text() for _, src in children)
+            files = tuple((output, src) for output, src in artifacts[suite].items()
+                          if output in references)
+            groups[suite][name] = Test(source, tuple(dict.fromkeys(helpers)), children, files)
     tests = []
     for suite, group in groups.items():
         if not group:
@@ -172,16 +225,58 @@ class Runner:
                       *[f"-I{path}" for path in includes]]
         if "clang" in os.environ["CXX"]:
             self.flags += ["-ferror-limit=0", "-fno-caret-diagnostics"]
+        self.per_thread = set((work / "per_thread").read_text().splitlines())
         self.support = {}
+        self.artifacts = {}
+        self.env = dict(os.environ, AURORA_HIPRTC_COMPILER=str(RTC))
+        # dlopen clients must see the same runtime as the linked executable.
+        shared = args.build_dir / "libaurora_hip.so"
+        if shared.is_file():
+            (work / "libamdhip64.so").symlink_to(shared)
+            self.env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                [str(work), *filter(None, [os.environ.get("LD_LIBRARY_PATH")])])
 
     def compile(self, source, obj, host=False):
         backend = ["--clang-spv"] if self.args.backend == "clang-spv" and not host else []
         mode = "c++" if host else "hip"
-        cmd = [HIPCC, *backend, "-x", mode, *self.flags, "-c", source, "-o", obj]
+        includes = []
+        if str(source) in self.per_thread:
+            includes.append("-DHIP_API_PER_THREAD_DEFAULT_STREAM=1")
+        if source.name == "hipGetFuncBySymbol_exe.cc":
+            includes += ["-include", "cstdio"]
+        if not self.args.raw_headers and source.name in ("hipStreamSynchronize.cc", "hipModule.cc"):
+            # The launch scanner needs three adjacent closing chevrons.
+            # Also keep the module test's generated source private to its run.
+            text = source.read_text().replace("hip::nullStream> > >", "hip::nullStream>>>")
+            text = text.replace("/tmp/vcpy_kernel.cpp", "./vcpy_kernel.cpp")
+            includes.append(f"-I{source.parent}")
+            source = obj.parent / source.name
+            source.write_text(text)
+        cmd = [HIPCC, *backend, "-x", mode, *self.flags, *includes, "-c", source, "-o", obj]
         code, log = run(cmd, self.work)
         if code and backend and "no top-level HIP kernels found" in log:
             return self.compile(source, obj, host=True)
         return messages(log, code) if code else []
+
+    def artifact(self, key, output):
+        source, suffix = key
+        if suffix == ".s":
+            # The assembly companion is inspected as text for AMD code
+            # object metadata. It is never loaded by the Vulkan runtime.
+            code, log = run(["clang++", "--cuda-device-only", f"--offload-arch={ARCH}",
+                             "--rocm-path=/opt/rocm", "-nogpulib", "-mcode-object-version=5",
+                             "-S", "-x", "hip", source, "-o", output], self.work)
+        elif suffix == ".so":
+            flags = ["--clang-spv"] if self.args.backend == "clang-spv" else []
+            code, log = run([HIPCC, *flags, "-x", "hip", *self.flags, "-include", "cstdio", "-fPIC", "-shared",
+                             source, "-o", output], self.work)
+        else:
+            with source.open("rb") as data, output.open("wb") as bundle:
+                result = subprocess.run([RTC, "--module", f"-I{source.parent}",
+                                         f"-I{self.work / 'include'}"], stdin=data, stdout=bundle,
+                                        stderr=subprocess.PIPE, cwd=self.work)
+            code, log = result.returncode, result.stderr.decode(errors="replace")
+        return output, messages(log, code) if code else []
 
     def prepare(self, tests, pool):
         # hipvk cannot see the dependent launch in this shared template and
@@ -196,6 +291,32 @@ class Runner:
             print("Using hipLaunchKernelGGL for HipTest::launchKernel", file=sys.stderr)
             common.write_text(code.replace(launch, "hipLaunchKernelGGL(kernel, numBlocks, "
                                            "numThreads, memPerBlock, stream, "))
+        if not self.args.raw_headers:
+            # 7ec62e8 calls both optional checks but omits their definitions.
+            # Preserve the upstream thread-local reporting and early returns.
+            with common.open("a") as stream:
+                for check in ("HIP_CHECK", "REQUIRE"):
+                    if not re.search(rf"#\s*define\s+{check}_OPT_THREAD\b", code):
+                        stream.write(f"\n#ifndef {check}_OPT_THREAD\n"
+                                     f"#define {check}_OPT_THREAD(threaded, expr) do {{ "
+                                     f"if (threaded) {{ {check}_THREAD(expr); }} "
+                                     f"else {{ {check}(expr); }} }} while (0)\n#endif\n")
+            memcpy = headers / "memcpy1d_tests_common.hh"
+            if memcpy.exists():
+                text = memcpy.read_text()
+                if ("WaitForHostRelease<<<" in text and
+                        not any("void WaitForHostRelease(" in h.read_text()
+                                for h in headers.glob("*.hh"))):
+                    marker = "template <typename F>\nvoid MemcpySyncBehaviorCheck"
+                    memcpy.write_text(text.replace(marker, """
+static __global__ void WaitForHostRelease(int* flag) {
+  // A host write may remain invisible to a device-scoped atomic load.
+  // Bound the wait to avoid triggering the GPU watchdog in that case.
+  for (unsigned i = 0; i < 65536u && !__atomic_load_n(flag, __ATOMIC_ACQUIRE); ++i)
+    __builtin_amdgcn_s_sleep(1);
+}
+
+""" + marker, 1))
         config = self.catch / "config"
         checked([sys.executable, "-B", config / "parse_config.py", config / "configs",
                  "amd", "linux", ARCH, "hip_test_config.hh", "hip_test_parameters.hh"], self.work)
@@ -219,6 +340,10 @@ class Runner:
         objects = [self.work / f"helper-{i}.o" for i in range(len(helpers))]
         for src, obj, errors in zip(helpers, objects, pool.map(self.compile, helpers, objects)):
             self.support[src] = (obj, errors)
+        # Architecture and compression variants share Aurora's portable image.
+        keys = sorted({(src, Path(name).suffix) for test in tests for name, src in test.artifacts})
+        outputs = [self.work / f"artifact-{i}" for i in range(len(keys))]
+        self.artifacts = dict(zip(keys, pool.map(self.artifact, keys, outputs)))
 
     def test(self, test):
         source = test.source
@@ -245,6 +370,11 @@ class Runner:
                         errors = messages(log, code)
                 if errors:
                     return dict(result, status="CompileFail", helper=src.name, messages=errors)
+            for name, src in test.artifacts:
+                output, errors = self.artifacts[src, Path(name).suffix]
+                if errors:
+                    return dict(result, status="CompileFail", helper=src.name, messages=errors)
+                shutil.copyfile(output, cwd / name)
             exe = cwd / source.stem
             # Keep the static registration in hip_test_listener.cc alive.
             link = [HIPCC, obj, *helpers, self.work / "hip_test_listener.o", self.archive,
@@ -257,6 +387,12 @@ class Runner:
             if result["suite"] == "rtc":
                 for name in ("saxpy.h", "headers", "RtcConfig.json"):
                     (cwd / name).symlink_to(source.parent / name)
+            if result["suite"] == "module":
+                for name in ("not_a_module.txt", "empty_file.txt"):
+                    if (source.parent / name).is_file():
+                        shutil.copyfile(source.parent / name, cwd / name)
+            if result["suite"] == "dynamicLoading" and (source.parent / "vecadd.cc").is_file():
+                shutil.copyfile(source.parent / "vecadd.cc", cwd / "vecadd.cc")
             code, log = self.execute(exe, cwd)
             status = {0: "PASS", 4: "SKIP"}.get(code, "FAIL")
             result.update(status=status, exit_code=code)
@@ -267,11 +403,11 @@ class Runner:
     def execute(self, exe, cwd):
         command = [exe, "--reporter", "compact", "--colour-mode", "none"]
         if exe.name != "hipGraphCollapseSmallKernels":
-            return run(command, cwd, self.args.timeout)
+            return run(command, cwd, self.args.timeout, self.env)
         # Upstream's two CTest entries must set different flags before HIP init.
         skipped = True
         for mode, case in (("0", "SingleStream"), ("2", "MultiStream_Mode2")):
-            env = dict(os.environ, DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=mode,
+            env = dict(self.env, DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=mode,
                        DEBUG_HIP_GRAPH_MIN_OVERLAP="2", DEBUG_HIP_GRAPH_DOT_PRINT="2")
             code, log = run([*command, "Unit_hipGraph_CollapseSmallKernels_" + case],
                             cwd, self.args.timeout, env)

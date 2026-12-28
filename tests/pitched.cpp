@@ -66,7 +66,19 @@ int main() {
         for (size_t c = 0; c < 83; ++c)
             CHECK(host[r * 83 + c] == (c >= 71 ? 0 : c >= 2 && c < 67 ? 0x48 : 0x71));
     CHECK(!hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
-    CHECK(hipMemcpy2DAsync(dst, dp, host.data(), 83, 71, rows, hipMemcpyHostToDevice, stream) ==
+    CHECK(!hipMemcpy2DAsync(dst, dp, host.data(), 83, 71, rows, hipMemcpyHostToDevice, stream));
+    CHECK(!hipStreamEndCapture(stream, &graph));
+    CHECK(!hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CHECK(!hipGraphDestroy(graph));
+    CHECK(!hipMemset2DAsync(dst, dp, 0x11, 71, rows, stream));
+    CHECK(!hipGraphLaunch(exec, stream));
+    CHECK(!hipStreamSynchronize(stream));
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < 71; ++c)
+            CHECK(dst[r * dp + c] == host[r * 83 + c]);
+    CHECK(!hipGraphExecDestroy(exec));
+    CHECK(!hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    CHECK(hipMemcpy2D(dst, dp, host.data(), 83, 71, rows, hipMemcpyHostToDevice) ==
           hipErrorStreamCaptureUnsupported);
     CHECK(hipStreamEndCapture(stream, &graph) == hipErrorStreamCaptureInvalidated);
     CHECK(!hipStreamDestroy(stream));

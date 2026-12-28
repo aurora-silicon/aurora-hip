@@ -88,7 +88,7 @@ int main() {
         run(driver, '-xcuda', 'cuda.txt', '-o', 'forced_cuda')
         run(cwd / 'forced_cuda')
         run(driver, 'missing.hip', error='missing.hip')
-        (cwd / 'bad.hip').write_text('__global__ void bad(double* a) {}')
+        (cwd / 'bad.hip').write_text('__global__ void bad(double* a) { *a = ; }')
         run(driver, '-c', 'bad.hip', error='unsupported kernel argument')
 
         # Offline output can be loaded by a plain C++ client with no compiler
@@ -98,7 +98,7 @@ int main() {
         run(driver, '--genco', '-', '-o', 'stdin.bundle', source=(cwd / 'forced.cpp').read_text())
         if (cwd / 'stdin.bundle').read_bytes() != before:
             raise RuntimeError('standard input changed the compiled module')
-        run(driver, '--genco', 'bad.hip', '-o', 'add.bundle', error='unsupported kernel argument')
+        run(driver, '--genco', 'bad.hip', '-o', 'add.bundle', error='error:')
         if before != (cwd / 'add.bundle').read_bytes():
             raise RuntimeError('failed compilation overwrote a good module')
         (cwd / 'loader.cpp').write_text(r"""

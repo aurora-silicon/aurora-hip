@@ -6,8 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
-#include <fstream>
 #include <hip/hiprtc.h>
 #include <map>
 #include <memory>
@@ -21,6 +21,7 @@
 
 struct _hiprtcProgram {
     std::string source, name, code, log;
+    bool relocatable{};
     struct Name { std::string expression, lowered; };
     std::vector<Name> names;
     std::vector<std::pair<std::string, std::string>> headers;
@@ -36,7 +37,7 @@ bool readFile(FILE* file, std::string& result) {
     return !std::ferror(file);
 }
 hiprtcResult run(_hiprtcProgram& program, std::vector<std::string>& args,
-                 const std::string& source, std::string& result, const char* cwd = nullptr) {
+                 const std::string& source, std::string& result) {
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -57,8 +58,6 @@ hiprtcResult run(_hiprtcProgram& program, std::vector<std::string>& args,
         error = posix_spawn_file_actions_adddup2(&actions, fileno(output.get()), 1);
     if (!error)
         error = posix_spawn_file_actions_adddup2(&actions, fileno(errors.get()), 2);
-    if (!error && cwd)
-        error = posix_spawn_file_actions_addchdir_np(&actions, cwd);
     if (!error)
         error = posix_spawnp(&pid, tool, &actions, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
@@ -74,54 +73,48 @@ hiprtcResult run(_hiprtcProgram& program, std::vector<std::string>& args,
         return HIPRTC_ERROR_INTERNAL_ERROR;
     if (!WIFEXITED(status) || WEXITSTATUS(status)) {
         program.log = program.name + ": " + program.log;
-        return HIPRTC_ERROR_COMPILATION;
+        return WIFEXITED(status) && WEXITSTATUS(status) == 1
+                   ? HIPRTC_ERROR_COMPILATION : HIPRTC_ERROR_INTERNAL_ERROR;
     }
     return readFile(output.get(), result) ? HIPRTC_SUCCESS : HIPRTC_ERROR_INTERNAL_ERROR;
 }
 
-// The translator accepts a fixed preprocessor dialect. Run the host preprocessor
-// first when options or headers need it, retaining the private include tree.
-hiprtcResult preprocess(_hiprtcProgram& program, std::vector<std::string>& options,
-                        std::string& source) {
+std::string compiler() {
+    if (const char* tool = std::getenv("AURORA_HIPRTC_COMPILER"); tool && *tool)
+        return tool;
     namespace fs = std::filesystem;
-    struct Directory {
-        std::string path;
-        ~Directory() {
-            std::error_code ec;
-            fs::remove_all(path, ec);
+    std::vector<fs::path> roots;
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&compiler), &info) && info.dli_fname)
+        roots.push_back(fs::absolute(info.dli_fname).parent_path());
+    std::error_code ec;
+    auto exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) roots.push_back(exe.parent_path());
+    roots.push_back(fs::absolute(__FILE__).parent_path());
+    for (const auto& root : roots) {
+        for (auto dir : {".", "../bin", "../tools", "tools"}) {
+            auto path = root / dir / "hiprtc-compile";
+            if (fs::is_regular_file(path, ec) && !access(path.c_str(), X_OK))
+                return path.string();
         }
-    };
-    Directory dir{(fs::absolute(fs::temp_directory_path()) / "hiprtc-XXXXXX").string()};
-    if (!mkdtemp(dir.path.data())) {
-        dir.path.clear();
-        return HIPRTC_ERROR_INTERNAL_ERROR;
     }
-    for (const auto& [name, contents] : program.headers) {
-        auto path = fs::path(dir.path) / name;
-        fs::create_directories(path.parent_path());
-        std::ofstream header(path);
-        header << contents;
-        header.close();
-        if (!header) return HIPRTC_ERROR_INTERNAL_ERROR;
-    }
-    std::vector<std::string> args{"c++", "-E", "-P", "-x", "c++", "-std=c++17", "-nostdinc",
-                                  "-I" + dir.path, "-D__HIPCC_RTC__=1"};
-    args.insert(args.end(), options.begin(), options.end());
-    args.push_back("-");
-    return run(program, args, program.source, source, dir.path.c_str());
+    return "hiprtc-compile";
 }
 
-hiprtcResult compile(_hiprtcProgram& program, std::vector<std::string>& options) {
-    std::string source;
-    const bool preprocessFirst = !options.empty() || !program.headers.empty();
-    if (preprocessFirst) {
-        if (auto rc = preprocess(program, options, source)) return rc;
-    }
-    const char* tool = std::getenv("AURORA_HIPRTC_COMPILER");
-    std::vector<std::string> args{tool && *tool ? tool : "hiprtc-compile", "--headers=0"};
+hiprtcResult compile(_hiprtcProgram& program, const std::vector<std::string>& options) {
+    // Both front ends need the original source and virtual includes. Let
+    // the helper own a single private include tree for both attempts.
+    std::vector<std::string> args{compiler(), "--headers=" + std::to_string(program.headers.size())};
     for (const auto& name : program.names) args.push_back("--name=" + name.expression);
+    args.insert(args.end(), options.begin(), options.end());
+    std::string input;
+    for (const auto& [name, contents] : program.headers) {
+        input.append(name).push_back('\0');
+        input.append(contents).push_back('\0');
+    }
+    input += program.source;
     std::string bundle;
-    if (auto rc = run(program, args, preprocessFirst ? source : program.source, bundle)) return rc;
+    if (auto rc = run(program, args, input, bundle)) return rc;
     // The helper returns one resolved symbol per registration before the
     // normal bundle. Never expose this private prefix to module consumers.
     size_t start = 0;
@@ -133,7 +126,10 @@ hiprtcResult compile(_hiprtcProgram& program, std::vector<std::string>& options)
         start = end + 1;
     }
     bundle.erase(0, start);
-    if (bundle.find("AURORA_HIP_6\n") != 0 && bundle.find("AURORA_HIP_7\n") != 0)
+    // An unresolved device call is legal in a relocatable compilation.
+    // Native LLVM bitcode has no executable image until an external link.
+    program.relocatable = bundle.compare(0, 4, "BC\xc0\xde") == 0;
+    if (!program.relocatable && bundle.find("AURORA_HIP_6\n") != 0 && bundle.find("AURORA_HIP_7\n") != 0)
         return HIPRTC_ERROR_INTERNAL_ERROR;
     program.code.swap(bundle);
     return HIPRTC_SUCCESS;
@@ -167,11 +163,29 @@ std::string normalize(std::string_view expression) {
 }
 
 bool ignored(std::string_view arg) {
-    for (auto flag : {"-fgpu-rdc", "-ffast-math", "-w", "-Wall", "-Werror", "-fPIC",
+    for (auto flag : {"-fPIC", "-munsafe-fp-atomics",
+                      "-mno-unsafe-fp-atomics", "-mno-wavefrontsize64", "-mno-cumode",
+                      "-mamdgpu-ieee", "-mno-amdgpu-ieee", "-fslp-vectorize", "-fno-slp-vectorize",
                       "-mcumode", "-mwavefrontsize64", "--fmad=false", "--fmad=true"})
         if (arg == flag) return true;
     for (std::string_view prefix : {"--offload-arch=", "--gpu-architecture=", "--hip-device-lib-path="})
         if (arg.size() > prefix.size() && arg.substr(0, prefix.size()) == prefix) return true;
+    return false;
+}
+bool compilerFlag(std::string_view arg) {
+    if (arg == "-fgpu-rdc" || arg == "-fno-gpu-rdc") return true;
+    if (arg == "-w" || arg == "-Rpass=inline" || arg == "-ffp-contract=off" ||
+        arg == "-ffp-contract=on" || arg == "-ffp-contract=fast" ||
+        arg == "-ffp-contract=fast-honor-pragmas")
+        return true;
+    if (arg.substr(0, 2) == "-W") return arg.find(',') == std::string_view::npos;
+    if (arg.substr(0, 2) != "-f") return false;
+    arg.remove_prefix(2);
+    if (arg.substr(0, 3) == "no-") arg.remove_prefix(3);
+    for (auto flag : {"fast-math", "gpu-flush-denormals-to-zero",
+                      "hip-fp32-correctly-rounded-divide-sqrt", "honor-infinities", "honor-nans",
+                      "finite-math-only", "associative-math", "signed-zeros", "trapping-math"})
+        if (arg == flag) return true;
     return false;
 }
 } // namespace
@@ -251,7 +265,7 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char* const* 
     for (int i = 0; i < n; ++i) {
         if (!options[i]) return HIPRTC_ERROR_INVALID_OPTION;
         std::string arg(options[i]);
-        if (ignored(arg)) continue;
+        if (arg.empty() || ignored(arg)) continue;
         if (arg.compare(0, 6, "--std=") == 0) arg.erase(0, 1);
         auto prefix = arg.substr(0, 2);
         if (prefix == "-I" || prefix == "-D" || prefix == "-U") {
@@ -261,11 +275,18 @@ hiprtcResult hiprtcCompileProgram(hiprtcProgram prog, int n, const char* const* 
             arg.erase(2, start - 2);
             // Resolve client paths before entering the private header directory.
             if (prefix == "-I") arg = "-I" + std::filesystem::absolute(arg.substr(2)).string();
+        } else if (arg.compare(0, 8, "-include") == 0) {
+            if (arg.size() == 8 && i + 1 < n && options[i + 1]) arg += options[++i];
+            if (arg.size() == 8) return HIPRTC_ERROR_INVALID_OPTION;
+        } else if (arg.compare(0, 28, "--gpu-max-threads-per-block=") == 0) {
+            if (arg.size() == 28 || arg.find_first_not_of("0123456789", 28) != std::string::npos)
+                return HIPRTC_ERROR_INVALID_OPTION;
         } else if (prefix == "-O") {
             if (arg != "-O" && arg != "-Ofast" &&
                 (arg.size() != 3 || !std::strchr("0123sgz", arg[2])))
                 return HIPRTC_ERROR_INVALID_OPTION;
-        } else if (arg.compare(0, 8, "-std=c++") && arg.compare(0, 10, "-std=gnu++")) {
+        } else if (arg.compare(0, 8, "-std=c++") && arg.compare(0, 10, "-std=gnu++") &&
+                   !compilerFlag(arg)) {
             return HIPRTC_ERROR_INVALID_OPTION;
         }
         args.push_back(std::move(arg));
@@ -291,7 +312,8 @@ hiprtcResult hiprtcGetProgramLogSize(hiprtcProgram prog, size_t* size) {
         return HIPRTC_ERROR_INVALID_PROGRAM;
     if (!size)
         return HIPRTC_ERROR_INVALID_INPUT;
-    *size = prog->log.size() + 1;
+    // A warning-free compilation has no log, including no terminator.
+    *size = prog->log.empty() ? 0 : prog->log.size() + 1;
     return HIPRTC_SUCCESS;
 }
 hiprtcResult hiprtcGetProgramLog(hiprtcProgram prog, char* log) {
@@ -299,18 +321,18 @@ hiprtcResult hiprtcGetProgramLog(hiprtcProgram prog, char* log) {
         return HIPRTC_ERROR_INVALID_PROGRAM;
     if (!log)
         return HIPRTC_ERROR_INVALID_INPUT;
-    std::memcpy(log, prog->log.c_str(), prog->log.size() + 1);
+    if (!prog->log.empty()) std::memcpy(log, prog->log.c_str(), prog->log.size() + 1);
     return HIPRTC_SUCCESS;
 }
 hiprtcResult hiprtcGetCodeSize(hiprtcProgram prog, size_t* size) {
     if (!size) return HIPRTC_ERROR_INVALID_INPUT;
-    if (!prog || prog->code.empty()) return HIPRTC_ERROR_INVALID_PROGRAM;
+    if (!prog || prog->code.empty() || prog->relocatable) return HIPRTC_ERROR_INVALID_PROGRAM;
     *size = prog->code.size() + 1;
     return HIPRTC_SUCCESS;
 }
 hiprtcResult hiprtcGetCode(hiprtcProgram prog, char* code) {
     if (!code) return HIPRTC_ERROR_INVALID_INPUT;
-    if (!prog || prog->code.empty()) return HIPRTC_ERROR_INVALID_PROGRAM;
+    if (!prog || prog->code.empty() || prog->relocatable) return HIPRTC_ERROR_INVALID_PROGRAM;
     std::memcpy(code, prog->code.c_str(), prog->code.size() + 1);
     return HIPRTC_SUCCESS;
 }
@@ -338,13 +360,19 @@ const char* hiprtcGetErrorString(hiprtcResult status) {
 #undef CASE
 }
 
-// Aurora emits independently executable SPIR-V kernels. The linkable object
-// and the loadable image therefore have the same NUL-terminated representation.
+// Self-contained SPIR-V bundles are linkable as-is. Native relocatable
+// bitcode is binary and has no trailing NUL.
 hiprtcResult hiprtcGetBitcodeSize(hiprtcProgram prog, size_t* size) {
-    return hiprtcGetCodeSize(prog, size);
+    if (!prog || !prog->relocatable || prog->code.empty()) return hiprtcGetCodeSize(prog, size);
+    if (!size) return HIPRTC_ERROR_INVALID_INPUT;
+    *size = prog->code.size();
+    return HIPRTC_SUCCESS;
 }
 hiprtcResult hiprtcGetBitcode(hiprtcProgram prog, char* code) {
-    return hiprtcGetCode(prog, code);
+    if (!prog || !prog->relocatable || prog->code.empty()) return hiprtcGetCode(prog, code);
+    if (!code) return HIPRTC_ERROR_INVALID_INPUT;
+    std::memcpy(code, prog->code.data(), prog->code.size());
+    return HIPRTC_SUCCESS;
 }
 
 namespace aurora {

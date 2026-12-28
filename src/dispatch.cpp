@@ -587,7 +587,7 @@ void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
 thread_local bool inHostCallback = false;
 
 hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
-                       hipStreamCallback_t callback, hipStream_t stream) try {
+                       hipStreamCallback_t callback, hipStream_t stream, std::shared_ptr<void> lifetime) try {
     if (!state)
         state = new QueueState;
     state->queue = queue;
@@ -598,7 +598,7 @@ hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
         return rc;
     std::list<Batch> pending;
     auto& batch = pending.emplace_back(device);
-    rc = state->host.push(batch, [queue, params, callback, stream] {
+    rc = state->host.push(batch, [queue, params, callback, stream, lifetime = std::move(lifetime)] {
         // No later submission can enter the queue until the callback returns.
         auto status = vkQueueWaitIdle(queue);
         inHostCallback = true;
@@ -641,6 +641,8 @@ hipError_t queryThrough(VkDevice device, uint64_t serial) {
 hipError_t synchronize(VkDevice device) { return synchronizeThrough(device, submitted()); }
 
 hipError_t query(VkDevice device) { return queryThrough(device, submitted()); }
+
+void abandonQueueAfterFork() { state = nullptr; }
 
 void clearPipelines(VkDevice device) {
     if (state) state->host.stop();

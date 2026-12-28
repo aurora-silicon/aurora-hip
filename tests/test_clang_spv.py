@@ -28,10 +28,12 @@ def check(build, validator):
         cpp17 = CASES / 'clang_spv_cpp17_vote.hip'
         vote = ROOT / 'tests/vote.hip'
         special = CASES / 'clang_spv_special_math.hip'
+        registration = CASES / 'clang_spv_registration.hip'
         host = CASES / 'clang_spv_host.cc'
         launches = CASES / 'clang_spv_launches.cpp'
         sources = [CASES / 'clang_spv_test.hip', CASES / 'clang_spv_loops_atomics.hip',
-                   CASES / 'clang_spv_math.hip', special, host, launches,
+                   CASES / 'clang_spv_math.hip', special, host, launches, registration,
+                   CASES / 'clang_spv_wide.hip',
                    ROOT / 'tests/half.hip', ROOT / 'tests/special_math.hip',
                    fp16, cpp17, vote, ROOT / 'tests/bfloat.hip',
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
@@ -44,7 +46,13 @@ def check(build, validator):
             if source in (host, launches):
                 flags = ['-x', 'hip', '--offload-arch=gfx1151', '--amdgpu-target=gfx1151',
                          '-fgpu-rdc', '-fno-gpu-rdc', '-mprintf-kind=buffered', '-MMD']
-            run(DRIVER, '--clang-spv', '-O3', *flags, source, '-o', work / source.stem)
+            companion = []
+            if source == registration:
+                obj = work / 'companion.o'
+                run(DRIVER, '--clang-spv', '-O3', '-x', 'hip', '-c',
+                    CASES / 'clang_spv_companion.cpp', '-o', obj)
+                companion.append(obj)
+            run(DRIVER, '--clang-spv', '-O3', *flags, source, *companion, '-o', work / source.stem)
 
         # Overlap independent compiler invocations. Keep GPU runs serial.
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -103,14 +111,6 @@ int main() {
                                     env=env, text=True, capture_output=True)
             if not result.returncode or 'mutable or external device global total' not in result.stderr:
                 raise AssertionError(f'expected mutable global diagnostic\n{result.stderr}')
-
-        for operation in ('atomicAdd(p, 1ull)', 'atomicCAS(p, 0ull, 1ull)'):
-            source.write_text('__global__ void test(unsigned long long* p) { ' + operation + '; }\n')
-            result = subprocess.run([DRIVER, '--clang-spv', source, '-c', '-o', work / 'bad.o'],
-                                    env=env, text=True, capture_output=True)
-            if not result.returncode or '64-bit atomics' not in result.stderr:
-                raise AssertionError(f'{operation}: expected 64-bit atomic diagnostic\n{result.stderr}')
-
 
 if __name__ == '__main__':
     check(Path(sys.argv[1]), sys.argv[2])

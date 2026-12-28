@@ -1,15 +1,40 @@
 #include "handles.hpp"
 #include <algorithm>
+#include <climits>
+#include <fcntl.h>
 #include <hip/hip_vmm_arrays.h>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 using aurora::recordError;
 using Handle = hipMemGenericAllocationHandle_t;
 const size_t page = getpagesize();
+
+// Only explicitly exportable allocations use registered shared storage. Vulkan
+// stages registered kernel arguments, so copies and dispatches observe the
+// same bytes in every process. Keep file metadata outside the payload.
+struct SharedHeader {
+    uint64_t magic;
+    uint32_t type, location;
+};
+constexpr uint64_t sharedMagic = 0x41484950564d4d01;
+constexpr int sizeSeals = F_SEAL_SHRINK | F_SEAL_GROW;
+struct SharedMemory {
+    int fd = -1;
+    void* data = MAP_FAILED;
+    size_t size = 0;
+    ~SharedMemory() {
+        if (data != MAP_FAILED)
+            munmap(data, size);
+        if (fd >= 0)
+            close(fd);
+    }
+};
 
 // A reservation is one coherent Vulkan buffer so a kernel can index across
 // adjacent mappings. The first VA of a handle is its live storage. Additional
@@ -23,10 +48,13 @@ struct Allocation {
     size_t refs = 1;
     uintptr_t primary = 0;
     size_t mapped = 0;
+    uintptr_t deferred = 0;
+    std::unique_ptr<SharedMemory> shared;
 };
 struct Reservation {
     void* buffer;
     size_t size;
+    Handle deferred = nullptr;
 };
 struct Access {
     hipMemAccessFlags device{}, host{};
@@ -79,7 +107,123 @@ bool validProp(const hipMemAllocationProp* p) {
            !p->win32HandleMetaData && !p->allocFlags.compressionType &&
            !p->allocFlags.gpuDirectRDMACapable && !p->allocFlags.usage;
 }
+
+// On a full unmap, the reservation itself can hold the saved bytes. Materialize
+// them only when either side is reused. Unmap followed by release then costs
+// no copy, even for allocations larger than the dedicated GPU heap.
+void saveDeferred(Reservation& r) {
+    if (!r.deferred)
+        return;
+    auto& a = allocations.at(r.deferred);
+    std::memcpy(a.saved.get(), reinterpret_cast<void*>(a.deferred), r.size);
+    a.savedSize = std::max(a.savedSize, r.size);
+    a.deferred = 0;
+    r.deferred = nullptr;
+}
+
+// Prepare the registry node before calling into the runtime. Registration
+// takes the queue lock, which must never nest inside the VMM mutex.
+hipError_t createShared(Handle* out, size_t size, hipMemAllocationProp prop, int source) {
+    try {
+        auto shared = std::make_unique<SharedMemory>();
+        if (source < 0) {
+            if (size > INT64_MAX - page)
+                return recordError(hipErrorInvalidValue);
+            shared->fd = memfd_create("aurora-hip-vmm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+            SharedHeader header{sharedMagic, unsigned(prop.type), unsigned(prop.location.type)};
+            if (shared->fd < 0 || ftruncate(shared->fd, size + page) ||
+                pwrite(shared->fd, &header, sizeof(header), 0) != sizeof(header) ||
+                fcntl(shared->fd, F_ADD_SEALS, sizeSeals | F_SEAL_SEAL))
+                return recordError(hipErrorOutOfMemory);
+        } else {
+            shared->fd = fcntl(source, F_DUPFD_CLOEXEC, 3);
+            int seals = fcntl(shared->fd, F_GET_SEALS);
+            SharedHeader header{};
+            struct stat info{};
+            if (seals < 0 || (seals & sizeSeals) != sizeSeals || fstat(shared->fd, &info) ||
+                info.st_size <= off_t(page) || info.st_size % page ||
+                pread(shared->fd, &header, sizeof(header), 0) != sizeof(header) ||
+                header.magic != sharedMagic ||
+                (header.type != hipMemAllocationTypePinned &&
+                 header.type != hipMemAllocationTypeUncached) ||
+                (header.location != hipMemLocationTypeDevice &&
+                 header.location != hipMemLocationTypeHost))
+                return recordError(hipErrorInvalidValue);
+            size = info.st_size - page;
+            prop.type = hipMemAllocationType(header.type);
+            prop.location.type = hipMemLocationType(header.location);
+            prop.requestedHandleType = hipMemHandleTypePosixFileDescriptor;
+        }
+        shared->size = size;
+        shared->data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, shared->fd, page);
+        if (shared->data == MAP_FAILED)
+            return recordError(hipErrorOutOfMemory);
+        auto id = aurora::newHandle<Handle>();
+        decltype(allocations) prepared;
+        auto& a = prepared[id];
+        a.prop = prop;
+        a.size = size;
+        a.shared = std::move(shared);
+        if (auto rc = hipHostRegister(a.shared->data, size, hipHostRegisterMapped))
+            return rc;
+        std::lock_guard lock(mutex);
+        allocations.merge(prepared);
+        *out = id;
+        return hipSuccess;
+    } catch (const std::bad_alloc&) {
+        return recordError(hipErrorOutOfMemory);
+    }
+}
 } // namespace
+
+hipError_t hipMemExportToShareableHandle(void* out, Handle h, hipMemAllocationHandleType type,
+                                         unsigned long long flags) {
+    if (!out || flags || type != hipMemHandleTypePosixFileDescriptor)
+        return recordError(hipErrorInvalidValue);
+    std::lock_guard lock(mutex);
+    auto it = allocations.find(h);
+    if (it == allocations.end() || !it->second.refs || !it->second.shared)
+        return recordError(hipErrorInvalidValue);
+    int fd = fcntl(it->second.shared->fd, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0)
+        return recordError(hipErrorOutOfMemory);
+    std::memcpy(out, &fd, sizeof(fd));
+    return hipSuccess;
+}
+
+hipError_t hipMemImportFromShareableHandle(Handle* out, void* osHandle,
+                                           hipMemAllocationHandleType type) {
+    if (!out || !osHandle || uintptr_t(osHandle) > INT_MAX ||
+        type != hipMemHandleTypePosixFileDescriptor)
+        return recordError(hipErrorInvalidValue);
+    return createShared(out, 0, {}, int(uintptr_t(osHandle)));
+}
+
+hipError_t hipMemGetHandleForAddressRange(void* out, hipDeviceptr_t ptr, size_t size,
+                                          hipMemRangeHandleType type, unsigned long long flags) {
+    if (!out || !ptr || !size || type != hipMemRangeHandleTypeDmaBufFd || flags)
+        return recordError(hipErrorInvalidValue);
+    void* base{};
+    size_t bytes{};
+    if (hipMemGetAddressRange(&base, &bytes, ptr) ||
+        size > bytes - (uintptr_t(ptr) - uintptr_t(base)))
+        return recordError(hipErrorInvalidValue);
+    std::lock_guard lock(mutex);
+    auto addr = uintptr_t(ptr);
+    if (auto r = containing(reservations, addr); r != reservations.end()) {
+        if (size > r->second.size - (addr - r->first))
+            return recordError(hipErrorInvalidValue);
+        auto it = containing(mappings, addr);
+        for (uintptr_t pos = addr; pos < addr + size; ++it) {
+            if (it == mappings.end() || it->first > pos)
+                return recordError(hipErrorInvalidValue);
+            pos = it->first + it->second.size;
+        }
+    }
+    // A POSIX shared-memory descriptor is not a DMA-BUF. The Vulkan backend
+    // does not enable external DMA-BUF export (hipDeviceAttributeDmaBufSupported).
+    return recordError(hipErrorNotSupported);
+}
 
 hipError_t hipMemGetAllocationGranularity(size_t* out, const hipMemAllocationProp* prop,
                                           hipMemAllocationGranularity_flags option) {
@@ -99,9 +243,14 @@ hipError_t hipMemCreate(Handle* out, size_t size, const hipMemAllocationProp* pr
         return recordError(hipErrorInvalidDevice);
     if (!validProp(prop))
         return recordError(hipErrorInvalidValue);
+    if (prop->requestedHandleType == hipMemHandleTypePosixFileDescriptor)
+        return createShared(out, size, *prop, -1);
     try {
         auto id = aurora::newHandle<Handle>();
-        Allocation a{*prop, size, std::unique_ptr<char[]>(new char[size])};
+        Allocation a{};
+        a.prop = *prop;
+        a.size = size;
+        a.saved.reset(new char[size]);
         std::lock_guard lock(mutex);
         allocations.emplace(id, std::move(a));
         *out = id;
@@ -112,12 +261,18 @@ hipError_t hipMemCreate(Handle* out, size_t size, const hipMemAllocationProp* pr
 }
 
 hipError_t hipMemRelease(Handle h) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     auto it = allocations.find(h);
     if (it == allocations.end() || !it->second.refs)
         return recordError(hipErrorInvalidValue);
-    if (!--it->second.refs && !it->second.primary)
-        allocations.erase(it);
+    if (!--it->second.refs && !it->second.mapped) {
+        if (it->second.deferred)
+            reservations.at(it->second.deferred).deferred = nullptr;
+        auto retired = allocations.extract(it);
+        lock.unlock();
+        if (auto& shared = retired.mapped().shared)
+            return aurora::unregisterVmm(shared->data);
+    }
     return hipSuccess;
 }
 
@@ -150,15 +305,15 @@ hipError_t hipMemAddressReserve(void** out, size_t size, size_t alignment, void*
         uintptr_t(hint) % page)
         return recordError(hipErrorInvalidValue);
     alignment = std::max(page, alignment);
-    if (size > SIZE_MAX - (alignment - 1))
+    if (size > SIZE_MAX - (alignment - 1) || size > UINTPTR_MAX - uintptr_t(hint))
         return recordError(hipErrorInvalidValue);
-    // Vulkan chooses the address. Prefer an exact-size allocation for normal
+    // A hint is advisory. Vulkan chooses the address. Prefer an exact-size allocation for normal
     // page alignment so hipMemGetAddressRange reports the reservation size.
     void* buffer = nullptr;
     if (auto rc = hipMalloc(&buffer, size))
         return rc;
     if (uintptr_t(buffer) % alignment) {
-        if (auto rc = hipFree(buffer))
+        if (auto rc = aurora::freeVmm(buffer))
             return rc;
         if (auto rc = hipMalloc(&buffer, size + alignment - 1))
             return rc;
@@ -171,7 +326,7 @@ hipError_t hipMemAddressReserve(void** out, size_t size, size_t alignment, void*
         *out = reinterpret_cast<void*>(addr);
         return hipSuccess;
     } catch (const std::bad_alloc&) {
-        hipFree(buffer);
+        aurora::freeVmm(buffer);
         return recordError(hipErrorOutOfMemory);
     }
 }
@@ -186,10 +341,11 @@ hipError_t hipMemAddressFree(void* ptr, size_t size) {
         if (r == reservations.end() || size != r->second.size ||
             (m != mappings.end() && m->first - addr < size))
             return recordError(hipErrorInvalidValue);
+        saveDeferred(r->second);
         reservation = reservations.extract(r);
         active.store(!reservations.empty(), std::memory_order_release);
     }
-    if (auto rc = hipFree(reservation.mapped().buffer)) {
+    if (auto rc = aurora::freeVmm(reservation.mapped().buffer)) {
         std::lock_guard lock(mutex);
         reservations.insert(std::move(reservation));
         active.store(true, std::memory_order_release);
@@ -210,7 +366,7 @@ hipError_t hipMemMap(void* ptr, size_t size, size_t offset, Handle h, unsigned l
         containing(mappings, addr) != mappings.end())
         return recordError(hipErrorInvalidValue);
     auto& a = it->second;
-    if (a.primary && mappings.at(a.primary).size != size)
+    if (!a.shared && a.primary && mappings.at(a.primary).size != size)
         return recordError(hipErrorNotSupported);
     try {
         mappings.emplace(addr, Mapping{h, size, std::vector<Access>(size / page)});
@@ -218,6 +374,16 @@ hipError_t hipMemMap(void* ptr, size_t size, size_t offset, Handle h, unsigned l
         return recordError(hipErrorOutOfMemory);
     }
     ++a.mapped;
+    auto& reservation = containing(reservations, addr)->second;
+    if (a.deferred == addr && size == reservation.size) {
+        a.deferred = 0;
+        reservation.deferred = nullptr;
+        a.primary = addr;
+        return hipSuccess;
+    }
+    saveDeferred(reservation);
+    if (a.deferred)
+        saveDeferred(reservations.at(a.deferred));
     if (!a.primary) {
         a.primary = addr;
         if (a.savedSize)
@@ -231,9 +397,10 @@ hipError_t hipMemUnmap(void* ptr, size_t size) {
     if (!ptr || !size || addr % page || size % page)
         return recordError(hipErrorInvalidValue);
     // Queued kernels may still be writing into the range being retired.
-    if (auto rc = hipDeviceSynchronize())
+    if (auto rc = aurora::synchronizeVmm())
         return rc;
-    std::lock_guard lock(mutex);
+    decltype(allocations) retired;
+    std::unique_lock lock(mutex);
     if (!validRange(addr, size))
         return recordError(hipErrorInvalidValue);
     auto first = mappings.lower_bound(addr), last = first;
@@ -256,20 +423,32 @@ hipError_t hipMemUnmap(void* ptr, size_t size) {
             auto* data = reinterpret_cast<void*>(a.primary);
             if (alias != mappings.end()) {
                 a.primary = alias->first;
-                std::memcpy(reinterpret_cast<void*>(a.primary), data, first->second.size);
+                if (!a.shared)
+                    std::memcpy(reinterpret_cast<void*>(a.primary), data, first->second.size);
             } else {
                 a.primary = 0;
-                if (a.refs) {
+                auto r = reservations.find(first->first);
+                if (a.refs && !a.shared && r != reservations.end() &&
+                    r->second.size == first->second.size) {
+                    a.deferred = first->first;
+                    r->second.deferred = h;
+                } else if (a.refs && !a.shared) {
                     std::memcpy(a.saved.get(), data, first->second.size);
                     a.savedSize = std::max(a.savedSize, first->second.size);
                 }
             }
         }
         if (!a.mapped && !a.refs)
-            allocations.erase(h);
+            retired.insert(allocations.extract(h));
         first = mappings.erase(first);
     }
-    return hipSuccess;
+    lock.unlock();
+    hipError_t result = hipSuccess;
+    for (auto& [h, a] : retired)
+        if (a.shared)
+            if (auto rc = aurora::unregisterVmm(a.shared->data))
+                result = rc;
+    return result;
 }
 
 hipError_t hipMemSetAccess(void* ptr, size_t size, const hipMemAccessDesc* desc, size_t count) {
@@ -284,12 +463,19 @@ hipError_t hipMemSetAccess(void* ptr, size_t size, const hipMemAccessDesc* desc,
              d.flags != hipMemAccessFlagsProtNone))
             return recordError(hipErrorInvalidValue);
     }
+    // The registered backing for an IPC mapping is accessible through HIP,
+    // but the reserved Vulkan pointer cannot alias that file for CPU loads.
+    bool hostAccess = std::any_of(desc, desc + count, [](const auto& d) {
+        return d.location.type == hipMemLocationTypeHost && d.flags != hipMemAccessFlagsProtNone;
+    });
     // Validate the complete interval first so a gap cannot leave a partial update.
     auto first = containing(mappings, addr);
     auto last = first;
     for (uintptr_t pos = addr; pos < addr + size; ++last) {
         if (last == mappings.end() || last->first > pos)
             return recordError(hipErrorInvalidValue);
+        if (hostAccess && allocations.at(last->second.handle).shared)
+            return recordError(hipErrorNotSupported);
         pos = last->first + last->second.size;
     }
     for (auto it = first; it != last; ++it) {
@@ -327,7 +513,8 @@ hipError_t aurora::resolveVmm(const void*& ptr, size_t bytes, bool write) {
         if (it == mappings.end() || it->first > pos)
             return hipErrorInvalidValue;
         auto& m = it->second;
-        auto base = allocations.at(m.handle).primary + (pos - it->first);
+        const auto& a = allocations.at(m.handle);
+        auto base = (a.shared ? uintptr_t(a.shared->data) : a.primary) + (pos - it->first);
         if (pos == addr)
             resolved = base;
         if (base != resolved + (pos - addr))

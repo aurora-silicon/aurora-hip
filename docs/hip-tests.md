@@ -162,3 +162,36 @@ Top remaining `clang-spv` blockers identified for the next wave:
 - `hip/hip_cooperative_groups.h`, `hip/device_functions.h`, 64-bit warp shuffles, `unreachable`, and `llvm.amdgcn.ballot.i32`
 - `streamCommon.cc` multi-TU `empty_kernel` linkage/registration and `WaitForHostRelease`
 - FP64 (`double`) lowering and texture/surface API declarations.
+
+### Wave 6 full sweep (2026-12-28)
+
+After integrating the Wave 6 Clang SPIR-V upgrade (`aurora::KernelRegistration`,
+`wall_clock64`/`llvm.readsteadycounter`, 64-bit atomics, atomic/volatile
+loads/stores, FP64, zero-arg/narrow kernel layout, 16/64-bit shuffles,
+`OpUnreachable`, `ballot.i32`), Vulkan `shaderBufferInt64Atomics`/`shaderFloat64`,
+fork-safe `pthread_atfork` runtime lifecycle, `hip_cooperative_groups.h` /
+`device_functions.h`, HIPRTC Clang SPIR-V fallback, companion `.code` runner
+support, and VMM/array conformance fixes (215/215 static Aurora CTests +
+`test_coop_groups` passing), the full 779-file `--backend clang-spv` sweep on
+AMD Radeon 8060S (`--jobs 12 --timeout 25`) produced:
+
+| Backend | Total | Compiled | Passed | Skipped | RuntimeFail | CompileFail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clang-spv` (Wave 5) | 779 | 292 | 129 | 20 | 143 | 487 |
+| **`clang-spv` (Wave 6)** | **779** | **519** | **350** | **48** | **121** | **260** |
+
+Suite highlights: `warp` 13/13 compiled pass, `kernel` 11/11 compiled pass,
+`occupancy` 7/7 compiled pass, `streamperthread` 4/4 compiled pass, `context`
+4/4 compiled pass, `callback` 3/3 compiled pass, `channelDescriptor` 1/1 pass,
+`virtualMemoryManagement` 13/14 pass (fork IPC import passing; only
+`hipGetProcAddressVmmApis` missing symbols), `atomics` 25 pass / 7 skip / 1 fail,
+`rtc` 20/24 pass, `module` 14/16 pass, `graph` 68/103 pass, `memory` 63 pass /
+19 skip, `deviceLib` 30/34 pass, `device` 21/27 pass, `stream` 16/23 pass.
+
+Top remaining `clang-spv` clusters targeted by Wave 7:
+- Mutable/external `__device__` globals (25+ files across `graph`, `printf`, `kernel`, `memory`, `module`)
+- Host `__half` struct vs `_Float16` ambiguity (`math` 20/20 + `warp` 4 + `deviceLib` FP16/BF16 = 30+ files)
+- Missing `texture<>` / `hip/texture_types.h` / `hipModuleGetTexRef` / `HIP_RESOURCE_DESC` / image-query lowering (`texture` 59 + `surface` 6 = 65 files)
+- `hipMemPoolPtrExportData` / `hipMemPoolExportToShareableHandle` / `hipPointerSetAttribute` / `hipGraphAddBatchMemOpNode` / `_spt` & `hipGetProcAddress` symbol table gaps (35+ files)
+- Compiler SPIR-V gaps: `pointer phi/select across different allocations`, `fence` (void result), `insertelement` vector types, `llvm.usub.sat.i64`, `llvm.memset.p5.i64`, 16-bit atomics, missing FP64/FP16 OCML math (`cospi`, `log10`, `nextafter`, `j0`, `cos_2f16`), `i128`
+- Runtime conformance: `graph` (35 RuntimeFails: `hipGraphAddMemcpyNode`/memset `operation not supported`, cycle/capture checks), `memory` (41 RuntimeFails: invalid-arg, `device not ready`/async stream query semantics, capture checks), `stream` (7: non-zero priority range, flags/legacy), `device`/`dynamicLoading` (`hipGetProcAddress` + IPC handles).

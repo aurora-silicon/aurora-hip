@@ -52,7 +52,7 @@ hipError_t hipDriverGetVersion(int* version) { return hipRuntimeGetVersion(versi
 
 hipError_t hipGetProcAddress(const char* name, void** out, int version, uint64_t flags,
                              hipDriverProcAddressQueryResult* status) {
-    if (!name || !out || flags > HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM || version < 0)
+    if (!name || !*name || !out || flags > HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM || version < 0)
         return aurora::recordError(hipErrorInvalidValue);
     *out = nullptr;
     if (version > HIP_VERSION) {
@@ -62,9 +62,24 @@ hipError_t hipGetProcAddress(const char* name, void** out, int version, uint64_t
     // The historical exports have different struct sizes and attribute IDs.
     if (!std::strcmp(name, "hipGetDeviceProperties")) name = "auroraHipGetDevicePropertiesV4";
     if (!std::strcmp(name, "hipDeviceGetAttribute")) name = "auroraHipDeviceGetAttributeV2";
-    *out = dlsym(RTLD_DEFAULT, name);
+    if (flags == HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM) {
+        char perThread[128];
+        int n = std::snprintf(perThread, sizeof(perThread), "%s_spt", name);
+        if (n > 0 && size_t(n) < sizeof(perThread)) *out = dlsym(RTLD_DEFAULT, perThread);
+    }
+    if (!*out) *out = dlsym(RTLD_DEFAULT, name);
     if (status) *status = *out ? HIP_GET_PROC_ADDRESS_SUCCESS : HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
     return *out ? hipSuccess : aurora::recordError(hipErrorNotFound);
+}
+
+hipError_t hipGetProcAddress_spt(const char* name, void** out, int version, uint64_t flags,
+                                 hipDriverProcAddressQueryResult* status) {
+    return hipGetProcAddress(name, out, version,
+                             flags ? flags : HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM, status);
+}
+hipError_t hipMemcpy_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    if (auto rc = hipMemcpyAsync(dst, src, bytes, kind, hipStreamPerThread)) return rc;
+    return hipStreamSynchronize(hipStreamPerThread);
 }
 
 hipError_t hipDeviceCanAccessPeer(int* access, int device, int peer) {
@@ -166,6 +181,7 @@ hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr, int devi
     if (auto e = hipGetDeviceProperties(&p, device))
         return e;
     switch (attr) {
+    case hipDeviceAttributeCanUseStreamWaitValue: *value = 1; break;
     case hipDeviceAttributeEccEnabled: *value = int(p.ECCEnabled); break;
     case hipDeviceAttributeAccessPolicyMaxWindowSize: *value = int(p.accessPolicyMaxWindowSize); break;
     case hipDeviceAttributeAsyncEngineCount: *value = int(p.asyncEngineCount); break;

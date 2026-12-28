@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     } else {
         hiprtcProgram prog;
         size_t size;
-        CHECK(!hiprtcCreateProgram(&prog, "__global__ void bad(double* x) {}", "bad.hip", 0,
+        CHECK(!hiprtcCreateProgram(&prog, "__global__ void bad(int* x) { x[0] = ; }", "bad.hip", 0,
                                    nullptr, nullptr));
         char byte{};
         CHECK(hiprtcGetCodeSize(prog, &size) == HIPRTC_ERROR_INVALID_PROGRAM);
@@ -86,6 +86,7 @@ int main(int argc, char** argv) {
         std::vector<char> log(size);
         CHECK(!hiprtcGetProgramLog(prog, log.data()));
         CHECK(std::string(log.data()).find("bad.hip") != std::string::npos);
+        CHECK(std::string(log.data()).find("error:") != std::string::npos);
         CHECK(!hiprtcDestroyProgram(&prog) && !prog);
         const char* bounded = "__global__ void __launch_bounds__(32) bound(unsigned* out) {"
                               "out[threadIdx.x] = threadIdx.x + 1u; }";
@@ -203,7 +204,9 @@ int main(int argc, char** argv) {
           limit == 64);
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) &&
           limit == 0);
-    CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) == hipErrorNotSupported);
+    CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_NUM_REGS, fn) && limit == 0);
+    CHECK(hipFuncGetAttribute(&limit, static_cast<hipFunction_attribute>(-1), fn) ==
+          hipErrorInvalidValue);
     float *x, *y, scale = 0.5f, bias = 7.25f;
     CHECK(!hipMallocManaged(&x, 65 * sizeof(float)));
     CHECK(!hipMallocManaged(&y, 67 * sizeof(float)));

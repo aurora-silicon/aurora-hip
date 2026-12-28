@@ -12,6 +12,77 @@
 #define OK(x) CHECK((x) == hipSuccess)
 
 #ifndef __HIP_PLATFORM_AMD__
+// Compile without a host launch. The high half of q must survive both
+// argument APIs and the narrow arguments must not consume adjacent bytes.
+static int packedTest() {
+    const char* source = R"(
+#include <hip/hip_runtime.h>
+struct Acc { unsigned value; __device__ void add(unsigned n) { value += n; } };
+template<class T>
+__global__ void collect(T* out, unsigned char b, unsigned short w, unsigned long long q) {
+    Acc a{0};
+    if constexpr (sizeof(T) == 4) {
+        for (unsigned i = 0; i < b; ++i) a.add(w);
+        out[0] = a.value + (q >> 32);
+    }
+}
+extern "C" __global__ void idle() {}
+)";
+    hiprtcProgram program{};
+    CHECK(!hiprtcCreateProgram(&program, source, "collect.hip", 0, nullptr, nullptr));
+    CHECK(!hiprtcAddNameExpression(program, "&collect<unsigned>"));
+    const char* options[] = {"-std=c++17", "-O2", "-fno-gpu-rdc", "-munsafe-fp-atomics",
+                             "-Wno-unused-parameter", "--offload-arch=gfx1151"};
+    CHECK(!hiprtcCompileProgram(program, int(std::size(options)), options));
+    const char* name{};
+    CHECK(!hiprtcGetLoweredName(program, "collect<unsigned>", &name));
+    size_t size{};
+    CHECK(!hiprtcGetCodeSize(program, &size));
+    std::vector<char> image(size);
+    CHECK(!hiprtcGetCode(program, image.data()));
+    hipLibrary_t lib{};
+    OK(hipLibraryLoadData(&lib, image.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));
+    hipKernel_t kernel{};
+    OK(hipLibraryGetKernel(&kernel, lib, name));
+    CHECK(!hiprtcDestroyProgram(&program));
+    struct Params {
+        unsigned* out;
+        unsigned char b;
+        unsigned short w;
+        unsigned long long q;
+    } p{nullptr, 3, 257, 7ull << 32};
+    OK(hipMallocManaged(&p.out, sizeof(unsigned)));
+    void* args[] = {&p.out, &p.b, &p.w, &p.q};
+    size_t widths[] = {sizeof(p.out), sizeof(p.b), sizeof(p.w), sizeof(p.q)};
+    for (unsigned i = 0; i < 4; ++i) {
+        size_t offset{}, width{};
+        OK(hipKernelGetParamInfo(kernel, i, &offset, &width));
+        CHECK(width == widths[i] && reinterpret_cast<char*>(&p) + offset == args[i]);
+    }
+    hipFunction_t fn{};
+    OK(hipKernelGetFunction(&fn, kernel));
+    OK(hipModuleLaunchKernel(fn, 1,1,1, 1,1,1, 0, nullptr, args, nullptr));
+    OK(hipDeviceSynchronize());
+    CHECK(*p.out == 778);
+    p.q = 12ull << 32;
+    size = sizeof(p);
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &p, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size,
+                     HIP_LAUNCH_PARAM_END};
+    OK(hipModuleLaunchKernel(fn, 1,1,1, 1,1,1, 0, nullptr, nullptr, extra));
+    OK(hipLibraryGetKernel(&kernel, lib, "idle"));
+    OK(hipKernelGetFunction(&fn, kernel));
+    OK(hipModuleLaunchKernel(fn, 1,1,1, 1,1,1, 0, nullptr, nullptr, nullptr));
+    OK(hipDeviceSynchronize());
+    CHECK(*p.out == 783);
+    OK(hipFree(p.out));
+    OK(hipLibraryUnload(lib));
+
+    OK(hipLibraryLoadData(&lib, "invalid image", nullptr, nullptr, 0, nullptr, nullptr, 0));
+    CHECK(hipLibraryGetKernel(&kernel, lib, "idle") == hipErrorInvalidImage);
+    OK(hipLibraryUnload(lib));
+    return 0;
+}
+
 static int linkTest(std::vector<char>& image) {
     static_assert(HIPRTC_JIT_INPUT_LLVM_BITCODE == 100 && HIPRTC_JIT_IR_TO_ISA_OPT_EXT == 10000);
     constexpr auto bitcode = HIPRTC_JIT_INPUT_LLVM_BITCODE;
@@ -140,6 +211,7 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     CHECK(!hiprtcDestroyProgram(&program));
 #ifndef __HIP_PLATFORM_AMD__
     CHECK(!linkTest(image));
+    CHECK(!packedTest());
 #endif
     hipLibrary_t library{};
     OK(hipLibraryLoadData(&library, image.data(), nullptr, nullptr, 0, nullptr, nullptr, 0));

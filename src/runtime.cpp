@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <pthread.h>
 #include <set>
 #include <thread>
 #include <type_traits>
@@ -23,12 +24,13 @@
 struct ihipCtx_t {};
 static ihipCtx_t primaryContext;
 struct ihipStream_t {
+    std::vector<uint32_t> mask;
     unsigned flags{};
     uint64_t tail{};
 };
 struct ihipEvent_t {
     uint64_t marker{};
-    bool timed{};
+    bool timed{}, interprocess{};
     std::shared_ptr<aurora::Timestamp> timestamp;
 };
 namespace {
@@ -55,6 +57,7 @@ struct Advice {
 using Hints = std::map<uintptr_t, Advice>;
 
 struct Allocation {
+    uint64_t signalUse{};
     uint64_t id{};
     hipMemoryType type{};
     unsigned allocationFlags{};
@@ -100,6 +103,11 @@ struct MemoryPool {
     }
 };
 
+struct Texture {
+    hipResourceDesc resource;
+    hipTextureDesc texture;
+    hipResourceViewDesc view;
+};
 struct Runtime;
 struct Graph;
 
@@ -155,15 +163,24 @@ struct KernelParams {
     hipKernelNodeParams params{};
     std::string name;
     std::vector<const void*> pointers;
-    std::vector<uint32_t> scalars;
+    // One naturally aligned slot per scalar, even when a 64-bit value
+    // follows an odd number of push-constant words.
+    std::vector<uint64_t> scalars;
     std::vector<void*> args;
     KernelParams(const aurora::KernelRegistration& entry, dim3 grid, dim3 block, size_t shared,
                  const std::vector<const void*>& ptrs, const std::vector<uint32_t>& words)
-        : name(entry.info.name ? entry.info.name : ""), pointers(ptrs), scalars(words) {
+        : name(entry.info.name ? entry.info.name : ""), pointers(ptrs) {
         size_t p = 0, s = 0;
-        for (auto c = entry.info.layout; *c; ++c)
-            args.push_back(*c == 'p' ? static_cast<void*>(&pointers[p++])
-                                     : static_cast<void*>(&scalars[s++]));
+        scalars.reserve(words.size());
+        for (auto c = entry.info.layout; *c && *c != '-'; ++c) {
+            if (*c == 'p') {
+                args.push_back(&pointers[p++]);
+            } else {
+                uint64_t value = words[s++];
+                if (*c == 'q') value |= uint64_t(words[s++]) << 32;
+                args.push_back(&scalars.emplace_back(value));
+            }
+        }
         params = {block, nullptr, const_cast<void*>(entry.address), grid, args.data(), unsigned(shared)};
     }
 };
@@ -296,7 +313,7 @@ struct Runtime {
         }
     }
     bool hasBudget{};
-    bool hasHalf{};
+    bool hasHalf{}, hasDouble{}, bufferAtomics64{}, sharedAtomics64{};
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::map<uintptr_t, std::unique_ptr<Allocation>> allocations;
@@ -313,6 +330,10 @@ struct Runtime {
     }
     std::map<hipStream_t, std::unique_ptr<ihipStream_t>> streams;
     std::map<hipEvent_t, std::unique_ptr<ihipEvent_t>> events;
+    std::map<hipTextureObject_t, Texture> textures;
+    std::map<hipSurfaceObject_t, hipResourceDesc> surfaces;
+    // Addresses invalidated by reset have lost their device context.
+    std::set<uintptr_t> resetAddresses;
     uint64_t nextAllocation{};
     Destructors destructors;
     std::map<hipUserObject_t, UserEntry> users;
@@ -368,11 +389,66 @@ struct Runtime {
     }
     // Map values have stable addresses. A capture into an existing graph
     // retains its original view until the capture commits or rolls back.
+    using Frontier = std::vector<hipGraphNode_t>;
+    struct Capture {
+        GraphView* view{};
+        std::unique_ptr<GraphView> previous;
+        hipStream_t origin{};
+        hipStreamCaptureMode mode{};
+        std::thread::id owner;
+        unsigned long long id{};
+        bool invalidated{};
+        std::map<hipStream_t, Frontier> streams;
+        std::map<hipEvent_t, Frontier> events;
+        bool applies() const {
+            return mode == hipStreamCaptureModeGlobal ||
+                   (mode == hipStreamCaptureModeThreadLocal && owner == std::this_thread::get_id());
+        }
+        hipError_t invalidate(hipError_t error = hipErrorStreamCaptureUnsupported) {
+            invalidated = true;
+            return error;
+        }
+    };
+    std::map<hipGraph_t, Capture> captures;
+    unsigned long long captureId{};
+    auto findCapture(hipStream_t stream) {
+        return std::find_if(captures.begin(), captures.end(), [&](auto& item) {
+            const auto& c = item.second;
+            return c.streams.count(stream) &&
+                   (stream != hipStreamPerThread || c.owner == std::this_thread::get_id());
+        });
+    }
+    hipError_t checkUnsafe() {
+        for (auto& item : captures)
+            if (item.second.applies()) return item.second.invalidate();
+        return hipSuccess;
+    }
+    hipError_t checkImplicit() {
+        for (auto& item : captures) {
+            auto& c = item.second;
+            for (auto& branch : c.streams)
+                if (!(streamInfo(branch.first).flags & hipStreamNonBlocking))
+                    return c.invalidate(hipErrorStreamCaptureImplicit);
+        }
+        return hipSuccess;
+    }
+    hipError_t checkUncaptured(hipStream_t stream) {
+        if (legacy(stream)) return checkImplicit();
+        auto it = findCapture(stream);
+        return it == captures.end() ? hipSuccess : it->second.invalidate();
+    }
+    Capture* capturingView(const GraphView& view) {
+        for (auto& item : captures)
+            if (item.second.view == &view) return &item.second;
+        return nullptr;
+    }
+    // Only the current locked operation may append commands. Select its
+    // stream's dependency list without affecting independent captures.
+    Capture* recording{};
+    Frontier* parents{};
     GraphView* capture{};
-    hipGraph_t captureGraph{};
-    std::unique_ptr<GraphView> beforeCapture;
-    std::vector<hipGraphNode_t> frontier;
     void publishCapture() {
+        auto& frontier = *parents;
         auto& nodes = capture->nodes;
         auto& data = *capture->data;
         while (nodes.size() < data.commands.size()) {
@@ -389,21 +465,15 @@ struct Runtime {
             frontier.assign(1, node);
         }
     }
-    hipStream_t capturing{};
-    std::thread::id captureOwner;
-    bool invalidated{};
-    unsigned long long captureId{};
-    hipError_t invalidate() {
-        invalidated = true;
-        return hipErrorStreamCaptureUnsupported;
-    }
     hipError_t checkCapture(hipStream_t stream) {
-        if (!capture)
-            return hipSuccess;
-        if (invalidated)
-            return hipErrorStreamCaptureInvalidated;
-        if (stream != capturing || captureOwner != std::this_thread::get_id())
-            return invalidate();
+        if (captures.empty()) return hipSuccess;
+        if (legacy(stream)) return checkImplicit();
+        auto it = findCapture(stream);
+        if (it == captures.end()) return hipSuccess;
+        recording = &it->second;
+        if (recording->invalidated) return hipErrorStreamCaptureInvalidated;
+        capture = recording->view;
+        parents = &recording->streams.at(stream);
         // A clone, child graph or instantiated prefix must remain immutable.
         if (!capture->data.unique())
             capture->data = std::make_shared<Graph>(*capture->data);
@@ -445,7 +515,7 @@ struct Runtime {
         if (destructors.worker.joinable()) {
             {
                 std::lock_guard guard(mutex);
-                beforeCapture.reset();
+                captures.clear();
                 graphs.clear();
                 executables.clear();
                 users.clear();
@@ -509,7 +579,7 @@ struct Runtime {
                 bool hasCoopExt = false;
                 bool hasCoop2Ext = false;
                 bool hasBfloatExt = false;
-                bool hasVmmExt = core;
+                bool hasVmmExt = core, hasAtomic64 = core;
                 uint32_t extensions = 0;
                 if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
                     std::vector<VkExtensionProperties> list(extensions);
@@ -523,10 +593,11 @@ struct Runtime {
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
                             hasCoop2Ext |= std::strcmp(ext.extensionName, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) == 0;
                             hasBfloatExt |= std::strcmp(ext.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0;
+                            hasAtomic64 |= std::strcmp(ext.extensionName, VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) == 0;
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[6]{};
+                const char* enabled[7]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -538,6 +609,24 @@ struct Runtime {
                     else nextTail->pNext = node;
                     nextTail = node;
                 };
+                // Int64 arithmetic is a prerequisite for both atomic address
+                // spaces. Neither it nor FP64 is required for device creation.
+                VkPhysicalDeviceShaderAtomicInt64Features atomics{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
+                VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                if (hasAtomic64) supported.pNext = &atomics;
+                vkGetPhysicalDeviceFeatures2(gpu, &supported);
+                VkPhysicalDeviceFeatures base{};
+                base.shaderFloat64 = supported.features.shaderFloat64;
+                base.shaderInt64 = supported.features.shaderInt64;
+                dc.pEnabledFeatures = &base;
+                hasDouble = base.shaderFloat64;
+                bufferAtomics64 = base.shaderInt64 && atomics.shaderBufferInt64Atomics;
+                sharedAtomics64 = base.shaderInt64 && atomics.shaderSharedInt64Atomics;
+                if (bufferAtomics64 || sharedAtomics64) {
+                    appendFeature(&atomics);
+                    if (!core) enabled[dc.enabledExtensionCount++] = VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME;
+                }
                 VkPhysicalDeviceShaderFloat16Int8Features arithmetic{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
                 VkPhysicalDevice16BitStorageFeatures storage{
@@ -737,6 +826,9 @@ struct Runtime {
     // separate from the driver's rounded allocation to validate subranges.
     hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags,
                         MemoryPool* pool = nullptr) {
+        // Reject impossible sizes before the driver rounds them up to
+        // its allocation granularity (SIZE_MAX wraps to zero on RADV).
+        if (bytes > totalGlobalMem || bytes > SIZE_MAX - 3) return hipErrorOutOfMemory;
         bool limited = false;
         auto rc = createBuffer(ptr, bytes, type, flags, pool, limited);
         if (rc != hipErrorOutOfMemory || limited) return rc;
@@ -757,13 +849,16 @@ struct Runtime {
         a->type = type;
         a->allocationFlags = allocationFlags;
         VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bc.size = bytes;
+        // Byte and short kernels access the last partial storage word.
+        // Keep allocation and copy bounds at the requested byte size.
+        bc.size = (bytes + 3) & ~VkDeviceSize(3);
         bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vkCreateBuffer(device, &bc, nullptr, &a->buffer))
             return hipErrorOutOfMemory;
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, a->buffer, &req);
+        if (req.size < bc.size) return hipErrorOutOfMemory;
         if (pool && pool->limit) {
             // Charge Vulkan's actual allocation granularity. Exceeding
             // this pool's limit must never evict another pool's blocks.
@@ -790,6 +885,7 @@ struct Runtime {
             a->heap = memory.memoryTypes[i].heapIndex;
             a->reserved = req.size;
             auto data = a->data;
+            resetAddresses.erase(reinterpret_cast<uintptr_t>(data));
             allocations.emplace(reinterpret_cast<uintptr_t>(data), std::move(a));
             *ptr = data;
             return hipSuccess;
@@ -825,7 +921,7 @@ struct Runtime {
         auto* selected = lookupPool(owner);
         if (!selected) return hipErrorInvalidValue;
         auto& pool = *selected;
-        if (capture) return invalidate();
+        if (auto rc = checkUncaptured(stream)) return rc;
         if (!bytes) return hipSuccess;
         if (pool.limit && bytes > pool.limit) return hipErrorOutOfMemory;
         if (!pending.empty()) {
@@ -911,9 +1007,42 @@ void Destructors::run(Runtime& r) {
     }
 }
 
+// A forked child inherits handles but none of Vulkan's worker threads.
+// Abandon both device and submission state without running their destructors.
+// The child initializes a fresh device on its first runtime call.
+struct ProcessRuntime {
+    static inline Runtime* instance{};
+    // RADV may share an inherited DRM file description even across two
+    // Vulkan instances. Release an idle probe before fork. Keep the HIP
+    // metadata alive for readers and reopen under the device lock.
+    static void prepareFork() {
+        auto* r = instance;
+        if (!r || !r->mutex.try_lock()) return;
+        std::lock_guard guard(r->mutex, std::adopt_lock);
+        if (!r->device || !r->allocations.empty() || !r->pending.empty() ||
+            !r->streams.empty() || !r->events.empty() || !r->graphs.empty() ||
+            !r->executables.empty() || !r->textures.empty() || !r->surfaces.empty() ||
+            !r->users.empty() || r->pools.size() != 1 || r->pools.begin()->second.reserved ||
+            aurora::submitted() || !r->contextFlags.empty() || r->primaryRefs) return;
+        aurora::clearPipelines(r->device);
+        vkDestroyDevice(r->device, nullptr);
+        vkDestroyInstance(r->instance, nullptr);
+        r->device = VK_NULL_HANDLE;
+        r->instance = VK_NULL_HANDLE;
+    }
+    ProcessRuntime() {
+        pthread_atfork(prepareFork, nullptr, [] {
+            instance = nullptr;
+            aurora::abandonQueueAfterFork();
+        });
+        instance = new Runtime;
+    }
+    ~ProcessRuntime() { delete instance; }
+};
 Runtime& runtime() {
-    static Runtime r;
-    return r;
+    static ProcessRuntime process;
+    if (!ProcessRuntime::instance) ProcessRuntime::instance = new Runtime;
+    return *ProcessRuntime::instance;
 }
 
 template <class F> hipError_t locked(F fn) {
@@ -924,16 +1053,26 @@ template <class F> hipError_t locked(F fn) {
     if (r.status)
         return record(r.status);
     std::lock_guard guard(r.mutex);
+    if (!r.device) {
+        Runtime fresh;
+        if (fresh.status) return record(fresh.status);
+        if (std::memcmp(&fresh.uuid, &r.uuid, sizeof(r.uuid))) return record(hipErrorInvalidDevice);
+        r.instance = std::exchange(fresh.instance, VK_NULL_HANDLE);
+        r.device = std::exchange(fresh.device, VK_NULL_HANDLE);
+        r.physical = fresh.physical;
+        r.queue = fresh.queue;
+    }
+    r.recording = nullptr;
+    r.capture = nullptr;
     try {
         auto result = fn(r);
-        if (r.capture && !r.invalidated && result == hipSuccess) r.publishCapture();
+        if (r.capture && result == hipSuccess) r.publishCapture();
         if (!r.pending.empty()) r.retireFrees();
-        if (r.capture && result != hipSuccess && result != hipErrorNotReady)
-            r.invalidated = true;
+        if (r.recording && result != hipSuccess && result != hipErrorNotReady)
+            r.recording->invalidated = true;
         return record(result);
     } catch (const std::bad_alloc&) {
-        if (r.capture)
-            r.invalidated = true;
+        if (r.recording) r.recording->invalidated = true;
         r.retireGraphMemory();
         return record(hipErrorOutOfMemory);
     }
@@ -1089,14 +1228,18 @@ hipError_t hipDevicePrimaryCtxSetFlags(hipDevice_t device, unsigned flags) {
 }
 hipError_t hipDeviceReset() {
     return locked([](Runtime& r) {
-        if (r.capture) return r.invalidate();
+        if (!r.captures.empty()) return r.captures.begin()->second.invalidate();
         if (auto rc = aurora::synchronize(r.device)) return rc;
         r.graphs.clear();
         r.executables.clear();
         r.events.clear();
         r.streams.clear();
+        r.textures.clear();
+        r.surfaces.clear();
         r.graphMemory.clear();
         std::fill_n(r.graphStats, 4, 0);
+        r.resetAddresses.clear();
+        for (auto& item : r.allocations) r.resetAddresses.insert(item.first);
         r.allocations.clear();
         r.pending.clear();
         r.pools.clear();
@@ -1192,6 +1335,13 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->arch.hasWarpVote = p->hasVote;
     p->arch.hasWarpBallot = p->hasBallot;
     p->arch.hasGlobalInt32Atomics = p->arch.hasSharedInt32Atomics = p->arch.has3dGrid = 1;
+    // Float exchange and add use the same 32-bit bitwise exchange/CAS
+    // primitives as integers. Coherent mappings support system fences.
+    p->arch.hasGlobalFloatAtomicExch = p->arch.hasSharedFloatAtomicExch = 1;
+    p->arch.hasFloatAtomicAdd = p->arch.hasThreadFenceSystem = 1;
+    p->arch.hasGlobalInt64Atomics = runtime().bufferAtomics64;
+    p->arch.hasSharedInt64Atomics = runtime().sharedAtomics64;
+    p->arch.hasDoubles = runtime().hasDouble;
     p->pciDomainID = runtime().pci.pciDomain;
     p->pciBusID = runtime().pci.pciBus;
     p->pciDeviceID = runtime().pci.pciDevice;
@@ -1249,18 +1399,28 @@ hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags
     if (!ptr)
         return record(hipErrorInvalidValue);
     *ptr = nullptr;
-    return bytes ? locked([&](Runtime& r) { return r.allocate(ptr, bytes, type, flags); })
-                 : hipSuccess;
+    if (!bytes) return hipSuccess;
+    return locked([&](Runtime& r) {
+        if (type == hipMemoryTypeHost) {
+            if (auto rc = r.checkUnsafe()) return rc;
+        }
+        return r.allocate(ptr, bytes, type, flags);
+    });
 }
-hipError_t release(void* ptr, bool host) {
+hipError_t release(void* ptr, bool host, bool vmm = false) {
     if (!ptr)
         return hipSuccess;
     return locked([&](Runtime& r) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
-        if (it == r.allocations.end() || it->second->staging || (it->second->type == hipMemoryTypeHost) != host)
+        if (it == r.allocations.end() || it->second->staging)
+            return host || r.resetAddresses.count(uintptr_t(ptr)) ? hipErrorInvalidValue
+                                                                  : hipErrorInvalidDevicePointer;
+        if ((it->second->type == hipMemoryTypeHost) != host &&
+            (host || (it->second->allocationFlags & hipHostMallocMapped)))
             return hipErrorInvalidDevicePointer;
-        if (r.capture && !inUserDestructor)
-            return r.invalidate();
+        if (!vmm && !inUserDestructor) {
+            if (auto rc = r.checkUnsafe()) return rc;
+        }
         if (auto e = aurora::synchronize(r.device))
             return e;
         if (r.graphMemory.count(it->first)) {
@@ -1289,7 +1449,7 @@ hipError_t hipDeviceGetDefaultMemPool(hipMemPool_t* pool, int device) {
 }
 hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device) {
     if (!pool) return record(hipErrorInvalidValue);
-    if (device) return record(hipErrorInvalidDevice);
+    if (device) return record(hipErrorInvalidValue);
     if (auto rc = hipInit(0)) return rc;
     return locked([&](Runtime& r) {
         *pool = r.currentPool;
@@ -1297,7 +1457,7 @@ hipError_t hipDeviceGetMemPool(hipMemPool_t* pool, int device) {
     });
 }
 hipError_t hipDeviceSetMemPool(int device, hipMemPool_t pool) {
-    if (device) return record(hipErrorInvalidDevice);
+    if (device) return record(hipErrorInvalidValue);
     if (auto rc = hipInit(0)) return rc;
     return locked([&](Runtime& r) {
         if (!r.lookupPool(pool)) return hipErrorInvalidValue;
@@ -1402,7 +1562,7 @@ hipError_t hipMallocAsync(void** ptr, size_t bytes, hipStream_t stream) {
 hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
-        if (r.capture) return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         if (!ptr) return hipSuccess;
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
         if (it == r.allocations.end() || it->second->type != hipMemoryTypeDevice)
@@ -1441,7 +1601,6 @@ hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned flags) {
     auto base = reinterpret_cast<uintptr_t>(ptr);
     if (!ptr || !bytes || bytes > UINTPTR_MAX - base || (flags & ~allowed))
         return record(hipErrorInvalidValue);
-    if (flags & hipHostRegisterIoMemory) return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
         auto next = r.allocations.lower_bound(base);
         if ((next != r.allocations.end() && next->first < base + bytes) || r.find(ptr).alloc)
@@ -1456,16 +1615,32 @@ hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned flags) {
         return hipSuccess;
     });
 }
-hipError_t hipHostUnregister(void* ptr) {
+static hipError_t unregisterHost(void* ptr, bool vmm) {
     if (!ptr) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
         if (it == r.allocations.end() || !it->second->staging) return hipErrorHostMemoryNotRegistered;
-        if (r.capture) return r.invalidate();
+        if (it->second->signalUse) {
+            if (auto rc = r.waitThrough(it->second->signalUse)) return rc;
+        }
+        if (!vmm) {
+            if (auto rc = r.checkUnsafe()) return rc;
+        }
         r.allocations.erase(it);
         return hipSuccess;
     });
 }
+hipError_t hipHostUnregister(void* ptr) { return unregisterHost(ptr, false); }
+namespace aurora {
+hipError_t unregisterVmm(void* ptr) { return unregisterHost(ptr, true); }
+// VMM mapping changes must wait for submitted work, but they are not
+// stream operations and do not participate in graph capture.
+hipError_t synchronizeVmm() {
+    return locked([](Runtime& r) { return r.waitThrough(aurora::submitted()); });
+}
+hipError_t freeVmm(void* ptr) { return release(ptr, false, true); }
+} // namespace aurora
+
 hipError_t hipFree(void* ptr) { return release(ptr, false); }
 hipError_t hipHostFree(void* ptr) { return release(ptr, true); }
 hipError_t hipMemGetInfo(size_t* available, size_t* total) {
@@ -1521,8 +1696,7 @@ hipError_t hipDrvPointerGetAttributes(unsigned count, hipPointer_attribute* attr
                 return emit(a->type == hipMemoryTypeDevice ? hipMemoryTypeDevice : hipMemoryTypeHost);
             case HIP_POINTER_ATTRIBUTE_DEVICE_POINTER: return emit(ptr);
             case HIP_POINTER_ATTRIBUTE_HOST_POINTER:
-                if (a->type == hipMemoryTypeDevice) return hipErrorInvalidValue;
-                return emit(ptr);
+                return emit(a->type == hipMemoryTypeDevice ? nullptr : ptr);
             case HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS: return emit(false);
             case HIP_POINTER_ATTRIBUTE_BUFFER_ID: return emit(unsigned(a->id));
             case HIP_POINTER_ATTRIBUTE_IS_MANAGED: return emit(a->type == hipMemoryTypeManaged);
@@ -1683,7 +1857,7 @@ hipError_t hipMemAdvise_v2(const void* ptr, size_t bytes, hipMemoryAdvise advice
 hipError_t hipMemPrefetchAsync(const void* ptr, size_t bytes, int device, hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
-        if (r.capture) return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         if (device != 0 && device != hipCpuDeviceId) return hipErrorInvalidDevice;
         ManagedRange range;
         if (!range.resolve(r, ptr, bytes)) return hipErrorInvalidValue;
@@ -1704,7 +1878,7 @@ hipError_t hipMemPrefetchBatchAsync(void** ptrs, size_t* sizes, size_t count,
                                     unsigned long long flags, hipStream_t stream) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
-        if (r.capture) return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         if (flags || !ptrs || !sizes || !locations || !indices || !locationCount ||
             locationCount > count || indices[0]) return hipErrorInvalidValue;
         // Each index starts a run of ranges. Stage each affected allocation
@@ -1772,8 +1946,8 @@ hipError_t hipMemRangeGetAttribute(void* data, size_t size, hipMemRangeAttribute
 hipError_t hipMallocManaged(void** ptr, size_t bytes, unsigned flags) {
     // Mapped coherent allocations already expose identical addresses to the
     // host and kernel wrappers. Host access still requires completion.
-    if (flags != hipMemAttachGlobal)
-        return record(hipErrorNotSupported);
+    if (flags != hipMemAttachGlobal && flags != hipMemAttachHost)
+        return record(hipErrorInvalidValue);
     return allocate(ptr, bytes, hipMemoryTypeManaged, flags);
 }
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height) {
@@ -1796,6 +1970,8 @@ hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
     auto host = [](Runtime::Span span) {
         return !span.alloc || span.alloc->type != hipMemoryTypeDevice;
     };
+    if (!d.alloc && !s.alloc && (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToHost))
+        return hipErrorInvalidValue;
     bool valid = false;
     switch (kind) {
     case hipMemcpyDefault:
@@ -1860,6 +2036,22 @@ struct Volume {
     }
 };
 
+// Pageable and unaligned regions require a host copy. Keep caller-owned
+// storage live through replay and validate mapped allocation generations.
+void prepareHostCopy(Graph& graph, Command& cmd, const hipMemcpy3DParms& p, Volume d, Volume s) {
+    if (d.span.alloc) graph.remember(cmd, d.span.alloc);
+    if (s.span.alloc) graph.remember(cmd, s.span.alloc);
+    cmd.params = std::make_shared<NodeParams>(p);
+    cmd.run = [d, s, e = p.extent](Runtime& ctx) {
+        if (auto rc = aurora::synchronize(ctx.device)) return rc;
+        for (size_t z = 0; z < e.depth; ++z)
+            for (size_t y = 0; y < e.height; ++y)
+                std::memmove(d.data + z * d.slice + y * d.pitch,
+                             s.data + z * s.slice + y * s.pitch, e.width);
+        return hipSuccess;
+    };
+}
+
 hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, hipStream_t stream) {
     if (p.srcArray || p.dstArray) {
         if (auto rc = aurora::resolveArrayCopy(p)) return record(rc);
@@ -1903,7 +2095,16 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
             if (!rc) r.mark(stream);
             return rc;
         }
-        if (r.capture) return r.invalidate();
+        if (r.capture) {
+            if (fill) return hipErrorStreamCaptureUnsupported;
+            auto& graph = *r.capture->data;
+            auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemcpy, nullptr);
+            prepareHostCopy(graph, cmd, p, d, s);
+            return hipSuccess;
+        }
+        if (!async) {
+            if (auto rc = r.checkImplicit()) return rc;
+        }
         if (auto rc = aurora::synchronize(r.device)) return rc;
         for (size_t z = 0; z < e.depth; ++z)
             for (size_t y = 0; y < e.height; ++y) {
@@ -1937,27 +2138,36 @@ static hipError_t driverParams(const Copy* c, hipMemcpy3DParms& p) {
         switch (type) {
         case hipMemoryTypeHost: ptr.ptr = const_cast<void*>(host); break;
         case hipMemoryTypeDevice: ptr.ptr = device; break;
-        case hipMemoryTypeArray:
         case hipMemoryTypeUnified:
-        case hipMemoryTypeManaged: return hipErrorNotSupported;
+        case hipMemoryTypeManaged: ptr.ptr = device ? device : const_cast<void*>(host); break;
         default: return hipErrorInvalidValue;
         }
         ptr.pitch = ptr.xsize = pitch;
-        // A single plane needs no explicit distance to the next slice.
-        if (!ptr.ysize && !pos.z && p.extent.depth == 1) {
+        // A zero slice height describes tightly packed planes at z=0.
+        if (!ptr.ysize && !pos.z) {
             if (pos.y > SIZE_MAX - p.extent.height) return hipErrorInvalidValue;
             ptr.ysize = pos.y + p.extent.height;
         }
         return hipSuccess;
     };
-    if (auto rc = endpoint(p.srcPtr, p.srcPos, c->srcMemoryType, c->srcHost, c->srcDevice,
+    if (c->srcMemoryType == hipMemoryTypeArray) {
+        if (!c->srcArray) return record(c->srcDevice ? hipErrorNotSupported : hipErrorInvalidValue);
+        p.srcArray = c->srcArray;
+    } else if (auto rc = endpoint(p.srcPtr, p.srcPos, c->srcMemoryType, c->srcHost, c->srcDevice,
                            c->srcPitch)) return record(rc);
-    if (auto rc = endpoint(p.dstPtr, p.dstPos, c->dstMemoryType, c->dstHost, c->dstDevice,
+    if (c->dstMemoryType == hipMemoryTypeArray) {
+        if (!c->dstArray) return record(hipErrorInvalidValue);
+        p.dstArray = c->dstArray;
+    } else if (auto rc = endpoint(p.dstPtr, p.dstPos, c->dstMemoryType, c->dstHost, c->dstDevice,
                            c->dstPitch)) return record(rc);
     bool fromHost = c->srcMemoryType == hipMemoryTypeHost;
     bool toHost = c->dstMemoryType == hipMemoryTypeHost;
     p.kind = fromHost ? (toHost ? hipMemcpyHostToHost : hipMemcpyHostToDevice)
                       : (toHost ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice);
+    if (c->srcMemoryType == hipMemoryTypeUnified || c->dstMemoryType == hipMemoryTypeUnified ||
+        c->srcMemoryType == hipMemoryTypeManaged || c->dstMemoryType == hipMemoryTypeManaged)
+        p.kind = hipMemcpyDefault;
+    if (p.srcArray || p.dstArray) return record(aurora::resolveDriverArrayCopy(p));
     return hipSuccess;
 }
 
@@ -2013,8 +2223,10 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
             return hipErrorInvalidValue;
         if (auto e = validateCopy(d, s, kind))
             return e;
-        if (r.capture)
-            return r.invalidate();
+        if (height > 1 && (!d.alloc || !s.alloc)) {
+            if (auto rc = r.checkUnsafe()) return rc;
+        }
+        if (auto rc = r.checkImplicit()) return rc;
         if (auto e = aurora::synchronize(r.device))
             return e;
         for (size_t row = 0; row < height; ++row)
@@ -2028,8 +2240,7 @@ hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kin
 }
 hipError_t hipDeviceSynchronize() {
     return locked([](Runtime& r) {
-        if (r.capture)
-            return r.invalidate();
+        if (auto rc = r.checkUnsafe()) return rc;
         return r.waitThrough(aurora::submitted());
     });
 }
@@ -2232,7 +2443,12 @@ hipError_t hipGetFuncBySymbol(hipFunction_t* out, const void* address) {
 }
 
 namespace {
-struct LaunchDimensions { dim3 grid, block; size_t shared; hipStream_t stream; };
+struct LaunchDimensions {
+    dim3 grid, block;
+    size_t shared;
+    hipStream_t stream;
+    std::vector<unsigned char> arguments;
+};
 thread_local std::vector<LaunchDimensions> launchStack;
 hipError_t occupancyHandle(const void* address, hipFunction_t& handle) {
     if (!address) return record(hipErrorInvalidDeviceFunction);
@@ -2251,13 +2467,44 @@ hipError_t __hipPushCallConfiguration(dim3 grid, dim3 block, size_t shared, hipS
 hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, hipStream_t* stream) {
     if (!grid || !block || !shared || !stream) return record(hipErrorInvalidValue);
     if (launchStack.empty()) return record(hipErrorMissingConfiguration);
-    auto config = launchStack.back();
+    auto config = std::move(launchStack.back());
     launchStack.pop_back();
     *grid = config.grid;
     *block = config.block;
     *shared = config.shared;
     *stream = config.stream;
     return hipSuccess;
+}
+
+hipError_t hipConfigureCall(dim3 grid, dim3 block, size_t shared, hipStream_t stream) {
+    return __hipPushCallConfiguration(grid, block, shared, stream);
+}
+
+hipError_t hipSetupArgument(const void* arg, size_t size, size_t offset) {
+    if (launchStack.empty()) return record(hipErrorMissingConfiguration);
+    auto& bytes = launchStack.back().arguments;
+    if (!arg || !size || offset > bytes.max_size() || size > bytes.max_size() - offset)
+        return record(hipErrorInvalidValue);
+    try {
+        if (bytes.size() < offset + size) bytes.resize(offset + size);
+        std::memcpy(bytes.data() + offset, arg, size);
+        return hipSuccess;
+    } catch (const std::bad_alloc&) {
+        return record(hipErrorOutOfMemory);
+    }
+}
+
+hipError_t hipLaunchByPtr(const void* fn) {
+    if (launchStack.empty()) return record(hipErrorMissingConfiguration);
+    auto config = std::move(launchStack.back());
+    launchStack.pop_back();
+    hipFunction_t handle;
+    if (auto rc = hipGetFuncBySymbol(&handle, fn)) return rc;
+    size_t size = config.arguments.size();
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, config.arguments.data(),
+                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+    return aurora::launchSymbol(handle, config.grid, config.block, config.shared,
+                                config.stream, nullptr, size ? extra : nullptr, nullptr, nullptr);
 }
 
 hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
@@ -2373,7 +2620,7 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                           hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
     if ((start && !r.events.count(start)) || (stop && !r.events.count(stop)))
         return hipErrorInvalidResourceHandle;
-    if (capture && (start || stop)) return r.invalidate();
+    if (capture && (start || stop)) return hipErrorStreamCaptureUnsupported;
     if ((subgroupOps & r.subgroupOps) != subgroupOps || minWarpSize > r.subgroupSize)
         return hipErrorNotSupported;
     if ((needsHalf || halfMask) && !r.hasHalf)
@@ -2405,21 +2652,22 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         // Descriptor alignment can exceed the element size. Bind the
         // closest aligned prefix and let the shader skip that prefix.
         const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
+        const size_t range = ((s.alloc->size + 3) & ~size_t(3)) - s.offset + prefix;
         if (subviews) {
             const size_t binding = buffers.size();
             const uint32_t bit = binding < 32 ? 1u << binding : 0;
             const size_t width = (halfMask & bit) ? 2 : (vec2Mask & bit) ? 8 :
                                  (vec4Mask & bit) ? 16 : 4;
-            if (s.offset % width || s.remaining < width)
+            if (s.offset % width || range - prefix < width)
                 return hipErrorInvalidValue;
             scalars.push_back(static_cast<uint32_t>(prefix / width));
         } else if (prefix) {
             return hipErrorNotSupported;
         }
-        if (s.remaining + prefix > r.props.limits.maxStorageBufferRange)
+        if (range > r.props.limits.maxStorageBufferRange)
             return hipErrorNotSupported;
         if (capture) refs.emplace_back(reinterpret_cast<uintptr_t>(s.alloc->data), s.alloc->id);
-        buffers.push_back({s.alloc->buffer, s.offset - prefix, s.remaining + prefix});
+        buffers.push_back({s.alloc->buffer, s.offset - prefix, range});
     }
     if (capture) {
         if (auto e =
@@ -2438,9 +2686,12 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
             }
             if (entry) {
                 const char* layout = entry->info.layout;
-                const size_t length = std::strlen(layout);
-                if (length != pointers.size() + scalarCount ||
-                    size_t(std::count(layout, layout + length, 'p')) != pointers.size())
+                size_t ptrs = 0, words = 0;
+                for (auto c = layout; *c && *c != '-'; ++c) {
+                    if (*c == 'p') ++ptrs;
+                    else words += *c == 'q' ? 2 : 1;
+                }
+                if (ptrs != pointers.size() || words != scalarCount)
                     return hipErrorInvalidValue;
                 params = std::make_shared<NodeParams>(std::in_place_type<KernelParams>,
                                                        *entry, grid, block, shared, pointers, scalars);
@@ -2639,25 +2890,166 @@ hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned flags) {
         return hipSuccess;
     });
 }
+// Vulkan has no portable per-stream CU scheduling controls. Retain the
+// requested affinity as a hint, clipped to the device's active CU count.
+static uint32_t cuMaskWord(unsigned units, unsigned word) {
+    if (word > units / 32) return 0;
+    return word < units / 32 ? UINT32_MAX : (1u << (units % 32)) - 1;
+}
+hipError_t hipExtStreamCreateWithCUMask(hipStream_t* out, uint32_t size, const uint32_t* mask) {
+    if (!out || !size || !mask) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto item = std::make_unique<ihipStream_t>();
+        auto units = std::max(1u, r.cores.activeComputeUnitCount);
+        for (unsigned i = 0; i < size && i <= (units - 1) / 32; ++i)
+            item->mask.push_back(mask[i] & cuMaskWord(units, i));
+        if (std::all_of(item->mask.begin(), item->mask.end(), [](auto word) { return !word; }))
+            item->mask.clear();
+        auto id = aurora::newHandle<hipStream_t>();
+        r.streams.emplace(id, std::move(item));
+        *out = id;
+        return hipSuccess;
+    });
+}
+hipError_t hipExtStreamGetCUMask(hipStream_t stream, uint32_t size, uint32_t* mask) {
+    if (!size || !mask) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidHandle;
+        unsigned units = std::max(1u, r.cores.activeComputeUnitCount);
+        auto custom = r.legacy(stream) ? nullptr : &r.streamInfo(stream).mask;
+        for (unsigned i = 0; i < size; ++i)
+            mask[i] = !custom || custom->empty() ? cuMaskWord(units, i)
+                      : i < custom->size() ? (*custom)[i] : 0;
+        return hipSuccess;
+    });
+}
+
+hipError_t hipExtMallocWithFlags(void** ptr, size_t bytes, unsigned flags) {
+    if (flags > hipDeviceMallocContiguous || (flags == hipMallocSignalMemory && bytes != 8))
+        return record(hipErrorInvalidValue);
+    if (flags > hipMallocSignalMemory) return record(hipErrorNotSupported);
+    return allocate(ptr, bytes, hipMemoryTypeDevice, flags);
+}
+
+namespace {
+struct StreamValue {
+    void* address;
+    uint64_t value, mask;
+    unsigned flags;
+    bool wait, wide;
+
+    template<class T> void execute() const {
+        auto p = static_cast<T*>(address);
+        T v = T(value);
+        if (!wait) {
+            if (flags == hipExtStreamWriteValueIncrement) __atomic_fetch_add(p, v, __ATOMIC_ACQ_REL);
+            else if (flags == hipExtStreamWriteValueDecrement) __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL);
+            else __atomic_store_n(p, v, __ATOMIC_RELEASE);
+            return;
+        }
+        for (;;) {
+            T x = __atomic_load_n(p, __ATOMIC_ACQUIRE) & T(mask);
+            if ((flags == hipStreamWaitValueEq && x == v) ||
+                (flags == hipStreamWaitValueGte && x >= v) ||
+                (flags == hipStreamWaitValueAnd && (x & v)) ||
+                (flags == hipStreamWaitValueNor && T(~(x | v)) & T(mask))) return;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    void run() const { wide ? execute<uint64_t>() : execute<uint32_t>(); }
+};
+using StreamValues = std::vector<StreamValue>;
+hipError_t streamValues(hipStream_t stream, unsigned count, const hipStreamBatchMemOpParams* params,
+                        uint64_t mask = UINT64_MAX) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorContextIsDestroyed;
+        if (auto rc = r.checkUncaptured(stream)) return rc;
+        auto ops = std::make_shared<StreamValues>();
+        ops->reserve(count);
+        bool writesOnly = true;
+        for (unsigned i = 0; i < count; ++i) {
+            auto op = params[i].operation;
+            bool wait = op == hipStreamMemOpWaitValue32 || op == hipStreamMemOpWaitValue64;
+            bool wide = op == hipStreamMemOpWaitValue64 || op == hipStreamMemOpWriteValue64;
+            if (!wait && op != hipStreamMemOpWriteValue32 && op != hipStreamMemOpWriteValue64)
+                return hipErrorInvalidValue;
+            auto& arg = wait ? params[i].waitValue : params[i].writeValue;
+            unsigned width = wide ? 8 : 4;
+            if (uintptr_t(arg.address) % width || r.find(arg.address).remaining < width)
+                return hipErrorInvalidValue;
+            if (wait ? arg.flags > hipStreamWaitValueNor :
+                arg.flags && arg.flags != hipExtStreamWriteValueIncrement &&
+                             arg.flags != hipExtStreamWriteValueDecrement) return hipErrorInvalidValue;
+            ops->push_back({arg.address, wide ? arg.value64 : arg.value, mask, arg.flags, wait, wide});
+            writesOnly &= !wait;
+        }
+        // A ready stream may release a pending wait on the single queue.
+        // Queueing its write behind that wait would deadlock the worker.
+        if (writesOnly && r.tail(stream) <= aurora::completed()) {
+            for (auto& op : *ops) op.run();
+            return hipSuccess;
+        }
+        auto run = [](void* data) {
+            for (auto& op : *static_cast<StreamValues*>(data)) op.run();
+        };
+        if (auto rc = aurora::enqueueHost(r.device, r.queue, {run, ops.get()}, nullptr, stream, ops))
+            return rc;
+        r.mark(stream);
+        for (auto& op : *ops) r.find(op.address).alloc->signalUse = aurora::submitted();
+        return hipSuccess;
+    });
+}
+template<class T>
+hipError_t singleValue(hipStream_t stream, void* ptr, T value, unsigned flags, T mask, bool wait) {
+    hipStreamBatchMemOpParams p{};
+    auto& arg = wait ? p.waitValue : p.writeValue;
+    if constexpr (sizeof(T) == 4) {
+        arg.operation = wait ? hipStreamMemOpWaitValue32 : hipStreamMemOpWriteValue32;
+        arg.value = value;
+    } else {
+        arg.operation = wait ? hipStreamMemOpWaitValue64 : hipStreamMemOpWriteValue64;
+        arg.value64 = value;
+    }
+    arg.address = ptr;
+    arg.flags = flags;
+    return streamValues(stream, 1, &p, mask);
+}
+} // namespace
+
+hipError_t hipStreamWriteValue32(hipStream_t s, void* ptr, uint32_t v, unsigned flags) {
+    return singleValue(s, ptr, v, flags, UINT32_MAX, false);
+}
+hipError_t hipStreamWriteValue64(hipStream_t s, void* ptr, uint64_t v, unsigned flags) {
+    return singleValue(s, ptr, v, flags, UINT64_MAX, false);
+}
+hipError_t hipStreamWaitValue32(hipStream_t s, void* ptr, uint32_t v, unsigned flags, uint32_t mask) {
+    return singleValue(s, ptr, v, flags, mask, true);
+}
+hipError_t hipStreamWaitValue64(hipStream_t s, void* ptr, uint64_t v, unsigned flags, uint64_t mask) {
+    return singleValue(s, ptr, v, flags, mask, true);
+}
+hipError_t hipStreamBatchMemOp(hipStream_t s, unsigned count, hipStreamBatchMemOpParams* ops,
+                               unsigned flags) {
+    if (!ops || !count || count >= 256 || flags) return record(hipErrorInvalidValue);
+    return streamValues(s, count, ops);
+}
+
 hipError_t hipStreamDestroy(hipStream_t stream) {
     return locked([&](Runtime& r) {
-        if (r.capture && stream == r.capturing)
-            return r.invalidate();
+        if (auto it = r.findCapture(stream); it != r.captures.end()) return it->second.invalidate();
         return r.streams.erase(stream) ? hipSuccess : hipErrorInvalidResourceHandle;
     });
 }
 hipError_t hipStreamSynchronize(hipStream_t stream) {
     return locked([&](Runtime& r) {
-        if (r.capture)
-            return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         return r.valid(stream) ? r.waitThrough(r.tail(stream))
                                : hipErrorInvalidResourceHandle;
     });
 }
 hipError_t hipStreamQuery(hipStream_t stream) {
     return locked([&](Runtime& r) {
-        if (r.capture)
-            return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         return r.valid(stream) ? aurora::queryThrough(r.device, r.tail(stream))
                                : hipErrorInvalidResourceHandle;
     });
@@ -2718,8 +3110,18 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
                 r.mark(stream);
             return e;
         }
-        if (r.capture)
-            return r.invalidate();
+        if (r.capture) {
+            auto& graph = *r.capture->data;
+            auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemcpy, nullptr);
+            hipMemcpy3DParms p{};
+            p.srcPtr = make_hipPitchedPtr(const_cast<void*>(src), spitch, width, height);
+            p.dstPtr = make_hipPitchedPtr(dst, dpitch, width, height);
+            p.extent = make_hipExtent(width, height, 1);
+            p.kind = kind;
+            prepareHostCopy(graph, cmd, p, {d, static_cast<char*>(dst), dpitch},
+                            {s, static_cast<char*>(p.srcPtr.ptr), spitch});
+            return hipSuccess;
+        }
         if (auto e = aurora::synchronize(r.device))
             return e;
         for (size_t row = 0; row < height; ++row)
@@ -2736,7 +3138,11 @@ hipError_t hipMemAllocPitch(hipDeviceptr_t* dst, size_t* pitch, size_t width, si
     return hipMallocPitch(dst, pitch, width, height);
 }
 hipError_t hipMemPtrGetInfo(void* ptr, size_t* size) {
-    if (!ptr || !size) return record(hipErrorInvalidValue);
+    if (!size) return record(hipErrorInvalidValue);
+    if (!ptr) {
+        *size = 0;
+        return hipSuccess;
+    }
     return locked([&](Runtime& r) {
         auto a = r.find(ptr).alloc;
         if (!a) return hipErrorInvalidValue;
@@ -2808,7 +3214,10 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
                 r.mark(stream);
             return e;
         }
-        if (r.capture) return r.invalidate();
+        if (r.capture) return hipErrorStreamCaptureUnsupported;
+        if (!async) {
+            if (auto rc = r.checkImplicit()) return rc;
+        }
         if (auto e = aurora::synchronize(r.device)) return e;
         for (size_t row = 0; row < height; ++row) {
             char* ptr = static_cast<char*>(dst) + row * pitch;
@@ -2874,16 +3283,151 @@ hipError_t hipMemsetD2D32Async(hipDeviceptr_t dst, size_t pitch, unsigned int va
     return fillRows(dst, pitch, value, width, height, true, stream);
 }
 
+// Host-side descriptors are immutable snapshots. This does not advertise
+// shader image access on devices where kernels cannot sample these handles.
+namespace {
+size_t channelBytes(hipChannelFormatDesc d) {
+    if ((d.x != 8 && d.x != 16 && d.x != 32) || (d.y && d.y != d.x) ||
+        (d.z && (d.z != d.x || !d.y)) || (d.w && (d.w != d.x || !d.z)) ||
+        unsigned(d.f) >= hipChannelFormatKindNone || (d.f == hipChannelFormatKindFloat && d.x == 8))
+        return 0;
+    return (d.x + d.y + d.z + d.w) / 8;
+}
+template<class T>
+hipError_t textureInfo(T* out, hipTextureObject_t id, T Texture::*field) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.textures.find(id);
+        if (it == r.textures.end()) return hipErrorInvalidValue;
+        *out = it->second.*field;
+        return hipSuccess;
+    });
+}
+} // namespace
+
+hipError_t hipCreateTextureObject(hipTextureObject_t* out, const hipResourceDesc* resource,
+                                  const hipTextureDesc* texture, const hipResourceViewDesc* view) {
+    if (!out || !resource || !texture || unsigned(resource->resType) > hipResourceTypePitch2D ||
+        unsigned(texture->readMode) > hipReadModeNormalizedFloat ||
+        unsigned(texture->filterMode) > hipFilterModeLinear)
+        return record(hipErrorInvalidValue);
+    const auto& res = resource->res;
+    if (resource->resType == hipResourceTypeArray) {
+        hipChannelFormatDesc desc;
+        if (!res.array.array) return record(hipErrorInvalidValue);
+        if (auto rc = hipGetChannelDesc(&desc, res.array.array)) return rc;
+    } else if (resource->resType == hipResourceTypeMipmappedArray) {
+        hipArray_t level;
+        if (!texture->normalizedCoords) return record(hipErrorInvalidValue);
+        if (auto rc = hipGetMipmappedArrayLevel(&level, res.mipmap.mipmap, 0)) return rc;
+    }
+    return locked([&](Runtime& r) {
+        if (resource->resType == hipResourceTypeLinear) {
+            const auto& l = res.linear;
+            const size_t bytes = channelBytes(l.desc);
+            if (!bytes || !l.sizeInBytes || l.sizeInBytes % bytes ||
+                r.find(l.devPtr).remaining < l.sizeInBytes) return hipErrorInvalidValue;
+        } else if (resource->resType == hipResourceTypePitch2D) {
+            const auto& p = res.pitch2D;
+            const size_t bytes = channelBytes(p.desc);
+            auto span = r.find(p.devPtr);
+            if (!span.alloc || !bytes || !p.width || !p.height || p.width > SIZE_MAX / bytes ||
+                !fitsRows(p.pitchInBytes, p.width * bytes, p.height, span)) return hipErrorInvalidValue;
+        }
+        auto id = aurora::newHandle<hipTextureObject_t>();
+        r.textures.emplace(id, Texture{*resource, *texture, view ? *view : hipResourceViewDesc{}});
+        *out = id;
+        return hipSuccess;
+    });
+}
+hipError_t hipDestroyTextureObject(hipTextureObject_t object) {
+    if (!object) return hipSuccess;
+    return locked([&](Runtime& r) { return r.textures.erase(object) ? hipSuccess : hipErrorInvalidValue; });
+}
+hipError_t hipGetTextureObjectResourceDesc(hipResourceDesc* out, hipTextureObject_t object) {
+    return textureInfo(out, object, &Texture::resource);
+}
+hipError_t hipGetTextureObjectTextureDesc(hipTextureDesc* out, hipTextureObject_t object) {
+    return textureInfo(out, object, &Texture::texture);
+}
+hipError_t hipGetTextureObjectResourceViewDesc(hipResourceViewDesc* out, hipTextureObject_t object) {
+    return textureInfo(out, object, &Texture::view);
+}
+hipError_t hipCreateSurfaceObject(hipSurfaceObject_t* out, const hipResourceDesc* resource) {
+    if (!out || !resource || resource->resType != hipResourceTypeArray || !resource->res.array.array)
+        return record(hipErrorInvalidValue);
+    hipChannelFormatDesc desc;
+    if (auto rc = hipGetChannelDesc(&desc, resource->res.array.array)) return rc;
+    return locked([&](Runtime& r) {
+        auto id = aurora::newHandle<hipSurfaceObject_t>();
+        r.surfaces.emplace(id, *resource);
+        *out = id;
+        return hipSuccess;
+    });
+}
+hipError_t hipGetSurfaceObjectResourceDesc(hipResourceDesc* out, hipSurfaceObject_t object) {
+    if (!out) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.surfaces.find(object);
+        if (it == r.surfaces.end()) return hipErrorInvalidValue;
+        *out = it->second;
+        return hipSuccess;
+    });
+}
+hipError_t hipDestroySurfaceObject(hipSurfaceObject_t object) {
+    return locked([&](Runtime& r) { return r.surfaces.erase(object) ? hipSuccess : hipErrorInvalidValue; });
+}
+
+// No Vulkan memory or semaphore is exported. An event token identifies
+// local creation so the same process cannot import its own event.
+hipError_t hipIpcGetEventHandle(hipIpcEventHandle_t* handle, hipEvent_t event) {
+    if (!handle || !event) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto it = r.events.find(event);
+        if (it == r.events.end() || !it->second->interprocess) return hipErrorInvalidHandle;
+        auto pid = getpid();
+        *handle = {};
+        std::memcpy(handle->reserved, &pid, sizeof(pid));
+        std::memcpy(handle->reserved + sizeof(pid), &event, sizeof(event));
+        return hipSuccess;
+    });
+}
+hipError_t hipIpcOpenEventHandle(hipEvent_t* event, hipIpcEventHandle_t handle) {
+    if (!event) return record(hipErrorInvalidValue);
+    pid_t pid;
+    std::memcpy(&pid, handle.reserved, sizeof(pid));
+    if (pid <= 0) return record(hipErrorInvalidHandle);
+    return record(pid == getpid() ? hipErrorInvalidContext : hipErrorNotSupported);
+}
+hipError_t hipIpcGetMemHandle(hipIpcMemHandle_t* handle, void* ptr) {
+    if (!handle || !ptr) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        auto span = r.find(ptr);
+        if (!span.alloc || span.offset || span.alloc->type != hipMemoryTypeDevice)
+            return hipErrorInvalidValue;
+        return hipErrorNotSupported;
+    });
+}
+hipError_t hipIpcOpenMemHandle(void** ptr, hipIpcMemHandle_t, unsigned flags) {
+    if (!ptr || flags != hipIpcMemLazyEnablePeerAccess) return record(hipErrorInvalidValue);
+    return record(hipErrorNotSupported);
+}
+hipError_t hipIpcCloseMemHandle(void* ptr) {
+    return record(ptr ? hipErrorNotSupported : hipErrorInvalidValue);
+}
+
 hipError_t hipEventCreate(hipEvent_t* event) {
     return hipEventCreateWithFlags(event, hipEventDefault);
 }
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags) {
-    if (!event || (flags & ~(hipEventBlockingSync | hipEventDisableTiming | hipEventDisableSystemFence |
+    if (!event || ((flags & hipEventInterprocess) && !(flags & hipEventDisableTiming)) ||
+        (flags & ~(hipEventInterprocess | hipEventBlockingSync | hipEventDisableTiming | hipEventDisableSystemFence |
                             hipEventReleaseToDevice | hipEventReleaseToSystem)) ||
         ((flags & hipEventReleaseToDevice) && (flags & hipEventReleaseToSystem)))
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto item = std::make_unique<ihipEvent_t>();
+        item->interprocess = flags & hipEventInterprocess;
         item->timed = !(flags & hipEventDisableTiming);
         auto handle = aurora::newHandle<hipEvent_t>();
         r.events.emplace(handle, std::move(item));
@@ -2893,6 +3437,7 @@ hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned flags) {
 }
 hipError_t hipEventDestroy(hipEvent_t event) {
     return locked([&](Runtime& r) {
+        for (auto& item : r.captures) item.second.events.erase(event);
         return r.events.erase(event) ? hipSuccess : hipErrorInvalidResourceHandle;
     });
 }
@@ -2901,11 +3446,31 @@ hipError_t streamEvent(hipStream_t stream, hipEvent_t event, unsigned flags, hip
     return locked([&](Runtime& r) {
         if (flags > 1) return hipErrorInvalidValue;
         if (!r.valid(stream) || !r.events.count(event)) return hipErrorInvalidResourceHandle;
+        // An internal event snapshots dependencies. A wait can fork a
+        // second stream into this capture or join its work back in.
+        if (!flags && kind == hipGraphNodeTypeWaitEvent) {
+            for (auto& item : r.captures) {
+                auto& c = item.second;
+                auto found = c.events.find(event);
+                if (found == c.events.end()) continue;
+                if (r.legacy(stream)) return c.invalidate(hipErrorStreamCaptureImplicit);
+                auto existing = r.findCapture(stream);
+                if (existing != r.captures.end() && &existing->second != &c)
+                    return c.invalidate(hipErrorStreamCaptureMerge);
+                auto& deps = c.streams[stream];
+                for (auto node : found->second)
+                    if (std::find(deps.begin(), deps.end(), node) == deps.end()) deps.push_back(node);
+                return hipSuccess;
+            }
+        }
+        if (auto rc = r.checkCapture(stream)) return rc;
+        if (kind == hipGraphNodeTypeEventRecord)
+            for (auto& item : r.captures) item.second.events.erase(event);
         if (r.capture) {
-            if (auto rc = r.checkCapture(stream)) return rc;
-            // Internal event dependencies can span multiple streams and
-            // need a different capture model. Only external nodes replay.
-            if (!flags) return r.invalidate();
+            if (!flags) {
+                if (kind == hipGraphNodeTypeEventRecord) r.recording->events[event] = *r.parents;
+                return hipSuccess;
+            }
             r.capture->data->events.insert(event);
             r.capture->data->commands.emplace_back(kind, nullptr);
             r.capture->data->commands.back().event = event;
@@ -2928,15 +3493,17 @@ hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
 }
 hipError_t hipEventQuery(hipEvent_t event) {
     return locked([&](Runtime& r) {
-        if (!r.events.count(event))
-            return hipErrorInvalidResourceHandle;
+        if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
+        for (auto& item : r.captures)
+            if (item.second.events.count(event)) return item.second.invalidate(hipErrorCapturedEvent);
         return aurora::queryThrough(r.device, r.events.at(event)->marker);
     });
 }
 hipError_t hipEventSynchronize(hipEvent_t event) {
     return locked([&](Runtime& r) {
-        if (!r.events.count(event))
-            return hipErrorInvalidResourceHandle;
+        if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
+        for (auto& item : r.captures)
+            if (item.second.events.count(event)) return item.second.invalidate(hipErrorCapturedEvent);
         return r.waitThrough(r.events.at(event)->marker);
     });
 }
@@ -2985,27 +3552,29 @@ static hipError_t mergeDependencies(const GraphView& view, std::vector<hipGraphN
 static hipError_t beginCapture(hipStream_t stream, hipStreamCaptureMode mode,
                                hipGraph_t graph, const hipGraphNode_t* deps, size_t count) {
     return locked([&](Runtime& r) {
-        if (r.legacy(stream) || !r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (r.legacy(stream)) return hipErrorStreamCaptureUnsupported;
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (unsigned(mode) > hipStreamCaptureModeRelaxed) return hipErrorInvalidValue;
-        if (r.capture) return r.invalidate();
+        if (r.findCapture(stream) != r.captures.end() || r.captures.count(graph)) return hipErrorIllegalState;
+        Runtime::Capture session;
         std::vector<hipGraphNode_t> parents;
         if (graph) {
             auto it = r.graphs.find(graph);
             if (it == r.graphs.end()) return hipErrorInvalidValue;
             if (auto rc = mergeDependencies(it->second, parents, deps, count)) return rc;
             if (it->second.owner) return hipErrorNotSupported;
-            r.beforeCapture = std::make_unique<GraphView>(it->second);
+            session.previous = std::make_unique<GraphView>(it->second);
         } else {
             graph = aurora::newHandle<hipGraph_t>();
             r.graphs.try_emplace(graph, std::make_shared<Graph>());
         }
-        r.captureGraph = graph;
-        r.capture = &r.graphs.at(graph);
-        r.frontier = std::move(parents);
-        ++r.captureId;
-        r.captureOwner = std::this_thread::get_id();
-        r.capturing = stream;
-        r.invalidated = false;
+        session.view = &r.graphs.at(graph);
+        session.streams.emplace(stream, std::move(parents));
+        session.id = ++r.captureId;
+        session.owner = std::this_thread::get_id();
+        session.origin = stream;
+        session.mode = mode;
+        r.captures.emplace(graph, std::move(session));
         return hipSuccess;
     });
 }
@@ -3021,14 +3590,13 @@ hipError_t hipStreamUpdateCaptureDependencies(hipStream_t stream, hipGraphNode_t
                                               size_t count, unsigned flags) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
-        if (!r.capture || r.capturing != stream) return hipErrorIllegalState;
-        if (r.invalidated) return hipErrorStreamCaptureInvalidated;
-        if (r.captureOwner != std::this_thread::get_id()) return r.invalidate();
+        if (auto rc = r.checkCapture(stream)) return rc;
+        if (!r.capture) return hipErrorIllegalState;
         if (flags > hipStreamSetCaptureDependencies) return hipErrorInvalidValue;
         std::vector<hipGraphNode_t> parents;
-        if (flags == hipStreamAddCaptureDependencies) parents = r.frontier;
+        if (flags == hipStreamAddCaptureDependencies) parents = *r.parents;
         if (auto rc = mergeDependencies(*r.capture, parents, deps, count)) return rc;
-        r.frontier = std::move(parents);
+        *r.parents = std::move(parents);
         return hipSuccess;
     });
 }
@@ -3046,16 +3614,19 @@ hipError_t hipStreamGetCaptureInfo_v2(hipStream_t stream, hipStreamCaptureStatus
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
-        bool active = r.capture && r.capturing == stream &&
-            (stream != hipStreamPerThread || r.captureOwner == std::this_thread::get_id());
-        if (id && active) *id = r.captureId;
-        *status = !active ? hipStreamCaptureStatusNone
-                  : r.invalidated                       ? hipStreamCaptureStatusInvalidated
-                                                        : hipStreamCaptureStatusActive;
-        if (*status == hipStreamCaptureStatusActive) {
-            if (graph) *graph = r.captureGraph;
-            if (deps) *deps = r.frontier.empty() ? nullptr : r.frontier.data();
-            if (count) *count = r.frontier.size();
+        auto it = r.findCapture(stream);
+        if (it == r.captures.end()) {
+            *status = hipStreamCaptureStatusNone;
+            return hipSuccess;
+        }
+        auto& c = it->second;
+        if (id) *id = c.id;
+        *status = c.invalidated ? hipStreamCaptureStatusInvalidated : hipStreamCaptureStatusActive;
+        if (!c.invalidated) {
+            auto& frontier = c.streams.at(stream);
+            if (graph) *graph = it->first;
+            if (deps) *deps = frontier.empty() ? nullptr : frontier.data();
+            if (count) *count = frontier.size();
         }
         return hipSuccess;
     });
@@ -3065,34 +3636,46 @@ hipError_t hipStreamGetCaptureInfo_v2(hipStream_t stream, hipStreamCaptureStatus
 extern "C" hipError_t auroraCaptureCount(hipStream_t stream, size_t* count) {
     if (!count) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
-        if (!r.capture || stream != r.capturing || r.captureOwner != std::this_thread::get_id())
-            return hipErrorInvalidValue;
-        if (r.invalidated) return hipErrorStreamCaptureInvalidated;
-        *count = r.capture->data->commands.size();
+        auto it = r.findCapture(stream);
+        if (it == r.captures.end()) return hipErrorInvalidValue;
+        if (it->second.invalidated) return hipErrorStreamCaptureInvalidated;
+        *count = it->second.view->data->commands.size();
         return hipSuccess;
     });
 }
 hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* graph) {
-    if (!graph)
-        return record(hipErrorInvalidValue);
-    *graph = nullptr;
+    if (graph) *graph = nullptr;
     return locked([&](Runtime& r) {
-        if (!r.capture || r.capturing != stream || r.captureOwner != std::this_thread::get_id())
-            return hipErrorInvalidValue;
-        const auto handle = r.captureGraph;
-        r.capture = nullptr;
-        r.captureGraph = nullptr;
-        r.capturing = nullptr;
-        r.frontier.clear();
-        auto previous = std::move(r.beforeCapture);
-        if (r.invalidated) {
+        auto it = r.findCapture(stream);
+        if (it == r.captures.end()) return hipErrorIllegalState;
+        auto& c = it->second;
+        if (c.origin != stream) return hipErrorStreamCaptureUnmatched;
+        if (c.owner != std::this_thread::get_id() && c.mode != hipStreamCaptureModeRelaxed)
+            return hipErrorStreamCaptureWrongThread;
+        if (!graph) return hipErrorInvalidValue;
+        auto error = c.invalidated ? hipErrorStreamCaptureInvalidated : hipSuccess;
+        if (!error && c.streams.size() > 1) {
+            // Capture appends edges in dependency order. Walk backwards
+            // from the origin's final dependencies to find unjoined forks.
+            std::set<hipGraphNode_t> joined(c.streams.at(stream).begin(), c.streams.at(stream).end());
+            const auto& edges = c.view->data->edges;
+            for (auto edge = edges.rbegin(); edge != edges.rend(); ++edge)
+                if (joined.count(c.view->nodes[edge->second])) joined.insert(c.view->nodes[edge->first]);
+            for (auto& branch : c.streams)
+                for (auto node : branch.second)
+                    if (!joined.count(node)) error = hipErrorStreamCaptureUnjoined;
+        }
+        const auto handle = it->first;
+        auto previous = std::move(c.previous);
+        r.captures.erase(it);
+        if (error) {
             if (previous) {
                 auto& view = r.graphs.at(handle);
                 for (auto [node, child] : view.embedded)
                     if (!previous->embedded.count(node)) r.retireGraph(child);
                 view = std::move(*previous);
             } else r.retireGraph(handle);
-            return hipErrorStreamCaptureInvalidated;
+            return error;
         }
         *graph = handle;
         return hipSuccess;
@@ -3126,9 +3709,9 @@ hipError_t checkGraphInputs(Runtime& r, const Graph& graph) {
 
 hipError_t hipGraphUpload(hipGraphExec_t exec, hipStream_t stream) {
     return locked([&](Runtime& r) {
-        if (r.capture) return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         auto it = r.executables.find(exec);
-        if (it == r.executables.end() || !r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (it == r.executables.end() || !r.valid(stream)) return hipErrorInvalidValue;
         // Command data and coherent buffers are resident already. There is
         // no transfer or queue marker to submit for this backend.
         return checkGraphInputs(r, *it->second.data);
@@ -3139,7 +3722,7 @@ hipError_t hipGraphExecGetFlags(hipGraphExec_t exec, unsigned long long* flags) 
     if (!flags) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto it = r.executables.find(exec);
-        if (it == r.executables.end()) return hipErrorInvalidResourceHandle;
+        if (it == r.executables.end()) return hipErrorInvalidValue;
         *flags = it->second.flags;
         return hipSuccess;
     });
@@ -3150,20 +3733,20 @@ hipError_t hipGraphInstantiateWithParams(hipGraphExec_t* exec, hipGraph_t graph,
     if (!params) return record(hipErrorInvalidValue);
     params->errNode_out = nullptr;
     params->result_out = hipGraphInstantiateError;
-    if (!exec) return record(hipErrorInvalidValue);
+    if (!exec || !graph || (params->flags & ~15ull)) return record(hipErrorInvalidValue);
     if (params->flags & ~static_cast<unsigned long long>(hipGraphInstantiateFlagUpload | hipGraphInstantiateFlagAutoFreeOnLaunch))
         return record(hipErrorNotSupported);
     return locked([&](Runtime& r) {
         auto it = r.graphs.find(graph);
-        if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
+        if (it == r.graphs.end()) return hipErrorInvalidValue;
         if (!r.graphMemory.empty() && std::any_of(it->second.data->commands.begin(),
                 it->second.data->commands.end(), [](const auto& c) { return c.allocation || c.freeAddress; })) {
             for (const auto& e : r.executables)
                 if (e.second.source == graph) return hipErrorNotSupported;
         }
         if (params->flags & hipGraphInstantiateFlagUpload) {
-            if (r.capture) return r.invalidate();
-            if (!r.valid(params->uploadStream)) return hipErrorInvalidResourceHandle;
+            if (auto rc = r.checkUncaptured(params->uploadStream)) return rc;
+            if (!r.valid(params->uploadStream)) return hipErrorInvalidValue;
             if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
         }
         auto handle = aurora::newHandle<hipGraphExec_t>();
@@ -3248,7 +3831,7 @@ hipError_t rebuildInputs(Graph& next) {
 hipError_t publishEdit(Runtime& r, GraphView& view, std::shared_ptr<Graph> next) {
     if (view.owner) {
         auto& parent = r.graphs.at(view.owner);
-        if (&parent == r.capture) return r.invalidate();
+        if (auto c = r.capturingView(parent)) return c->invalidate();
         auto updated = std::make_shared<Graph>(*parent.data);
         auto& child = updated->commands[parent.index(view.ownerNode)];
         child.child = next;
@@ -3343,7 +3926,7 @@ hipError_t hipGraphDestroyNode(hipGraphNode_t node) {
         for (auto& [handle, view] : r.graphs) {
             const size_t i = view.index(node);
             if (i == SIZE_MAX) continue;
-            if (&view == r.capture) return r.invalidate();
+            if (auto c = r.capturingView(view)) return c->invalidate();
             // A removed dependency can make a formerly blocked node ready
             // earlier. Recompute the order even if the old order is legal.
             auto next = std::make_shared<Graph>(*view.data);
@@ -3693,7 +4276,7 @@ hipError_t hipGraphRetainUserObject(hipGraph_t graph, hipUserObject_t object,
         if (flags && count > u->second.host.count) return hipErrorInvalidValue;
         // An aborted extension would roll back the graph but consume
         // the caller's ownership. Require moves outside active capture.
-        if (flags && &g->second == r.capture) return r.invalidate();
+        if (auto c = r.capturingView(g->second); flags && c) return c->invalidate();
         auto payload = u->second.weak.lock();
         if (!payload) return hipErrorInvalidValue;
         auto next = std::make_shared<Graph>(*g->second.data);
@@ -3762,7 +4345,7 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             if (auto rc = rebuildInputs(*next)) return rc;
             if (target) target->data = std::move(next);
             else {
-                if (&view == r.capture && view.embedded.count(node)) return r.invalidate();
+                if (auto c = r.capturingView(view); c && view.embedded.count(node)) return c->invalidate();
                 if (auto rc = publishEdit(r, view, std::move(next))) return rc;
                 r.retireChild(view, node);
             }
@@ -3774,7 +4357,7 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
 
 auto prepareEvent(hipEvent_t event) {
     return [event](Runtime& r, Graph& inputs, Command& command) {
-        if (!r.events.count(event)) return hipErrorInvalidResourceHandle;
+        if (!r.events.count(event)) return hipErrorInvalidValue;
         inputs.events.insert(event);
         command.event = event;
         return hipSuccess;
@@ -3875,19 +4458,14 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params) {
         auto e = p.extent;
         if (!e.width || !e.height || !e.depth || !d.bind(r, p.dstPtr, p.dstPos, e) ||
             !s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
-        if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
+        // Graph copies between two mapped allocations can use the
+        // device path even when the supplied hint names a host endpoint.
+        if (auto rc = validateCopy(d.span, s.span, p.kind)) {
+            if (!d.span.alloc || !s.span.alloc ||
+                (p.kind != hipMemcpyHostToDevice && p.kind != hipMemcpyDeviceToHost)) return rc;
+        }
         if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4) {
-            // Pageable graph operands stay caller-owned through launch. Wait
-            // for prior device writes before touching their mapped peers.
-            if (e.height != 1 || e.depth != 1) return hipErrorNotSupported;
-            if (d.span.alloc) inputs.remember(command, d.span.alloc);
-            if (s.span.alloc) inputs.remember(command, s.span.alloc);
-            command.params = std::make_shared<NodeParams>(p);
-            command.run = [dst = d.data, src = s.data, bytes = e.width](Runtime& ctx) {
-                if (auto rc = aurora::synchronize(ctx.device)) return rc;
-                std::memmove(dst, src, bytes);
-                return hipSuccess;
-            };
+            prepareHostCopy(inputs, command, p, d, s);
             return hipSuccess;
         }
         if (d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
@@ -3955,7 +4533,7 @@ hipError_t copyBatch(size_t count, size_t* failed, hipStream_t stream, Decode de
                 d.end > s.span.offset && s.end > d.span.offset) return fail(hipErrorInvalidValue);
             if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) ||
                 e.width % 4 || item.order == hipMemcpySrcAccessOrderDuringApiCall) {
-                if (r.capture) return fail(r.invalidate());
+                if (r.capture) return fail(hipErrorStreamCaptureUnsupported);
                 gpu = false;
             }
             items.push_back(item);
@@ -4064,7 +4642,7 @@ hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (!callback || flags) return hipErrorInvalidValue;
-        if (r.capture) return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         if (auto rc = aurora::enqueueHost(r.device, r.queue, {nullptr, userData}, callback, stream))
             return rc;
         r.mark(stream);
@@ -4290,6 +4868,17 @@ hipError_t hipGraphExecMemcpyNodeSetParams(hipGraphExec_t exec, hipGraphNode_t n
     return replaceNode(&exec, node, hipGraphNodeTypeMemcpy, prepareMemcpy(params));
 }
 
+hipError_t hipDrvGraphAddMemsetNode(hipGraphNode_t* node, hipGraph_t graph,
+                                     const hipGraphNode_t* deps, size_t count,
+                                     const hipMemsetParams* params, hipCtx_t ctx) {
+    unsigned version;
+    if (ctx != &primaryContext && hipCtxGetApiVersion(ctx, &version)) return record(hipErrorInvalidValue);
+    return hipGraphAddMemsetNode(node, graph, deps, count, params);
+}
+hipError_t hipDrvGraphAddMemFreeNode(hipGraphNode_t* node, hipGraph_t graph,
+                                      const hipGraphNode_t* deps, size_t count, hipDeviceptr_t ptr) {
+    return hipGraphAddMemFreeNode(node, graph, deps, count, ptr);
+}
 hipError_t hipDrvGraphAddMemcpyNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count,
                                      const HIP_MEMCPY3D* params, hipCtx_t ctx) {
@@ -4592,9 +5181,9 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNod
 }
 hipError_t hipGraphDestroy(hipGraph_t graph) {
     return locked([&](Runtime& r) {
-        if (r.capture && graph == r.captureGraph) return r.invalidate();
+        if (auto it = r.captures.find(graph); it != r.captures.end()) return it->second.invalidate();
         auto it = r.graphs.find(graph);
-        if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
+        if (it == r.graphs.end()) return hipErrorInvalidValue;
         if (it->second.owner) return hipErrorInvalidValue;
         r.retireGraph(graph);
         r.retireGraphMemory();
@@ -4603,18 +5192,17 @@ hipError_t hipGraphDestroy(hipGraph_t graph) {
 }
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec) {
     return locked([&](Runtime& r) {
-        if (!r.executables.erase(exec)) return hipErrorInvalidResourceHandle;
+        if (!r.executables.erase(exec)) return hipErrorInvalidValue;
         r.retireGraphMemory();
         return hipSuccess;
     });
 }
 hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
     return locked([&](Runtime& r) {
-        if (r.capture)
-            return r.invalidate();
+        if (auto rc = r.checkUncaptured(stream)) return rc;
         auto it = r.executables.find(exec);
         if (!r.valid(stream) || it == r.executables.end())
-            return hipErrorInvalidResourceHandle;
+            return hipErrorInvalidValue;
         if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
         const auto& instance = it->second;
         // Record the submitted prefix even when a later command fails.

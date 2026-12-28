@@ -31,7 +31,7 @@ class Frontend(unittest.TestCase):
         self.assertNotEqual(first, other)
         self.assertEqual(version, 'AURORA_HIP_6')
         self.assertEqual([k.split()[0] for k in kernels], [first, other])
-        for bad in ('tile<0, int>', 'tile<7, double>', 'tile<7>', 'tile<7, int>();', 'absent'):
+        for bad in ('tile<3, void>', 'tile<7, NoSuchType>', 'tile<7>', 'tile<7, int>();', 'absent'):
             with self.subTest(bad=bad):
                 result = compile_names('tile<7, int>', bad)
                 self.assertNotEqual(result.returncode, 0)
@@ -82,7 +82,7 @@ class Frontend(unittest.TestCase):
                          [['1', '2'], ['9', '6']])
         for text, message in [
             (first + '\n' + first, 'duplicate kernel name scale'),
-            (first + '\n__global__ void bad(double* a) {}', 'bad: unsupported kernel argument'),
+            (first + '\n__global__ void bad(double* a) { *a = ; }', 'error:'),
             ('// no kernels', 'no __global__ kernels found'),
         ]:
             with self.subTest(text=text):

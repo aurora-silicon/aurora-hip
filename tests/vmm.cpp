@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <hip/hip_vmm_arrays.h>
 #include <hip/hiprtc.h>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(x)                                                                                   \
@@ -10,6 +11,87 @@
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
+
+static int sharing(size_t g, hipMemAllocationProp prop) {
+    constexpr auto posix = hipMemHandleTypePosixFileDescriptor;
+    hipMemGenericAllocationHandle_t a{}, b{};
+    int fd = -1;
+    CHECK(!hipMemCreate(&a, g, &prop, 0));
+    CHECK(hipMemExportToShareableHandle(&fd, a, posix, 0) == hipErrorInvalidValue);
+    CHECK(!hipMemRelease(a));
+    prop.requestedHandleTypes = posix;
+    CHECK(!hipMemCreate(&a, g, &prop, 0));
+    CHECK(hipMemExportToShareableHandle(&fd, a, posix, 1) == hipErrorInvalidValue);
+    CHECK(hipMemExportToShareableHandle(&fd, a, hipMemHandleTypeWin32, 0) == hipErrorInvalidValue);
+    CHECK(!hipMemExportToShareableHandle(&fd, a, posix, 0) && fd >= 0);
+    auto osHandle = reinterpret_cast<void*>(uintptr_t(fd));
+    CHECK(!hipMemImportFromShareableHandle(&b, osHandle, posix));
+    CHECK(!close(fd));
+    hipMemAllocationProp info{};
+    CHECK(!hipMemGetAllocationPropertiesFromHandle(&info, b));
+    CHECK(info.type == prop.type && info.requestedHandleTypes == posix &&
+          info.location.type == prop.location.type);
+    void *first{}, *second{};
+    hipMemAccessDesc rw{prop.location, hipMemAccessFlagsProtReadWrite};
+    CHECK(!hipMemAddressReserve(&first, g, 0, nullptr, 0));
+    CHECK(!hipMemAddressReserve(&second, g, 0, nullptr, 0));
+    CHECK(!hipMemMap(first, g, 0, a, 0));
+    CHECK(!hipMemMap(second, g, 0, b, 0));
+    hipMemAccessDesc host{{hipMemLocationTypeHost, 0}, hipMemAccessFlagsProtReadWrite};
+    CHECK(hipMemSetAccess(first, g, &host, 1) == hipErrorNotSupported);
+    CHECK(!hipMemSetAccess(first, g, &rw, 1));
+    CHECK(!hipMemSetAccess(second, g, &rw, 1));
+    CHECK(!hipMemRelease(a));
+    int written = 42, read = 0;
+    CHECK(!hipMemcpy(first, &written, sizeof(int), hipMemcpyHostToDevice));
+    CHECK(!hipMemcpy(&read, second, sizeof(int), hipMemcpyDeviceToHost) && read == written);
+    CHECK(!hipMemUnmap(first, g));
+    CHECK(!hipMemAddressFree(first, g));
+    CHECK(!hipMemUnmap(second, g));
+    CHECK(!hipMemAddressFree(second, g));
+    CHECK(!hipMemExportToShareableHandle(&fd, b, posix, 0));
+    CHECK(!hipMemRelease(b));
+    CHECK(!hipMemImportFromShareableHandle(&a, reinterpret_cast<void*>(uintptr_t(fd)), posix));
+    CHECK(!close(fd));
+    CHECK(!hipMemRelease(a));
+    int pipeFds[2];
+    CHECK(!pipe(pipeFds));
+    CHECK(hipMemImportFromShareableHandle(&a, reinterpret_cast<void*>(uintptr_t(pipeFds[0])),
+                                          posix) == hipErrorInvalidValue);
+    CHECK(!close(pipeFds[0]) && !close(pipeFds[1]));
+    return 0;
+}
+
+static int remap(size_t g, hipMemAllocationProp prop) {
+    hipMemGenericAllocationHandle_t a{}, b{};
+    hipMemAccessDesc rw{prop.location, hipMemAccessFlagsProtReadWrite};
+    CHECK(!hipMemCreate(&a, g, &prop, 0));
+    CHECK(!hipMemCreate(&b, g, &prop, 0));
+    void* ptr{};
+    CHECK(!hipMemAddressReserve(&ptr, g, 0, nullptr, 0));
+    int fd;
+    CHECK(hipMemGetHandleForAddressRange(&fd, ptr, g, hipMemRangeHandleTypeDmaBufFd, 0) ==
+          hipErrorInvalidValue);
+    for (auto h : {a, b}) {
+        CHECK(!hipMemMap(ptr, g, 0, h, 0));
+        CHECK(!hipMemSetAccess(ptr, g, &rw, 1));
+        CHECK(!hipMemset(ptr, h == a ? 1 : 2, g));
+        CHECK(!hipMemUnmap(ptr, g));
+    }
+    CHECK(!hipMemAddressFree(ptr, g));
+    CHECK(!hipMemAddressReserve(&ptr, g, 0, nullptr, 0));
+    for (auto h : {b, a}) {
+        CHECK(!hipMemMap(ptr, g, 0, h, 0));
+        CHECK(!hipMemSetAccess(ptr, g, &rw, 1));
+        unsigned char value{};
+        CHECK(!hipMemcpy(&value, ptr, 1, hipMemcpyDeviceToHost));
+        CHECK(value == (h == a ? 1 : 2));
+        CHECK(!hipMemUnmap(ptr, g));
+        CHECK(!hipMemRelease(h));
+    }
+    CHECK(!hipMemAddressFree(ptr, g));
+    return 0;
+}
 
 int main() {
     hipDeviceProp_t device{};
@@ -23,6 +105,8 @@ int main() {
     CHECK(
         !hipMemGetAllocationGranularity(&recommended, &p, hipMemAllocationGranularityRecommended));
     CHECK(g >= 1024 && recommended >= g);
+    CHECK(!sharing(g, p));
+    CHECK(!remap(g, p));
     CHECK(hipMemGetAllocationGranularity(nullptr, &p, hipMemAllocationGranularityMinimum) ==
           hipErrorInvalidValue);
     CHECK(hipMemGetAllocationGranularity(&g, nullptr, hipMemAllocationGranularityMinimum) ==
@@ -51,6 +135,8 @@ int main() {
     CHECK(hipMemAddressReserve(&base, g - 1, 0, nullptr, 0) == hipErrorInvalidValue);
     CHECK(hipMemAddressReserve(&base, g, 3, nullptr, 0) == hipErrorInvalidValue);
     CHECK(hipMemAddressReserve(&base, g, 0, nullptr, 1) == hipErrorInvalidValue);
+    CHECK(hipMemAddressReserve(&base, g, 0, reinterpret_cast<void*>(UINTPTR_MAX - g + 1), 0) ==
+          hipErrorInvalidValue);
     CHECK(!hipMemAddressReserve(&base, 2 * g, 4 * g, nullptr, 0));
     CHECK(uintptr_t(base) % (4 * g) == 0);
     auto* second = static_cast<char*>(base) + g;

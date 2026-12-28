@@ -11,68 +11,194 @@ sys.dont_write_bytecode = True
 import hipvk
 
 
-def read_source(requests):
+def read_source(directory):
     options = sys.argv[1:]
     count = 0
+    requests = []
     runtime = bool(options and options[0].startswith('--headers='))
+    if options and options[0] == '--module':
+        options.pop(0)
     if runtime:
         count = int(options.pop(0).split('=', 1)[1])
-        while options and options[0].startswith('--name='):
-            expression = options.pop(0)[7:].strip()
-            expression = expression.removeprefix('&').strip().removeprefix('::').strip()
-            if not re.fullmatch(r'[a-zA-Z_]\w*(?:\s*<(?:[\w,\s]|::)+>)?', expression):
-                raise ValueError(f'unsupported name expression {expression!r}')
-            requests.append(expression)
-    if count < 0 or any(not opt.startswith(('-D', '-U')) or len(opt) <= 2 for opt in options):
-        raise ValueError('invalid preprocessor arguments')
+    while options and options[0].startswith('--name='):
+        expression = options.pop(0)[7:].strip().removeprefix('&').strip().removeprefix('::').strip()
+        if not re.fullmatch(r'[a-zA-Z_]\w*(?:::\w+)*(?:\s*<[\w,\s:<>()+*/-]+>)?', expression):
+            raise ValueError(f'unsupported name expression {expression!r}')
+        requests.append(expression)
+    flags = ('-D', '-U', '-I', '-std=', '-O', '-W', '-w', '-f', '-Rpass=', '-include',
+             '--gpu-max-threads-per-block=')
+    if count < 0 or any(not opt.startswith(flags) for opt in options):
+        raise ValueError('invalid compiler arguments')
     parts = sys.stdin.buffer.read().split(b'\0')
     if len(parts) != 2 * count + 1:
         raise ValueError('invalid virtual header input')
-    # Only runtime source has a private include environment. Raw offline
-    # input can contain ordinary host includes that belong to hipcc.
-    directives = runtime and re.search(rb'^\s*#', parts[-1], re.MULTILINE)
-    if not options and not count and not directives:
-        return parts[0].decode()
-    with tempfile.TemporaryDirectory(prefix='hiprtc-') as directory:
-        for i in range(count):
-            name = parts[2*i].decode()
-            if any(part in ('', '.', '..') for part in name.split('/')):
-                raise ValueError('invalid virtual header path')
-            path = Path(directory) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('xb') as header:
-                header.write(parts[2*i+1])
-        result = subprocess.run(['c++', '-E', '-P', '-x', 'c++', '-std=c++17',
-                                 '-nostdinc', '-I.', '-D__HIPCC_RTC__=1', *options, '-'],
-                                input=parts[-1], cwd=directory, stdout=subprocess.PIPE)
-        if result.returncode:
-            raise ValueError('kernel preprocessing failed')
-        return result.stdout.decode()
+    for i in range(count):
+        name = parts[2*i].decode()
+        if any(part in ('', '.', '..') for part in name.split('/')):
+            raise ValueError('invalid virtual header path')
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('xb') as header:
+            header.write(parts[2*i+1])
+    return parts[-1].decode(), runtime, options, requests
+
+
+def fast_source(source, runtime, options, directory):
+    # Raw offline input can contain host includes that belong to hipcc.
+    if not options and not (runtime and re.search(r'^\s*#', source, re.M)):
+        return source
+    options = [f for f in options if f not in ('-fgpu-rdc', '-fno-gpu-rdc')]
+    flags = ['-D__HIPCC_RTC__=1'] if runtime else []
+    result = subprocess.run(['c++', '-E', '-P', '-x', 'c++', '-std=c++17',
+                             '-nostdinc', '-I.', *flags, *options, '-'],
+                            input=source, cwd=directory, capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr)
+    return result.stdout
+
+
+def bitcode(spv, module):
+    # An external device definition may be supplied later. Preserve Clang's
+    # actual relocatable object instead of emitting a shader with a missing call.
+    spv.bind(spv.P, [spv.P], 'WriteBitcodeToMemoryBuffer GetBufferStart')
+    spv.bind(spv.ct.c_size_t, [spv.P], 'GetBufferSize')
+    buf = spv.llvm.WriteBitcodeToMemoryBuffer(module)
+    try:
+        return spv.ct.string_at(spv.llvm.GetBufferStart(buf), spv.llvm.GetBufferSize(buf))
+    finally:
+        spv.llvm.DisposeMemoryBuffer(buf)
+
+
+def clang_kernels(source, runtime, options, requests, directory, emit):
+    import hip_clang_spv as spv
+    kind = spv.ci.CursorKind
+    # Clang's normal HIP headers need the full libdevice declarations.
+    # Switch to RTC mode after the device prelude, before user includes.
+    if runtime:
+        source = ('#include <hip/hip_complex.h>\n#include <hip/hip_math_constants.h>\n'
+                  '#include <hip/hip_bfloat16.h>\n#include <hip/hip_cooperative_groups.h>\n'
+                  '#define __HIPCC_RTC__ 1\n'
+                  '#if __HIPRTC_PTRDIFF_T_IS_LONG_LONG__\n'
+                  '#define ptrdiff_t long long\n#endif\n#line 1\n' + source)
+    # Taking the address forces template specialization. Ask Clang for the
+    # referenced declaration so casts, aliases and constant expressions all
+    # resolve to the same ABI symbol as a normal device compilation.
+    for i, expression in enumerate(requests):
+        source += f'\n[[maybe_unused]] static auto __aurora_rtc_{i} = &{expression};\n'
+    with tempfile.NamedTemporaryFile(dir=directory, suffix='.hip', mode='w') as file:
+        file.write(source)
+        file.flush()
+        path = Path(file.name)
+
+        def declarations(parent):
+            for c in parent.get_children():
+                if not c.location.file or not Path(c.location.file.name).is_relative_to(directory):
+                    continue
+                if c.kind in (kind.LINKAGE_SPEC, kind.NAMESPACE):
+                    yield from declarations(c)
+                else:
+                    yield c
+
+        def kernel(cursor, name, args, words, info, header, specialization):
+            if any(a.unused_object for a in args):
+                raise ValueError('unused object arguments require a typed host wrapper')
+            emit(name, args, words, info)
+
+        def module_code(tu, path, module, header_dir):
+            rdc = next((f == '-fgpu-rdc' for f in reversed(options)
+                        if f in ('-fgpu-rdc', '-fno-gpu-rdc')), False)
+            unresolved = False
+            functions = {}
+            lowered = {}
+            for c in declarations(tu.cursor):
+                if c.kind == kind.VAR_DECL and c.spelling.startswith('__aurora_rtc_'):
+                    for ref in c.walk_preorder():
+                        if ref.kind == kind.DECL_REF_EXPR and ref.referenced.kind == kind.FUNCTION_DECL:
+                            fn = ref.referenced
+                            if not any(a.kind == kind.CUDAGLOBAL_ATTR for a in fn.get_children()):
+                                raise ValueError('name expression must refer to a kernel')
+                            lowered[c.spelling] = fn.mangled_name
+                            functions[fn.mangled_name] = fn
+                            break
+                elif (c.kind == kind.FUNCTION_DECL and c.is_definition() and
+                      any(a.kind == kind.CUDAGLOBAL_ATTR for a in c.get_children())):
+                    functions[c.mangled_name] = c
+                elif (rdc and c.kind == kind.FUNCTION_DECL and not c.is_definition() and
+                      any(a.kind == kind.CUDADEVICE_ATTR for a in c.get_children())):
+                    fn = spv.llvm.GetNamedFunction(module, c.mangled_name.encode())
+                    if fn and not spv.llvm.GetFirstBasicBlock(fn) and spv.llvm.GetFirstUse(fn):
+                        unresolved = True
+            names = []
+            for i, expression in enumerate(requests):
+                symbol = lowered.get(f'__aurora_rtc_{i}')
+                if not symbol:
+                    raise ValueError(f'unknown kernel name expression {expression!r}')
+                names.append(symbol)
+            if unresolved:
+                return names, bitcode(spv, module)
+            for symbol, fn in functions.items():
+                # Preserve Aurora's plain lookup for unregistered kernels.
+                name = symbol if symbol in names else fn.spelling
+                spv.wrapper(module, fn, name, emit_kernel=kernel)
+            return names, None
+
+        flags = ['-I' + str(directory), *options]
+        return spv.translate(path, flags, emit_module=module_code)
 
 
 def main():
     rows = []
     symbols = set()
-    requests = []
 
     def emit_kernel(name, args, words, info):
-        if not name.isascii():
-            raise ValueError('runtime kernel names must be ASCII')
+        if not name.isascii() or name in symbols:
+            raise ValueError(f'invalid or duplicate runtime kernel name {name!r}')
         symbols.add(name)
-        layout = ''.join('p' if arg.pointer else 's' for arg in args)
+        widths = {0: 's', 1: 'b', 2: 'w', 4: 's', 8: 'q'}
+        layout = ''
+        for arg in args:
+            size = getattr(arg, 'packed_size', 0)
+            if size not in widths:
+                raise ValueError(f'unsupported packed parameter size {size}')
+            layout += 'p' if arg.pointer else widths[size]
+        layout = layout or '-'
         code = ''.join(f'{word:08x}' for word in words)
         rows.append((f'{name} {layout} {info.static_bytes} {int(info.dynamic)} '
                      f'{info.half_mask} {int(info.needs_half)} {info.subgroup_ops} {info.min_warp_size} '
                      f'{info.vec2_mask} {info.vec4_mask}', info.max_threads, code))
 
     try:
-        source = read_source(requests)
-        expressions = {key: key for key in requests}
-        hipvk.compile_kernels(source, emit_kernel, expressions=expressions)
-        lowered = [expressions[key] for key in requests]
-        for key, symbol in zip(requests, lowered):
-            if symbol not in symbols:
-                raise ValueError(f'unknown kernel name expression {key!r}')
+        with tempfile.TemporaryDirectory(prefix='hiprtc-') as tmp:
+            directory = Path(tmp)
+            source, runtime, options, requests = read_source(directory)
+            try:
+                text = fast_source(source, runtime, options, directory)
+                expressions = {key: key for key in requests}
+                hipvk.compile_kernels(text, emit_kernel, expressions=expressions)
+                lowered = [expressions[key] for key in requests]
+                if any(symbol not in symbols for symbol in lowered):
+                    raise ValueError('unresolved kernel name expression')
+            except ValueError as error:
+                # Raw hipcc --genco input must still declare an entry point.
+                # CMake module targets, on the other hand, can be empty.
+                if not sys.argv[1:] and str(error) == 'no __global__ kernels found':
+                    raise
+                rows.clear()
+                symbols.clear()
+                try:
+                    lowered, obj = clang_kernels(source, runtime, options, requests, directory, emit_kernel)
+                    if obj is not None:
+                        prefix = ''.join(name + '\n' for name in lowered).encode()
+                        sys.stdout.buffer.write(prefix + obj)
+                        return 0
+                except (ValueError, subprocess.CalledProcessError):
+                    # Keep the translator's more specific error alongside
+                    # the Clang diagnostic, without dumping a header tree.
+                    if '\n' not in str(error):
+                        print(f'hipvk: {error}', file=sys.stderr)
+                    raise
+                except ImportError as exc:
+                    raise ValueError(f'{error} (Clang backend unavailable: {exc})') from exc
         bounded = any(limit for _, limit, _ in rows)
         lines = lowered + ['AURORA_HIP_7' if bounded else 'AURORA_HIP_6']
         for metadata, limit, code in rows:
@@ -81,9 +207,12 @@ def main():
             lines.append(f'{metadata} {code}')
         # Publish only complete bundles. A later kernel can still fail.
         sys.stdout.write('\n'.join(lines) + '\n')
-    except (OSError, ValueError) as exc:
+    except (ValueError, subprocess.CalledProcessError) as exc:
         print(f'hiprtc-compile: {exc}', file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f'hiprtc-compile: {exc}', file=sys.stderr)
+        return 2
     return 0
 
 

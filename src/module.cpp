@@ -28,6 +28,7 @@ struct ihipFunction_t {
 };
 struct ihipModule_t {
     hipLibrary_t owner{};
+    bool invalidImage{};
     std::map<std::string, ihipFunction_t> functions;
 };
 
@@ -71,8 +72,7 @@ bool parse(std::istream& in, ihipModule_t& module) {
             return false;
         if (layout == "-")
             layout.clear();
-        else if (layout.find_first_not_of("ps") != std::string::npos ||
-                 layout.find('p') == std::string::npos)
+        else if (layout.find_first_not_of("psbwhq") != std::string::npos)
             return false;
         auto [it, inserted] = module.functions.try_emplace(name);
         if (!inserted)
@@ -106,10 +106,16 @@ bool parse(std::istream& in, ihipModule_t& module) {
     }
     return in.eof() && !in.bad();
 }
-hipError_t load(hipModule_t* module, std::istream& input, hipLibrary_t* library = nullptr) {
+hipError_t load(hipModule_t* module, std::istream& input, hipLibrary_t* library = nullptr,
+                bool lazy = false) {
     auto image = std::make_unique<ihipModule_t>();
-    if (!parse(input, *image))
-        return library ? hipErrorInvalidValue : hipErrorInvalidImage;
+    if (!parse(input, *image)) {
+        if (!lazy) return library ? hipErrorInvalidValue : hipErrorInvalidImage;
+        // HIP defers an invalid in-memory library image to first use. Do
+        // not publish any functions from a partially parsed image.
+        image->functions.clear();
+        image->invalidImage = true;
+    }
     const auto handle = aurora::newHandle<hipModule_t>();
     // Allocate the index before publication. Merging prepared map nodes
     // cannot leave partially registered functions on allocation failure.
@@ -353,10 +359,26 @@ hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFuncti
             *value = info.maxDynamicSharedSizeBytes;
             break;
         case HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:
+        case HIP_FUNC_ATTRIBUTE_CACHE_MODE_CA:
+        case HIP_FUNC_ATTRIBUTE_NUM_REGS:
+            // Vulkan does not expose register allocation or a cache mode.
+            // Match the zero defaults returned by hipFuncGetAttributes.
             *value = 0;
             break;
-        default:
+        case HIP_FUNC_ATTRIBUTE_BINARY_VERSION:
+        case HIP_FUNC_ATTRIBUTE_PTX_VERSION: {
+            // As in the HIP device API, expose the execution target's
+            // compute capability in both version fields.
+            int major{}, minor{};
+            if (auto rc = hipDeviceComputeCapability(&major, &minor, 0)) return rc;
+            *value = major * 10 + minor;
+            break;
+        }
+        case HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:
+        case HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
             return hipErrorNotSupported;
+        default:
+            return hipErrorInvalidValue;
         }
         return hipSuccess;
     });
@@ -389,15 +411,28 @@ hipError_t hipModuleGetGlobal(hipDeviceptr_t* address, size_t* bytes, hipModule_
 }
 
 namespace {
-size_t parameterOffset(size_t offset, bool pointer) {
-    const size_t alignment = pointer ? alignof(void*) : alignof(uint32_t);
+// Shader scalars occupy whole words. The host API instead uses the
+// argument's natural size and alignment, including in packed launches.
+size_t parameterSize(char kind) {
+    switch (kind) {
+    case 'p': return sizeof(void*);
+    case 'b': return 1;
+    case 'w':
+    case 'h': return 2;
+    case 's': return 4;
+    case 'q': return 8;
+    default: return 0;
+    }
+}
+size_t parameterOffset(size_t offset, char kind) {
+    const size_t alignment = parameterSize(kind);
     return (offset + alignment - 1) & ~(alignment - 1);
 }
-size_t parameterSize(bool pointer) { return pointer ? sizeof(void*) : sizeof(uint32_t); }
 } // namespace
 
 hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra,
                                    std::vector<const void*>& pointers, std::vector<uint32_t>& scalars) {
+    if (std::strcmp(layout, "-") == 0) ++layout;
     if ((args && extra) || (!args && !extra && *layout)) return hipErrorInvalidValue;
     const unsigned char* buffer = nullptr;
     size_t size = 0, offset = 0;
@@ -418,11 +453,11 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
             return hipErrorInvalidValue;
     }
     for (size_t i = 0; layout[i]; ++i) {
-        const bool pointer = layout[i] == 'p';
+        const size_t bytes = parameterSize(layout[i]);
+        if (!bytes) return hipErrorInvalidValue;
         const void* address;
         if (buffer) {
-            const size_t bytes = parameterSize(pointer);
-            offset = parameterOffset(offset, pointer);
+            offset = parameterOffset(offset, layout[i]);
             if (offset > size || bytes > size - offset)
                 return hipErrorInvalidValue;
             address = buffer + offset;
@@ -432,14 +467,14 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
             if (!address)
                 return hipErrorInvalidValue;
         }
-        if (pointer) {
+        if (layout[i] == 'p') {
             const void* ptr;
             std::memcpy(&ptr, address, sizeof(ptr));
             pointers.push_back(ptr);
         } else {
-            uint32_t bits;
-            std::memcpy(&bits, address, sizeof(bits));
-            scalars.push_back(bits);
+            const auto first = scalars.size();
+            scalars.resize(first + (bytes + 3) / 4, 0);
+            std::memcpy(scalars.data() + first, address, bytes);
         }
     }
     return hipSuccess;
@@ -518,7 +553,7 @@ hipError_t hipLibraryLoadData(hipLibrary_t* library, const void* code, hipJitOpt
         if (!library || !code) return hipErrorInvalidValue;
         if (jitCount || options) return hipErrorNotSupported;
         std::istringstream input(static_cast<const char*>(code));
-        return load(nullptr, input, library);
+        return load(nullptr, input, library, true);
     });
 }
 
@@ -552,12 +587,14 @@ hipError_t hipLibraryGetModule(hipModule_t* out, hipLibrary_t library) {
     std::lock_guard guard(mutex);
     auto it = libraries.find(library);
     if (it == libraries.end()) return aurora::recordError(hipErrorInvalidResourceHandle);
+    if (modules.at(it->second)->invalidImage) return aurora::recordError(hipErrorInvalidImage);
     *out = it->second;
     return hipSuccess;
 }
 
 hipError_t hipLibraryGetKernelCount(unsigned* count, hipLibrary_t library) {
     hipModule_t module{};
+    if (!count) return aurora::recordError(hipErrorInvalidValue);
     if (auto rc = hipLibraryGetModule(&module, library)) return rc;
     return hipModuleGetFunctionCount(count, module);
 }
@@ -568,7 +605,9 @@ hipError_t hipLibraryGetKernel(hipKernel_t* out, hipLibrary_t library, const cha
         std::lock_guard guard(mutex);
         auto it = libraries.find(library);
         if (it == libraries.end()) return hipErrorInvalidResourceHandle;
-        const auto& table = modules.at(it->second)->functions;
+        const auto& image = *modules.at(it->second);
+        if (image.invalidImage) return hipErrorInvalidImage;
+        const auto& table = image.functions;
         auto k = table.find(name);
         if (k == table.end()) return hipErrorNotFound;
         *out = k->second.kernel;
@@ -581,7 +620,9 @@ hipError_t hipLibraryEnumerateKernels(hipKernel_t* out, unsigned count, hipLibra
     std::lock_guard guard(mutex);
     auto it = libraries.find(library);
     if (it == libraries.end()) return aurora::recordError(hipErrorInvalidResourceHandle);
-    enumerate(*modules.at(it->second), out, count, &ihipFunction_t::kernel);
+    const auto& image = *modules.at(it->second);
+    if (image.invalidImage) return aurora::recordError(hipErrorInvalidImage);
+    enumerate(image, out, count, &ihipFunction_t::kernel);
     return hipSuccess;
 }
 
@@ -617,6 +658,18 @@ hipError_t hipKernelGetAttribute(int* value, hipFunction_attribute attr, hipKern
     if (device) return aurora::recordError(hipErrorInvalidDevice);
     hipFunction_t fn{};
     if (auto rc = hipKernelGetFunction(&fn, kernel)) return rc;
+    if (value && attr == HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
+        // The library API queries device capacity remaining after the
+        // kernel's static reservation, even with no extern shared arrays.
+        int used{};
+        if (auto rc = hipFuncGetAttribute(&used, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn))
+            return rc;
+        int available{};
+        if (auto rc = hipDeviceGetAttribute(&available, hipDeviceAttributeMaxSharedMemoryPerBlock,
+                                            device)) return rc;
+        *value = std::max(0, available - used);
+        return hipSuccess;
+    }
     return hipFuncGetAttribute(value, attr, fn);
 }
 hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offset, size_t* size) {
@@ -628,17 +681,27 @@ hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offse
     if (index >= layout.size()) return aurora::recordError(hipErrorInvalidValue);
     size_t position = 0;
     for (size_t i = 0; i < index; ++i) {
-        bool pointer = layout[i] == 'p';
-        position = parameterOffset(position, pointer) + parameterSize(pointer);
+        position = parameterOffset(position, layout[i]) + parameterSize(layout[i]);
     }
-    *offset = parameterOffset(position, layout[index] == 'p');
-    if (size) *size = parameterSize(layout[index] == 'p');
+    *offset = parameterOffset(position, layout[index]);
+    if (size) *size = parameterSize(layout[index]);
     return hipSuccess;
 }
 
 hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra) {
+    // Grid and block dimensions outside the HIP device limits are bad
+    // arguments. A tighter per-kernel launch bound is a configuration error.
+    if (!handle) return aurora::recordError(hipErrorInvalidResourceHandle);
+    hipDeviceProp_t props{};
+    if (auto rc = hipGetDeviceProperties(&props, 0)) return rc;
+    if (gx > unsigned(props.maxGridSize[0]) || gy > unsigned(props.maxGridSize[1]) ||
+        gz > unsigned(props.maxGridSize[2]) || bx > unsigned(props.maxThreadsDim[0]) ||
+        by > unsigned(props.maxThreadsDim[1]) || bz > unsigned(props.maxThreadsDim[2]) ||
+        !aurora::fitsLaunchBounds({bx, by, bz}, props.maxThreadsPerBlock) ||
+        shared > props.sharedMemPerBlock)
+        return aurora::recordError(hipErrorInvalidValue);
     return moduleLaunch(handle, gx, gy, gz, bx, by, bz, shared, stream, args, extra, nullptr, nullptr);
 }
 

@@ -23,6 +23,12 @@ struct hipMemAllocationProp {
     } allocFlags;
 };
 
+enum hipMemRangeHandleType {
+    hipMemRangeHandleTypeDmaBufFd = 1,
+    hipMemRangeHandleTypeMax = 0x7fffffff
+};
+
+using hipTextureObject_t = struct __hip_texture*;
 enum hipChannelFormatKind {
     hipChannelFormatKindSigned = 0,
     hipChannelFormatKindUnsigned = 1,
@@ -72,7 +78,28 @@ using hipMipmappedArray_t = hipMipmappedArray*;
 using hipmipmappedArray = hipMipmappedArray_t;
 using hipMipmappedArray_const_t = const hipMipmappedArray*;
 
+struct hipArrayMemoryRequirements {
+    size_t alignment, size;
+};
+struct hipMemcpy3DPeerParms {
+    hipArray_t srcArray;
+    hipPos srcPos;
+    hipPitchedPtr srcPtr;
+    int srcDevice;
+    hipArray_t dstArray;
+    hipPos dstPos;
+    hipPitchedPtr dstPtr;
+    int dstDevice;
+    hipExtent extent;
+};
+
 extern "C" {
+hipError_t hipMemExportToShareableHandle(void* out, hipMemGenericAllocationHandle_t handle,
+                                         hipMemAllocationHandleType type, unsigned long long flags);
+hipError_t hipMemImportFromShareableHandle(hipMemGenericAllocationHandle_t* handle, void* osHandle,
+                                           hipMemAllocationHandleType type);
+hipError_t hipMemGetHandleForAddressRange(void* out, hipDeviceptr_t ptr, size_t size,
+                                          hipMemRangeHandleType type, unsigned long long flags);
 hipError_t hipMemGetAllocationGranularity(size_t* granularity, const hipMemAllocationProp* prop,
                                           hipMemAllocationGranularity_flags option);
 hipError_t hipMemCreate(hipMemGenericAllocationHandle_t* handle, size_t size,
@@ -104,6 +131,17 @@ hipError_t hipArrayGetInfo(hipChannelFormatDesc* desc, hipExtent* extent, unsign
                            hipArray_t array);
 hipError_t hipArrayGetDescriptor(HIP_ARRAY_DESCRIPTOR* desc, hipArray_t array);
 hipError_t hipArray3DGetDescriptor(HIP_ARRAY3D_DESCRIPTOR* desc, hipArray_t array);
+hipError_t hipMemcpyAtoH(void* dst, hipArray_t src, size_t offset, size_t bytes);
+hipError_t hipMemcpyHtoA(hipArray_t dst, size_t offset, const void* src, size_t bytes);
+hipError_t hipMemcpyAtoHAsync(void* dst, hipArray_t src, size_t offset, size_t bytes,
+                              hipStream_t stream = nullptr);
+hipError_t hipMemcpyHtoAAsync(hipArray_t dst, size_t offset, const void* src, size_t bytes,
+                              hipStream_t stream = nullptr);
+hipError_t hipMemcpyAtoD(hipDeviceptr_t dst, hipArray_t src, size_t offset, size_t bytes);
+hipError_t hipMemcpyDtoA(hipArray_t dst, size_t offset, hipDeviceptr_t src, size_t bytes);
+hipError_t hipMemcpyAtoA(hipArray_t dst, size_t dx, hipArray_t src, size_t sx, size_t bytes);
+hipError_t hipMemcpy3DPeer(hipMemcpy3DPeerParms* params);
+hipError_t hipMemcpy3DPeerAsync(hipMemcpy3DPeerParms* params, hipStream_t stream = nullptr);
 hipError_t hipMemcpyToArray(hipArray_t dst, size_t x, size_t y, const void* src, size_t count,
                             hipMemcpyKind kind);
 hipError_t hipMemcpyFromArray(void* dst, hipArray_const_t src, size_t x, size_t y, size_t count,
@@ -125,6 +163,15 @@ hipError_t hipMemcpy2DFromArrayAsync(void* dst, size_t dpitch, hipArray_const_t 
 hipError_t hipMemcpy2DArrayToArray(hipArray_t dst, size_t dx, size_t dy, hipArray_const_t src,
                                    size_t sx, size_t sy, size_t width, size_t height,
                                    hipMemcpyKind kind);
+hipError_t hipMemcpy2DArrayToArrayAsync(hipArray_t dst, size_t dx, size_t dy, hipArray_const_t src,
+                                        size_t sx, size_t sy, size_t width, size_t height,
+                                        hipMemcpyKind kind, hipStream_t stream = nullptr);
+hipError_t hipMipmappedArrayCreate(hipMipmappedArray_t* out, HIP_ARRAY3D_DESCRIPTOR* desc,
+                                   unsigned levels);
+hipError_t hipMipmappedArrayDestroy(hipMipmappedArray_t mip);
+hipError_t hipMipmappedArrayGetLevel(hipArray_t* out, hipMipmappedArray_t mip, unsigned level);
+hipError_t hipMipmappedArrayGetMemoryRequirements(hipArrayMemoryRequirements* requirements,
+                                                  hipMipmappedArray_t mip, hipDevice_t device);
 hipError_t hipMallocMipmappedArray(hipMipmappedArray_t* array, const hipChannelFormatDesc* desc,
                                    hipExtent extent, unsigned levels, unsigned flags = 0);
 hipError_t hipFreeMipmappedArray(hipMipmappedArray_t array);
@@ -133,6 +180,10 @@ hipError_t hipGetMipmappedArrayLevel(hipArray_t* array, hipMipmappedArray_const_
 }
 
 namespace aurora {
+hipError_t synchronizeVmm();
+hipError_t freeVmm(void* ptr);
+hipError_t unregisterVmm(void* ptr);
+hipError_t resolveDriverArrayCopy(hipMemcpy3DParms& params);
 hipError_t resolveArrayCopy(hipMemcpy3DParms& params);
 hipError_t resolveVmm(const void*& ptr, size_t bytes, bool write);
 inline hipError_t resolveVmm(void*& ptr, size_t bytes, bool write) {
