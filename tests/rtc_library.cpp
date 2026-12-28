@@ -55,6 +55,17 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     hipFunction_t other{};
     OK(hipModuleGetFunction(&other, module, "blend"));
     CHECK(!std::strcmp(hipKernelNameRef(other), "blend"));
+    unsigned total{};
+    OK(hipModuleGetFunctionCount(&total, module));
+    CHECK(total == 2);
+    hipFunction_t entries[2]{};
+    OK(hipModuleEnumerateFunctions(entries, total, module));
+    hipFunction_t enumerated{};
+    for (auto entry : entries) {
+        CHECK(entry && hipKernelNameRef(entry));
+        if (!std::strcmp(hipKernelNameRef(entry), "blend")) enumerated = entry;
+    }
+    CHECK(enumerated && entries[0] != entries[1]);
     float *x, *y;
     OK(hipMallocManaged(&x, 128 * sizeof(float)));
     OK(hipMallocManaged(&y, 128 * sizeof(float)));
@@ -73,7 +84,7 @@ extern "C" __global__ void reset(float* y) { y[threadIdx.x] = 0.f; }
     size_t size = packed.size();
     void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, packed.data(),
                      HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
-    OK(hipModuleLaunchKernel(fn, 4,1,1, 32,1,1, 0, nullptr, nullptr, extra));
+    OK(hipModuleLaunchKernel(enumerated, 4,1,1, 32,1,1, 0, nullptr, nullptr, extra));
     OK(hipDeviceSynchronize());
     for (int i = 0; i < 128; ++i) CHECK(y[i] == 5.f - .5f * i);
 #ifndef __HIP_PLATFORM_AMD__

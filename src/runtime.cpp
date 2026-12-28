@@ -137,6 +137,11 @@ struct GraphView {
     std::vector<hipGraphNode_t> inherited;
     hipGraph_t parent;
     std::vector<hipGraphNode_t> nodes;
+    // Embedded handles are created on demand. Clones get their own
+    // handles even when the underlying command snapshots are shared.
+    hipGraph_t owner{};
+    hipGraphNode_t ownerNode{};
+    std::map<hipGraphNode_t, hipGraph_t> embedded;
     explicit GraphView(std::shared_ptr<Graph> g, hipGraph_t origin = nullptr,
                        std::vector<hipGraphNode_t> ids = {})
         : data(std::move(g)), inherited(std::move(ids)), parent(origin), nodes(data->commands.size()) {
@@ -187,6 +192,17 @@ struct Runtime {
     uint64_t nextAllocation{};
     std::map<hipGraph_t, GraphView> graphs;
     std::map<hipGraphExec_t, Executable> executables;
+    void retireGraph(hipGraph_t graph) {
+        auto it = graphs.find(graph);
+        for (auto [node, child] : it->second.embedded) retireGraph(child);
+        graphs.erase(it);
+    }
+    void retireChild(GraphView& view, hipGraphNode_t node) {
+        auto it = view.embedded.find(node);
+        if (it == view.embedded.end()) return;
+        retireGraph(it->second);
+        view.embedded.erase(it);
+    }
     // Map values have stable addresses. A capture into an existing graph
     // retains its original view until the capture commits or rolls back.
     GraphView* capture{};
@@ -567,6 +583,13 @@ hipError_t hipCtxGetCurrent(hipCtx_t* ctx) {
     *ctx = &primaryContext;
     return hipSuccess;
 }
+// Early local clients linked the C++ spelling before the context getter
+// joined the rest of the public driver API in the C linkage block.
+extern "C" hipError_t legacyCtxGetCurrent(hipCtx_t*) asm("_Z16hipCtxGetCurrentPP9ihipCtx_t");
+hipError_t legacyCtxGetCurrent(hipCtx_t* ctx) { return hipCtxGetCurrent(ctx); }
+hipError_t hipCtxGetDevice(hipDevice_t* device) { return hipGetDevice(device); }
+hipError_t hipCtxSynchronize() { return hipDeviceSynchronize(); }
+
 hipError_t hipGetDevice(int* device) {
     if (!device)
         return record(hipErrorInvalidValue);
@@ -1882,6 +1905,7 @@ static hipError_t beginCapture(hipStream_t stream, hipStreamCaptureMode mode,
             auto it = r.graphs.find(graph);
             if (it == r.graphs.end()) return hipErrorInvalidValue;
             if (auto rc = mergeDependencies(it->second, parents, deps, count)) return rc;
+            if (it->second.owner) return hipErrorNotSupported;
             r.beforeCapture = std::make_unique<GraphView>(it->second);
         } else {
             graph = aurora::newHandle<hipGraph_t>();
@@ -1972,8 +1996,12 @@ hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* graph) {
         r.frontier.clear();
         auto previous = std::move(r.beforeCapture);
         if (r.invalidated) {
-            if (previous) r.graphs.at(handle) = std::move(*previous);
-            else r.graphs.erase(handle);
+            if (previous) {
+                auto& view = r.graphs.at(handle);
+                for (auto [node, child] : view.embedded)
+                    if (!previous->embedded.count(node)) r.retireGraph(child);
+                view = std::move(*previous);
+            } else r.retireGraph(handle);
             return hipErrorStreamCaptureInvalidated;
         }
         *graph = handle;
@@ -2116,6 +2144,23 @@ hipError_t rebuildInputs(Graph& next) {
     return hipSuccess;
 }
 
+// Publish an embedded edit from the root down only after every ancestor
+// has a valid replacement. Never mutate a snapshot held by an executable.
+hipError_t publishEdit(Runtime& r, GraphView& view, std::shared_ptr<Graph> next) {
+    if (view.owner) {
+        auto& parent = r.graphs.at(view.owner);
+        if (&parent == r.capture) return r.invalidate();
+        auto updated = std::make_shared<Graph>(*parent.data);
+        auto& child = updated->commands[parent.index(view.ownerNode)];
+        child.child = next;
+        child.refs.assign(next->allocations.begin(), next->allocations.end());
+        if (auto rc = rebuildInputs(*updated)) return rc;
+        if (auto rc = publishEdit(r, parent, std::move(updated))) return rc;
+    }
+    view.data = std::move(next);
+    return hipSuccess;
+}
+
 hipError_t rebuildEdges(Graph& next, const std::set<std::pair<size_t, size_t>>& edges) {
     next.edges.clear();
     next.roots.clear();
@@ -2166,8 +2211,7 @@ hipError_t editEdges(hipGraph_t graph, const hipGraphNode_t* from,
         }
         auto next = std::make_shared<Graph>(*view.data);
         if (auto rc = rebuildEdges(*next, edges)) return rc;
-        view.data = std::move(next);
-        return hipSuccess;
+        return publishEdit(r, view, std::move(next));
     });
 }
 
@@ -2210,9 +2254,10 @@ hipError_t hipGraphDestroyNode(hipGraphNode_t node) {
                 if (a != i && b != i) edges.emplace(b - (b > i), a - (a > i));
             if (auto rc = rebuildEdges(*next, edges)) return rc;
             if (auto rc = rebuildInputs(*next)) return rc;
+            if (auto rc = publishEdit(r, view, std::move(next))) return rc;
+            r.retireChild(view, node);
             view.nodes.erase(view.nodes.begin() + i);
             if (i < view.inherited.size()) view.inherited.erase(view.inherited.begin() + i);
-            view.data = std::move(next);
             return hipSuccess;
         }
         return hipErrorInvalidValue;
@@ -2419,8 +2464,8 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
             if (old != view.data->allocations.end() && old->second != id)
                 return hipErrorInvalidDevicePointer;
         }
-        if (view.data.use_count() != 1) view.data = std::make_shared<Graph>(*view.data);
-        auto& g = *view.data;
+        auto next = view.owner || !view.data.unique() ? std::make_shared<Graph>(*view.data) : view.data;
+        auto& g = *next;
         size_t index = view.nodes.size();
         auto handle = aurora::newHandle<hipGraphNode_t>();
         // Grow before committing any indices, including when allocation fails.
@@ -2429,11 +2474,12 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
         if (g.edges.capacity() - g.edges.size() < count)
             g.edges.reserve(g.edges.size() * 2 + count);
         g.commands.push_back(std::move(command));
-        view.nodes.push_back(handle);
         if (!count) g.roots.push_back(index);
         for (size_t parent : parents) g.edges.emplace_back(parent, index);
         g.allocations.merge(inputs.allocations);
         g.events.merge(inputs.events);
+        if (auto rc = publishEdit(r, view, std::move(next))) return rc;
+        view.nodes.push_back(handle);
         *out = handle;
         return hipSuccess;
     });
@@ -2513,7 +2559,11 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             next->commands[i] = std::move(command);
             if (auto rc = rebuildInputs(*next)) return rc;
             if (target) target->data = std::move(next);
-            else view.data = std::move(next);
+            else {
+                if (&view == r.capture && view.embedded.count(node)) return r.invalidate();
+                if (auto rc = publishEdit(r, view, std::move(next))) return rc;
+                r.retireChild(view, node);
+            }
             return hipSuccess;
         }
         return hipErrorInvalidValue;
@@ -2749,6 +2799,35 @@ hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                       [](Runtime&, Graph&, Command&) { return hipSuccess; });
 }
 
+hipError_t hipGraphChildGraphNodeGetGraph(hipGraphNode_t node, hipGraph_t* graph) {
+    if (!graph) return record(hipErrorInvalidValue);
+    return locked([&](Runtime& r) {
+        for (auto& [handle, view] : r.graphs) {
+            size_t i = view.index(node);
+            if (i == SIZE_MAX) continue;
+            const auto& child = view.data->commands[i].child;
+            if (!child) return hipErrorInvalidValue;
+            auto existing = view.embedded.find(node);
+            if (existing != view.embedded.end()) {
+                *graph = existing->second;
+                return hipSuccess;
+            }
+            GraphView nested(std::make_shared<Graph>(*child));
+            nested.owner = handle;
+            nested.ownerNode = node;
+            auto id = aurora::newHandle<hipGraph_t>();
+            // Allocate both map entries before publishing either.
+            std::map<hipGraph_t, GraphView> pending;
+            pending.emplace(id, std::move(nested));
+            view.embedded.emplace(node, id);
+            r.graphs.merge(pending);
+            *graph = id;
+            return hipSuccess;
+        }
+        return hipErrorInvalidValue;
+    });
+}
+
 hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count, hipGraph_t child) {
     if (child == graph) return record(hipErrorInvalidValue);
@@ -2899,7 +2978,11 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNod
 hipError_t hipGraphDestroy(hipGraph_t graph) {
     return locked([&](Runtime& r) {
         if (r.capture && graph == r.captureGraph) return r.invalidate();
-        return r.graphs.erase(graph) ? hipSuccess : hipErrorInvalidResourceHandle;
+        auto it = r.graphs.find(graph);
+        if (it == r.graphs.end()) return hipErrorInvalidResourceHandle;
+        if (it->second.owner) return hipErrorInvalidValue;
+        r.retireGraph(graph);
+        return hipSuccess;
     });
 }
 hipError_t hipGraphExecDestroy(hipGraphExec_t exec) {

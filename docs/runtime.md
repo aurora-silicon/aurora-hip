@@ -214,7 +214,15 @@ a `size_t`, then `HIP_LAUNCH_PARAM_END`. The two pairs may be reversed.
 Pack fields in declaration order with the native alignment of a pointer
 or 32-bit scalar, as in a C struct. The runtime copies values at launch.
 
-Use `hipModuleGetFunctionCount` to count entry points. `hipFuncGetAttribute`
+Use `hipModuleGetFunctionCount` to count entry points and
+`hipModuleEnumerateFunctions` to copy up to the requested number
+of handles to a caller-owned array. Aurora iterates in symbol-name order
+and leaves unused slots untouched. Match functions by name when sharing
+code across SDKs. The [library client](../tests/rtc_library.cpp)
+enumerates the module obtained from a HIPRTC library and launches
+the selected function using a packed argument buffer.
+
+`hipFuncGetAttribute`
 reports the device thread limit, static and available dynamic shared bytes,
 and zero user constant bytes. Register counts and vendor binary details
 are unavailable.
@@ -524,6 +532,12 @@ height. The height can be zero for a single plane beginning at Z zero.
 The [driver copy test](../tests/driver_volume.cpp) checks padding and
 partial transfers with different source and destination strides.
 
+Use `hipCtxGetDevice` to query the device of the current context.
+`hipCtxSynchronize` waits for all streams on that device. These legacy
+calls are deprecated by AMD. The local AMD runtime returned
+`hipErrorNotSupported` for context synchronization, so the driver graph
+client falls back to `hipDeviceSynchronize` on that implementation.
+
 Use `hipCtxGetCurrent` to obtain the runtime's single primary context for
 `hipDrvGraphAddMemcpyNode` and `hipDrvGraphExecMemcpyNodeSetParams`.
 There is no context switching. Graph copies use the alignment and
@@ -532,6 +546,25 @@ uses `hipDrvGraphMemcpyNodeSetParams` before instantiation, edits the
 executable and reads back the original region with
 `hipDrvGraphMemcpyNodeGetParams`. The getter reports normalized slice
 heights and represents default device copies with two device pointers.
+
+### Inspecting and editing embedded graphs
+
+`hipGraphChildGraphNodeGetGraph` returns a borrowed graph owned by a
+child node. Repeated queries return the same handle. Each child receives
+an independent snapshot even if two nodes were built from the same
+source graph. Destroying the source leaves the embedded graph intact.
+
+Edits to an embedded graph propagate through its parents for future
+instantiation. Earlier executables retain their original commands and
+buffer references. Replacing or removing the child node, or destroying
+its parent, retires borrowed graph and node handles at every nested level.
+To keep a separate graph, clone it before retiring its owner. Direct
+destruction and capture into borrowed graphs are unsupported. Avoid
+editing an embedded graph while capturing into an ancestor.
+
+The [nested graph test](../tests/child_view.cpp) edits a grandchild
+fill, changes the live allocation set, then checks sibling isolation
+and alternating replays after destroying the parent.
 
 ## Building a graph explicitly
 

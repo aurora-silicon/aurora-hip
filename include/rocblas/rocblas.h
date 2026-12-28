@@ -252,6 +252,19 @@ inline rocblas_status rocblas_sspr(rocblas_handle h, rocblas_fill uplo, rocblas_
     return aurora::rocblas::status(
         hipblasSspr(aurora::rocblas::native(h), fill, n, alpha, x, ix, a));
 }
+inline rocblas_status rocblas_sspr2(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                    const float* alpha, const float* x, rocblas_int ix,
+                                    const float* y, rocblas_int iy, float* a) {
+    if (!h)
+        return rocblas_status_invalid_handle;
+    if (uplo != rocblas_fill_lower && uplo != rocblas_fill_upper)
+        return rocblas_status_invalid_value;
+    if (n < 0 || !ix || !iy)
+        return rocblas_status_invalid_size;
+    auto fill = uplo == rocblas_fill_upper ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::rocblas::status(
+        hipblasSspr2(aurora::rocblas::native(h), fill, n, alpha, x, ix, y, iy, a));
+}
 inline rocblas_status rocblas_ssyr(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
                                    const float* alpha, const float* x, rocblas_int ix, float* a,
                                    rocblas_int lda) {

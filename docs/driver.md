@@ -72,7 +72,8 @@ uses the packed lower band of a matrix to compute a transposed product.
 The client also checks `cublasSsbmv` with the reflected triangle and
 `cublasStbmv` and `cublasStbsv` with the original lower band.
 The packed symmetric operations `cublasSspmv` and `cublasSspr` read
-and update a single column-packed triangle. The triangular operations
+and update a single column-packed triangle. `cublasSspr2` adds the
+symmetric outer products of two input vectors. The triangular operations
 `cublasStpmv` and `cublasStpsv` multiply and solve in place using packed
 storage.
 The [CUDA test](../tests/cuda.cu) creates and selects a private memory
@@ -80,7 +81,9 @@ pool, uses `cudaMallocAsync` and `cudaFreeAsync`, then trims and destroys
 the pool.
 The CUDA client checks `cudaStreamGetCaptureInfo_v2`, updates the next
 dependencies with `cudaStreamUpdateCaptureDependencies` and replays its
-captured kernel. CUDA captures can also be inspected with `cudaGraphDebugDotPrint`.
+captured kernel through an embedded graph. `cudaGraphChildGraphNodeGetGraph`
+returns the borrowed graph after the original capture is destroyed.
+CUDA captures can also be inspected with `cudaGraphDebugDotPrint`.
 
 The same kernel subset and execution limits apply to both file types.
 Device properties expose the fields implemented by Aurora. Diagnostic

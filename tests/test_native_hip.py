@@ -95,6 +95,8 @@ def main():
             ('tests/float_exchange.hip', []),
             ('tests/shared_tile.hip', []), ('tests/capture_info.cpp', []),
             ('tests/packed_triangular.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/fences.hip', []), ('tests/child_view.cpp', []),
+            ('tests/packed_rank_two.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/generic_node.hip', []),
             ('tests/driver_graph.cpp', []),
             ('tests/shared_signed.hip', []), ('tests/driver_volume.cpp', []),

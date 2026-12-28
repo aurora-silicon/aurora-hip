@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_stpmv`, `rocblas_stpsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
+| Matrix and vector | `rocblas_sgbmv`, `rocblas_ssbmv`, `rocblas_sspmv`, `rocblas_sspr`, `rocblas_sspr2`, `rocblas_stbmv`, `rocblas_stbsv`, `rocblas_stpmv`, `rocblas_stpsv`, `rocblas_strmv`, `rocblas_strsv`, `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_strmm`, `rocblas_sdgmm`, `rocblas_ssymm`, `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched`, `rocblas_ssyr2k`, `rocblas_ssyr2k_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -77,7 +77,8 @@ the right with `rocblas_side_right`. Specify `rocblas_fill_upper` or
 for shapes, leading dimensions and graph replay rules.
 
 `rocblas_sspmv` multiplies by a symmetric matrix and `rocblas_sspr`
-updates it in place with a symmetric rank-one product. Both use
+updates it in place with a symmetric rank-one product. `rocblas_sspr2`
+adds both cross terms **α(xyᵀ + yxᵀ)** in place. All three use
 [column-packed triangles](blas.md#fp32-packed-symmetric-operations)
 and support signed vector increments and graph replay in either pointer mode.
 

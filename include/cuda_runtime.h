@@ -169,6 +169,10 @@ inline constexpr auto cudaGraphDebugDotFlagsMemsetNodeParams = hipGraphDebugDotF
 inline constexpr auto cudaGraphDebugDotFlagsEventNodeParams = hipGraphDebugDotFlagsEventNodeParams;
 inline constexpr auto cudaGraphDebugDotFlagsHandles = hipGraphDebugDotFlagsHandles;
 #define cudaGraphDebugDotPrint hipGraphDebugDotPrint
+#define cudaGraphCreate hipGraphCreate
+#define cudaGraphAddChildGraphNode hipGraphAddChildGraphNode
+#define cudaGraphChildGraphNodeGetGraph hipGraphChildGraphNodeGetGraph
+#define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy

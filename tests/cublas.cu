@@ -108,6 +108,11 @@ int main() {
     CHECK(cudaMemcpy(out, x, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(out[0] == 197 && out[1] == 450 && out[2] == 1027 && out[3] == 4);
 
+    CHECK(cublasSspr2(handle, CUBLAS_FILL_MODE_UPPER, 2, &one, gram, 1, gram + 2, 1, x)
+          == CUBLAS_STATUS_SUCCESS);
+    CHECK(cudaMemcpy(out, x, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(out[0] == 2381 && out[1] == 4682 && out[2] == 8963 && out[3] == 4);
+
     cublasStatus_t error = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2, 2, 3,
                                         &one, x, 2, x, 3, &zero, gram, 2);
     CHECK(error == CUBLAS_STATUS_INVALID_VALUE);

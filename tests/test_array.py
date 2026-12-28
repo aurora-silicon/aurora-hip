@@ -481,6 +481,56 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 ar.trsm(a, v)
 
+    def test_spr2_graph(self):
+        rng = np.random.default_rng(191)
+        ctx = ar._context()
+        for upper, n in itertools.product((False, True), (1, 133)):
+            with (self.subTest(upper=upper, n=n), ar.Array(n * (n + 1) // 2) as packed,
+                  ar.Array(n) as x, ar.Array(n) as y):
+                with (patch.object(ctx, 'spr2', wraps=ctx.spr2) as update,
+                      patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
+                      ar.capture() as graph):
+                    self.assertIs(ar.spr2(x, y, packed, upper=upper, alpha=-.375), packed)
+                self.addCleanup(graph.close)
+                update.assert_called_once()
+                for slot, arr in ((4, x), (6, y), (8, packed)):
+                    self.assertEqual(update.call_args.args[slot].value, arr.numpy().ctypes.data)
+                cols, rows = np.tril_indices(n) if upper else np.triu_indices(n)
+                expected = rng.normal(size=packed.shape)
+                packed.numpy()[:] = expected
+                for _ in range(3):
+                    a, b = rng.normal(size=(2, n)).astype(np.float32)
+                    x.numpy()[:] = a
+                    y.numpy()[:] = b
+                    cross = np.outer(a.astype(np.float64), b)
+                    expected -= .375 * (cross + cross.T)[rows, cols]
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_allclose(packed.numpy(), expected, atol=2.e-6, rtol=2.e-6)
+                    np.testing.assert_array_equal(x.numpy(), a)
+                    np.testing.assert_array_equal(y.numpy(), b)
+                graph.close()
+                # Both read-only operands may reference the same vector.
+                ar.spr2(x, x, packed, upper=upper, alpha=.5)
+                ar.synchronize()
+                expected += np.outer(a.astype(np.float64), a)[rows, cols]
+                np.testing.assert_allclose(packed.numpy(), expected, atol=2.e-6, rtol=2.e-6)
+
+    def test_spr2_invalid(self):
+        with (ar.Array(3) as x, ar.Array(3) as y, ar.Array(6) as packed, ar.Array(1) as one,
+              ar.Array((1, 3)) as row, ar.Array((2, 3)) as matrix, ar.Array(1) as other,
+              ar.Array(3, np.int32) as integer, ar.Array(6, np.float16) as half):
+            for args in ((x, one, packed), (row, row, packed), (x, y, matrix),
+                         (x, y, one), (one, other, one), (one, other, other)):
+                with self.assertRaises(ValueError):
+                    ar.spr2(*args)
+            for args in ((integer, y, packed), (x, integer, packed), (x, y, half)):
+                with self.assertRaises(TypeError):
+                    ar.spr2(*args)
+            y.close()
+            with self.assertRaisesRegex(RuntimeError, 'closed'):
+                ar.spr2(x, y, packed)
+
     def test_packed_symmetric_graph(self):
         rng = np.random.default_rng(818)
         ctx = ar._context()

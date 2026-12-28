@@ -1037,6 +1037,68 @@ class Frontend(unittest.TestCase):
         self.assertIn('subgroupAll(bool(uint(v_bits.y) == 0u))', code)
         self.assertRegex(host, r'false, 11u, 0u,\s*0u, 0u\);')
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_memory_fences(self, compile_shader):
+        source = (Path(__file__).parent / 'fences.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            hipvk.translate(source, validate=validate)
+            block, device = [call.args[0] for call in compile_shader.call_args_list]
+            self.assertEqual(block.count('groupMemoryBarrier();'), 2)
+            self.assertEqual(block.count('barrier();'), 1)
+            self.assertNotIn('hipvk_device_fence', block)
+            self.assertEqual(device.count('hipvk_device_fence();'), 2)
+            self.assertEqual(device.count('memoryBarrierBuffer();'), 1)
+            self.assertEqual(device.count('memoryBarrierShared();'), 1)
+            self.assertNotIn('barrier();', device)
+            self.assertEqual(device.count('coherent buffer'), 3)
+        args = hipvk.arguments('const unsigned* in, unsigned* out')
+        code, info = hipvk.shader(args, 'if (in[0] != 0u) __threadfence();')
+        self.assertIn('coherent readonly buffer', code)
+        self.assertEqual((info.static_bytes, info.dynamic, info.subgroup_ops), (0, False, 0))
+        plain, _ = hipvk.shader(args, 'out[0] = in[0];')
+        self.assertNotIn('coherent', plain)
+        self.assertNotIn('memoryBarrier', plain)
+
+    def test_fence_spirv(self):
+        # Check actual scope and storage-class operands independently of
+        # compiler-assigned IDs. A fence alone must never rendezvous lanes.
+        args = hipvk.arguments('unsigned* out')
+        for fence in ('__threadfence_block', '__threadfence'):
+            code, _ = hipvk.shader(args, f'out[0] = 1u; {fence}();')
+            words = hipvk.compile_shader(code)
+            constants, barriers = {}, []
+            pos = 5
+            while pos < len(words):
+                length, op = words[pos] >> 16, words[pos] & 0xffff
+                self.assertGreater(length, 0)
+                self.assertNotEqual(op, 224)  # OpControlBarrier
+                if op == 43:  # OpConstant
+                    constants[words[pos + 2]] = words[pos + 3]
+                if op == 225:  # OpMemoryBarrier
+                    barriers.append((constants[words[pos + 1]], constants[words[pos + 2]]))
+                pos += length
+            # Scope Device=1, Workgroup=2. Require AcquireRelease (8)
+            # for UniformMemory (0x40, SSBOs) and WorkgroupMemory (0x100).
+            scope = 2 if fence == '__threadfence_block' else 1
+            self.assertTrue(any(s == scope and (bits & 0x48) == 0x48
+                                for s, bits in barriers), (fence, barriers))
+            self.assertTrue(any(s in (scope, 2) and (bits & 0x108) == 0x108
+                                for s, bits in barriers), (fence, barriers))
+
+    def test_memory_fence_rejections(self):
+        args = hipvk.arguments('unsigned* out')
+        for name in ('__threadfence_block', '__threadfence'):
+            for params in ('1', '0, 2'):
+                with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'no arguments'):
+                    hipvk.shader(args, f'{name}({params});')
+            with self.assertRaisesRegex(ValueError, 'requires a call'):
+                hipvk.shader(args, name + ';')
+            with self.assertRaisesRegex(ValueError, 'barriers'):
+                hipvk.lower_helper('f', 'int', [], name + '(); return 1;', {})
+        with self.assertRaisesRegex(ValueError, '__threadfence_system'):
+            hipvk.shader(args, '__threadfence_system();')
+
     def test_block_votes(self):
         source = (Path(__file__).parent / 'block_vote.hip').read_text()
         kernels = []

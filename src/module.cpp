@@ -187,6 +187,26 @@ hipError_t hipModuleGetFunctionCount(unsigned* count, hipModule_t module) {
     return hipSuccess;
 }
 
+// Both entry point APIs return the stable handles installed by load().
+// Keep the module locked until the last handle has been copied.
+template<class T>
+static void enumerate(const ihipModule_t& module, T* out, unsigned count, T ihipFunction_t::*field) {
+    for (const auto& entry : module.functions) {
+        if (!count) break;
+        *out++ = entry.second.*field;
+        --count;
+    }
+}
+
+hipError_t hipModuleEnumerateFunctions(hipFunction_t* out, unsigned count, hipModule_t module) {
+    if (!out && count) return aurora::recordError(hipErrorInvalidValue);
+    std::lock_guard guard(mutex);
+    auto it = modules.find(module);
+    if (it == modules.end()) return aurora::recordError(hipErrorInvalidResourceHandle);
+    enumerate(*it->second, out, count, &ihipFunction_t::handle);
+    return hipSuccess;
+}
+
 hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFunction_t function) {
     return api([&] {
         if (!value)
@@ -405,11 +425,7 @@ hipError_t hipLibraryEnumerateKernels(hipKernel_t* out, unsigned count, hipLibra
     std::lock_guard guard(mutex);
     auto it = libraries.find(library);
     if (it == libraries.end()) return aurora::recordError(hipErrorInvalidResourceHandle);
-    for (const auto& entry : modules.at(it->second)->functions) {
-        if (!count) break;
-        *out++ = entry.second.kernel;
-        --count;
-    }
+    enumerate(*modules.at(it->second), out, count, &ihipFunction_t::kernel);
     return hipSuccess;
 }
 

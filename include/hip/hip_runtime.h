@@ -348,7 +348,6 @@ struct hipPointerAttribute_t {
 };
 using hipDevice_t = int;
 using hipCtx_t = struct ihipCtx_t*;
-hipError_t hipCtxGetCurrent(hipCtx_t* ctx);
 enum hipDeviceAttribute_t {
     hipDeviceAttributeCanMapHostMemory = 3,
     hipDeviceAttributeIntegrated = 16,
@@ -454,6 +453,7 @@ hipError_t hipGraphEventWaitNodeSetEvent(hipGraphNode_t node, hipEvent_t event);
 hipError_t hipGraphExecEventWaitNodeSetEvent(hipGraphExec_t exec, hipGraphNode_t node, hipEvent_t event);
 hipError_t hipGraphAddEmptyNode(hipGraphNode_t* node, hipGraph_t graph,
                                 const hipGraphNode_t* deps, size_t count);
+hipError_t hipGraphChildGraphNodeGetGraph(hipGraphNode_t node, hipGraph_t* graph);
 hipError_t hipGraphAddChildGraphNode(hipGraphNode_t* node, hipGraph_t graph,
                                      const hipGraphNode_t* deps, size_t count, hipGraph_t child);
 hipError_t hipGraphAddMemcpyNode1D(hipGraphNode_t* node, hipGraph_t graph,
@@ -517,6 +517,7 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image);
 hipError_t hipModuleLoad(hipModule_t* module, const char* path);
 hipError_t hipModuleUnload(hipModule_t module);
 hipError_t hipModuleGetFunctionCount(unsigned* count, hipModule_t module);
+hipError_t hipModuleEnumerateFunctions(hipFunction_t* functions, unsigned count, hipModule_t module);
 hipError_t hipFuncGetAttribute(int* value, hipFunction_attribute attr, hipFunction_t function);
 hipError_t hipModuleGetFunction(hipFunction_t* func, hipModule_t module, const char* name);
 hipError_t hipModuleLaunchKernel(hipFunction_t func, unsigned gx, unsigned gy, unsigned gz,
@@ -526,6 +527,9 @@ hipError_t hipInit(unsigned flags);
 int auroraHasHalf();
 hipError_t hipGetDeviceCount(int* count);
 hipError_t hipDeviceGet(hipDevice_t* device, int ordinal);
+hipError_t hipCtxGetCurrent(hipCtx_t* ctx);
+hipError_t hipCtxGetDevice(hipDevice_t* device);
+hipError_t hipCtxSynchronize();
 hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device);
 hipError_t hipDeviceGetLuid(char* luid, unsigned* deviceNodeMask, hipDevice_t device);
 hipError_t hipDeviceGetName(char* name, int len, hipDevice_t device);

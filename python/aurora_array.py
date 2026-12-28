@@ -112,6 +112,7 @@ class _Context:
                           _P, _I, _P, _I, _FP, _P, _I)
         self.symv = _bind(blas, 'hipblasSsymv', _P, _I, _I, *mv)
         self.spmv = _bind(blas, 'hipblasSspmv', _P, _I, _I, _FP, _P, _P, _I, _FP, _P, _I)
+        self.spr2 = _bind(blas, 'hipblasSspr2', _P, _I, _I, _FP, _P, _I, _P, _I, _P)
         self.spr = _bind(blas, 'hipblasSspr', _P, _I, _I, _FP, _P, _I, _P)
         self.sbmv = _bind(blas, 'hipblasSsbmv', _P, _I, _I, _I, *mv)
         stride = c.c_longlong
@@ -475,6 +476,21 @@ def spr(x, out, *, upper=False, alpha=1):
     n = _packed_order(matrix, src)
     ctx = _context()
     ctx.spr(ctx.handle, 121 if upper else 122, n, c.byref(_F(alpha)), src.ptr, 1, matrix.ptr)
+    return out
+
+
+def spr2(x, y, out, *, upper=False, alpha=1):
+    """Add alpha * (outer(x, y) + outer(y, x)) to a column-packed symmetric triangle."""
+    a, b = _vectors(x, y)
+    matrix = _storage(out)
+    if matrix.dtype != np.float32:
+        raise TypeError('expected float32 packed output')
+    if matrix is a or matrix is b:
+        raise ValueError('packed output must be distinct from inputs')
+    n = _packed_order(matrix, a)
+    ctx = _context()
+    ctx.spr2(ctx.handle, 121 if upper else 122, n, c.byref(_F(alpha)),
+             a.ptr, 1, b.ptr, 1, matrix.ptr)
     return out
 
 

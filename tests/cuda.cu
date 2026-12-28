@@ -56,8 +56,16 @@ int main() {
     CHECK(cudaStreamEndCapture(stream, &graph));
     if (graph != live) return 4;
     cudaGraphExec_t exec{};
-    CHECK(cudaGraphInstantiate(&exec, graph));
+    cudaGraph_t parent{}, embedded{};
+    cudaGraphNode_t child{};
+    CHECK(cudaGraphCreate(&parent, 0));
+    CHECK(cudaGraphAddChildGraphNode(&child, parent, nullptr, 0, graph));
     CHECK(cudaGraphDestroy(graph));
+    CHECK(cudaGraphChildGraphNodeGetGraph(child, &embedded));
+    CHECK(cudaGraphGetNodes(embedded, nullptr, &count));
+    if (count != 1) return 5;
+    CHECK(cudaGraphInstantiate(&exec, parent));
+    CHECK(cudaGraphDestroy(parent));
     CHECK(cudaGraphLaunch(exec, stream));
     CHECK(cudaEventRecord(ready, stream));
     CHECK(cudaEventSynchronize(ready));

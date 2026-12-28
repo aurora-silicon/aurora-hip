@@ -91,6 +91,15 @@ inline cublasStatus_t cublasSspmv(cublasHandle_t h, cublasFillMode_t uplo, int n
     return aurora::cublas::status(hipblasSspmv(h, fill, n, alpha, ap, x, incx, beta, y, incy));
 }
 
+inline cublasStatus_t cublasSspr2(cublasHandle_t h, cublasFillMode_t uplo, int n,
+                                  const float* alpha, const float* x, int incx,
+                                  const float* y, int incy, float* ap) {
+    if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    auto fill = uplo == CUBLAS_FILL_MODE_UPPER ? HIPBLAS_FILL_MODE_UPPER : HIPBLAS_FILL_MODE_LOWER;
+    return aurora::cublas::status(hipblasSspr2(h, fill, n, alpha, x, incx, y, incy, ap));
+}
+
 inline cublasStatus_t cublasSspr(cublasHandle_t h, cublasFillMode_t uplo, int n,
                                  const float* alpha, const float* x, int incx, float* ap) {
     if (uplo != CUBLAS_FILL_MODE_UPPER && uplo != CUBLAS_FILL_MODE_LOWER)

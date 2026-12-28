@@ -467,6 +467,39 @@ unsigned view initializes the bits. The [shared atomic test](../tests/shared_ato
 checks the old values returned to 128 contending threads and the totals
 read through a second alias.
 
+## Memory fences
+
+Use `__threadfence_block()` to order a calling thread’s shared-memory
+and storage-buffer accesses within its block. It emits GLSL
+`groupMemoryBarrier()`. Use `__threadfence()` for storage-buffer
+ordering across blocks on the same device. It emits
+`memoryBarrierBuffer()` and `memoryBarrierShared()`. Shared storage
+remains private to the block. Kernels using either call declare their
+storage buffers `coherent`.
+
+A fence does not wait for other threads. Pair it with synchronization
+when another thread consumes the data. For example, threads in a block
+can publish global writes before a rendezvous and read their peers’
+values afterward.
+
+```cpp
+stage[base + lane] = lane;
+__threadfence_block();
+__syncthreads();
+__threadfence_block();
+out[base + lane] = stage[base + peer];
+```
+
+The [fence test](../tests/fences.hip) also uses an atomic counter to
+identify the last publishing block. Only that block reads the completed
+entries. No block spins while waiting for unscheduled work.
+
+These kernel-only intrinsics provide Vulkan acquire-release memory
+barriers for the indicated storage classes. The backend does not
+guarantee a single sequentially consistent order across all fences.
+It rejects `__threadfence_system()`. For host reads, complete the
+work with a stream or device synchronization or a synchronous copy.
+
 ## Block-wide votes
 
 Each thread supplies an integer predicate. Zero is false and every

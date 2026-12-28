@@ -343,6 +343,13 @@ ATOMICS = {
     'atomicAnd': 'atomicAnd', 'atomicOr': 'atomicOr', 'atomicXor': 'atomicXor',
     'atomicExch': 'atomicExchange', 'atomicCAS': 'atomicCompSwap',
 }
+# Keep the two device-scope memory classes in one call so a conditional
+# fence never orders one class unconditionally. Neither is a rendezvous.
+FENCES = {'__threadfence_block': 'groupMemoryBarrier', '__threadfence': 'hipvk_device_fence'}
+DEVICE_FENCE = """void hipvk_device_fence() {
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+}"""
 BLOCK_VOTES = ('__syncthreads_count', '__syncthreads_and', '__syncthreads_or')
 # The predicate is a function argument, evaluated exactly once before any
 # thread can enter the vote. The final barrier protects late readers from
@@ -542,6 +549,7 @@ def clang_preamble():
         'extern __device__ const hipvk_dim threadIdx, blockIdx, blockDim, gridDim;',
         'extern __device__ const int warpSize;',
         '__device__ void __syncthreads();',
+        *(f'__device__ void {name}();' for name in FENCES),
         '__device__ float atomicAdd(float*, float);',
         '__device__ float atomicExch(float*, float);',
     ]
@@ -1466,6 +1474,14 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             continue
         elif value == 'warpSize':
             value = 'int(gl_SubgroupSize)'
+        elif value == '__threadfence_system':
+            raise ValueError('__threadfence_system cannot provide host or peer memory ordering')
+        elif value in FENCES:
+            args, pos = call_arguments(body, match.end(), value)
+            if args != ['']:
+                raise ValueError(f'{value} takes no arguments')
+            output.append(FENCES[value] + '()')
+            continue
         elif value == '__syncthreads':
             value = 'barrier'
         elif value in helpers and re.match(r'\s*\(', body[match.end():]):
@@ -1545,7 +1561,7 @@ def lower_helper(name, result, args, body, helpers):
     if name in BUILTINS or name in MATH or name.startswith(('hipvk_', '__')) or name in ATOMICS:
         raise ValueError('reserved device helper name')
     if re.search(r'\b(?:__shared__|__syncthreads(?:_count|_and|_or)?)\b', body) or any(
-            token in ATOMICS for token in re.findall(IDENT, body)):
+            token in ATOMICS or token in FENCES for token in re.findall(IDENT, body)):
         raise ValueError('device helpers do not support shared memory, barriers or atomics')
     body = prepare_body(body, args)
     refs = {a.name: a.shader_type for a in args if a.reference}
@@ -1574,6 +1590,9 @@ def shader(args, body, helpers=None):
     exchange_targets = set(re.findall(rf'\batomicExch\s*\(\s*&?\s*({IDENT})\b', body))
     atomic_targets = add_targets | exchange_targets
     block_votes = any(re.search(rf'\b{name}\b', body) for name in BLOCK_VOTES)
+    fences = set(FENCES).intersection(re.findall(IDENT, body))
+    if '__threadfence' in fences:
+        lines.append(DEVICE_FENCE)
     half_mask = vec2_mask = vec4_mask = 0
     scalars = []
     storage = {}
@@ -1594,7 +1613,7 @@ def shader(args, body, helpers=None):
                                         float_atomic=float_atomic)
             element = 'uint' if float_atomic else arg.shader_type
             access = 'readonly ' if arg.readonly else ''
-            if block_votes or float_atomic:
+            if block_votes or fences or float_atomic:
                 access = 'coherent ' + access
             lines.append(f'layout(std430, set=0, binding={binding}) {access}buffer B{binding} '
                          f'{{ {element} v_{arg.name}[]; }};')

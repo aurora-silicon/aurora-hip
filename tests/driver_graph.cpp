@@ -37,6 +37,11 @@ int main() {
     p.Depth = 2;
     hipCtx_t ctx{};
     OK(hipCtxGetCurrent(&ctx));
+    hipDevice_t physical{};
+    int ordinal = -1;
+    OK(hipCtxGetDevice(&physical));
+    OK(hipGetDevice(&ordinal));
+    CHECK(physical == ordinal);
     OK(hipDrvGraphAddMemcpyNode(&node, graph, nullptr, 0, &p, ctx));
     OK(hipDrvGraphMemcpyNodeGetParams(node, &info));
     CHECK(info.srcDevice == a && info.dstDevice == b && info.srcXInBytes == 4 &&
@@ -53,7 +58,16 @@ int main() {
         }
         OK(hipMemset(b, 0xfe, bytes));
         OK(hipGraphLaunch(exec, stream));
-        OK(hipStreamSynchronize(stream));
+        if (!pass) {
+            OK(hipStreamSynchronize(stream));
+        } else {
+            auto rc = hipCtxSynchronize();
+#ifdef __HIP_PLATFORM_AMD__
+            // The AMD runtime on gfx1151 no longer implements this deprecated call.
+            if (rc == hipErrorNotSupported) rc = hipDeviceSynchronize();
+#endif
+            CHECK(rc == hipSuccess);
+        }
         OK(hipMemcpyDtoH(output.data(), b, bytes));
         std::vector<unsigned char> expected(bytes, 0xfe);
         for (size_t z = 0; z < 2; ++z)

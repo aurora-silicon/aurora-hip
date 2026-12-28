@@ -112,6 +112,19 @@ int main(int argc, char** argv) {
     CHECK(!hipModuleGetFunction(&fn, module, "affine"));
     unsigned count = 0;
     CHECK(!hipModuleGetFunctionCount(&count, module) && count == 6);
+    hipFunction_t listed[7]{};
+    CHECK(!hipModuleEnumerateFunctions(nullptr, 0, module));
+    CHECK(hipModuleEnumerateFunctions(nullptr, 1, module) == hipErrorInvalidValue);
+    CHECK(!hipModuleEnumerateFunctions(listed, 2, module));
+    CHECK(listed[0] && listed[1] && !listed[2]);
+    CHECK(!hipModuleEnumerateFunctions(listed, 7, module));
+    CHECK(!listed[6]);
+    for (unsigned i = 0; i < count; ++i) {
+        const char* name = hipKernelNameRef(listed[i]);
+        hipFunction_t named{};
+        CHECK(name && !hipModuleGetFunction(&named, module, name) && named == listed[i]);
+        if (i) CHECK(std::string(hipKernelNameRef(listed[i - 1])) < name);
+    }
     int limit = -1;
     CHECK(!hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) &&
           limit == 64);
@@ -270,6 +283,8 @@ int main(int argc, char** argv) {
     CHECK(!hipFree(histogram));
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleGetFunctionCount(&count, module) == hipErrorInvalidResourceHandle);
+    CHECK(hipModuleEnumerateFunctions(listed, 6, module) == hipErrorInvalidResourceHandle);
+    for (unsigned i = 0; i < 6; ++i) CHECK(!hipKernelNameRef(listed[i]));
     CHECK(hipFuncGetAttribute(&limit, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) ==
           hipErrorInvalidResourceHandle);
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==

@@ -118,6 +118,8 @@ It checks every circular shift against a direct spatial calculation.
   [Live capture](tests/capture_info.cpp) joins independent branches and
   extends an existing graph. [Generic nodes](tests/generic_node.hip)
   use tagged descriptors for graph construction and updates.
+  [Embedded graphs](tests/child_view.cpp) expose nested nodes for edits
+  while preserving earlier executable snapshots.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,
   nested graphs and optional launch parameters.
   [Stream-ordered allocation](tests/async_alloc.hip) shares temporary
@@ -127,6 +129,8 @@ It checks every circular shift against a direct spatial calculation.
   support block-local accumulation through dynamic aliases.
   [Shared FP32 tiles](tests/shared_tile.hip) support atomic addition and
   exchange at multidimensional indices.
+  [Memory fences](tests/fences.hip) order workgroup and device memory
+  accesses for peer reads and last-block publication.
   [Signed atomics](tests/shared_signed.hip) share storage with unsigned
   views while preserving signed comparisons and return values.
   The [reduction](tests/reduce.hip) uses static
@@ -156,6 +160,8 @@ It checks every circular shift against a direct spatial calculation.
 - [Mapped NumPy arrays](docs/array.md) with DLPack export, graph replay and Triton launches.
   [Packed triangular solves](examples/packed_solve.py) fit six ridge
   regression targets using one QR factor.
+  [Lag-one covariance](examples/packed_cross.py) uses packed symmetric
+  rank-two updates to track a moving signal across 49 sensors.
   [Packed covariance](examples/packed_covariance.py) accumulates rank-one
   updates and checks projected variance against a dense FP64 reference.
   [Beam deflection](examples/banded_cholesky.py) solves six moving loads

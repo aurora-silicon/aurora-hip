@@ -559,7 +559,7 @@ __global__ void ssyr_kernel(unsigned n, unsigned upper, const float* x, unsigned
     }
 }
 
-// SYR2 combines both cross terms in one dispatch and writes the diagonal
+// SYR2 and SPR2 combine both cross terms in one dispatch and write the diagonal
 // once, including both terms even when x and y share their storage.
 __global__ void ssyr2_kernel(unsigned n, unsigned upper, const float* x, unsigned x0, unsigned incx,
                              const float* y, unsigned y0, unsigned incy, float* a, unsigned a0,
@@ -570,9 +570,10 @@ __global__ void ssyr2_kernel(unsigned n, unsigned upper, const float* x, unsigne
     for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
         float sx = alpha * x[x0 + col * incx];
         float sy = alpha * y[y0 + col * incy];
+        unsigned bias = lda == 0u ? packed_bias(n, upper, col) : col * lda;
         for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
             if (upper != 0u ? row <= col : row >= col)
-                a[a0 + row + col * lda] += x[x0 + row * incx] * sy + y[y0 + row * incy] * sx;
+                a[a0 + row + bias] += x[x0 + row * incx] * sy + y[y0 + row * incy] * sx;
         }
     }
 }
@@ -1305,6 +1306,12 @@ hipblasStatus_t symmetric_update(hipblasHandle_t handle, hipblasFillMode_t uplo,
 hipblasStatus_t hipblasSspr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
                             const float* alpha, const float* x, int incx, float* a) {
     return symmetric_update(handle, uplo, n, alpha, x, incx, nullptr, 0, a, 0, false, true);
+}
+
+hipblasStatus_t hipblasSspr2(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const float* alpha, const float* x, int incx, const float* y,
+                             int incy, float* a) {
+    return symmetric_update(handle, uplo, n, alpha, x, incx, y, incy, a, 0, true, true);
 }
 
 hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
