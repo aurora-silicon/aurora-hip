@@ -142,6 +142,8 @@ It checks every circular shift against a direct spatial calculation.
   sensor channels with diagonal matrix products and solves by QR on each replay.
   [Matrix-normal sampling](examples/mapped_correlated.py) combines Philox noise,
   two Cholesky factorizations and triangular products on both sides.
+  [Gaussian process sampling](examples/mapped_posterior.py) conditions a new
+  measurement grid on 137 observations and checks each draw against FP64.
   The [mapped decoder](docs/mapped_attention.md) trains a causal transformer
   block with rotary embeddings and grouped-query attention on the GPU.
   [Incremental inference](docs/mapped_attention.md#incremental-inference) reuses a sliding KV cache across graph replays.

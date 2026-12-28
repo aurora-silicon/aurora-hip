@@ -349,7 +349,8 @@ Run `PYTHONPATH=python python3 examples/train_gp.py` to fit a Gaussian
 process length scale. Each step factors a 41 × 41 covariance matrix,
 whitens the observations and differentiates the marginal likelihood.
 Prediction reuses one factor for a Cholesky solve. The example checks
-the training trajectory, predictions and dispatch counts.
+the training trajectory and predictions. It verifies 32 matrix and
+32 vector triangular solves across the forward and backward passes.
 
 ## General linear systems
 

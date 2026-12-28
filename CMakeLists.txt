@@ -364,6 +364,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
     aurora_python_test(mapped_whitening "${AURORA_NUMPY_PYTHON}" examples/mapped_whitening.py)
     aurora_python_test(mapped_robust "${AURORA_NUMPY_PYTHON}" examples/mapped_robust.py)
     aurora_python_test(mapped_correlated "${AURORA_NUMPY_PYTHON}" examples/mapped_correlated.py)
+    aurora_python_test(mapped_posterior "${AURORA_NUMPY_PYTHON}" examples/mapped_posterior.py)
     aurora_python_test(mapped_tensor "${AURORA_NUMPY_PYTHON}" tests/test_mapped_tensor.py)
     aurora_python_test(mapped_norm "${AURORA_NUMPY_PYTHON}" tests/test_mapped_norm.py)
     aurora_python_test(mapped_rand "${AURORA_NUMPY_PYTHON}" tests/test_mapped_rand.py)
