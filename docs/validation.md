@@ -1024,3 +1024,46 @@ The gfx1151 AMD HIP run passed 34 syntax checks and 97 client executions,
 including the expanded copy test. The BLAS client uses direct calls on
 AMD and captured operations on Aurora. The driver graph client exercises
 graph editing on both.
+
+### December 28, 2026 – live graph construction, packed triangular solves and FP32 tiles
+
+At 3246f5b M1, M4, M5 Max and M5 Ultra each passed 175 programs,
+five capability overrides, live HIPRTC and 98 mapped tests. All ran
+daily41 with Vulkan Aurora 2084903cff9. Each matched 282 decoder
+tokens in FP32 and Q4. These checks measured correctness only.
+
+The [capture client](../tests/capture_info.cpp) combined an explicit
+fill with a stream fill and joined both before a copy. A second capture
+changed only the middle half of the result. Aurora also checked invalidated
+capture rollback, stale ID rejection and snapshots of an active prefix.
+An additional Framework test constructed 64 successive captures with
+16 independent fills and one join each. The resulting 1,088 nodes and
+2,032 edges produced the expected contents on all three replays.
+
+The [generic graph client](../tests/generic_node.hip) checked graph and
+executable updates to a fill, kernel and copy. At 593ae8e all four Macs
+also passed the extended client with a child graph, empty node and
+event pair. On gfx1151 the AMD runtime rejected a generic empty node.
+The AMD client passed with the typed empty-node function and the other
+six node types using tagged descriptors. Local C++ comparisons with
+the AMD SDK matched the sizes and alignments of the generic, kernel,
+memcpy, memset and edge structures and the selected member offsets.
+This checks structure layouts only.
+
+The [shared tile client](../tests/shared_tile.hip) checked contention,
+ordinary access and index side effects. Its HIPRTC shader also passed
+Vulkan 1.1 validation. All four Macs fit six [ridge regression targets](../examples/packed_solve.py)
+with a maximum coefficient error of 6.86e-7 against FP64. A separate
+Framework sweep with seed 10925 covered both triangles, transpose and
+unit diagonal modes through order 2,049. Across 320 graph replays and
+193,792 values, maximum absolute errors were below 5.79e-6 for packed
+products and 4.65e-6 for solves. The CUDA client checks the solve with
+a tolerance because dividing by three on Vulkan returned 31.9999981
+for an expected 32. It restores exact inputs for the next operation.
+
+Framework passed 172 static checks with Clang validation and 238 shared
+checks, including the final rerun at 593ae8e. AMD gfx1151 passed 34
+syntax checks and 100 executions in the native batch. The generic node
+client passed separately. Both final graph clients passed five consecutive
+runs each on AMD. The invalidation and prefix snapshot checks in the
+capture client run only on Aurora.
