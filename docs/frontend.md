@@ -1152,6 +1152,27 @@ The [device test](../tests/bits.hip) includes both signs of zero and
 normal FP32 values. NaN payload preservation across arithmetic and
 subnormal behavior are device dependent.
 
+### Unsigned bitfields
+
+`__bitextract_u32(word, offset, width)` returns the selected bits
+right-aligned and zero-extended. `__bitinsert_u32(base, value, offset, width)`
+replaces the selected field of `base` with the low bits of `value`.
+Both calls take and return 32-bit unsigned values. Bit zero is the
+least significant bit.
+
+```cpp
+unsigned field = __bitextract_u32(0xabcd1234u, 8u, 8u);       // 0x12
+unsigned word = __bitinsert_u32(0xabcd1234u, 0x56u, 8u, 8u); // 0xabcd5634
+```
+
+The AMD HIP helpers use the low five bits of both offset and width.
+A width of 32 therefore selects zero bits. Extraction returns zero
+and insertion leaves the base unchanged in that case. Aurora clips
+fields at bit 31. For portable extraction keep the masked offset plus
+width at or below 32, since the AMD SDK implementation can otherwise
+shift by an invalid count. The [bitfield test](../tests/bitops.hip)
+compares the results with a bit-by-bit CPU reference.
+
 ### Funnel shifts
 
 Each intrinsic takes three unsigned 32-bit arguments `(lo, hi, shift)`.

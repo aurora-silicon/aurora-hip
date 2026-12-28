@@ -97,6 +97,7 @@ def main():
             ('tests/packed_triangular.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/fences.hip', []), ('tests/child_view.cpp', []),
             ('tests/packed_rank_two.cpp', ['-lhipblas', '-lrocblas']),
+            ('tests/bitops.hip', []), ('tests/host_nodes.hip', []),
             ('tests/complex_math.hip', []), ('tests/user_objects.cpp', []),
             ('tests/complex_gemv.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/generic_node.hip', []),

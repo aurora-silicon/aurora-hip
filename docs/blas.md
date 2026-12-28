@@ -50,6 +50,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemm` | C = α op(A)op(B) + βC | Column-major matrices |
 | `hipblasSgemmStridedBatched` | One GEMM per batch | Strides count elements |
 | `hipblasCgemv` | Complex FP32 y = α op(A)x + βy | Signed, nonzero |
+| `hipblasCgemvStridedBatched` | One complex GEMV per batch | Strides count complex elements |
 | `hipblasCgemm` | Complex FP32 matrix multiplication | Column-major matrices |
 | `hipblasCgemmStridedBatched` | One complex GEMM per batch | Strides count complex elements |
 | `hipblasHgemm` | FP16 matrices, FP32 accumulation | Column-major matrices |
@@ -708,6 +709,16 @@ capture even if α is currently zero. A zero α skips the matrix product.
 A zero β skips reading the old y. The [complex GEMV tests](../tests/complex_gemv.cpp)
 cover purely imaginary coefficients, NaN padding, negative increments
 and changed operands on replay.
+
+`hipblasCgemvStridedBatched` applies the same α and β to every batch
+in one dispatch. All batch strides count complex values. For multiple
+batches, input strides must be nonnegative. Set `strideA` or `strideX`
+to zero to share that operand. Each output vector requires a separate
+span, so use `strideY >= 1 + (rows - 1) * abs(incy)` with rows equal to
+the output length. Keep the entire batched output span, including gaps,
+separate from both input spans and device coefficients. A negative
+increment reverses the vector within each batch. Graph capture supports
+both scalar pointer modes.
 
 ## Complex FP32 matrix multiplication
 

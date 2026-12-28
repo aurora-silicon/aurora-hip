@@ -363,6 +363,23 @@ inline rocblas_status rocblas_cgemv(rocblas_handle h, rocblas_operation op, rocb
     return status(
         hipblasCgemv(aurora::rocblas::native(h), t, m, n, alpha, a, lda, x, ix, beta, y, iy));
 }
+inline rocblas_status rocblas_cgemv_strided_batched(
+    rocblas_handle h, rocblas_operation op, rocblas_int m, rocblas_int n,
+    const rocblas_float_complex* alpha, const rocblas_float_complex* a, rocblas_int lda,
+    rocblas_stride strideA, const rocblas_float_complex* x, rocblas_int ix, rocblas_stride strideX,
+    const rocblas_float_complex* beta, rocblas_float_complex* y, rocblas_int iy,
+    rocblas_stride strideY, rocblas_int batchCount) {
+    using namespace aurora::rocblas;
+    if (!h)
+        return rocblas_status_invalid_handle;
+    hipblasOperation_t t;
+    if (!operation(op, t))
+        return rocblas_status_invalid_value;
+    if (m < 0 || n < 0 || batchCount < 0 || !ix || !iy || !validLd(lda, m))
+        return rocblas_status_invalid_size;
+    return status(hipblasCgemvStridedBatched(native(h), t, m, n, alpha, a, lda, strideA,
+                                             x, ix, strideX, beta, y, iy, strideY, batchCount));
+}
 inline rocblas_status rocblas_sgemv(rocblas_handle h, rocblas_operation op, rocblas_int m,
                                     rocblas_int n, const float* alpha, const float* a,
                                     rocblas_int lda, const float* x, rocblas_int ix,

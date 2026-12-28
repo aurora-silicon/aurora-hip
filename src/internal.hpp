@@ -18,6 +18,9 @@ hipError_t fillAttributes(hipFuncAttributes* out, unsigned bound, size_t bytes, 
 // before touching or freeing any mapped buffer that a dispatch might use.
 // Stream and event markers snapshot the last successful queue submission.
 // A marker remains valid after its fence has been retired.
+extern thread_local bool inHostCallback;
+hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
+                       hipStreamCallback_t callback = nullptr, hipStream_t stream = nullptr);
 uint64_t submitted();
 uint64_t completed();
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial);

@@ -120,6 +120,8 @@ class _Context:
         stride = c.c_longlong
         self.gemv_batch = _bind(blas, 'hipblasSgemvStridedBatched', _P, _I, _I, _I,
                                 _FP, _P, _I, stride, _P, _I, stride, _FP, _P, _I, stride, _I)
+        self.cgemv_batch = _bind(blas, 'hipblasCgemvStridedBatched', _P, _I, _I, _I,
+                                 cp, _P, _I, stride, _P, _I, stride, cp, _P, _I, stride, _I)
         triangular_vector = (_P, _I, _I, _I, _I, _P, _I, _P, _I)
         triangular_packed = (_P, _I, _I, _I, _I, _P, _P, _I)
         self.tpmv = _bind(blas, 'hipblasStpmv', *triangular_packed)
@@ -387,26 +389,30 @@ def _matvec(a, x, out, *, allow_complex=False):
 
 
 def gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0):
-    """Queue out = alpha * op(a) @ x + beta * out. Supports matching batches."""
+    """Queue out = alpha * op(a) @ x + beta * out. Either input can be shared across a batch."""
     matrix, src, dst = _matvec(a, x, out, allow_complex=True)
     if transpose and adjoint:
         raise ValueError('choose either transpose or adjoint')
     if len(matrix.shape) not in (2, 3):
         raise ValueError('expected a matrix or a batch of matrices')
-    batch = matrix.shape[:-2]
+    if len(src.shape) not in (1, 2):
+        raise ValueError('expected a vector or a batch of vectors')
+    matrices, vectors = matrix.shape[:-2], src.shape[:-1]
+    batch = matrices or vectors
     m, n = matrix.shape[-2:]
     rows, inner = (n, m) if transpose or adjoint else (m, n)
-    if src.shape != batch + (inner,) or dst.shape != batch + (rows,):
+    if ((matrices and vectors and matrices != vectors) or src.shape[-1] != inner
+            or dst.shape != batch + (rows,)):
         raise ValueError('incompatible gemv shapes')
+    stride_a = m * n if matrices else 0
+    stride_x = inner if vectors else 0
     ctx = _context()
     is_complex = matrix.dtype == np.complex64
     scalar = _Complex if is_complex else _F
     scale, prior = c.byref(scalar(alpha)), c.byref(scalar(beta))
-    if is_complex and batch:
-        # Each row vector multiplies the column-major view of one matrix.
-        op = 113 if adjoint else 112 if transpose else 111
-        ctx.cbatch(ctx.handle, 111, op, 1, rows, inner, scale, src.ptr, 1, inner,
-                   matrix.ptr, n, m * n, prior, dst.ptr, 1, rows, batch[0])
+    if is_complex and adjoint and batch:
+        ctx.cbatch(ctx.handle, 111, 113, 1, rows, inner, scale, src.ptr, 1, stride_x,
+                   matrix.ptr, n, stride_a, prior, dst.ptr, 1, rows, batch[0])
         return out
     if is_complex and adjoint:
         # BLAS sees B = A.T. GEMV cannot conjugate B without transposing it.
@@ -416,7 +422,8 @@ def gemv(a, x, out, *, transpose=False, adjoint=False, alpha=1, beta=0):
         return out
     args = (ctx.handle, 111 if transpose or adjoint else 112, n, m, scale, matrix.ptr, n)
     if batch:
-        ctx.gemv_batch(*args, m * n, src.ptr, 1, inner, prior, dst.ptr, 1, rows, batch[0])
+        product = ctx.cgemv_batch if is_complex else ctx.gemv_batch
+        product(*args, stride_a, src.ptr, 1, stride_x, prior, dst.ptr, 1, rows, batch[0])
     else:
         product = ctx.cgemv if is_complex else ctx.gemv
         product(*args, src.ptr, 1, prior, dst.ptr, 1)

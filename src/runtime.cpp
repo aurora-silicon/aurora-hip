@@ -149,7 +149,7 @@ struct KernelParams {
         params = {block, nullptr, const_cast<void*>(entry.address), grid, args.data(), unsigned(shared)};
     }
 };
-using NodeParams = std::variant<KernelParams, hipMemcpy3DParms, hipMemsetParams>;
+using NodeParams = std::variant<KernelParams, hipMemcpy3DParms, hipMemsetParams, hipHostNodeParams>;
 struct Command {
     hipGraphNodeType type;
     std::function<hipError_t(Runtime&)> run;
@@ -642,6 +642,9 @@ Runtime& runtime() {
 }
 
 template <class F> hipError_t locked(F fn) {
+    // A synchronizing caller can hold the device mutex awaiting this
+    // callback. Reject recursive queue access before taking that lock.
+    if (aurora::inHostCallback) return record(hipErrorNotPermitted);
     auto& r = runtime();
     if (r.status)
         return record(r.status);
@@ -2403,6 +2406,7 @@ hipError_t hipGraphDebugDotPrint(hipGraph_t graph, const char* path, unsigned fl
                 const auto& c = data.commands[i];
                 out << "    n" << g << '_' << i << " [label=\"";
                 switch (c.type) {
+                case hipGraphNodeTypeHost: out << "Host"; break;
                 case hipGraphNodeTypeEmpty: out << "Empty"; break;
                 case hipGraphNodeTypeKernel: out << "Kernel"; break;
                 case hipGraphNodeTypeMemcpy: out << "Memcpy"; break;
@@ -2436,6 +2440,9 @@ hipError_t hipGraphDebugDotPrint(hipGraph_t graph, const char* path, unsigned fl
                         if (flags & hipGraphDebugDotFlagsMemcpyNodeParams)
                             out << "\\nextent=" << p->extent.width << 'x' << p->extent.height << 'x'
                                 << p->extent.depth << " kind=" << p->kind;
+                    } else if (auto h = std::get_if<hipHostNodeParams>(c.params.get())) {
+                        if (flags & hipGraphDebugDotFlagsHostNodeParams)
+                            out << "\nuserData=" << h->userData;
                     } else if (flags & hipGraphDebugDotFlagsMemsetNodeParams) {
                         const auto& m = std::get<hipMemsetParams>(*c.params);
                         out << "\\nvalue=" << m.value << " elementSize=" << m.elementSize
@@ -2887,6 +2894,62 @@ hipMemcpy3DParms linearCopy(void* dst, const void* src, size_t bytes, hipMemcpyK
 }
 } // namespace
 
+static auto prepareHost(const hipHostNodeParams* params) {
+    return [params](Runtime&, Graph&, Command& command) {
+        if (!params || !params->fn) return hipErrorInvalidValue;
+        command.params = std::make_shared<NodeParams>(*params);
+        command.run = [p = *params](Runtime& r) {
+            return aurora::enqueueHost(r.device, r.queue, p);
+        };
+        return hipSuccess;
+    };
+}
+
+hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback,
+                                void* userData, unsigned flags) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (!callback || flags) return hipErrorInvalidValue;
+        if (r.capture) return r.invalidate();
+        if (auto rc = aurora::enqueueHost(r.device, r.queue, {nullptr, userData}, callback, stream))
+            return rc;
+        r.mark(stream);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipLaunchHostFunc(hipStream_t stream, hipHostFn_t fn, void* userData) {
+    return locked([&](Runtime& r) {
+        if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+        if (!fn) return hipErrorInvalidValue;
+        if (auto rc = r.checkCapture(stream)) return rc;
+        hipHostNodeParams params{fn, userData};
+        if (r.capture) {
+            auto& graph = *r.capture->data;
+            auto& command = graph.commands.emplace_back(hipGraphNodeTypeHost, nullptr);
+            return prepareHost(&params)(r, graph, command);
+        }
+        if (auto rc = aurora::enqueueHost(r.device, r.queue, params)) return rc;
+        r.mark(stream);
+        return hipSuccess;
+    });
+}
+
+hipError_t hipGraphAddHostNode(hipGraphNode_t* node, hipGraph_t graph,
+                               const hipGraphNode_t* deps, size_t count, const hipHostNodeParams* params) {
+    return appendNode(node, graph, deps, count, hipGraphNodeTypeHost, prepareHost(params));
+}
+hipError_t hipGraphHostNodeGetParams(hipGraphNode_t node, hipHostNodeParams* params) {
+    return readParams(node, hipGraphNodeTypeHost, params);
+}
+hipError_t hipGraphHostNodeSetParams(hipGraphNode_t node, const hipHostNodeParams* params) {
+    return replaceNode(nullptr, node, hipGraphNodeTypeHost, prepareHost(params));
+}
+hipError_t hipGraphExecHostNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                         const hipHostNodeParams* params) {
+    return replaceNode(&exec, node, hipGraphNodeTypeHost, prepareHost(params));
+}
+
 // Generic descriptors share validation, parameter snapshots and buffer
 // lifetime tracking with the typed graph APIs.
 static auto prepareGeneric(const hipGraphNodeParams* p) {
@@ -2902,6 +2965,8 @@ static auto prepareGeneric(const hipGraphNodeParams* p) {
             return prepareMemcpy(&p->memcpy.copyParams)(r, inputs, command);
         case hipGraphNodeTypeMemset:
             return prepareMemset(&p->memset)(r, inputs, command);
+        case hipGraphNodeTypeHost:
+            return prepareHost(&p->host)(r, inputs, command);
         case hipGraphNodeTypeGraph:
             return prepareChild(p->graph.graph)(r, inputs, command);
         case hipGraphNodeTypeEventRecord:

@@ -146,6 +146,16 @@ inline constexpr auto cudaHostAllocMapped = hipHostMallocMapped;
 
 using cudaUserObject_t = hipUserObject_t;
 using cudaHostFn_t = hipHostFn_t;
+using cudaStreamCallback_t = hipStreamCallback_t;
+#define cudaStreamAddCallback hipStreamAddCallback
+using cudaHostNodeParams = hipHostNodeParams;
+inline constexpr auto cudaGraphNodeTypeHost = hipGraphNodeTypeHost;
+inline constexpr auto cudaGraphDebugDotFlagsHostNodeParams = hipGraphDebugDotFlagsHostNodeParams;
+#define cudaLaunchHostFunc hipLaunchHostFunc
+#define cudaGraphAddHostNode hipGraphAddHostNode
+#define cudaGraphHostNodeGetParams hipGraphHostNodeGetParams
+#define cudaGraphHostNodeSetParams hipGraphHostNodeSetParams
+#define cudaGraphExecHostNodeSetParams hipGraphExecHostNodeSetParams
 inline constexpr auto cudaUserObjectNoDestructorSync = hipUserObjectNoDestructorSync;
 inline constexpr auto cudaGraphUserObjectMove = hipGraphUserObjectMove;
 #define cudaUserObjectCreate hipUserObjectCreate

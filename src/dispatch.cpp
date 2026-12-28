@@ -2,7 +2,11 @@
 // serializes access to the queue and keeps the mapped allocations alive.
 #include "internal.hpp"
 
+#include <condition_variable>
 #include <cstring>
+#include <future>
+#include <mutex>
+#include <thread>
 #include <list>
 #include <memory>
 #include <new>
@@ -67,6 +71,8 @@ struct Launch {
     std::shared_ptr<Pipeline> pipeline;
     std::shared_ptr<Timestamp> timestamp;
     uint64_t serial{};
+    // Valid for a host operation or a submission queued behind one.
+    std::future<VkResult> deferred;
     VkFence fence{};
     VkDescriptorPool descriptors{};
     VkCommandPool commands{};
@@ -81,10 +87,69 @@ struct Launch {
 // Tie lifetime to the runtime device rather than static destructor ordering.
 constexpr size_t max_pipelines = 16;
 constexpr size_t max_outstanding = 32;
+// A callback is a boundary on Aurora's single physical queue. While one
+// is pending the worker owns queue submission, so later kernels can be
+// recorded immediately without racing host writes or blocking the caller.
+class HostQueue {
+    using Task = std::packaged_task<VkResult()>;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::list<Task> tasks;
+    bool stopping{};
+    std::thread worker;
+
+    void run() {
+        for (;;) {
+            Task task;
+            {
+                std::unique_lock lock(mutex);
+                ready.wait(lock, [&] { return stopping || !tasks.empty(); });
+                if (tasks.empty()) return;
+                task = std::move(tasks.front());
+                tasks.pop_front();
+            }
+            task();
+        }
+    }
+public:
+    void stop() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        ready.notify_one();
+        worker.join();
+    }
+    ~HostQueue() { stop(); }
+    template<class F> hipError_t push(Launch& launch, F fn) {
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread(&HostQueue::run, this);
+            } catch (const std::system_error&) {
+                return hipErrorOperatingSystem;
+            }
+        }
+        Task task(fn);
+        launch.deferred = task.get_future();
+        {
+            std::lock_guard lock(mutex);
+            tasks.push_back(std::move(task));
+        }
+        ready.notify_one();
+        return hipSuccess;
+    }
+};
+
 struct QueueState {
     uint64_t submitted{};
     std::list<std::shared_ptr<Pipeline>> cache;
     std::list<Launch> outstanding;
+    HostQueue host;
+    bool deferring() const {
+        return !outstanding.empty() && outstanding.back().deferred.valid() &&
+               outstanding.back().deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    }
 };
 QueueState* state = nullptr;
 
@@ -203,7 +268,19 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
 // after Vulkan has finished using every object owned by that launch.
 hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
     while (state && !state->outstanding.empty() && state->outstanding.front().serial <= through) {
-        const auto fence = state->outstanding.front().fence;
+        auto& front = state->outstanding.front();
+        if (front.deferred.valid()) {
+            if (state->outstanding.size() <= allowed_pending &&
+                front.deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return hipErrorNotReady;
+            const auto rc = front.deferred.get();
+            if (rc != VK_SUCCESS || !front.fence) {
+                state->outstanding.pop_front();
+                if (rc != VK_SUCCESS) return result(rc);
+                continue;
+            }
+        }
+        const auto fence = front.fence;
         const auto status = state->outstanding.size() > allowed_pending
                                 ? vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX)
                                 : vkGetFenceStatus(device, fence);
@@ -297,13 +374,18 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
         launch.fence = VK_NULL_HANDLE;
         return result(status);
     }
-    VkSubmitInfo submit{};
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
-    status = vkQueueSubmit(queue, 1, &submit, launch.fence);
-    if (status != VK_SUCCESS)
-        return result(status);
+    auto submit = [queue, cmd, fence = launch.fence] {
+        VkSubmitInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &cmd;
+        return vkQueueSubmit(queue, 1, &info, fence);
+    };
+    if (state->deferring()) {
+        if (auto rc = state->host.push(launch, submit)) return rc;
+    } else if (auto rc = result(submit())) {
+        return rc;
+    }
     launch.serial = ++state->submitted;
     state->outstanding.splice(state->outstanding.end(), pending);
     return hipSuccess;
@@ -312,6 +394,34 @@ hipError_t enqueue(VkDevice device, VkQueue queue, uint32_t family, Record recor
 }
 
 } // namespace
+
+thread_local bool inHostCallback = false;
+
+hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
+                       hipStreamCallback_t callback, hipStream_t stream) {
+    if (!state) state = new QueueState;
+    auto rc = retire(device, max_outstanding - 1, state->submitted);
+    if (rc != hipSuccess && rc != hipErrorNotReady) return rc;
+    std::list<Launch> pending;
+    auto& launch = pending.emplace_back(device);
+    rc = state->host.push(launch, [queue, params, callback, stream] {
+        // No later submission can enter the queue until the callback returns.
+        auto status = vkQueueWaitIdle(queue);
+        inHostCallback = true;
+        try {
+            if (callback) callback(stream, result(status), params.userData);
+            else if (status == VK_SUCCESS) params.fn(params.userData);
+        } catch (...) {
+            status = VK_ERROR_UNKNOWN;
+        }
+        inHostCallback = false;
+        return status;
+    });
+    if (rc) return rc;
+    launch.serial = ++state->submitted;
+    state->outstanding.splice(state->outstanding.end(), pending);
+    return hipSuccess;
+}
 
 uint64_t completed() {
     // Outstanding work is always a contiguous suffix of submitted work.
@@ -333,6 +443,7 @@ hipError_t synchronize(VkDevice device) { return synchronizeThrough(device, subm
 hipError_t query(VkDevice device) { return queryThrough(device, submitted()); }
 
 void clearPipelines(VkDevice device) {
+    if (state) state->host.stop();
     if (synchronize(device) != hipSuccess)
         vkDeviceWaitIdle(device);
     delete state;

@@ -135,7 +135,7 @@ the final replay.
 
 ## Execution
 
-Kernel launches return after submission. All streams submit to one
+Kernel launches return after queueing work. All streams submit to one
 ordered Vulkan compute queue. They provide ordering, with no promise
 of concurrent execution. A stream tracks its last submission and the
 default stream's dependencies. Events capture a submission sequence
@@ -144,7 +144,7 @@ use GPU query pools when the selected queue exposes valid timestamp
 bits. Measure durations shorter than one wrap of the hardware counter.
 `hipEventDisableTiming` avoids timestamp work.
 
-Each pending submission retains its command pool, descriptor pool,
+Each pending GPU submission retains its command pool, descriptor pool,
 pipeline or query objects and fence. A 16-entry cache keys compute
 pipelines on shader words, block dimensions and parameter layout.
 At 32 pending submissions the runtime waits for the oldest fence to
@@ -161,6 +161,31 @@ rectangles should have disjoint memory ranges. Pageable storage and
 misaligned rows use the synchronous path and invalidate active capture.
 The [pitched test](../tests/pitched.cpp) checks three replays with changing
 source data, row guards, truncated allocations and unaligned host reads.
+
+### Host functions and stream callbacks
+
+Use `hipLaunchHostFunc(stream, fn, data)` to run `fn(data)` after preceding
+GPU writes become visible. Later commands observe writes made by the
+function. `hipStreamAddCallback(stream, fn, data, 0)` also supplies the
+originating stream and the queue completion status. Keep user data alive
+until completion. Callbacks must return promptly, must not throw and must
+not call HIP. Recursive calls that need the device lock return
+`hipErrorNotPermitted`.
+
+A worker starts on the first host operation. It waits for prior work on
+the physical queue, executes the function and submits commands queued
+behind it. All logical streams share that queue, so a long callback can
+delay other streams. Stream and event queries include pending host work.
+Direct submission resumes once the worker has submitted the backlog.
+
+Stream capture records `hipLaunchHostFunc` as a host node. The older
+`hipStreamAddCallback` invalidates capture. To create a host node directly,
+use `hipGraphAddHostNode` with `hipHostNodeParams` or the `host` member of
+`hipGraphNodeParams`. Read and replace parameters with
+`hipGraphHostNodeGetParams`, `hipGraphHostNodeSetParams` and
+`hipGraphExecHostNodeSetParams`. Each queued launch retains its function
+and user pointer. The [host node test](../tests/host_nodes.hip) checks
+stream ordering, graph updates and 96 alternating host and GPU operations.
 
 ## Runtime compilation
 

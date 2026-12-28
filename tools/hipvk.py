@@ -206,6 +206,14 @@ INTEGER_INTRINSICS = {
               'return (a > b ? uint(a) - uint(b) : uint(b) - uint(a)) + c;'),
     '__usad': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
                'return (a > b ? a - b : b - a) + c;'),
+    # HIP masks both controls independently. Keep GLSL's offset + count
+    # within the word even when the requested field crosses its top bit.
+    '__bitextract_u32': ('unsigned', ('unsigned',) * 3,
+                         'uint offset = b & 31u; uint width = min(c & 31u, 32u - offset); '
+                         'return bitfieldExtract(a, int(offset), int(width));'),
+    '__bitinsert_u32': ('unsigned', ('unsigned',) * 4,
+                        'uint offset = c & 31u; uint width = min(d & 31u, 32u - offset); '
+                        'return bitfieldInsert(a, b, int(offset), int(width));'),
     # a is the low word and b the high word. Return the endpoints
     # separately so neither 32-bit shift can have a count of 32.
     '__funnelshift_l': ('unsigned', ('unsigned', 'unsigned', 'unsigned'),
@@ -1515,7 +1523,7 @@ def lower_body(body, storage, helpers=(), masks=None, references=()):
             args, pos = call_arguments(body, match.end(), value)
             params = INTEGER_INTRINSICS[value][1]
             if len(args) != len(params) or not all(args):
-                count = 'two' if len(params) == 2 else 'three'
+                count = {2: 'two', 3: 'three', 4: 'four'}[len(params)]
                 raise ValueError(f'{value} requires {count} arguments')
             operands = [lower_body(arg, storage, helpers, masks) for arg in args]
             # Leave __hadd typed so unsupported FP16 overloads cannot
@@ -1752,7 +1760,7 @@ def shader(args, body, helpers=None):
     for name, (result, params, expr) in INTEGER_INTRINSICS.items():
         function = 'hipvk_' + name[2:]
         if any(function + '(' in line for line in lines):
-            fields = ', '.join(f'{shader_type(kind)} {var}' for kind, var in zip(params, 'abc'))
+            fields = ', '.join(f'{shader_type(kind)} {var}' for kind, var in zip(params, 'abcd'))
             lines.insert(2, f'{shader_type(result)} {function}({fields}) {{ {expr} }}')
     complex_ops = {op for line in lines for op in re.findall(r'\bhipvk_complex_(\w+)\s*\(', line)}
     for op in sorted(complex_ops):

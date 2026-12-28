@@ -1683,9 +1683,38 @@ class Frontend(unittest.TestCase):
         self.assertIn('if (c >= 32u) return b;', code)
         self.assertNotIn('hipvk_funnelshift_l', code)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_unsigned_bitfields(self, compile_shader):
+        source = (Path(__file__).parent / 'bitops.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            hipvk.translate(source, validate=validate)
+            code = compile_shader.call_args.args[0]
+            self.assertIn('uint hipvk_bitinsert_u32(uint a, uint b, uint c, uint d)', code)
+            self.assertIn('uint offset = c & 31u; uint width = min(d & 31u, 32u - offset)', code)
+            self.assertIn('uint offset = b & 31u; uint width = min(c & 31u, 32u - offset)', code)
+            self.assertIn('bitfieldExtract(a, int(offset), int(width))', code)
+            self.assertIn('bitfieldInsert(a, b, int(offset), int(width))', code)
+            self.assertNotIn('int64', code)
+        args = hipvk.arguments('unsigned* out')
+        code, _ = hipvk.shader(args, """
+            unsigned i = 0u;
+            unsigned j = 0u;
+            unsigned k = 0u;
+            unsigned l = 0u;
+            out[4] = __bitinsert_u32(out[i++], __bitextract_u32(out[j++], 4u, 3u), k++, l++);
+        """)
+        for name in 'ijkl':
+            self.assertEqual(code.count(f'v_{name}++'), 1)
+        for params in ('', '1,2,3', '1,2,3,', '1,2,3,4,5'):
+            with self.subTest(params=params), self.assertRaisesRegex(ValueError, 'four arguments'):
+                hipvk.shader(args, f'out[0] = __bitinsert_u32({params});')
+        for name in ('__bitinsert_u64', '__bitextract_u64'):
+            with self.assertRaisesRegex(ValueError, 'unsupported kernel builtin'):
+                hipvk.shader(args, f'out[0] = {name}(1u, 2u, 3u);')
+
     def test_integer_math_arity(self):
         args = hipvk.arguments('unsigned* out')
-        for name in ('__sad', '__usad', '__byte_perm', '__funnelshift_l', '__funnelshift_lc',
+        for name in ('__sad', '__usad', '__byte_perm', '__bitextract_u32', '__funnelshift_l', '__funnelshift_lc',
                      '__funnelshift_r', '__funnelshift_rc'):
             for params in ('1, 2', '1, 2,', '1, 2, 3, 4'):
                 with self.subTest(name=name, params=params), self.assertRaisesRegex(ValueError, 'three arguments'):

@@ -816,7 +816,8 @@ class MappedArrays(unittest.TestCase):
                 with (ar.Array((b, m, n), np.complex64) as a,
                       ar.Array((b, inner), np.complex64) as x,
                       ar.Array((b, rows), np.complex64) as y):
-                    with (patch.object(ctx, 'cbatch', wraps=ctx.cbatch) as calls,
+                    name = 'cbatch' if adjoint else 'cgemv_batch'
+                    with (patch.object(ctx, name, wraps=getattr(ctx, name)) as calls,
                           patch.object(ctx, 'malloc', side_effect=AssertionError('allocation')),
                           ar.capture() as graph):
                         ar.gemv(a, x, y, transpose=transpose, adjoint=adjoint,
@@ -838,6 +839,32 @@ class MappedArrays(unittest.TestCase):
                         np.testing.assert_array_equal(y.numpy(), expected)
                     graph.close()
 
+    def test_gemv_shared_input(self):
+        rng = np.random.default_rng(713)
+        for dtype, shared_a, op in itertools.product((np.float32, np.complex64), (True, False),
+                                                     ('normal', 'transpose', 'adjoint')):
+            rows, inner = (13, 35) if op == 'normal' else (35, 13)
+            with (ar.Array((13, 35) if shared_a else (7, 13, 35), dtype) as a,
+                  ar.Array((7, inner) if shared_a else inner, dtype) as x,
+                  ar.Array((7, rows), dtype) as y):
+                with ar.capture() as graph:
+                    ar.gemv(a, x, y, transpose=op == 'transpose', adjoint=op == 'adjoint',
+                            alpha=-.5, beta=.25)
+                self.addCleanup(graph.close)
+                for _ in range(2):
+                    for buf in (a, x, y):
+                        buf.numpy()[:] = rng.integers(-5, 6, buf.shape)
+                        if dtype == np.complex64:
+                            buf.numpy().imag[:] = rng.integers(-5, 6, buf.shape)
+                    mat = a.numpy() if op == 'normal' else a.numpy().swapaxes(-2, -1)
+                    if op == 'adjoint':
+                        mat = mat.conj()
+                    expected = -.5 * (mat @ x.numpy()[..., None])[..., 0] + .25 * y.numpy()
+                    graph.replay()
+                    ar.synchronize()
+                    np.testing.assert_array_equal(y.numpy(), expected)
+                graph.close()
+
     def test_complex_gemv_invalid(self):
         with (ar.Array((3, 3), np.complex64) as a, ar.Array(3, np.complex64) as x,
               ar.Array(3, np.complex64) as y, ar.Array(3) as real,
@@ -850,7 +877,7 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ar.gemv(batch, bx, y)
             with self.assertRaises(ValueError):
-                ar.gemv(batch, x, by)
+                ar.gemv(batch, x, y)
             for args in ((a, real, y), (a, x, real)):
                 with self.assertRaises(TypeError):
                     ar.gemv(*args)

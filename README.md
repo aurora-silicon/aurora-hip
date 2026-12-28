@@ -11,6 +11,8 @@ objects or run an existing ROCm PyTorch wheel.
 [complex GEMV](tests/complex_gemv.cpp) support single-precision signal
 processing. The [beamforming example](examples/complex_beam.py) captures
 forward and adjoint products and checks five source angles against NumPy.
+The [radar example](examples/complex_radar.py) applies four matched filters
+to noisy simulated echoes and checks all 24 peak locations.
 
 ## First run
 
@@ -111,6 +113,8 @@ It checks every circular shift against a direct spatial calculation.
   Enable optional Clang HIP validation with `AURORA_HIP_VALIDATE_CLANG=1`.
   This checks the kernel's syntax and selected conversions. Lowering
   still uses the project's restricted expression translator.
+  [Bitfield operations](tests/bitops.hip) extract and insert unsigned
+  fields using AMD HIP control-bit conventions.
   [Integer conversions](tests/conversions.hip) exercise four rounding
   directions between FP32 and signed or unsigned 32-bit integers.
 - [Runtime](docs/runtime.md) for memory, launches, streams, events and
@@ -125,6 +129,8 @@ It checks every circular shift against a direct spatial calculation.
   use tagged descriptors for graph construction and updates.
   [Embedded graphs](tests/child_view.cpp) expose nested nodes for edits
   while preserving earlier executable snapshots.
+  [Host functions](tests/host_nodes.hip) run between kernels on streams
+  and in captured graphs, including editable host nodes.
   [User objects](tests/user_objects.cpp) retain resources across clones,
   embedded graphs and pending GPU submissions.
   [Graph export](tests/graph_dot.hip) writes a DOT file with dependencies,

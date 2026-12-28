@@ -80,20 +80,34 @@ before requesting HGEMM. An unsupported call raises an error.
 `(m, n)`, supply vectors of shape `(n,)` and `(m,)`. Set `transpose=True`
 to swap the required vector lengths and multiply by `a.T`. Set
 `adjoint=True` to multiply by `a.conj().T` with the same swapped lengths.
-Choose at most one flag. For real or complex FP32 strided batches, add a matching leading
-batch dimension to all three arrays. Each matrix uses its own vector.
+Choose at most one flag. For real or complex FP32 batches, add the same
+leading dimension to the output and either or both inputs. An input with
+no batch dimension is shared using a zero stride. For example, a matrix
+of shape `(m, n)` and vectors of shape `(b, n)` produce `(b, m)`. When both
+inputs have a batch dimension the two batch sizes must match.
 
 A single matrix and both vectors may also use `np.complex64` with complex
 alpha and beta. Normal and transposed products use `hipblasCgemv`. For the
 adjoint, BLAS sees the row-major storage as `B = a.T`. The bridge uses one
 row of `hipblasCgemm` to compute `x.T @ B.conj().T` directly into the output.
-Complex batches use one `hipblasCgemmStridedBatched` call for any of the
-three operations. No conjugated copy is needed.
+Normal and transposed complex batches use `hipblasCgemvStridedBatched`.
+The adjoint uses `hipblasCgemmStridedBatched`. No conjugated copy is needed.
 
 Run `PYTHONPATH=python python3 -B examples/complex_beam.py` to simulate a
 37-sensor linear array. Five graph replays synthesize incoming waves and
 use the adjoint to steer 121 beams. A direct FP64 phase sum checks every
 complex amplitude and the example verifies each peak direction.
+
+Run `PYTHONPATH=python python3 -B examples/complex_radar.py` to estimate
+ranges in four independent radar looks. Each look uses a different chirp
+and an echo matrix with 129 time samples and 89 possible delays. Each of
+six frames changes the target positions, phases and receiver noise. One
+captured batched product adds echoes to the noise with `beta=1`. A second
+uses `adjoint=True` to correlate the echoes with all delayed chirps. NumPy
+checks every complex sample and delay bin by direct convolution and
+correlation in complex128. The example checks the strongest peaks against
+the simulated delays and prints ranges using the round-trip travel time
+at a 10 MHz sample rate.
 
 `symv(a, x, out, *, upper=False, alpha=1, beta=0)` uses the same update
 with one symmetric `(n, n)` matrix and two length-n vectors. By default

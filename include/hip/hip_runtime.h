@@ -110,6 +110,7 @@ using hipStream_t = struct ihipStream_t*;
 using hipGraph_t = struct ihipGraph_t*;
 using hipUserObject_t = struct hipUserObject*;
 using hipHostFn_t = void (*)(void*);
+using hipStreamCallback_t = void (*)(hipStream_t, hipError_t, void*);
 enum hipUserObjectFlags { hipUserObjectNoDestructorSync = 1 };
 enum hipUserObjectRetainFlags { hipGraphUserObjectMove = 1 };
 using hipGraphExec_t = struct ihipGraphExec_t*;
@@ -130,6 +131,7 @@ enum hipGraphNodeType {
     hipGraphNodeTypeKernel = 0,
     hipGraphNodeTypeMemcpy = 1,
     hipGraphNodeTypeMemset = 2,
+    hipGraphNodeTypeHost = 3,
     hipGraphNodeTypeGraph = 4,
     hipGraphNodeTypeEmpty = 5,
     hipGraphNodeTypeWaitEvent = 6,
@@ -231,6 +233,7 @@ struct hipMemcpyNodeParams {
 struct hipChildGraphNodeParams { hipGraph_t graph; };
 struct hipEventRecordNodeParams { hipEvent_t event; };
 struct hipEventWaitNodeParams { hipEvent_t event; };
+struct hipHostNodeParams { hipHostFn_t fn; void* userData; };
 struct hipGraphNodeParams {
     hipGraphNodeType type;
     int reserved0[3];
@@ -239,6 +242,7 @@ struct hipGraphNodeParams {
         hipKernelNodeParams kernel;
         hipMemcpyNodeParams memcpy;
         hipMemsetParams memset;
+        hipHostNodeParams host;
         hipChildGraphNodeParams graph;
         hipEventWaitNodeParams eventWait;
         hipEventRecordNodeParams eventRecord;
@@ -444,6 +448,15 @@ hipError_t hipGraphAddNode(hipGraphNode_t* node, hipGraph_t graph,
                            const hipGraphNode_t* dependencies, size_t count, hipGraphNodeParams* params);
 hipError_t hipGraphNodeSetParams(hipGraphNode_t node, hipGraphNodeParams* params);
 hipError_t hipGraphExecNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node, hipGraphNodeParams* params);
+hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback,
+                                 void* userData, unsigned flags);
+hipError_t hipLaunchHostFunc(hipStream_t stream, hipHostFn_t fn, void* userData);
+hipError_t hipGraphAddHostNode(hipGraphNode_t* node, hipGraph_t graph,
+                               const hipGraphNode_t* deps, size_t count, const hipHostNodeParams* params);
+hipError_t hipGraphHostNodeGetParams(hipGraphNode_t node, hipHostNodeParams* params);
+hipError_t hipGraphHostNodeSetParams(hipGraphNode_t node, const hipHostNodeParams* params);
+hipError_t hipGraphExecHostNodeSetParams(hipGraphExec_t exec, hipGraphNode_t node,
+                                         const hipHostNodeParams* params);
 hipError_t hipUserObjectCreate(hipUserObject_t* out, void* ptr, hipHostFn_t destroy,
                                unsigned initialRefcount, unsigned flags);
 hipError_t hipUserObjectRetain(hipUserObject_t object, unsigned count = 1);

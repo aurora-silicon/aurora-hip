@@ -918,7 +918,8 @@ __global__ void sgemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
 __global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, unsigned a0,
     unsigned ar, unsigned ac, float signA, const float2* x, unsigned x0, unsigned incx,
     float2* y, unsigned y0, unsigned incy, float ax, float ay, float bx, float by,
-    const float2* alphaPtr, unsigned p0, const float2* betaPtr, unsigned q0, unsigned device) {
+    const float2* alphaPtr, unsigned p0, const float2* betaPtr, unsigned q0, unsigned device,
+    unsigned batches, unsigned sa, unsigned sx, unsigned sy) {
     float2 alpha = make_float2(ax, ay);
     float2 beta = make_float2(bx, by);
     if (device != 0u) {
@@ -927,29 +928,31 @@ __global__ void cgemv_kernel(unsigned rows, unsigned inner, const float2* a, uns
     }
     bool product = alpha.x != 0.0f || alpha.y != 0.0f;
     if (!product && beta.x == 1.0f && beta.y == 0.0f) return;
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows; i += gridDim.x * blockDim.x) {
-        float real = 0.0f;
-        float imag = 0.0f;
-        if (product) {
-            float rx = 0.0f;
-            float ry = 0.0f;
-            for (unsigned j = 0u; j < inner; ++j) {
-                float2 u = a[a0 + i * ar + j * ac];
-                float2 v = x[x0 + j * incx];
-                float ui = signA * u.y;
-                rx += u.x * v.x - ui * v.y;
-                ry += u.x * v.y + ui * v.x;
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows; i += gridDim.x * blockDim.x) {
+            float real = 0.0f;
+            float imag = 0.0f;
+            if (product) {
+                float rx = 0.0f;
+                float ry = 0.0f;
+                for (unsigned j = 0u; j < inner; ++j) {
+                    float2 u = a[a0 + batch * sa + i * ar + j * ac];
+                    float2 v = x[x0 + batch * sx + j * incx];
+                    float ui = signA * u.y;
+                    rx += u.x * v.x - ui * v.y;
+                    ry += u.x * v.y + ui * v.x;
+                }
+                real = alpha.x * rx - alpha.y * ry;
+                imag = alpha.x * ry + alpha.y * rx;
             }
-            real = alpha.x * rx - alpha.y * ry;
-            imag = alpha.x * ry + alpha.y * rx;
+            unsigned pos = y0 + batch * sy + i * incy;
+            if (beta.x != 0.0f || beta.y != 0.0f) {
+                float2 old = y[pos];
+                real += beta.x * old.x - beta.y * old.y;
+                imag += beta.x * old.y + beta.y * old.x;
+            }
+            y[pos] = make_float2(real, imag);
         }
-        unsigned pos = y0 + i * incy;
-        if (beta.x != 0.0f || beta.y != 0.0f) {
-            float2 old = y[pos];
-            real += beta.x * old.x - beta.y * old.y;
-            imag += beta.x * old.y + beta.y * old.x;
-        }
-        y[pos] = make_float2(real, imag);
     }
 }
 
@@ -1371,11 +1374,20 @@ hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
                              const hipComplex* alpha, const hipComplex* a, int lda,
                              const hipComplex* x, int incx, const hipComplex* beta,
                              hipComplex* y, int incy) {
+    return hipblasCgemvStridedBatched(handle, trans, m, n, alpha, a, lda, 0, x, incx, 0,
+                                      beta, y, incy, 0, 1);
+}
+
+hipblasStatus_t hipblasCgemvStridedBatched(
+    hipblasHandle_t handle, hipblasOperation_t trans, int m, int n, const hipComplex* alpha,
+    const hipComplex* a, int lda, hipblasStride strideA, const hipComplex* x, int incx,
+    hipblasStride strideX, const hipComplex* beta, hipComplex* y, int incy,
+    hipblasStride strideY, int batchCount) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (!operation(trans)) return HIPBLAS_STATUS_INVALID_ENUM;
-    if (m < 0 || n < 0 || lda < std::max(1, m) || !incx || !incy)
+    if (m < 0 || n < 0 || batchCount < 0 || lda < std::max(1, m) || !incx || !incy)
         return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!m || !n) return HIPBLAS_STATUS_SUCCESS;
+    if (!m || !n || !batchCount) return HIPBLAS_STATUS_SUCCESS;
     if (!alpha || !beta) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
     const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
@@ -1387,8 +1399,15 @@ hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
     const int rows = transpose ? n : m;
     const int inner = transpose ? m : n;
     ComplexView vy;
-    if (!vector_view(y, rows, incy, vy)) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!vector_view(y, rows, incy, vy, batchCount, strideY, true))
+        return HIPBLAS_STATUS_INVALID_VALUE;
     TypedVectorRange<hipComplex> out(vy, rows, incy);
+    // For multiple batches, reserve the entire span including batch gaps.
+    // This also catches aliases between different batches in one dispatch.
+    if (batchCount > 1) {
+        out.last += (batchCount - 1) * strideY;
+        out.step = 1;
+    }
     ComplexView va = vy, vx = vy, p = vy, q = vy;
     if (device && (!view(alpha, 0, p) || !view(beta, 0, q) || out.contains(p) || out.contains(q)))
         return HIPBLAS_STATUS_INVALID_VALUE;
@@ -1406,16 +1425,25 @@ hipblasStatus_t hipblasCgemv(hipblasHandle_t handle, hipblasOperation_t trans, i
         product = false;
     }
     if (product) {
-        const auto last = last_element(m, n, lda);
-        if (!view(a, last, va) || !vector_view(x, inner, incx, vx) ||
-            out.overlaps(TypedVectorRange<hipComplex>(vx, inner, incx)) ||
+        if (!matrix_view(a, m, n, lda, batchCount, strideA, false, va) ||
+            !vector_view(x, inner, incx, vx, batchCount, strideX))
+            return HIPBLAS_STATUS_INVALID_VALUE;
+        TypedVectorRange<hipComplex> input(vx, inner, incx);
+        if (batchCount > 1) {
+            input.last += (batchCount - 1) * strideX;
+            input.step = 1;
+        }
+        const auto last = last_element(m, n, lda) + uint64_t(strideA) * (batchCount - 1);
+        if (out.overlaps(input) ||
             (va.base == vy.base && va.offset <= out.last && out.first <= int64_t(va.offset + last)))
             return HIPBLAS_STATUS_INVALID_VALUE;
     }
-    return status(hipLaunchKernelGGL(cgemv_kernel, groups(rows, 128), 128, 0, ctx->stream,
+    dim3 grid(groups(rows, 128), 1, groups(batchCount, 1));
+    return status(hipLaunchKernelGGL(cgemv_kernel, grid, 128, 0, ctx->stream,
         rows, product ? inner : 0, va.base, va.offset, transpose ? lda : 1, transpose ? 1 : lda,
         trans == HIPBLAS_OP_C ? -1.f : 1.f, vx.base, vx.offset, incx, vy.base, vy.offset, incy,
-        scaleA.x, scaleA.y, scaleY.x, scaleY.y, p.base, p.offset, q.base, q.offset, unsigned(device)));
+        scaleA.x, scaleA.y, scaleY.x, scaleY.y, p.base, p.offset, q.base, q.offset, unsigned(device),
+        batchCount, strideA, strideX, strideY));
 }
 
 hipblasStatus_t hipblasSgbmv(hipblasHandle_t handle, hipblasOperation_t trans, int m, int n,
