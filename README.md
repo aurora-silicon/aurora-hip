@@ -51,6 +51,7 @@ hipcc examples/mlp.hip -lhipblas -o build/train
 - [hipBLAS](docs/blas.md) for FP32 vector and matrix operations.
 - [PyTorch bridge](docs/torch.md) for explicit FP32 matrix multiplication and gradients.
 - [hipFFT](docs/fft.md) for 1D and 2D complex power-of-two transforms.
+- [hipRAND](docs/rand.md) for reproducible numerical initialization.
 
 ## Scope
 

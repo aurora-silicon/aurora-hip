@@ -34,6 +34,7 @@ Use separate compile steps for sources with conflicting local header names.
 | --- | --- |
 | `-lhipblas`, `-lcublas` | `libaurora_hipblas` |
 | `-lhipfft`, `-lcufft` | `libaurora_hipfft` |
+| `-lhiprand`, `-lcurand` | `libaurora_hiprand` |
 | `-lhiprtc`, `-lamdhip64`, `-lcudart` | Already included in `libaurora_hip` |
 
 Combine these flags as needed. The driver resolves both `-lhipfft` and

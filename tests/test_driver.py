@@ -68,7 +68,7 @@ int main() {
         run(driver, 'driver.o', '-lhipblas', '-o', 'test_driver')
         run(cwd / 'test_driver')
 
-        for client, library in [('cuda', 'cudart'), ('cublas', 'cublas'), ('cufft', 'cufft')]:
+        for client, library in [('cuda', 'cudart'), ('cublas', 'cublas'), ('cufft', 'cufft'), ('curand', 'curand')]:
             run(driver, ROOT / 'tests' / f'{client}.cu', '-l' + library, '-o', 'test_' + client)
             run(cwd / ('test_' + client))
 
