@@ -57,6 +57,12 @@ class _Context:
         self.begin = _bind(runtime, 'hipStreamBeginCapture', _P, _I)
         self.end = _bind(runtime, 'hipStreamEndCapture', _P, ref)
         self.instantiate = _bind(runtime, 'hipGraphInstantiate', ref, _P, ref, _P, c.c_size_t)
+        self.graph_clone = _bind(runtime, 'hipGraphClone', ref, _P)
+        self.node_count = _bind(runtime, 'auroraCaptureCount', _P, c.POINTER(c.c_size_t))
+        self.nodes = _bind(runtime, 'hipGraphGetNodes', _P, ref, c.POINTER(c.c_size_t))
+        self.node_type = _bind(runtime, 'hipGraphNodeGetType', _P, c.POINTER(_I))
+        self.set_enabled = _bind(runtime, 'hipGraphNodeSetEnabled', _P, _P, c.c_uint)
+        self.get_enabled = _bind(runtime, 'hipGraphNodeGetEnabled', _P, _P, c.POINTER(c.c_uint))
         self.graph_free = _bind(runtime, 'hipGraphDestroy', _P)
         self.exec_free = _bind(runtime, 'hipGraphExecDestroy', _P)
         self.launch = _bind(runtime, 'hipGraphLaunch', _P, _P)
@@ -372,6 +378,87 @@ class Graph:
         self._exec = _P()
         self._stream = _P()
         self._release = None
+        self._nodes = None
+        self._raw = _P()
+
+    @staticmethod
+    def _destroy(ctx, executable, raw):
+        try:
+            ctx.exec_free(executable)
+        finally:
+            ctx.graph_free(raw)
+
+    def _instantiate(self, ctx, raw):
+        ctx.instantiate(c.byref(self._exec), raw, None, None, 0)
+        self._raw = raw
+        self._release = weakref.finalize(self, Graph._destroy, ctx, self._exec, raw)
+
+    def _handles(self):
+        if self._release is None or not self._release.alive:
+            raise RuntimeError('graph is not executable')
+        if self._nodes is None:
+            count = c.c_size_t()
+            ctx = _context()
+            ctx.nodes(self._raw, None, c.byref(count))
+            handles = (_P * count.value)()
+            ctx.nodes(self._raw, handles, c.byref(count))
+            self._nodes = tuple(handles)
+        return self._nodes
+
+    def position(self):
+        """Return the next command index while recording this graph."""
+        ctx = _context()
+        if ctx.capture is not self:
+            raise RuntimeError('position requires active capture')
+        count = c.c_size_t()
+        ctx.node_count(self._stream, c.byref(count))
+        return count.value
+
+    @property
+    def node_types(self):
+        """Command kinds in capture order. One operation can record several."""
+        ctx = _context()
+        result = []
+        kind = _I()
+        for handle in self._handles():
+            ctx.node_type(handle, c.byref(kind))
+            result.append(('kernel', 'memcpy', 'memset')[kind.value])
+        return tuple(result)
+
+    def enabled(self, index):
+        flag = c.c_uint()
+        handle = self._handles()[operator.index(index)]
+        _context().get_enabled(self._exec, handle, c.byref(flag))
+        return bool(flag.value)
+
+    def set_enabled(self, index, enabled):
+        """Enable or skip an index or slice on subsequent replays."""
+        handles = self._handles()
+        selected = handles[index] if isinstance(index, slice) else (handles[operator.index(index)],)
+        ctx = _context()
+        for handle in selected:
+            ctx.set_enabled(self._exec, handle, bool(enabled))
+
+    def clone(self):
+        """Copy the current enable state while sharing all backing arrays."""
+        handles = self._handles()
+        ctx = _context()
+        other = Graph()
+        raw = _P()
+        ctx.graph_clone(c.byref(raw), self._raw)
+        try:
+            other._instantiate(ctx, raw)
+            other._refs.update(self._refs)
+            for i in range(len(handles)):
+                if not self.enabled(i):
+                    other.set_enabled(i, False)
+            return other
+        except BaseException:
+            if other._release is None:
+                ctx.graph_free(raw)
+            else:
+                other.close()
+            raise
 
     def replay(self):
         """Queue the recorded operations on the default stream."""
@@ -411,8 +498,8 @@ def capture():
                 raise
             else:
                 ctx.end(graph._stream, c.byref(raw))
-                ctx.instantiate(c.byref(graph._exec), raw, None, None, 0)
-                graph._release = weakref.finalize(graph, ctx.exec_free, graph._exec)
+                graph._instantiate(ctx, raw)
+                raw = _P()  # ownership moved to the executable wrapper
             finally:
                 ctx.capture = None
         finally:

@@ -196,6 +196,43 @@ class MappedArrays(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'executable'):
                 graph.replay()
 
+    def test_clone_controls(self):
+        with ar.Array(19) as x:
+            x.numpy().fill(1)
+            with ar.capture() as graph:
+                self.assertEqual(graph.position(), 0)
+                ar.scal(2, x)
+                split = graph.position()
+                ar.scal(3, x)
+                ar.scal(5, x)
+            self.addCleanup(graph.close)
+            self.assertEqual(split, 1)
+            self.assertEqual(graph.node_types, ('kernel',) * 3)
+            graph.set_enabled(slice(split, None), False)
+            other = graph.clone()
+            self.addCleanup(other.close)
+            self.assertFalse(other.enabled(-1))
+            other.set_enabled(-1, True)
+            self.assertFalse(graph.enabled(-1))
+            with self.assertRaises(IndexError):
+                other.set_enabled(3, False)
+            with self.assertRaises(RuntimeError):
+                other.position()
+            graph.replay()
+            graph.close()
+            other.replay()
+            ar.synchronize()
+            np.testing.assert_array_equal(x.numpy(), 20)
+            storage = weakref.ref(x.numpy().base)
+            x.close()
+            gc.collect()
+            self.assertIsNotNone(storage())
+            other.close()
+            gc.collect()
+            self.assertIsNone(storage())
+            with self.assertRaises(RuntimeError):
+                other.clone()
+
     def test_capture_cleanup(self):
         with ar.Array(4) as a:
             a.numpy().fill(2)

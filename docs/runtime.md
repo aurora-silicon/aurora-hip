@@ -152,6 +152,21 @@ fills. End capture on the same stream and thread. Use
 `hipGraphInstantiate` to create a replayable executable. Destroying the
 graph does not invalidate the executable.
 
+Use `hipStreamGetCaptureInfo` to query capture status and the active
+capture ID. After capture, `hipGraphGetNodes`, `hipGraphGetRootNodes`
+and `hipGraphGetEdges` describe the chain in recording order. The node
+queries expose immediate dependencies, dependents and the operation type
+(kernel, copy or fill). Pass null output arrays to size these queries.
+`hipGraphClone` shares immutable commands and assigns fresh node handles.
+`hipGraphNodeFindInClone` maps nodes from the direct parent.
+
+`hipGraphInstantiateWithFlags` accepts zero flags. Use
+`hipGraphNodeSetEnabled` and `hipGraphNodeGetEnabled` with nodes from
+the live graph that created that executable. Controls apply to subsequent
+replays of that instance. Destroying the source retires its node handles
+while preserving existing executable state. Disabled operations still
+require valid allocations. See the [topology test](../tests/graph_nodes.hip).
+
 The implementation records an ordered list and submits each operation
 on replay. It saves shader words and scalar arguments, so a later host
 variable change has no effect. Replay reads current buffer contents.

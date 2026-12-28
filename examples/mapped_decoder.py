@@ -91,6 +91,7 @@ class Decoder:
             ar.copy(skip, y)
             ar.gemm(product, w['down'], y, beta=1)
 
+            self.forward_end = self.graph.position()
             # Differentiate mean squared error, including both residual paths.
             binary(y, self.target, dy, alpha=factor, other=-factor)
             project_grad('down', product, dy, dproduct)
@@ -206,6 +207,18 @@ def main():
         decoder = Decoder(scope, length, initial, rate, heads=4, rotary=True)
         decoder.input.numpy()[:] = x
         decoder.target.numpy()[:] = target
+        # Reuse the recorded forward pass for inference. The clone shares
+        # the same buffers, so skipped gradients and weights must stay intact.
+        inference = decoder.graph.clone()
+        scope.callback(inference.close)
+        inference.set_enabled(slice(decoder.forward_end, None), False)
+        decoder.dx.numpy().fill(np.nan)
+        inference.replay()
+        ar.synchronize()
+        compare(decoder.output, reference(x, target, weights, heads=4, rotary=True)[0])
+        np.testing.assert_array_equal(np.isnan(decoder.dx.numpy()), True)
+        for name, value in initial.items():
+            np.testing.assert_array_equal(decoder.weights[name].numpy(), value)
         for _ in range(steps):
             decoder.graph.replay()
             y, dx, grads = reference(x, target, weights, heads=4, rotary=True)

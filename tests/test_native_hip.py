@@ -66,6 +66,7 @@ def main():
             ('tests/driver_memory.cpp', []),
             ('tests/volume_memory.cpp', []),
             ('tests/array_params.hip', []),
+            ('tests/graph_nodes.hip', []),
             ('tests/rotation.cpp', ['-lhipblas', '-lrocblas']),
             ('tests/rank_one.cpp', ['-lhipblas', '-lrocblas']),
             ('examples/channel_gate.cpp', ['-lMIOpen']),

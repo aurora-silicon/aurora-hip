@@ -109,6 +109,7 @@ int main() {
             ('tests/conv_bias.cpp', ['-lMIOpen']),
             ('tests/volume_memory.cpp', []),
             ('tests/array_params.hip', []),
+            ('tests/graph_nodes.hip', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),

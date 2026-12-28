@@ -117,6 +117,32 @@ reductions and waits outside the block. Replay uses the default stream.
 The executable retains captured storage even if an intermediate array's
 wrapper closes. Closing the graph releases those references.
 
+During capture, `graph.position()` gives the next GPU command index.
+After capture, inspect `graph.node_types`, query `graph.enabled(index)` or
+call `graph.set_enabled(index_or_slice, bool)`. One library call can emit
+several commands. Record a boundary during capture to select a whole
+phase. Cloning copies the enable state and shares the underlying arrays.
+
+```python
+with ar.capture() as train:
+    ar.gemm(x, w, y)
+    boundary = train.position()
+    ar.axpy(-rate, grad, w)
+predict = train.clone()
+try:
+    predict.set_enabled(slice(boundary, None), False)
+    predict.replay()
+    ar.synchronize()
+finally:
+    predict.close()
+    train.close()
+```
+
+The caller must preserve all data dependencies when skipping commands.
+The [decoder](../examples/mapped_decoder.py) checks that a forward-only
+clone leaves weights and input gradients untouched before training with
+the original graph.
+
 ## Sparse products
 
 Build the shared `aurora_hipsparse` target as well as hipBLAS.
