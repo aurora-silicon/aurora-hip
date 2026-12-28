@@ -42,3 +42,48 @@ The tests check expanded and noncontiguous views, empty dimensions, forward and
 backward agreement with CPU matrix multiplication, and full graph
 capture with the eager backend. CPU staging and fresh allocations limit
 performance. The bridge does not register a general PyTorch device.
+
+## Using torch.compile
+
+Pass [the backend callable](../python/aurora_backend.py) to
+`torch.compile` to run a CPU model without rewriting its layers.
+With the same shared build and Python path as above, try
+
+```python
+import torch
+from aurora_backend import backend
+
+model = torch.nn.Sequential(
+    torch.nn.Linear(32, 64),
+    torch.nn.ReLU(),
+    torch.nn.Linear(64, 8),
+)
+run = torch.compile(model, backend=backend, fullgraph=True)
+inputs = torch.randn(4, 12, 32, requires_grad=True)
+run(inputs).square().mean().backward()
+```
+
+The backend rewrites captured matrix operations. Dense CPU FP32 products
+use Aurora's Vulkan bridge. The registered autograd rules send matrix
+products in backward through the bridge too. Other operations, including
+activations, bias addition and scalar multiplication, stay in PyTorch.
+Each product moves its inputs and result between CPU tensors and Vulkan
+buffers. This backend targets compatibility and numerical checking.
+
+| Captured operation | GPU work |
+| --- | --- |
+| `mm`, `bmm` | Forward product and requested input gradient products |
+| `matmul`, `@` | Matrix pairs and rank-three batches with equal batch sizes |
+| `addmm` | Matrix product, with scaling and addend handled in PyTorch |
+| `nn.Linear`, `functional.linear` | Flatten leading dimensions, multiply by the transposed weight and restore the shape |
+
+CPU autocast, other dtypes, `out=` calls, vector or broadcasting matmul
+and unrecognized signatures keep their original implementations.
+`addmm` also stays in PyTorch for zero α or an empty inner dimension.
+For zero β, the ignored addend cannot contaminate the product with NaNs
+and its gradient remains zero. Errors from eligible Vulkan operations
+propagate to the caller.
+
+Run `PYTHONPATH=python python3 tests/test_backend.py` to compare compiled
+outputs and gradients against eager PyTorch. The tests also count calls
+to the Vulkan bridge to distinguish offload from CPU fallback.
