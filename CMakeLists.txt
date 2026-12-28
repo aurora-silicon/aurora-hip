@@ -129,20 +129,26 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING AND (AURORA_TORCH_PYTHON OR AURORA
   endif()
   if(AURORA_TRITON_PYTHON)
     aurora_python_test(triton "${AURORA_TRITON_PYTHON}" tests/test_triton.py)
-    aurora_python_test(triton_export "${AURORA_TRITON_PYTHON}" examples/triton_add.py
-                       --export "${PROJECT_BINARY_DIR}/triton-add.bundle")
-    set_tests_properties(triton_export PROPERTIES FIXTURES_SETUP triton_bundle)
-    add_test(NAME triton_load COMMAND triton_module "${PROJECT_BINARY_DIR}/triton-add.bundle")
-    set_tests_properties(triton_load PROPERTIES FIXTURES_REQUIRED triton_bundle)
-    aurora_python_test(softmax_export "${AURORA_TRITON_PYTHON}" examples/triton_softmax.py
-                       --export "${PROJECT_BINARY_DIR}/softmax.bundle")
-    set_tests_properties(softmax_export PROPERTIES FIXTURES_SETUP softmax_bundle)
-    add_test(NAME softmax_load COMMAND triton_softmax "${PROJECT_BINARY_DIR}/softmax.bundle")
-    set_tests_properties(softmax_load PROPERTIES FIXTURES_REQUIRED softmax_bundle)
-    aurora_python_test(rms_export "${AURORA_TRITON_PYTHON}" examples/triton_rmsnorm.py
-                       --export "${PROJECT_BINARY_DIR}/rms.bundle")
-    set_tests_properties(rms_export PROPERTIES FIXTURES_SETUP rms_bundle)
-    add_test(NAME rms_load COMMAND triton_rmsnorm "${PROJECT_BINARY_DIR}/rms.bundle")
-    set_tests_properties(rms_load PROPERTIES FIXTURES_REQUIRED rms_bundle SKIP_RETURN_CODE 77)
+    # Each native client must load the exact image that passed validation.
+    function(aurora_triton_image name script image client)
+      set(bundle "${PROJECT_BINARY_DIR}/${image}.bundle")
+      aurora_python_test(${name}_export "${AURORA_TRITON_PYTHON}" examples/${script}.py
+                         --export "${bundle}")
+      set_tests_properties(${name}_export PROPERTIES FIXTURES_SETUP ${name}_bundle)
+      set(required ${name}_bundle)
+      if(SPIRV_VAL)
+        add_test(NAME ${name}_spirv COMMAND Python3::Interpreter -B
+                 "${PROJECT_SOURCE_DIR}/tests/test_spirv.py" "${SPIRV_VAL}" "${bundle}")
+        set_tests_properties(${name}_spirv PROPERTIES FIXTURES_REQUIRED ${name}_bundle
+                             FIXTURES_SETUP ${name}_verified)
+        set(required ${name}_verified)
+      endif()
+      add_test(NAME ${name}_load COMMAND ${client} "${bundle}")
+      set_tests_properties(${name}_load PROPERTIES FIXTURES_REQUIRED ${required})
+    endfunction()
+    aurora_triton_image(triton triton_add triton-add triton_module)
+    aurora_triton_image(softmax triton_softmax softmax triton_softmax)
+    aurora_triton_image(rms triton_rmsnorm rms triton_rmsnorm)
+    set_tests_properties(rms_load PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()

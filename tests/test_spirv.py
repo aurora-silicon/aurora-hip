@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'tools'))
@@ -36,12 +37,24 @@ def check(path):
                 raise AssertionError(f'{path.name}/{name} has unguarded subgroup capability {capability}')
         count += 1
 
-    hipvk.compile_kernels(path.read_text(), validate, allow_host_only=True)
+    if path.suffix == '.bundle':
+        version, *kernels = path.read_text().splitlines()
+        if version != 'AURORA_HIP_5' or not kernels:
+            raise ValueError(f'unexpected image format in {path}')
+        for kernel in kernels:
+            name, layout, shared, dynamic, half_mask, half, ops, width, code = kernel.split()
+            if len(code) % 8:
+                raise ValueError(f'incomplete SPIR-V word in {path}')
+            words = [int(code[i:i+8], 16) for i in range(0, len(code), 8)]
+            info = SimpleNamespace(needs_half=int(half), subgroup_ops=int(ops))
+            validate(name, layout, words, info)
+    else:
+        hipvk.compile_kernels(path.read_text(), validate, allow_host_only=True)
     return count
 
 
 if __name__ == '__main__':
-    sources = [p for folder in ('src', 'examples', 'tests')
+    sources = [Path(arg) for arg in sys.argv[2:]] or [p for folder in ('src', 'examples', 'tests')
                for p in (root / folder).iterdir() if p.suffix in ('.hip', '.cu')]
     count = sum(check(source) for source in sorted(sources))
     if not count:
