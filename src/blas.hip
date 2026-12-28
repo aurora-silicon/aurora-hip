@@ -550,6 +550,24 @@ __global__ void ssyr_kernel(unsigned n, unsigned upper, const float* x, unsigned
     }
 }
 
+// SYR2 combines both cross terms in one dispatch and writes the diagonal
+// once, including both terms even when x and y share their storage.
+__global__ void ssyr2_kernel(unsigned n, unsigned upper, const float* x, unsigned x0, unsigned incx,
+                             const float* y, unsigned y0, unsigned incy, float* a, unsigned a0,
+                             unsigned lda, float hostAlpha, const float* alphaPtr, unsigned p0,
+                             unsigned device) {
+    float alpha = device != 0u ? alphaPtr[p0] : hostAlpha;
+    if (alpha == 0.0f) return;
+    for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+        float sx = alpha * x[x0 + col * incx];
+        float sy = alpha * y[y0 + col * incy];
+        for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < n; row += gridDim.x * blockDim.x) {
+            if (upper != 0u ? row <= col : row >= col)
+                a[a0 + row + col * lda] += x[x0 + row * incx] * sy + y[y0 + row * incy] * sx;
+        }
+    }
+}
+
 // Reflect the row and column across the diagonal before loading A. The
 // unused triangle may contain arbitrary data, including NaNs.
 __global__ void ssymv_kernel(unsigned n, unsigned upper, const float* a, unsigned a0, unsigned lda,
@@ -1020,22 +1038,24 @@ hipblasStatus_t hipblasSger(hipblasHandle_t handle, int m, int n, const float* a
                                      1, va.base, va.offset, 1, lda, 1, 0, 0, 0));
 }
 
-hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
-                            const float* alpha, const float* x, int incx, float* a, int lda) {
+namespace {
+hipblasStatus_t symmetric_update(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+    const float* alpha, const float* x, int incx, const float* y, int incy, float* a, int lda,
+    bool rankTwo) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     if (uplo != HIPBLAS_FILL_MODE_UPPER && uplo != HIPBLAS_FILL_MODE_LOWER)
         return HIPBLAS_STATUS_INVALID_ENUM;
-    if (n < 0 || lda < std::max(1, n) || !incx) return HIPBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || lda < std::max(1, n) || !incx || (rankTwo && !incy)) return HIPBLAS_STATUS_INVALID_VALUE;
     if (!n) return HIPBLAS_STATUS_SUCCESS;
     if (!alpha) return HIPBLAS_STATUS_INVALID_VALUE;
     auto ctx = static_cast<Context*>(handle);
     const bool device = ctx->mode == HIPBLAS_POINTER_MODE_DEVICE;
     float scale = device ? 0.f : *alpha;
     if (!device && scale == 0) return HIPBLAS_STATUS_SUCCESS;
-    View va, vx, p{};
+    View va, vx, vy, p{};
     if (device) {
         if (!view(alpha, 0, p)) return HIPBLAS_STATUS_INVALID_VALUE;
-        if (!a || !x) {
+        if (!a || !x || (rankTwo && !y)) {
             // A zero device coefficient can excuse null data only outside
             // capture, since the value may change between graph replays.
             hipStreamCaptureStatus capture;
@@ -1048,17 +1068,37 @@ hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int 
         }
     }
     const auto last = last_element(n, n, lda);
-    if (!view(a, last, va) || !vector_view(x, n, incx, vx)) return HIPBLAS_STATUS_INVALID_VALUE;
-    if (!device) p = vx;
-    VectorRange input(vx, n, incx);
+    if (!view(a, last, va)) return HIPBLAS_STATUS_INVALID_VALUE;
     const int64_t end = va.offset + last;
-    if ((vx.base == va.base && input.first <= end && va.offset <= input.last) ||
+    auto input_view = [&](const float* data, int inc, View& v) {
+        if (!vector_view(data, n, inc, v)) return false;
+        VectorRange input(v, n, inc);
+        return v.base != va.base || input.first > end || va.offset > input.last;
+    };
+    if (!input_view(x, incx, vx) || (rankTwo && !input_view(y, incy, vy)) ||
         (device && p.base == va.base && p.offset >= va.offset && p.offset <= end))
         return HIPBLAS_STATUS_INVALID_VALUE;
+    if (!device) p = vx;
     dim3 grid(groups(n, 16), groups(n, 8));
+    if (rankTwo)
+        return status(hipLaunchKernelGGL(ssyr2_kernel, grid, dim3(16, 8), 0, ctx->stream,
+            n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), vx.base, vx.offset, incx, vy.base,
+            vy.offset, incy, va.base, va.offset, lda, scale, p.base, p.offset, unsigned(device)));
     return status(hipLaunchKernelGGL(ssyr_kernel, grid, dim3(16, 8), 0, ctx->stream,
         n, unsigned(uplo == HIPBLAS_FILL_MODE_UPPER), vx.base, vx.offset, incx, va.base,
         va.offset, lda, scale, p.base, p.offset, unsigned(device)));
+}
+} // namespace
+
+hipblasStatus_t hipblasSsyr(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                            const float* alpha, const float* x, int incx, float* a, int lda) {
+    return symmetric_update(handle, uplo, n, alpha, x, incx, nullptr, 0, a, lda, false);
+}
+
+hipblasStatus_t hipblasSsyr2(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,
+                             const float* alpha, const float* x, int incx, const float* y,
+                             int incy, float* a, int lda) {
+    return symmetric_update(handle, uplo, n, alpha, x, incx, y, incy, a, lda, true);
 }
 
 hipblasStatus_t hipblasSsymv(hipblasHandle_t handle, hipblasFillMode_t uplo, int n,

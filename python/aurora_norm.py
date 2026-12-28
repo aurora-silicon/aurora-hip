@@ -2,6 +2,7 @@
 import ctypes as c
 from contextlib import ExitStack, contextmanager
 import math
+import operator
 
 import numpy as np
 
@@ -25,6 +26,11 @@ class _Norm:
         self.layer_grad = _bind(lib, 'miopenLayerNormBackward', *backward, *([_P] * 10),
                                 _I, *([_P] * 6))
         self.rms_grad = _bind(lib, 'miopenT5LayerNormBackward', *backward, *([_P] * 12))
+        self.lrn_create = _bind(lib, 'miopenCreateLRNDescriptor', ref)
+        self.lrn_free = _bind(lib, 'miopenDestroyLRNDescriptor', _P)
+        self.lrn_set = _bind(lib, 'miopenSetLRNDescriptor', _P, _I, c.c_uint, *([c.c_double] * 3))
+        self.lrn = _bind(lib, 'miopenLRNForward', *([_P] * 8), c.c_bool, _P)
+        self.lrn_grad = _bind(lib, 'miopenLRNBackward', *([_P] * 13))
         self.act_create = _bind(lib, 'miopenCreateActivationDescriptor', ref)
         self.act_free = _bind(lib, 'miopenDestroyActivationDescriptor', _P)
         self.act_set = _bind(lib, 'miopenSetActivationDescriptor', _P, _I, *([c.c_double] * 3))
@@ -132,6 +138,48 @@ def normalize_backward(dy, x, weight, rstd, dx, dw, *, mean=None, db=None):
             api.layer_grad(handle, 1, *args, stats, center.ptr, stats, inv.ptr, 3,
                            *outputs, param, bias_grad.ptr)
     return (dx, dw) if mean is None else (dx, dw, db)
+
+
+@contextmanager
+def _lrn_session(buffers, window, alpha, beta, k):
+    shape = buffers[0].shape
+    if len(shape) != 4 or any(buf.shape != shape for buf in buffers[1:]):
+        raise ValueError('expected matching NCHW shapes for all LRN arrays')
+    window = operator.index(window)
+    if not 0 < window < 2**32 or window % 2 == 0:
+        raise ValueError('expected a positive odd uint32 window')
+    alpha, beta, k = float(alpha), float(beta), float(k)
+    if (not all(math.isfinite(_F(v).value) for v in (alpha, beta, k))
+            or alpha < 0 or beta < 0 or _F(k).value <= 0):
+        raise ValueError('expected finite FP32 parameters, nonnegative alpha and beta, positive k')
+    with _session() as (api, handle, _, resource):
+        data = resource(api.tensor, api.free)
+        api.shape(data, 1, *shape)
+        norm = resource(api.lrn_create, api.lrn_free)
+        api.lrn_set(norm, 1, window, alpha, beta, k)  # miopenLRNCrossChannel
+        yield api, handle, norm, data
+
+
+def lrn(x, out, workspace=None, *, window=5, alpha=1.e-4, beta=.75, k=1.):
+    """Normalize across nearby NCHW channels, optionally saving denominators for backward."""
+    buffers = _buffers(x, out) if workspace is None else _buffers(x, out, workspace)
+    _disjoint(buffers[:1], buffers[1:])
+    with _lrn_session(buffers, window, alpha, beta, k) as (api, handle, norm, data):
+        saved = None if workspace is None else buffers[2].ptr
+        api.lrn(handle, norm, c.byref(_F(1)), data, buffers[0].ptr, c.byref(_F(0)),
+                data, buffers[1].ptr, workspace is not None, saved)
+    return out
+
+
+def lrn_backward(dy, x, y, dx, workspace, *, window=5, alpha=1.e-4, beta=.75, k=1.):
+    """Queue the input gradient using the matching forward workspace and settings."""
+    buffers = _buffers(dy, x, y, dx, workspace)
+    _disjoint(buffers[:3], buffers[3:])
+    grad, src, result, dst, saved = buffers
+    with _lrn_session(buffers, window, alpha, beta, k) as (api, handle, norm, data):
+        api.lrn_grad(handle, norm, c.byref(_F(1)), data, result.ptr, data, grad.ptr,
+                     data, src.ptr, c.byref(_F(0)), data, dst.ptr, saved.ptr)
+    return dx
 
 
 _MODES = {'relu': 3, 'silu': 1001, 'gelu': 1002, 'gelu_tanh': 1003}

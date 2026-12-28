@@ -28,6 +28,47 @@ also needs a flat `mean` array of the same length and a `bias` matching
 Keep all normalization outputs distinct from inputs and one another.
 Preserve the input, weight and saved statistics until backward completes.
 
+## Cross-channel local response normalization
+
+Use `lrn(x, out, workspace=None, *, window=5, alpha=1.e-4, beta=.75, k=1.)`
+for FP32 arrays in NCHW order. It returns `out`. For each batch and spatial
+position, the operation sums squared values over a window centered on the
+current channel. Channels outside the tensor contribute zero. The output
+equals the input divided by `(k + alpha * sum_of_squares / window) ** beta`.
+
+Choose a positive odd 32-bit unsigned window. Both alpha and beta must be
+nonnegative, k must be positive and all three must be finite in FP32.
+Here alpha and beta configure the normalization. The mapped calls overwrite
+their output arrays.
+
+For inference omit the workspace. For training supply a separate array
+with the input shape. Keep it and the forward inputs and outputs unchanged
+until `lrn_backward(dy, x, y, dx, workspace, **settings)` completes. Pass
+the same settings to both calls. Backward returns `dx`, the gradient with
+respect to the input given the upstream gradient `dy`. Use matching
+four-dimensional shapes for every array and distinct output and workspace
+storage. Both operations support graph capture.
+
+```python
+from contextlib import ExitStack
+import aurora_array as ar
+from aurora_norm import lrn, lrn_backward
+
+with ExitStack() as stack:
+    x, y, dy, dx, saved = (stack.enter_context(ar.Array((2, 7, 3, 13)))
+                            for _ in range(5))
+    x.numpy().fill(0.5)
+    dy.numpy().fill(1)
+    settings = dict(window=5, alpha=0.375, beta=0.625, k=1.25)
+    lrn(x, y, saved, **settings)
+    lrn_backward(dy, x, y, dx, saved, **settings)
+    ar.synchronize()
+    print(y.numpy()[0, :, 0, 0], dx.numpy()[0, :, 0, 0])
+```
+
+See [native MIOpen LRN](miopen.md#cross-channel-local-response-normalization)
+for workspace layout and execution details.
+
 ## Pointwise activations
 
 `activate(x, out, mode='silu')` returns `out`.

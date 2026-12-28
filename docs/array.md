@@ -407,6 +407,14 @@ weights of shape (3, 103) produce seven statistics and weights of shape
 (103,) produce 21. Use distinct buffers for all outputs. See the
 [graph test](../tests/test_mapped_norm.py) for a chain with both operations.
 
+## Cross-channel local response normalization
+
+Use `aurora_norm.lrn(x, out)` for FP32 NCHW inference. For training pass
+a separate workspace array of the same shape to `lrn(x, y, saved)` and
+`lrn_backward(dy, x, y, dx, saved)`. See the
+[LRN example](mapped_norm.md#cross-channel-local-response-normalization)
+for window settings and gradient computation.
+
 ## Running the mapped suite on another Linux GPU
 
 Build shared libraries for the destination architecture, then run

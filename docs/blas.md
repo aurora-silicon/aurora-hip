@@ -25,6 +25,7 @@ kernels are translated from [blas.hip](../src/blas.hip) at build time.
 | `hipblasSgemv` | y = α op(A)x + βy | Signed, nonzero |
 | `hipblasSsymv` | y = αAx + βy for symmetric A | Signed, nonzero |
 | `hipblasSsyr` | Update one triangle of A with αxxᵀ | Signed, nonzero |
+| `hipblasSsyr2` | Update one triangle of A with α(xyᵀ + yxᵀ) | Signed, nonzero |
 | `hipblasSgemvStridedBatched` | One GEMV per batch | Signed increments, nonnegative batch strides |
 | `hipblasSgeam` | C = α op(A) + β op(B) | Independent transpose flags |
 | `hipblasSsyrk` | Update one triangle of C with a scaled Gram matrix | Column-major matrices |
@@ -60,7 +61,7 @@ with `hipblasDestroy` to release any temporary reduction storage.
   across the batch. Output spans, including internal padding, must be disjoint.
 - `hipblasGetPointerMode` and `hipblasSetPointerMode` control α, β and the
   reduction result. The default is `HIPBLAS_POINTER_MODE_HOST`.
-  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYRK, SYMV,
+  `HIPBLAS_POINTER_MODE_DEVICE` uses Aurora allocations. GEAM, TRSM, SYR, SYR2, SYRK, SYMV,
   CSCAL, CAXPY and SROT can read device coefficients directly in the kernel. Other routines
   copy device inputs for α and β to the host and synchronize the stream
   to prepare push constants. A host reduction result also waits for its copy.
@@ -225,6 +226,29 @@ alpha is recorded by value. A device alpha is read at each replay, so
 supply both vector and matrix buffers even if the current alpha is zero.
 [The SYR test](../tests/syr.cpp) checks repeated accumulation, both
 triangles, signed increments and changes to device alpha.
+
+## FP32 symmetric rank-two updates
+
+`hipblasSsyr2` adds **α(xyᵀ + yxᵀ)** to the selected triangle of A.
+The two vectors can have independent signed nonzero increments. They
+may share storage with one another. Keep both input spans and any device
+coefficient outside the matrix span, including its internal padding.
+
+For example, this updates the upper triangle with a contiguous x and
+a reversed y whose elements are two floats apart. Pass the lowest
+address of each vector view.
+
+```cpp
+const float alpha = 0.5f;
+auto status = hipblasSsyr2(handle, HIPBLAS_FILL_MODE_UPPER, n, &alpha,
+                          x, 1, y, -2, a, lda);
+```
+
+Each diagonal entry receives both terms, even when x and y are identical.
+Storage, zero-alpha and graph replay rules follow [SYR](#fp32-symmetric-rank-one-updates).
+The [SYR and SYR2 test](../tests/syr.cpp) checks upper and lower updates,
+mixed stride signs, shared inputs and repeated accumulation against a CPU
+reference.
 
 ## FP32 symmetric rank-k updates
 

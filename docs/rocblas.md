@@ -13,7 +13,7 @@ headers. Existing binaries linked to AMD rocBLAS require the AMD runtime.
 | Stream | `rocblas_set_stream`, `rocblas_get_stream` |
 | Scalars | `rocblas_set_pointer_mode`, `rocblas_get_pointer_mode` |
 | Vectors | `rocblas_scopy`, `rocblas_sswap`, `rocblas_srot`, `rocblas_sscal`, `rocblas_saxpy`, `rocblas_sdot`, `rocblas_sasum`, `rocblas_snrm2`, `rocblas_isamax`, `rocblas_isamin` |
-| Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr` |
+| Matrix and vector | `rocblas_sgemv`, `rocblas_ssymv`, `rocblas_sger`, `rocblas_ssyr`, `rocblas_ssyr2` |
 | Matrices | `rocblas_sgeam`, `rocblas_sgemm`, `rocblas_sgemm_strided_batched` |
 | Diagnostics | `rocblas_status_to_string` |
 
@@ -45,6 +45,11 @@ for storage and replay details.
 triangle of a symmetric matrix. It accepts either sign of nonzero
 increment. Both pointer modes support graph capture. See the
 [rank-one update example](blas.md#fp32-symmetric-rank-one-updates).
+
+`rocblas_ssyr2` adds a scaled sum of two outer products to the
+selected triangle. Their increments can differ in magnitude and sign.
+The [rank-two update example](blas.md#fp32-symmetric-rank-two-updates)
+shows the storage convention. Both scalar pointer modes support replay.
 
 For column-major A of shape M × K, B of shape K × N and C of shape
 M × N, the following call computes C = A B. It assumes positive

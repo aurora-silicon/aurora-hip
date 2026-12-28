@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 import aurora_array as ar
-from aurora_norm import activate, activate_backward, normalize, normalize_backward
+from aurora_norm import activate, activate_backward, lrn, lrn_backward, normalize, normalize_backward
 
 
 class Norm(unittest.TestCase):
@@ -93,6 +93,74 @@ class Norm(unittest.TestCase):
                 for arr, expected in refs:
                     np.testing.assert_allclose(arr.numpy(), expected.reshape(arr.shape),
                                                rtol=8.e-6, atol=8.e-6)
+
+    def test_lrn_inference(self):
+        x, out = self.array((2, 3, 5, 7)), self.array((2, 3, 5, 7))
+        x.numpy()[:] = np.linspace(-3, 3, x.numpy().size).reshape(x.shape)
+        data = x.numpy().astype(np.float64)
+        # All three channels lie inside every five-wide window.
+        denom = 1 + (1.e-4 / 5) * np.sum(data ** 2, axis=1, keepdims=True)
+        self.assertIs(lrn(x, out), out)
+        ar.synchronize()
+        np.testing.assert_allclose(out.numpy(), data * denom ** -.75, rtol=3.e-6, atol=1.e-6)
+
+    def test_lrn_graph(self):
+        shape = (2, 7, 3, 13)
+        x, y, dy, dx = (self.array(shape) for _ in range(4))
+        rng = np.random.default_rng(947)
+        channels = np.arange(shape[1])
+        for width in (1, 5, 17):
+            saved = self.array(shape)
+            opts = dict(window=width, alpha=.375, beta=.625, k=1.25)
+            with ar.capture() as graph:
+                self.assertIs(lrn(x, y, saved, **opts), y)
+                self.assertIs(lrn_backward(dy, x, y, dx, saved, **opts), dx)
+            self.addCleanup(graph.close)
+            saved.close()
+            # Compute all channel neighborhoods with a dense matrix. Its
+            # transpose scatters contributions from outputs to input channels.
+            neighbors = np.abs(channels[:, None] - channels) <= width // 2
+            coeff = opts['alpha'] / width
+            for _ in range(2):
+                x.numpy()[:] = rng.normal(size=shape)
+                dy.numpy()[:] = rng.normal(size=shape)
+                y.numpy().fill(np.nan)
+                dx.numpy().fill(np.nan)
+                values, grad = (a.numpy().astype(np.float64) for a in (x, dy))
+                denom = opts['k'] + coeff * np.einsum('ij,njhw->nihw', neighbors, values ** 2)
+                factor = denom ** -opts['beta']
+                expected = values * factor
+                cross = np.einsum('ij,nihw->njhw', neighbors, grad * expected / denom)
+                derivative = grad * factor - (2 * coeff * opts['beta']) * values * cross
+                graph.replay()
+                ar.synchronize()
+                np.testing.assert_allclose(y.numpy(), expected, rtol=6.e-6, atol=2.e-6)
+                np.testing.assert_allclose(dx.numpy(), derivative, rtol=8.e-6, atol=3.e-6)
+
+    def test_lrn_invalid(self):
+        shape = (2, 3, 4, 5)
+        x, y, dy, dx, saved = (self.array(shape) for _ in range(5))
+        wrong = self.array((2, 3, 5, 4))
+        flat = self.array(120)
+        integer = self.enterContext(ar.Array(shape, np.int32))
+        for opts in ({'window': 0}, {'window': 4}, {'window': -1}, {'window': 2**32 + 1},
+                     {'alpha': -1}, {'beta': -1}, {'k': 0}, {'k': 1.e-60},
+                     {'alpha': np.nan}, {'beta': np.inf}, {'k': 1.e50}):
+            with self.assertRaises(ValueError):
+                lrn(x, y, **opts)
+        for args in ((x, x), (x, y, x), (x, y, y), (x, y, wrong), (x, wrong), (flat, saved)):
+            with self.assertRaises(ValueError):
+                lrn(*args)
+        with self.assertRaises(TypeError):
+            lrn(x, y, integer)
+        for args in ((dy, x, y, dx, dx), (dy, x, y, dy, saved), (dy, x, y, dx, x),
+                     (dy, x, y, dx, wrong), (wrong, x, y, dx, saved)):
+            with self.assertRaises(ValueError):
+                lrn_backward(*args)
+        with self.assertRaises(TypeError):
+            lrn_backward(dy, x, y, dx, None)
+        with self.assertRaises(TypeError):
+            lrn_backward(integer, x, y, dx, saved)
 
     def test_activation_graph(self):
         shape = (5, 57)
