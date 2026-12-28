@@ -759,3 +759,44 @@ and 200 shared checks. An additional 96 randomized mapped SYMM and TRSM
 cases with seed 327 covered both sides, both stored triangles and both
 transpose modes. Against FP64, the largest absolute residual across
 62,966 entries was below 1.46e-6.
+
+### December 28, 2026 – graph removal, fixed-width types and diagonal scaling
+
+At 1184215, M4 and M5 Max each passed 149 ARM64 programs, four
+capability overrides, live HIPRTC and 75 mapped tests on Linux daily41
+with Vulkan Aurora 2084903cff9. The FP32 and Q4 decoders each matched
+all 282 tokens on both machines. M1 and M5 Ultra were reserved by other
+users. The packer validated nine Vulkan 1.1 shaders in four modules.
+It built the 64-thread RMSNorm variant from standard input with the
+language, header path and workgroup width supplied by a response file.
+
+The [graph removal test](../tests/graph_remove.cpp) checked 276 deletions
+across twelve shuffled graphs against an independent edge and root set.
+It also checked executable snapshots and clone identity. The
+[upload client](../tests/graph_upload.cpp) verified that upload left the
+buffer untouched until launch. Aurora also rejected use of freed buffers.
+The [fixed-width kernel](../tests/fixed_width.hip) checked negative values
+and high-bit unsigned inputs across three workgroups. Live HIPRTC resolved
+an explicit std::int32_t specialization to the same symbol as int.
+
+The [robust fit](../examples/mapped_robust.py) used diagonal scaling
+and QR to fit five channels from 197 observations. Both machines passed
+all eight replays against FP64 least squares. The coefficient error
+relative to the known synthetic model fell from 2.565 to 0.01695.
+
+AMD gfx1151 passed 34 native SDK syntax checks and 74 executions in the
+batch run. The additional upload client and the expanded shuffled removal
+test passed separately. The in-place rocBLAS diagonal product ran directly
+on AMD and inside capture on Aurora. The qualified HIPRTC alias check
+and invalid resource checks were Aurora-specific.
+
+On Framework, a second mapped DGMM check with seed 1451 exercised
+96 random shapes, both sides, broadcast factors and exact in-place
+updates. All 3,760,860 FP32 outputs across 384 graph replays matched
+NumPy exactly. Clang with warnings as errors successfully scanned the
+original RMSNorm source and header, expanded a kernel from standard
+input and linked a C++ stream input against the static runtime.
+At 84fa92a, Framework passed all 146 static checks with Clang validation
+and 205 shared checks, excluding the separately run native AMD suite.
+The final driver change only affected host preprocessing and dependency
+scans. The ARM64 suite was repacked successfully after that change.
