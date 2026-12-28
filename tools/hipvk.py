@@ -1511,8 +1511,6 @@ def template_parameters(text):
         if name in parameters:
             raise ValueError(f'duplicate template parameter {name}')
         if kind in ('typename', 'class'):
-            if 'type' in parameters.values():
-                raise ValueError('only one template type parameter is supported')
             parameters[name] = 'type'
         else:
             parameters[name] = TEMPLATE_TYPES[kind]
@@ -1547,6 +1545,8 @@ def infer_launch(masked, call, sig, parameters):
     """Find shader candidates. The C++ compiler verifies deduction at the call."""
     name, params = sig.groups()
     error = f'{name}: launch requires explicit template arguments'
+    if list(parameters.values()).count('type') > 1:
+        raise ValueError(error + ' for multiple type parameters')
     if list(parameters.values()) != ['type']:
         raise ValueError(error + ' for integer parameters')
     param = next(iter(parameters))

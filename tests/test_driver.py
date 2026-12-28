@@ -102,6 +102,8 @@ int main() {
             ('tests/transform_tensor.cpp', ['-lMIOpen']),
             ('tests/static_casts.hip', []),
             ('tests/ldg.hip', []),
+            ('tests/mixed_templates.hip', []),
+            ('tests/typed_fill.cpp', []),
             ('examples/channel_gate.cpp', ['-lMIOpen']),
             ('examples/bf_projection.hip', ['-lhipblas']),
             ('examples/pagerank.cpp', ['-lhipsolver']),

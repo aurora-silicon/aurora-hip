@@ -509,25 +509,6 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
 hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
     return hipMemcpy2D(dst, bytes, src, bytes, bytes, 1, kind);
 }
-hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height) {
-    if (!width || !height)
-        return hipSuccess;
-    return locked([&](Runtime& r) {
-        auto d = r.find(dst);
-        if (!d.alloc || !fitsRows(pitch, width, height, d))
-            return hipErrorInvalidValue;
-        if (r.capture)
-            return r.invalidate();
-        if (auto e = aurora::synchronize(r.device))
-            return e;
-        for (size_t row = 0; row < height; ++row)
-            std::memset(static_cast<char*>(dst) + row * pitch, value, width);
-        return hipSuccess;
-    });
-}
-hipError_t hipMemset(void* dst, int value, size_t bytes) {
-    return hipMemset2D(dst, bytes, value, bytes, 1);
-}
 hipError_t hipDeviceSynchronize() {
     return locked([](Runtime& r) {
         if (r.capture)
@@ -743,27 +724,34 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
     });
 }
 
-hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
-    return hipMemset2DAsync(dst, bytes, value, bytes, 1, stream);
-}
-
-hipError_t hipMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height,
-                            hipStream_t stream) {
+namespace {
+// Count and width use elements, while pitch and Vulkan transfer sizes use
+// bytes. Keep byte fills and typed fills on the same capture/ordering path.
+template<typename T>
+hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t height,
+                    bool async, hipStream_t stream) {
+    static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+    if (!async && (!count || !height)) return hipSuccess;
     return locked([&](Runtime& r) {
-        if (!r.valid(stream))
-            return hipErrorInvalidResourceHandle;
-        if (auto e = r.checkCapture(stream))
-            return e;
-        if (!width || !height)
-            return hipSuccess;
+        if (async) {
+            if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+            if (auto e = r.checkCapture(stream)) return e;
+        }
+        if (!count || !height) return hipSuccess;
+        if (count > SIZE_MAX / sizeof(T)) return hipErrorInvalidValue;
+        size_t width = count * sizeof(T);
         auto d = r.find(dst);
-        if (!d.alloc || !fitsRows(pitch, width, height, d))
+        if (!d.alloc || d.offset % sizeof(T) || (height > 1 && pitch % sizeof(T)) ||
+            !fitsRows(pitch, width, height, d))
             return hipErrorInvalidValue;
-        if (!((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
+        if (async && !((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
+            uint32_t word = uint32_t(value);
+            if constexpr (sizeof(T) == 1) word *= 0x01010101u;
+            if constexpr (sizeof(T) == 2) word *= 0x00010001u;
             auto submit = [=](Runtime& ctx) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
                                         d.offset, VK_NULL_HANDLE, 0, width,
-                                        (value & 255u) * 0x01010101u, height, pitch, 0);
+                                        word, height, pitch, 0);
             };
             if (r.capture) {
                 r.capture->use(d.alloc);
@@ -775,14 +763,70 @@ hipError_t hipMemset2DAsync(void* dst, size_t pitch, int value, size_t width, si
                 r.mark(stream);
             return e;
         }
-        if (r.capture)
-            return r.invalidate();
-        if (auto e = aurora::synchronize(r.device))
-            return e;
-        for (size_t row = 0; row < height; ++row)
-            std::memset(static_cast<char*>(dst) + row * pitch, value, width);
+        if (r.capture) return r.invalidate();
+        if (auto e = aurora::synchronize(r.device)) return e;
+        for (size_t row = 0; row < height; ++row) {
+            char* ptr = static_cast<char*>(dst) + row * pitch;
+            if constexpr (sizeof(T) == 1)
+                std::memset(ptr, value, width);
+            else
+                for (size_t i = 0; i < width; i += sizeof(T))
+                    std::memcpy(ptr + i, &value, sizeof(T));
+        }
         return hipSuccess;
     });
+}
+} // namespace
+
+hipError_t hipMemset(void* dst, int value, size_t bytes) {
+    return hipMemsetD8(dst, static_cast<unsigned char>(value), bytes);
+}
+hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
+    return hipMemsetD8Async(dst, static_cast<unsigned char>(value), bytes, stream);
+}
+hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height) {
+    return hipMemsetD2D8(dst, pitch, static_cast<unsigned char>(value), width, height);
+}
+hipError_t hipMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height,
+                            hipStream_t stream) {
+    return hipMemsetD2D8Async(dst, pitch, static_cast<unsigned char>(value), width, height, stream);
+}
+
+hipError_t hipMemsetD8(hipDeviceptr_t dst, unsigned char value, size_t count) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, false, nullptr);
+}
+hipError_t hipMemsetD8Async(hipDeviceptr_t dst, unsigned char value, size_t count, hipStream_t stream) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, true, stream);
+}
+hipError_t hipMemsetD2D8(hipDeviceptr_t dst, size_t pitch, unsigned char value, size_t width, size_t height) {
+    return fillRows(dst, pitch, value, width, height, false, nullptr);
+}
+hipError_t hipMemsetD2D8Async(hipDeviceptr_t dst, size_t pitch, unsigned char value, size_t width, size_t height, hipStream_t stream) {
+    return fillRows(dst, pitch, value, width, height, true, stream);
+}
+hipError_t hipMemsetD16(hipDeviceptr_t dst, unsigned short value, size_t count) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, false, nullptr);
+}
+hipError_t hipMemsetD16Async(hipDeviceptr_t dst, unsigned short value, size_t count, hipStream_t stream) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, true, stream);
+}
+hipError_t hipMemsetD2D16(hipDeviceptr_t dst, size_t pitch, unsigned short value, size_t width, size_t height) {
+    return fillRows(dst, pitch, value, width, height, false, nullptr);
+}
+hipError_t hipMemsetD2D16Async(hipDeviceptr_t dst, size_t pitch, unsigned short value, size_t width, size_t height, hipStream_t stream) {
+    return fillRows(dst, pitch, value, width, height, true, stream);
+}
+hipError_t hipMemsetD32(hipDeviceptr_t dst, int value, size_t count) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, false, nullptr);
+}
+hipError_t hipMemsetD32Async(hipDeviceptr_t dst, int value, size_t count, hipStream_t stream) {
+    return fillRows(dst, count * sizeof(value), value, count, 1, true, stream);
+}
+hipError_t hipMemsetD2D32(hipDeviceptr_t dst, size_t pitch, unsigned int value, size_t width, size_t height) {
+    return fillRows(dst, pitch, value, width, height, false, nullptr);
+}
+hipError_t hipMemsetD2D32Async(hipDeviceptr_t dst, size_t pitch, unsigned int value, size_t width, size_t height, hipStream_t stream) {
+    return fillRows(dst, pitch, value, width, height, true, stream);
 }
 
 hipError_t hipEventCreate(hipEvent_t* event) {

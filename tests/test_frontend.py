@@ -1154,6 +1154,81 @@ class Frontend(unittest.TestCase):
         out = hipvk.translate(kernel + 'half* x; copy_pair(1,1,0,0,x,x);', preprocessed=True)
         self.assertIn('hipvk_deduce_copy_pair<__half>', out)
 
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_mixed_template_types(self, compile_shader):
+        source = (Path(__file__).parent / 'mixed_templates.hip').read_text()
+        for validate in ([False, True] if shutil.which('clang++') else [False]):
+            compile_shader.reset_mock()
+            host = hipvk.translate(source, validate=validate)
+            self.assertIn('hipvk_spec_affine_convert_float_3u_int(3, 64', host)
+            self.assertIn('hipLaunchKernelGGL(hipvk_spec_affine_convert_int_2u_float,', host)
+            self.assertNotIn('hipvk_deduce', host)
+            forward, backward = [call.args[0] for call in compile_shader.call_args_list]
+            self.assertIn('readonly buffer B0 { float v_src[];', forward)
+            self.assertIn('buffer B1 { int v_dst[];', forward)
+            self.assertIn('int hipvk_fn_aurora_helper_scaled_cast_float_float_int_3u(', forward)
+            self.assertNotIn('scaled_cast_int_float_float_2u', forward)
+            self.assertIn('readonly buffer B0 { int v_src[];', backward)
+            self.assertIn('buffer B1 { float v_dst[];', backward)
+            self.assertIn('float hipvk_fn_aurora_helper_scaled_cast_int_float_float_2u(', backward)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_mixed_template_name_expressions(self, compile_shader):
+        source = """
+            template<class Input, class Output> __global__ void copy_as(const Input* a, Output* b) {
+                b[0] = Output(a[0]);
+            }
+        """
+        names = dict.fromkeys(['copy_as<uint32_t, float>', 'copy_as<unsigned int, float>',
+                               'copy_as<float, unsigned>', 'copy_as<float, half>',
+                               'copy_as<__half, float>'])
+        kernels = []
+        hipvk.compile_kernels(source, lambda name, args, words, info:
+                              kernels.append((name, info.half_mask)), expressions=names)
+        self.assertEqual(names['copy_as<uint32_t, float>'], names['copy_as<unsigned int, float>'])
+        self.assertEqual(kernels, [('hipvk_spec_copy_as_unsigned_float', 0),
+                                   ('hipvk_spec_copy_as_float_unsigned', 0),
+                                   ('hipvk_spec_copy_as_float_half', 2),
+                                   ('hipvk_spec_copy_as_half_float', 1)])
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_mixed_template_nested_helpers(self, compile_shader):
+        source = """
+            template<class A, class B> __device__ B convert(A a) { return B(a); }
+            template<class A, class B> __global__ void twice(const A* src, B* dst) {
+                dst[0] = convert<float, B>(convert<A, float>(src[0]) * 2.0f);
+            }
+            twice<unsigned, int>(1, 1, 0, nullptr, a, b);
+            twice<uint32_t, int>(1, 1, 0, nullptr, a, b);
+        """
+        host = hipvk.translate(source, preprocessed=True)
+        self.assertEqual(host.count('hipvk_spec_twice_unsigned_int(1,'), 2)
+        compile_shader.assert_called_once()
+        code = compile_shader.call_args.args[0]
+        self.assertIn('hipvk_fn_aurora_helper_convert_float_int('
+                      'hipvk_fn_aurora_helper_convert_unsigned_float(', code)
+
+    @patch.object(hipvk, 'compile_shader', return_value=[1])
+    def test_mixed_template_limits(self, compile_shader):
+        kernel = 'template<class A, typename B> __global__ void mix(const A* x, B* y) {}'
+        for call, error in [
+            ('int* x; float* y; mix<<<1,1>>>(x,y);', 'multiple type parameters'),
+            ('mix<float><<<1,1>>>(x,y);', 'expected 2 explicit'),
+            ('mix<float,double><<<1,1>>>(x,y);', 'unsupported kernel template type'),
+        ]:
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, error):
+                hipvk.translate(kernel + call)
+        helper = 'template<class A, class B> __device__ B convert(A x) { return B(x); }'
+        for target, error in [
+            ('convert', 'explicit device helper'),
+            ('convert<float>', 'expected 2 explicit'),
+            ('convert<float,half>', '32-bit scalar'),
+            ('convert<float,double>', 'unsupported device helper template type'),
+        ]:
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, error):
+                hipvk.translate(helper + '__global__ void k(float* x) { x[0] = ' + target + '(x[0]); }')
+        compile_shader.assert_not_called()
+
     def test_template_integer_dimensions(self):
         source = """
             template<int Rows, typename T, unsigned int Columns>
@@ -1244,7 +1319,7 @@ class Frontend(unittest.TestCase):
             (kernel + launch + 'init<double><<<1,1>>>(a);', 'unsupported kernel template type'),
             (kernel + 'hipLaunchKernelGGL(init<float,int>,1,1,0,0,a);', 'expected 1 explicit'),
             (kernel.replace('class T', 'class T, int N') + launch, 'expected 2 explicit'),
-            (kernel.replace('class T', 'class T, class U') + launch, 'only one template type'),
+            (kernel.replace('class T', 'class T, class U') + launch, 'expected 2 explicit'),
             (kernel.replace('class T', 'class T, unsigned T') + launch, 'duplicate template parameter'),
             (kernel.replace('class T', 'class T = int') + launch, 'expected template'),
             (kernel + '__global__ void init(int* x) {}' + launch, 'conflicting kernel'),

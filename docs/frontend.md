@@ -201,7 +201,7 @@ uses one template argument to derive several sizes.
 
 ## Kernel templates
 
-A kernel template can declare one type parameter (`typename T` or
+A kernel template can declare multiple type parameters (`typename T` or
 `class T`), integer parameters, or both. Launch after the definition in
 the same source file. Each distinct set of template arguments generates
 one kernel. Explicit and deduced launches reuse the same specialization.
@@ -229,8 +229,12 @@ For example, `scale<<<1, 64>>>(values, 2)` fails deduction because `2` is
 an `int`. Use `scale<float>` for a scalar conversion or when pointer types
 depend on aliases, shadowed names, `auto` or expressions.
 
-Supply all template arguments explicitly when a kernel has integer
-parameters.
+Supply every template argument explicitly when a kernel has more than one
+type parameter or any integer parameters. Type and integer parameters
+can appear in any order. The compiler keeps the full argument list in
+declaration order, so swapping the input and output types creates a
+separate kernel. Aliases such as `unsigned int` and `uint32_t` share a
+specialization.
 
 ```cpp
 template <typename T, unsigned Width>
@@ -616,7 +620,7 @@ for nested calls and integer updates.
 
 ### Scalar helper templates
 
-A device helper can have one type parameter and positive integer
+A device helper can have multiple type parameters and positive integer
 parameters under the same rules as kernel templates. Helper types are
 restricted to 32-bit floats and integers. Define helpers before their
 callers, including calls from other templates.
@@ -645,6 +649,27 @@ arguments that determine the type must agree. Use an explicit type for
 literals, local variables, compound expressions or nested calls, such as
 `centered<float>(x + y, 0.5f)`. Integer template arguments always need
 explicit values.
+
+For example, pass input and output types to a helper explicitly, even if
+the input type is evident from the call.
+
+```cpp
+template <class Input, class Output>
+__device__ Output convert(Input value) {
+    return static_cast<Output>(value);
+}
+
+template <typename A, typename B>
+__global__ void copy_as(const A* src, B* dst) {
+    unsigned i = threadIdx.x;
+    dst[i] = convert<A, B>(src[i]);
+}
+
+copy_as<int, float><<<1, 64>>>(integers, floats);
+```
+
+The [mixed-type example](../tests/mixed_templates.hip) combines three
+helper types with an integer scale and launches two kernel specializations.
 
 Each shader includes only the helper specializations it calls. They
 share the kernel's launch interface and do not appear as separate

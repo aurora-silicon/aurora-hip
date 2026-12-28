@@ -31,6 +31,14 @@ memory here uses coherent shared storage with no page migration.
 touching the first row. Widths and pitches are byte counts. The caller
 owns the validity and size of ordinary host memory.
 
+The typed fills `hipMemsetD8`, `hipMemsetD16`, `hipMemsetD32` and
+their pitched `hipMemsetD2D8`, `hipMemsetD2D16`, `hipMemsetD2D32`
+variants count elements. Pitches always count bytes. Each row must
+start on an element boundary. The corresponding `Async` forms support
+graph capture for four-byte-aligned addresses, byte widths and pitches.
+They replicate the element across a 32-bit Vulkan fill word. Short or
+unaligned transfers outside capture use the synchronized CPU path.
+
 ## Execution
 
 Kernel launches return after submission. All streams submit to one
