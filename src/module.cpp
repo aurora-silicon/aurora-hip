@@ -1,6 +1,7 @@
 // Module images are NUL-terminated Aurora compiler output. Like native GPU
 // binaries, they must come from a trusted compiler. Metadata is validated here
 // for format errors, not for arbitrary SPIR-V execution safety.
+#include "handles.hpp"
 #include "internal.hpp"
 #include <charconv>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <sstream>
 
 struct ihipFunction_t {
+    hipFunction_t handle{};
     std::string layout;
     uint32_t staticBytes{};
     bool dynamic{}, subviews{};
@@ -22,6 +24,8 @@ struct ihipModule_t {
 namespace {
 std::mutex mutex;
 std::map<hipModule_t, std::unique_ptr<ihipModule_t>> modules;
+// Module-owned objects stay at stable addresses until unload under mutex.
+std::map<hipFunction_t, const ihipFunction_t*> functions;
 
 bool parse(std::istream& in, ihipModule_t& module) {
     std::string line;
@@ -31,6 +35,15 @@ bool parse(std::istream& in, ihipModule_t& module) {
     const bool hasSharedInfo = line != "AURORA_HIP_1";
     const bool subviews = line == "AURORA_HIP_3";
     while (std::getline(in, line)) {
+        // hiprtcGetCodeSize includes the terminating NUL. Accept a file
+        // containing that complete image as well as the compiler's text.
+        if (in.eof() && !line.empty() && line.back() == '\0') {
+            line.pop_back();
+            if (line.empty())
+                break;
+        }
+        if (line.find('\0') != std::string::npos)
+            return false;
         std::istringstream fields(line);
         std::string name, layout, hex, extra;
         uint32_t staticBytes = 0;
@@ -65,10 +78,19 @@ hipError_t load(hipModule_t* module, std::istream& input) {
     auto image = std::make_unique<ihipModule_t>();
     if (!parse(input, *image))
         return hipErrorInvalidValue;
-    auto ptr = image.get();
+    const auto handle = aurora::newHandle<hipModule_t>();
+    // Allocate the index before publication. Merging prepared map nodes
+    // cannot leave partially registered functions on allocation failure.
+    decltype(functions) index;
+    for (auto& item : image->functions) {
+        auto& fn = item.second;
+        fn.handle = aurora::newHandle<hipFunction_t>();
+        index.emplace(fn.handle, &fn);
+    }
     std::lock_guard guard(mutex);
-    modules.emplace(ptr, std::move(image));
-    *module = ptr;
+    modules.emplace(handle, std::move(image));
+    functions.merge(index);
+    *module = handle;
     return hipSuccess;
 }
 template <class F> hipError_t api(F fn) {
@@ -100,23 +122,31 @@ hipError_t hipModuleLoad(hipModule_t* module, const char* path) {
 }
 hipError_t hipModuleUnload(hipModule_t module) {
     std::lock_guard guard(mutex);
-    return aurora::recordError(modules.erase(module) ? hipSuccess : hipErrorInvalidResourceHandle);
+    auto it = modules.find(module);
+    if (it == modules.end())
+        return aurora::recordError(hipErrorInvalidResourceHandle);
+    for (const auto& item : it->second->functions)
+        functions.erase(item.second.handle);
+    modules.erase(it);
+    return hipSuccess;
 }
 hipError_t hipModuleGetFunction(hipFunction_t* fn, hipModule_t module, const char* name) {
     return api([&] {
         if (!fn || !name)
             return hipErrorInvalidValue;
         std::lock_guard guard(mutex);
-        if (!modules.count(module))
+        auto owner = modules.find(module);
+        if (owner == modules.end())
             return hipErrorInvalidResourceHandle;
-        auto it = module->functions.find(name);
-        if (it == module->functions.end())
+        const auto& byName = owner->second->functions;
+        auto it = byName.find(name);
+        if (it == byName.end())
             return hipErrorNotFound;
-        *fn = &it->second;
+        *fn = it->second.handle;
         return hipSuccess;
     });
 }
-hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned gx, unsigned gy, unsigned gz,
+hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra) {
     return api([&] {
@@ -125,12 +155,10 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned gx, unsigned gy, uns
         if (!args)
             return hipErrorInvalidValue;
         std::lock_guard guard(mutex);
-        bool live = false;
-        for (auto& m : modules)
-            for (auto& f : m.second->functions)
-                live |= &f.second == fn;
-        if (!live)
+        auto it = functions.find(handle);
+        if (it == functions.end())
             return hipErrorInvalidResourceHandle;
+        const auto* fn = it->second;
         std::vector<const void*> pointers;
         std::vector<uint32_t> scalars;
         for (size_t i = 0; i < fn->layout.size(); ++i) {

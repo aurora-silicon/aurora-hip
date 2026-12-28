@@ -13,6 +13,7 @@
 
 int main(int argc, char** argv) {
     hipModule_t module;
+    std::vector<char> code;
     CHECK(hipModuleLoadData(&module, "bad image") == hipErrorInvalidValue);
     CHECK(hipModuleLoadData(&module, "AURORA_HIP_1\ninvalid p deadbeef\n") == hipErrorInvalidValue);
     if (argc == 2) {
@@ -36,10 +37,19 @@ int main(int argc, char** argv) {
         CHECK(hiprtcCompileProgram(prog, 1, &option) == HIPRTC_ERROR_INVALID_OPTION);
         CHECK(!hiprtcCompileProgram(prog, 0, nullptr));
         CHECK(!hiprtcGetCodeSize(prog, &size));
-        std::vector<char> code(size);
+        code.resize(size);
         CHECK(!hiprtcGetCode(prog, code.data()));
         CHECK(!hiprtcDestroyProgram(&prog));
-        CHECK(hipModuleLoadData(&module, code.data()) == hipSuccess);
+        // Persist every byte reported by the RTC API, including the terminator.
+        auto* file = std::tmpfile();
+        CHECK(file && code.back() == '\0');
+        const auto path = "/proc/self/fd/" + std::to_string(fileno(file));
+        CHECK(std::fwrite(code.data(), 1, size, file) == size && !std::fflush(file));
+        CHECK(hipModuleLoad(&module, path.c_str()) == hipSuccess);
+        hipModule_t bad;
+        CHECK(std::fputc('x', file) != EOF && !std::fflush(file));
+        CHECK(hipModuleLoad(&bad, path.c_str()) == hipErrorInvalidValue);
+        CHECK(!std::fclose(file));
     }
     hipFunction_t fn;
     CHECK(hipModuleGetFunction(&fn, module, "absent") == hipErrorNotFound);
@@ -62,6 +72,19 @@ int main(int argc, char** argv) {
     CHECK(!hipModuleUnload(module));
     CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) ==
           hipErrorInvalidResourceHandle);
+    // A newly loaded image can reuse every underlying allocation. It must
+    // never make an old module or kernel handle valid again.
+    hipModule_t fresh;
+    CHECK((argc == 2 ? hipModuleLoad(&fresh, argv[1]) : hipModuleLoadData(&fresh, code.data())) ==
+          hipSuccess);
+    hipFunction_t current;
+    CHECK(!hipModuleGetFunction(&current, fresh, "twice"));
+    CHECK(fresh != module && current != fn);
+    CHECK(hipModuleGetFunction(&current, module, "twice") == hipErrorInvalidResourceHandle);
+    CHECK(hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 256, nullptr, args2, nullptr) ==
+          hipErrorInvalidResourceHandle);
+    CHECK(hipModuleUnload(module) == hipErrorInvalidResourceHandle);
+    CHECK(!hipModuleUnload(fresh));
     CHECK(!hipDeviceSynchronize());
     for (int i = 0; i < 64; ++i)
         CHECK(y[i] == 2 * (scale * x[63 - i] + bias));
