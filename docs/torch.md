@@ -389,3 +389,16 @@ compare first and second derivatives with eager PyTorch.
 [Subspace fitting](../examples/train_qr.py) learns a four-dimensional
 subspace of a 19-dimensional vector space. It compares the projection,
 weights, losses and gradients over 16 steps against eager execution.
+
+`aurora_linalg.lstsq(a, b)` composes reduced QR, a matrix product and an
+upper triangular solve. It returns the solution tensor for a vector or
+matrix right-hand side. Use a full column rank FP32 matrix with at
+least as many rows as columns. The function has no pivoting, numerical
+rank estimate or minimum-norm solver for underdetermined systems.
+Calling `torch.linalg.lstsq` itself retains PyTorch's driver selection.
+
+[Frequency fitting](../examples/train_frequency.py) uses variable
+projection. At every step, the current frequency determines the sine
+and cosine basis. Least squares fits the amplitudes and offsets for
+three signals. Autograd then differentiates through the fit to update
+the frequency. The test compares each step to PyTorch's CPU GELS driver.

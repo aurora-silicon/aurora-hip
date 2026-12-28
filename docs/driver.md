@@ -153,7 +153,7 @@ ctest --test-dir build -R '^native_hip$' --output-on-failure
 ```
 
 This test compiles and runs the vector addition, attention, vector
-component, integer product, block vote, packed half, BF16 and kernel
+component, integer product, block vote, packed half, BF16, private array and kernel
 template clients without any Aurora headers or libraries. It also runs
 the HIPRTC name expression client against AMD's runtime compiler.
 The remaining library clients in the syntax-only list skip execution
@@ -162,7 +162,9 @@ The Apple GPU runtime has no ROCm SDK dependency.
 
 The interval client combines rocPRIM run-length encoding with a scan
 and a HIP block vote. PageRank links hipSOLVER for pivoted LU and ridge
-regression links hipBLAS and hipSOLVER for Cholesky.
+regression links hipBLAS and hipSOLVER for Cholesky. The least-squares
+client uses both libraries for QR, a symmetric rank-k update and a
+triangular solve.
 The native test also links the classifier against AMD hipBLAS and the
 captured attention graph against AMD hipBLAS and MIOpen. Both clients
 check results against double-precision CPU calculations. Their native

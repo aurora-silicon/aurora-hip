@@ -112,6 +112,7 @@ compare a [convolution classifier](examples/train_conv.py),
 [PageRank parameter fit](examples/train_pagerank.py),
 [quantile fit](examples/train_quantiles.py),
 [orthogonal subspace fit](examples/train_qr.py),
+[shared frequency fit](examples/train_frequency.py),
 [spectral filter](examples/train_spectral.py) and
 [sparse graph classifier](examples/train_graph.py) with eager PyTorch.
 A [Triton adapter](docs/triton.md)

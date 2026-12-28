@@ -338,3 +338,17 @@ def _grad_qr(ctx, dq, dr):
 
 
 qr.register_autograd(_grad_qr, setup_context=_save_qr)
+
+
+def lstsq(a, b):
+    """Return the least-squares solution for a full-column-rank CPU FP32 matrix."""
+    if (a.ndim != 2 or not 0 < a.size(1) <= a.size(0) <= 256
+            or b.ndim not in (1, 2) or b.size(0) != a.size(0) or not b.numel()):
+        raise ValueError('expected A of shape (m,n), 0 < n <= m <= 256, and a compatible RHS')
+    if any(t.dtype != torch.float32 or t.device.type != 'cpu'
+           or t.layout != torch.strided or t.is_nested for t in (a, b)):
+        raise ValueError('expected dense CPU FP32 inputs')
+    q, r = qr(a, 'reduced')
+    projected = mm(q.T, b[:, None] if b.ndim == 1 else b)
+    result = triangular(r, projected, True, True, False)
+    return result[:, 0] if b.ndim == 1 else result

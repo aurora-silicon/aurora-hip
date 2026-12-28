@@ -53,6 +53,24 @@ class QR(unittest.TestCase):
                 torch.testing.assert_close(run(other), torch.linalg.qr(other))
             self.assertEqual(factor.call_count, 3)
 
+    def test_least_squares(self):
+        solve = torch.compile(la.lstsq, backend=backend, fullgraph=True)
+        for m, n, rhs in ((33, 6, ()), (73, 17, (5,)), (6, 6, (1,))):
+            a = (torch.randn(n, m).T + 7 * torch.eye(m, n)).requires_grad_()
+            b = torch.randn(*rhs, m).reshape(-1, m).T.reshape(m, *rhs).requires_grad_()
+            actual = solve(a, b)
+            ref = torch.linalg.lstsq(a, b, driver='gels').solution
+            torch.testing.assert_close(actual, ref)
+            seed = torch.randn_like(ref)
+            torch.testing.assert_close(torch.autograd.grad(actual, (a, b), seed),
+                                       torch.autograd.grad(ref, (a, b), seed),
+                                       atol=1e-5, rtol=1e-4)
+        for a, b in ((torch.randn(3, 5), torch.randn(3)),
+                     (torch.randn(5, 3), torch.randn(6)),
+                     (torch.randn(5, 3), torch.randn(5).double())):
+            with self.assertRaises(ValueError):
+                la.lstsq(a, b)
+
     def test_nondifferentiable(self):
         x = torch.randn(6, 3, requires_grad=True)
         for mode in ('r', 'complete'):
