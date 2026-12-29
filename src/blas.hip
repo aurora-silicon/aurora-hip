@@ -23,7 +23,8 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     uint32_t beta, void* baseC, unsigned offC, int ldc, long long strideC,
                     int batchCount, hipStream_t stream, bool& handled,
                     auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
-                    const float* bias = nullptr, unsigned offBias = 0);
+                    const float* bias = nullptr, unsigned offBias = 0,
+                    float** splitkBuf = nullptr, size_t* splitkBytes = nullptr);
 } // namespace aurora
 
 namespace {
@@ -36,6 +37,8 @@ struct Context {
     bool borrowed = false;
     float* planes = nullptr;
     size_t planeCapacity = 0;
+    float* splitkScratch = nullptr;
+    size_t splitkBytes = 0;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
 };
 
@@ -1479,12 +1482,14 @@ hipblasStatus_t dispatch_gemm(Kernel kernel, hipblasHandle_t handle, hipblasOper
                                std::is_same_v<T, __half> ? HIP_R_16F : HIP_R_16BF;
         constexpr bool halfOut = std::is_same_v<Output, __half> ||
                                  std::is_same_v<Output, __hip_bfloat16>;
+        auto ctx = static_cast<Context*>(handle);
         bool handled = false;
         auto fast = aurora::fastGemm(input, halfOut, ta, tb,
                                      m, n, k, aurora::bits(scaleA), va.base, va.offset, lda, strideA,
                                      vb.base, vb.offset, ldb, strideB, aurora::bits(scaleC), vc.base,
                                      vc.offset, ldc, strideC, batchCount, stream, handled,
-                                     epilogue, biasView.base, biasView.offset);
+                                     epilogue, biasView.base, biasView.offset,
+                                     &ctx->splitkScratch, &ctx->splitkBytes);
         if (handled || fast != hipSuccess) return status(fast);
         if (epilogue != AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_NOT_SUPPORTED;
         if constexpr (std::is_same_v<T, Output> &&
@@ -1633,6 +1638,8 @@ hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
     auto err = ctx->borrowed ? hipSuccess : hipFree(ctx->workspace);
     auto planes = hipFree(ctx->planes);
     if (err == hipSuccess) err = planes;
+    auto splitk = hipFree(ctx->splitkScratch);
+    if (err == hipSuccess) err = splitk;
     delete ctx;
     return status(err);
 }
@@ -1656,7 +1663,7 @@ hipblasStatus_t hipblasSetWorkspace(hipblasHandle_t handle, void* workspace, siz
 hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     auto ctx = static_cast<Context*>(handle);
-    if (ctx->stream != stream && (ctx->workspace || ctx->planes)) {
+    if (ctx->stream != stream && (ctx->workspace || ctx->planes || ctx->splitkScratch)) {
         auto err = hipStreamSynchronize(ctx->stream);
         if (err != hipSuccess) return status(err);
     }

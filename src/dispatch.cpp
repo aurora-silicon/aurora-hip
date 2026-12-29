@@ -127,8 +127,7 @@ struct Batch {
     uint32_t ops{};
     VkPipeline boundPipeline{};
     bool needsHostBarrier{};
-    bool lastWasCompute{};
-    bool lastWasTransfer{};
+    VkAccessFlags pendingWrites{};
     bool lastWasTimestamp{};
     // A cache eviction must leave pipelines alive until the batch fence signals.
     std::vector<std::shared_ptr<Pipeline>> pipelines;
@@ -143,8 +142,7 @@ struct Batch {
         ops = 0;
         boundPipeline = VK_NULL_HANDLE;
         needsHostBarrier = false;
-        lastWasCompute = false;
-        lastWasTransfer = false;
+        pendingWrites = 0;
         lastWasTimestamp = false;
         descriptorSetsUsed = 0;
         descriptorBuffersUsed = 0;
@@ -217,6 +215,7 @@ public:
 struct QueueState {
     VkQueue queue{};
     uint64_t submitted{};
+    uint64_t graphBarriers{};
     uint64_t flushed{};
     uint64_t completed{};
     std::list<std::shared_ptr<Pipeline>> cache;
@@ -610,14 +609,18 @@ void emitIntraBarrier(Batch& batch) {
         vkCmdPipelineBarrier(batch.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 0, nullptr);
-    } else if (batch.lastWasCompute || batch.lastWasTransfer) {
-        const VkPipelineStageFlags srcStage =
-            batch.lastWasCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                 : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    } else if (batch.pendingWrites) {
+        // One graph level can contain both transfers and compute. Include
+        // every stage since the last barrier, including readers for WAR.
+        VkPipelineStageFlags srcStage = 0;
+        if (batch.pendingWrites & VK_ACCESS_SHADER_WRITE_BIT)
+            srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (batch.pendingWrites & VK_ACCESS_TRANSFER_WRITE_BIT)
+            srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask =
-            batch.lastWasCompute ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.srcAccessMask = batch.pendingWrites;
+        batch.pendingWrites = 0;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(batch.cmd, srcStage,
@@ -636,8 +639,8 @@ void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
     }
     ++batch.ops;
     batch.needsHostBarrier |= (isCompute || isTransfer);
-    batch.lastWasCompute = isCompute;
-    batch.lastWasTransfer = isTransfer;
+    if (isCompute) batch.pendingWrites |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (isTransfer) batch.pendingWrites |= VK_ACCESS_TRANSFER_WRITE_BIT;
     batch.lastWasTimestamp = isTimestamp;
 }
 
@@ -671,6 +674,13 @@ hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentB
     out = std::move(graph);
     return hipSuccess;
 }
+
+void graphBarrier(CompiledGraph& graph) {
+    emitIntraBarrier(graph.recording);
+    ++state->graphBarriers;
+}
+
+uint64_t recordedGraphBarriers() { return state ? state->graphBarriers : 0; }
 
 hipError_t endCompiledGraph(CompiledGraph& graph) {
     return finishRecording(graph.recording);
@@ -833,7 +843,6 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 // Consecutive regions with the same endpoints share vkCmdCopyBuffer.
 // A fixed staging array bounds CPU scratch even for deep pitched volumes.
 static hipError_t recordCopies(Batch& batch, const CopyRegion* regions, size_t count) {
-    emitIntraBarrier(batch);
     VkBufferCopy group[64];
     VkBuffer src{}, dst{};
     uint32_t used = 0;
@@ -873,6 +882,7 @@ static hipError_t recordCopies(Batch& batch, const CopyRegion* regions, size_t c
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
                      const CopyRegion* regions, size_t count) {
     if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
+    emitIntraBarrier(state->open.front());
     return recordCopies(state->open.front(), regions, count);
 }
 
@@ -884,6 +894,7 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
         if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
     }
     auto& batch = graph ? graph->recording : state->open.front();
+    if (!graph) emitIntraBarrier(batch);
     if (src) {
         const CopyRegion region{dst, src, dstOffset, srcOffset, bytes, rows, depth,
                                 dpitch, spitch, dslice, sslice};
@@ -897,7 +908,6 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
         bytes *= rows;
         rows = 1;
     }
-    emitIntraBarrier(batch);
     for (size_t z = 0; z < depth; ++z)
         for (size_t row = 0; row < rows; ++row)
             vkCmdFillBuffer(batch.cmd, dst, dstOffset + z * dslice + row * dpitch, bytes, fillWord);
@@ -994,7 +1004,7 @@ static hipError_t recordDispatch(VkDevice device, VkQueue queue, uint32_t family
         vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
     }
 
-    emitIntraBarrier(batch);
+    if (!graph) emitIntraBarrier(batch);
     if (batch.boundPipeline != entry.pipeline) {
         batch.pipelines.push_back(std::move(pipeline));
         vkCmdBindPipeline(batch.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);

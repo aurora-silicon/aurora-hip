@@ -4,12 +4,14 @@
 #include <immintrin.h>
 #endif
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <fstream>
+#include <glob.h>
 #include <locale>
 #include <iterator>
 #include <string>
@@ -20,6 +22,7 @@
 #include <pthread.h>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -331,6 +334,37 @@ struct Executable {
     } replay;
 };
 
+// Linux DT cells are big endian. A mask can span several cells on Ultra.
+// Probe once at device initialization, never on the property-query hot path.
+unsigned appleTreeCores() {
+    for (auto pattern : {"/sys/firmware/devicetree/base/soc*/gpu@*", "/proc/device-tree/soc*/gpu@*"}) {
+        glob_t nodes{};
+        unsigned count = 0;
+        if (!glob(pattern, 0, nullptr, &nodes)) {
+            for (size_t i = 0; i < nodes.gl_pathc && !count; ++i) {
+                const std::string path = nodes.gl_pathv[i];
+                for (auto name : {"/num-cores", "/apple,num-cores", "/core-mask", "/apple,core-mask"}) {
+                    std::ifstream file(path + name, std::ios::binary);
+                    unsigned char data[33];
+                    file.read(reinterpret_cast<char*>(data), sizeof(data));
+                    auto n = file.gcount();
+                    if (!file.eof() || file.bad() || !n || n % 4) continue;
+                    if (std::strstr(name, "mask")) {
+                        for (auto j = 0; j < n; ++j) count += __builtin_popcount(data[j]);
+                    } else if (n == 4) {
+                        for (auto j = 0; j < n; ++j) count = (count << 8) | data[j];
+                        if (count > INT32_MAX) count = 0;
+                    }
+                    if (count) break;
+                }
+            }
+        }
+        globfree(&nodes);
+        if (count) return count;
+    }
+    return 0;
+}
+
 struct Runtime {
     std::mutex mutex;
     VkInstance instance{};
@@ -353,6 +387,16 @@ struct Runtime {
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
     VkPhysicalDeviceShaderCoreProperties2AMD cores{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD};
     unsigned gfx{}, coreMHz{}, memoryMHz{}, busWidth{};
+    unsigned detectedUnits{};
+    unsigned computeUnits() const {
+        if (const char* env = std::getenv("AURORA_HIP_CU_COUNT")) {
+            const char* end = env + std::strlen(env);
+            int units{};
+            auto parsed = std::from_chars(env, end, units);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && units > 0) return units;
+        }
+        return std::max(1u, detectedUnits);
+    }
     // On AMD Linux, KFD publishes the ISA version and memory clock outside
     // Vulkan. Match by PCI address, never by the order of the two enumerations.
     void readTopology() {
@@ -696,7 +740,7 @@ struct Runtime {
                 constexpr const char* extension = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
                 const bool core =
                     app.apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2;
-                bool advertised = core, hasPci = false, hasCores = false;
+                bool advertised = core, hasPci = false, hasCores = false, hasSMs = false;
                 const bool core13 = std::min(app.apiVersion, props.apiVersion) >= VK_API_VERSION_1_3;
                 bool bdaAvailable = core, storage8Available = core, scalarAvailable = core;
                 bool maintenance4Available = core13;
@@ -718,6 +762,7 @@ struct Runtime {
                             maintenance4Available |= !std::strcmp(ext.extensionName, VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
                             hasPci |= std::strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
                             hasCores |= std::strcmp(ext.extensionName, VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0;
+                            hasSMs |= std::strcmp(ext.extensionName, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME) == 0;
                             advertised |= std::strcmp(ext.extensionName, extension) == 0;
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
@@ -996,6 +1041,12 @@ struct Runtime {
                     cores.pNext = ids.pNext;
                     ids.pNext = &cores;
                 }
+                VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sms{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+                if (hasSMs) {
+                    sms.pNext = ids.pNext;
+                    ids.pNext = &sms;
+                }
                 subgroups.pNext = &ids;
                 VkPhysicalDeviceMaintenance3Properties maintenance3{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
@@ -1008,6 +1059,12 @@ struct Runtime {
                     properties.pNext = &maintenance4;
                 }
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
+                detectedUnits = cores.activeComputeUnitCount;
+                if (!detectedUnits && props.vendorID == 0x106b) {
+                    detectedUnits = appleTreeCores();
+                    if (!detectedUnits) detectedUnits = aurora::appleGpuCores(props.deviceName);
+                }
+                if (!detectedUnits) detectedUnits = sms.shaderSMCount;
                 maxBufferSize = maintenance3.maxMemoryAllocationSize;
                 if (maintenance4.maxBufferSize)
                     maxBufferSize = std::min(maxBufferSize, maintenance4.maxBufferSize);
@@ -1626,6 +1683,25 @@ hipError_t hipSetDevice(int device) {
 }
 bool aurora::requireWave32() { return runtime().wave32; }
 
+// Borealis reports the GPU family (e.g. "Apple G17C (B1)"). These are
+// full-die estimates when firmware does not expose the active core count.
+unsigned aurora::appleGpuCores(const char* name) {
+    static constexpr unsigned cores[][4] = {
+        // G, S, C, D
+        {8, 16, 32, 64},  // G13
+        {10, 19, 38, 76}, // G14
+        {10, 18, 40, 0},  // G15
+        {10, 20, 40, 64}, // G16
+        {10, 20, 40, 80}, // G17
+    };
+    const char* family = std::strstr(name, "G1");
+    if (!family || family[2] < '3' || family[2] > '7' || !family[3]) return 0;
+    const char* variants = "GSCD";
+    const char* variant = std::strchr(variants, family[3]);
+    if (!variant || (family[4] && family[4] != ' ' && family[4] != '(')) return 0;
+    return cores[family[2] - '3'][variant - variants];
+}
+
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     if (!p)
         return record(hipErrorInvalidValue);
@@ -1666,7 +1742,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->pciFunction = runtime().pci.pciFunction;
     // Vulkan has no portable compute-unit count, residency or clock query.
     // Report one workgroup per known unit and leave unknown rates at zero.
-    p->multiProcessorCount = std::max(1u, runtime().cores.activeComputeUnitCount);
+    p->multiProcessorCount = runtime().computeUnits();
     p->maxThreadsPerMultiProcessor = p->maxThreadsPerBlock;
     p->maxBlocksPerMultiProcessor = 1;
     p->totalConstMem = props.limits.maxUniformBufferRange;
@@ -3401,6 +3477,9 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         } else if (prefix) {
             return hipErrorNotSupported;
         }
+        // The remaining allocation can exceed one descriptor even for a
+        // small subview. Bind a legal window at the rebased offset. Kernels
+        // accessing beyond that window require BDA or another subview.
         const size_t maxRange = r.props.limits.maxStorageBufferRange & ~size_t(3);
         if (range > maxRange) range = maxRange;
         if (capture) refs.emplace_back(s.alloc->key, s.alloc->id);
@@ -3927,7 +4006,7 @@ hipError_t hipExtStreamCreateWithCUMask(hipStream_t* out, uint32_t size, const u
     if (!out || !size || !mask) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         auto item = std::make_unique<ihipStream_t>();
-        auto units = std::max(1u, r.cores.activeComputeUnitCount);
+        auto units = r.computeUnits();
         for (unsigned i = 0; i < size && i <= (units - 1) / 32; ++i)
             item->mask.push_back(mask[i] & cuMaskWord(units, i));
         if (std::all_of(item->mask.begin(), item->mask.end(), [](auto word) { return !word; }))
@@ -3942,7 +4021,7 @@ hipError_t hipExtStreamGetCUMask(hipStream_t stream, uint32_t size, uint32_t* ma
     if (!size || !mask) return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidHandle;
-        unsigned units = std::max(1u, r.cores.activeComputeUnitCount);
+        unsigned units = r.computeUnits();
         auto custom = r.legacy(stream) ? nullptr : &r.streamInfo(stream).mask;
         for (unsigned i = 0; i < size; ++i)
             mask[i] = !custom || custom->empty() ? cuMaskWord(units, i)
@@ -5157,32 +5236,54 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
     });
 }
 
-// Flatten in exactly the same order as submitGraph. Finish eligibility
-// checks before invoking any command, including those in child snapshots.
+// Compute longest-path levels before recording any GPU work. Empty and
+// disabled nodes still propagate dependencies. A child spans all its levels,
+// so no successor can run until the last child branch has finished.
 struct GraphPlan {
-    std::vector<const Command*> commands;
+    struct Op {
+        const Command* command;
+        size_t level, index;
+    };
+    std::vector<Op> commands;
     size_t argumentBytes{}, scratchBytes{};
     uint32_t descriptorSets{}, descriptorBuffers{};
 
-    bool collect(const Graph& graph, const std::vector<unsigned char>& disabled) {
-        for (size_t step = 0; step < graph.commands.size(); ++step) {
-            size_t i = step < graph.order.size() ? graph.order[step] : step;
-            if (!disabled.empty() && disabled[i]) continue;
+    bool collect(const Graph& graph, const std::vector<unsigned char>& disabled,
+                 size_t first, size_t& end) {
+        const size_t n = graph.commands.size();
+        std::vector<size_t> indegree(n), levels(n, first), ready;
+        std::vector<std::vector<size_t>> successors(n);
+        for (auto [from, to] : graph.edges) {
+            successors[from].push_back(to);
+            ++indegree[to];
+        }
+        for (size_t i = 0; i < n; ++i)
+            if (!indegree[i]) ready.push_back(i);
+        for (size_t step = 0; step < ready.size(); ++step) {
+            size_t i = ready[step];
             const auto& cmd = graph.commands[i];
-            if (cmd.child) {
-                if (!collect(*cmd.child, {})) return false;
-            } else if (cmd.type != hipGraphNodeTypeEmpty) {
-                if (!cmd.gpuOnly || cmd.indirectBytes > SIZE_MAX - argumentBytes ||
-                    cmd.descriptorSets > UINT32_MAX - descriptorSets ||
-                    cmd.descriptorBuffers > UINT32_MAX - descriptorBuffers) return false;
-                argumentBytes += cmd.indirectBytes;
-                scratchBytes = std::max(scratchBytes, cmd.scratchBytes);
-                descriptorSets += cmd.descriptorSets;
-                descriptorBuffers += cmd.descriptorBuffers;
-                commands.push_back(&cmd);
+            size_t next = levels[i] + 1;
+            if (disabled.empty() || !disabled[i]) {
+                if (cmd.child) {
+                    if (!collect(*cmd.child, {}, levels[i], next)) return false;
+                } else if (cmd.type != hipGraphNodeTypeEmpty) {
+                    if (!cmd.gpuOnly || cmd.indirectBytes > SIZE_MAX - argumentBytes ||
+                        cmd.descriptorSets > UINT32_MAX - descriptorSets ||
+                        cmd.descriptorBuffers > UINT32_MAX - descriptorBuffers) return false;
+                    argumentBytes += cmd.indirectBytes;
+                    scratchBytes = std::max(scratchBytes, cmd.scratchBytes);
+                    descriptorSets += cmd.descriptorSets;
+                    descriptorBuffers += cmd.descriptorBuffers;
+                    commands.push_back({&cmd, levels[i], i});
+                }
+            }
+            end = std::max(end, next);
+            for (size_t j : successors[i]) {
+                levels[j] = std::max(levels[j], next);
+                if (!--indegree[j]) ready.push_back(j);
             }
         }
-        return true;
+        return ready.size() == n;
     }
 };
 
@@ -5200,7 +5301,8 @@ hipError_t prepareReplay(Runtime& r, Executable& instance) {
     if (replay.fallback) return hipSuccess;
 
     GraphPlan plan;
-    if (!plan.collect(*instance.data, instance.disabled) || plan.commands.empty() ||
+    size_t end = 0;
+    if (!plan.collect(*instance.data, instance.disabled, 0, end) || plan.commands.empty() ||
         plan.argumentBytes > r.totalGlobalMem || (r.maxBufferSize && plan.argumentBytes > r.maxBufferSize)) {
         replay.fallback = true;
         return hipSuccess;
@@ -5229,8 +5331,27 @@ hipError_t prepareReplay(Runtime& r, Executable& instance) {
         return hipSuccess;
     }
     if (rc) return rc;
-    for (auto* cmd : plan.commands)
+    std::stable_sort(plan.commands.begin(), plan.commands.end(), [](auto& a, auto& b) {
+        return std::tie(a.level, a.index) < std::tie(b.level, b.index);
+    });
+    // Sample once per recording. Keep node order identical for A/B runs.
+    const char* mode = std::getenv("AURORA_HIP_GRAPH_WAVEFRONT_BARRIERS");
+    const bool wavefront = !mode || std::strcmp(mode, "0");
+    size_t previous = SIZE_MAX;
+    bool usedScratch = false;
+    for (auto [cmd, level, index] : plan.commands) {
+        // finishRecording covers the preceding submission. Within a level
+        // descriptors and argument slots are private, but spills alias the
+        // same slab even when unrelated dispatches intervene.
+        if (previous != SIZE_MAX &&
+            (!wavefront || level != previous || (usedScratch && cmd->scratchBytes))) {
+            aurora::graphBarrier(*next.recording);
+            usedScratch = false;
+        }
         if (auto error = cmd->run(r, next.recording.get())) return error;
+        usedScratch |= cmd->scratchBytes != 0;
+        previous = level;
+    }
     if (auto error = aurora::endCompiledGraph(*next.recording)) return error;
     replay = std::move(next);
     return hipSuccess;

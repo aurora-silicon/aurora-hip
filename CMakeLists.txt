@@ -296,7 +296,7 @@ if(BUILD_TESTING)
   add_executable(test_rocrand tests/rocrand.cpp)
   target_link_libraries(test_rocrand PRIVATE aurora_hiprand)
   add_test(NAME rocrand COMMAND test_rocrand)
-  foreach(name lrn conv_bias decode transform_tensor tensor_fill)
+  foreach(name lrn conv_bias decode transform_tensor tensor_fill flash_attn_bwd)
     add_executable(test_${name} tests/${name}.cpp)
     target_link_libraries(test_${name} PRIVATE aurora_miopen)
     add_test(NAME ${name} COMMAND test_${name})
@@ -451,7 +451,45 @@ if(BUILD_TESTING)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/portable-programs.txt" CONTENT "${programs}")
   endif()
 endif()
+set(train_obj "${CMAKE_CURRENT_BINARY_DIR}/train_kernels.o")
+add_custom_command(
+  OUTPUT "${train_obj}"
+  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
+          "${PROJECT_SOURCE_DIR}/tools/hipcc"
+          --clang-spv -x c++ -fPIC -O3 -c
+          "${PROJECT_SOURCE_DIR}/src/train_kernels.cu"
+          -o "${train_obj}"
+  DEPENDS src/train_kernels.cu include/aurora/train.h
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          include/hip/aurora_device_runtime.h
+          include/hip/hip_bfloat16.h
+          include/hip/hip_runtime.h include/hip/library_types.h
+  VERBATIM)
+set_source_files_properties("${train_obj}" PROPERTIES
+  GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(aurora_train src/train_ops.cpp "${train_obj}")
+target_link_libraries(aurora_train PUBLIC aurora_hip)
+set_target_properties(aurora_train PROPERTIES
+  INSTALL_RPATH "$ORIGIN" EXPORT_NAME train)
+
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(test_train_kernels tests/train_kernels.cpp)
+  target_link_libraries(test_train_kernels PRIVATE aurora_train)
+  add_test(NAME train_kernels COMMAND test_train_kernels)
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/graph_direct.inc"
+    COMMAND "${GLSLC}" -fshader-stage=compute -std=460core --target-env=vulkan1.2
+            -DGRAPH_SHADER -mfmt=c "${PROJECT_SOURCE_DIR}/tests/graph_perf.cpp"
+            -o "${CMAKE_CURRENT_BINARY_DIR}/graph_direct.inc"
+    DEPENDS tests/graph_perf.cpp VERBATIM)
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/graph_indirect.inc"
+    COMMAND "${GLSLC}" -fshader-stage=compute -std=460core --target-env=vulkan1.2
+            -DGRAPH_SHADER -DINDIRECT -mfmt=c "${PROJECT_SOURCE_DIR}/tests/graph_perf.cpp"
+            -o "${CMAKE_CURRENT_BINARY_DIR}/graph_indirect.inc"
+    DEPENDS tests/graph_perf.cpp VERBATIM)
+  add_executable(test_graph_perf tests/graph_perf.cpp graph_direct.inc graph_indirect.inc)
+  target_include_directories(test_graph_perf PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(test_graph_perf PRIVATE aurora_hip Vulkan::Vulkan)
+  add_test(NAME graph_perf COMMAND test_graph_perf)
   add_executable(test_rtc_library tests/rtc_library.cpp)
   target_link_libraries(test_rtc_library PRIVATE aurora_hip)
   add_test(NAME rtc_library COMMAND test_rtc_library)
@@ -471,7 +509,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   endif()
 endif()
 install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse
-        aurora_rocprim aurora_miopen aurora_hipsolver
+        aurora_rocprim aurora_miopen aurora_hipsolver aurora_train
         EXPORT AuroraHIPTargets DESTINATION lib)
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)

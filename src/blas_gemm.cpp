@@ -44,7 +44,8 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     const void* baseB, unsigned offB, int ldb, long long strideB,
                     uint32_t beta, void* baseC, unsigned offC, int ldc, long long strideC,
                     int batchCount, hipStream_t stream, bool& handled,
-                    auroraGemmEpilogue_t epilogue, const float* bias, unsigned offBias) {
+                    auroraGemmEpilogue_t epilogue, const float* bias, unsigned offBias,
+                    float** splitkBuf, size_t* splitkBytes) {
     handled = false;
     const bool integer = input == HIP_R_8I;
     const bool fused = epilogue != AURORA_EPILOGUE_NONE;
@@ -177,55 +178,206 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     }
 
     const bool hasCm2 = (caps.mask & CoopMat2) != 0;
-    if (coop && alignedAB && alignedC) {
+    const char* splitkEnv = std::getenv("AURORA_HIP_GEMM_SPLITK");
+    const bool splitKEnabled = !splitkEnv || std::strcmp(splitkEnv, "0") != 0;
+
+    // Two-stage deterministic Split-K: Stage 1 computes K slices into a cached
+    // per-handle FP32 scratch buffer; Stage 2 reduces slices in fixed ascending
+    // order, applies alpha/beta, and converts to FP32/FP16/BF16.
+    auto trySplitK = [&](const Shader& stage1, unsigned bm, unsigned bn, unsigned kAlign,
+                         dim3 block, size_t shared, bool& launched, hipError_t& errOut) -> bool {
+        launched = false;
+        errOut = hipSuccess;
+        if (!splitKEnabled || !splitkBuf || !splitkBytes || k < 1024) return false;
+        const uint32_t tilesM = uint32_t((m + int(bm) - 1) / int(bm));
+        const uint32_t tilesN = uint32_t((n + int(bn) - 1) / int(bn));
+        if (tilesM == 0 || tilesN == 0 || tilesM > 65535 || tilesN > 65535) return false;
+        const uint64_t baseTiles = uint64_t(batchCount) * tilesM * tilesN;
+        if (baseTiles >= 160) return false;
+        // Pad scratch column stride to 4 floats (16 bytes) so every column and slice
+        // is 16-byte aligned for direct cooperative-matrix stores.
+        const uint32_t lds = (uint32_t(m) + 3u) & ~3u;
+        const uint64_t sliceElems = uint64_t(lds) * uint64_t(n);
+        constexpr uint64_t kMaxScratchBytes = 64u << 20;
+        if (sliceElems == 0 || sliceElems * sizeof(float) > kMaxScratchBytes / 2) return false;
+        const uint32_t sliceStride = uint32_t(sliceElems);
+        const uint64_t targetWGs =
+            (k >= 4096 && uint64_t(batchCount) * sliceElems * sizeof(float) <= (2u << 20))
+                ? 512u
+                : 256u;
+        uint32_t splitK = 1;
+        for (uint32_t s : {2u, 4u, 8u, 16u}) {
+            if (uint32_t(k) / s < 256u) break;
+            if (uint64_t(batchCount) * s > 65535u) break;
+            const uint64_t bytes = uint64_t(batchCount) * s * sliceElems * sizeof(float);
+            if (bytes > kMaxScratchBytes) break;
+            const uint32_t kBlocks = (uint32_t(k) + kAlign - 1u) / kAlign;
+            if (kBlocks < s) break;
+            splitK = s;
+            if (baseTiles * s >= targetWGs) break;
+        }
+        if (splitK <= 1) return false;
+
+        const size_t neededBytes = size_t(batchCount) * splitK * size_t(sliceElems) * sizeof(float);
+        float* scratch = *splitkBuf;
+        if (!scratch || *splitkBytes < neededBytes) {
+            hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+            if (hipStreamIsCapturing(stream, &capture) != hipSuccess ||
+                capture != hipStreamCaptureStatusNone)
+                return false;
+            constexpr size_t kGran = 4u << 20;
+            size_t allocBytes = std::max(neededBytes, kGran);
+            allocBytes = (allocBytes + kGran - 1) & ~(kGran - 1);
+            if (*splitkBytes > 0) allocBytes = std::max(allocBytes, *splitkBytes * 2);
+            allocBytes = std::min(allocBytes, size_t(kMaxScratchBytes));
+            if (allocBytes < neededBytes) return false;
+            if (scratch) {
+                if (hipStreamSynchronize(stream) != hipSuccess) return false;
+                if (hipFree(scratch) != hipSuccess) return false;
+                *splitkBuf = nullptr;
+                *splitkBytes = 0;
+            }
+            if (hipMalloc(&scratch, allocBytes) != hipSuccess) return false;
+            *splitkBuf = scratch;
+            *splitkBytes = allocBytes;
+        }
+
+        auto stride = [batchCount](long long s) { return batchCount > 1 ? uint32_t(s) : 0u; };
+        dim3 grid1(tilesM, tilesN, uint32_t(batchCount) * splitK);
+        std::vector<uint32_t> scalars1 = {
+            uint32_t(k), uint32_t(lda), uint32_t(ldb), lds,
+            offA, offB, 0u, stride(strideA), stride(strideB), sliceStride,
+            bits(1.0f), bits(0.0f), tilesM, tilesN,
+            uint32_t(m), uint32_t(n), splitK, 0u,
+        };
+        handled = true;
+        launched = true;
+        errOut = launch(grid1, block, 0, stream, stage1.words, stage1.bytes,
+                        {baseA, baseB, scratch}, std::move(scalars1), shared,
+                        /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, !fp32);
+        if (errOut != hipSuccess) return true;
+
+        const bool vec2Bf16 = bfb &&
+            (((uint32_t(m) | uint32_t(ldc) | offC | stride(strideC)) & 1u) == 0u);
+        const Shader& stage2 = bfb ? (vec2Bf16 ? splitk_reduce_bf16_vec2 : splitk_reduce_bf16)
+                                   : (isHalfOut ? splitk_reduce_f16 : splitk_reduce_f32);
+        const bool stage2Half = isHalfOut && !vec2Bf16;
+        const uint64_t workItems = vec2Bf16 ? (uint64_t(m / 2) * uint64_t(n))
+                                            : (uint64_t(m) * uint64_t(n));
+        const uint32_t gridX2 = uint32_t(std::min<uint64_t>(65535u, (workItems + 127u) / 128u));
+        dim3 grid2(std::max(1u, gridX2), 1u, uint32_t(batchCount));
+        std::vector<uint32_t> scalars2 = {
+            uint32_t(m), uint32_t(n), uint32_t(ldc), offC, stride(strideC),
+            lds, sliceStride, splitK, uint32_t(batchCount), alpha, beta,
+        };
+        errOut = launch(grid2, dim3(128), 0, stream, stage2.words, stage2.bytes,
+                        {scratch, baseC}, std::move(scalars2), 0,
+                        /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, stage2Half);
+        return true;
+    };
+
+    if (coop && alignedAB) {
         // Preserve the barrier-free swizzled kernels for complete, aligned tiles.
         // Skip shared-memory coop_sm on CoopMat2 devices where tensor views stay barrier-free.
-        if (!fp32 && !bfb) {
+        if (!fp32) {
             if (m % 64 == 0 && n % 64 == 0 && k % 16 == 0 && caps.maxInvocations >= 64) {
                 if (sg == 32) {
-                    const auto* dir = bf ? bf_coop_dir_4x2_2sg :
-                                      isHalfOut ? h_coop_dir_4x2_2sg : hf_coop_dir_4x2_2sg;
-                    return launchTile(dir[mode], 64, 64, dim3(64), 0);
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_4x2_2sg_splitk : hf_coop_dir_4x2_2sg_splitk;
+                    if (trySplitK(sk[mode], 64, 64, 16, dim3(64), 0, launched, err)) return err;
+                    if (alignedC) {
+                        const auto* dir = bfb ? bfb_coop_dir_4x2_2sg : bf ? bf_coop_dir_4x2_2sg :
+                                          isHalfOut ? h_coop_dir_4x2_2sg : hf_coop_dir_4x2_2sg;
+                        return launchTile(dir[mode], 64, 64, dim3(64), bfb ? 8192 : 0);
+                    }
                 }
                 if (sg == 64) {
-                    const auto* dir = bf ? bf_coop_dir_4x4_1sg :
-                                      isHalfOut ? h_coop_dir_4x4_1sg : hf_coop_dir_4x4_1sg;
-                    return launchTile(dir[mode], 64, 64, dim3(64), 0);
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_4x4_1sg_splitk : hf_coop_dir_4x4_1sg_splitk;
+                    if (trySplitK(sk[mode], 64, 64, 16, dim3(64), 0, launched, err)) return err;
+                    if (alignedC) {
+                        const auto* dir = bfb ? bfb_coop_dir_4x4_1sg : bf ? bf_coop_dir_4x4_1sg :
+                                          isHalfOut ? h_coop_dir_4x4_1sg : hf_coop_dir_4x4_1sg;
+                        return launchTile(dir[mode], 64, 64, dim3(64), bfb ? 4096 : 0);
+                    }
                 }
             }
             if ((!hasCm2 || sg == 64) && k % 16 == 0 && sg <= caps.maxInvocations) {
                 if (m % 64 == 0 && n % 32 == 0) {
-                    const auto* dir = bf ? bf_coop_dir_4x2_1sg :
-                                      isHalfOut ? h_coop_dir_4x2_1sg : hf_coop_dir_4x2_1sg;
-                    return launchTile(dir[mode], 64, 32, dim3(sg), 0);
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_4x2_1sg_splitk : hf_coop_dir_4x2_1sg_splitk;
+                    if (trySplitK(sk[mode], 64, 32, 16, dim3(sg), 0, launched, err)) return err;
+                    if (!bfb && alignedC) {
+                        const auto* dir = bf ? bf_coop_dir_4x2_1sg :
+                                          isHalfOut ? h_coop_dir_4x2_1sg : hf_coop_dir_4x2_1sg;
+                        return launchTile(dir[mode], 64, 32, dim3(sg), 0);
+                    }
                 }
                 if (m % 64 == 0 && n % 16 == 0) {
-                    const auto* dir = bf ? bf_coop_dir_4x1_1sg :
-                                      isHalfOut ? h_coop_dir_4x1_1sg : hf_coop_dir_4x1_1sg;
-                    return launchTile(dir[mode], 64, 16, dim3(sg), 0);
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_4x1_1sg_splitk : hf_coop_dir_4x1_1sg_splitk;
+                    if (trySplitK(sk[mode], 64, 16, 16, dim3(sg), 0, launched, err)) return err;
+                    if (!bfb && alignedC) {
+                        const auto* dir = bf ? bf_coop_dir_4x1_1sg :
+                                          isHalfOut ? h_coop_dir_4x1_1sg : hf_coop_dir_4x1_1sg;
+                        return launchTile(dir[mode], 64, 16, dim3(sg), 0);
+                    }
                 }
                 if (m % 32 == 0 && n % 64 == 0) {
-                    const auto* dir = bf ? bf_coop_dir_2x4_1sg :
-                                      isHalfOut ? h_coop_dir_2x4_1sg : hf_coop_dir_2x4_1sg;
-                    return launchTile(dir[mode], 32, 64, dim3(sg), 0);
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_2x4_1sg_splitk : hf_coop_dir_2x4_1sg_splitk;
+                    if (trySplitK(sk[mode], 32, 64, 16, dim3(sg), 0, launched, err)) return err;
+                    if (!bfb && alignedC) {
+                        const auto* dir = bf ? bf_coop_dir_2x4_1sg :
+                                          isHalfOut ? h_coop_dir_2x4_1sg : hf_coop_dir_2x4_1sg;
+                        return launchTile(dir[mode], 32, 64, dim3(sg), 0);
+                    }
+                }
+                if (m % 16 == 0 && n % 64 == 0) {
+                    bool launched = false;
+                    hipError_t err = hipSuccess;
+                    const auto* sk = bf ? bf_coop_dir_1x4_1sg_splitk : hf_coop_dir_1x4_1sg_splitk;
+                    if (trySplitK(sk[mode], 16, 64, 16, dim3(sg), 0, launched, err)) return err;
+                    if (!bfb && alignedC) {
+                        const auto* dir = bf ? bf_coop_dir_1x4_1sg :
+                                          isHalfOut ? h_coop_dir_1x4_1sg : hf_coop_dir_1x4_1sg;
+                        return launchTile(dir[mode], 16, 64, dim3(sg), 0);
+                    }
                 }
             }
-            if (!hasCm2 && !bf && m % 32 == 0 && n % 64 == 0 && k % 32 == 0 &&
+            if (!hasCm2 && !bf && !bfb && alignedC && m % 32 == 0 && n % 64 == 0 && k % 32 == 0 &&
                 sg * 4 <= caps.maxInvocations)
                 return launchTile((isHalfOut ? h_coop_sm : hf_coop_sm)[mode],
                                   32, 64, dim3(sg * 4), 7680);
-        } else if (fp32) {
-            if (m % 64 == 0 && n % 32 == 0 && k % 8 == 0 && sg * 4 <= caps.maxInvocations)
-                return launchTile(s_coop_dir_4x2_4sg[mode], 64, 32, dim3(sg * 4), 0);
-            if (!hasCm2 && m % 32 == 0 && n % 32 == 0 && k % 16 == 0 &&
+        } else {
+            if (m % 64 == 0 && n % 32 == 0 && k % 8 == 0 && sg * 4 <= caps.maxInvocations) {
+                bool launched = false;
+                hipError_t err = hipSuccess;
+                if (trySplitK(s_coop_dir_4x2_4sg_splitk[mode], 64, 32, 8, dim3(sg * 4), 0, launched, err))
+                    return err;
+                if (alignedC)
+                    return launchTile(s_coop_dir_4x2_4sg[mode], 64, 32, dim3(sg * 4), 0);
+            }
+            if (!hasCm2 && alignedC && m % 32 == 0 && n % 32 == 0 && k % 16 == 0 &&
                 sg * 2 <= caps.maxInvocations)
                 return launchTile(s_coop_sm[mode], 32, 32, dim3(sg * 2), 4864);
         }
     }
 
-    // Route narrow memory-bound GEMV / tiny-batch shapes to the split-K reduction,
-    // while sending n >= 16 (or n >= 9 on CoopMat2) to hardware matrix cores.
-    const int skinnyMax = (coop && !fp32) ? (hasCm2 ? 8 : 15) : 32;
+    // Route narrow memory-bound GEMV / tiny-batch shapes (n=1..4 decode, etc.)
+    // to the scalar SKINNY reduction, while sending LoRA r>=8 shapes with large K
+    // to hardware matrix cores (+ Split-K when under-occupied).
+    const bool loraMatrix = coop && !fp32 && std::min(m, n) >= 8 &&
+                            std::max(m, n) >= 256 && k >= 512;
+    const bool fp32LoraMatrix = coop && hasCm2 && fp32 && std::min(m, n) >= 16 &&
+                                std::max(m, n) >= 256 && k >= 512;
+    const int skinnyMax = (coop && !fp32) ? (loraMatrix ? 7 : (hasCm2 ? 8 : 15))
+                                          : (fp32LoraMatrix ? 15 : 32);
     if (k >= 64 && std::min(m, n) <= skinnyMax && caps.maxInvocations >= 128) {
         // Normalize the short axis to M via C^T = B^T A^T. For GEMV this
         // makes the input vector A and the original matrix the weights B.
@@ -248,35 +400,104 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     }
 
     if (coop && hasCm2) {
-        if (fp32 && caps.maxInvocations >= 128)
-            return launchTile(s_tensor[mode], 64, 32, dim3(128), 0);
+        if (fp32) {
+            if (m <= 16 && n > 16 && caps.maxInvocations >= 64) {
+                bool launched = false;
+                hipError_t err = hipSuccess;
+                if (trySplitK(s_tensor_16x64_splitk[mode], 16, 64, 8, dim3(64), 0, launched, err))
+                    return err;
+                return launchTile(s_tensor_16x64[mode], 16, 64, dim3(64), 0);
+            }
+            if (n <= 16 && m > 16 && caps.maxInvocations >= 64) {
+                bool launched = false;
+                hipError_t err = hipSuccess;
+                if (trySplitK(s_tensor_64x16_splitk[mode], 64, 16, 8, dim3(64), 0, launched, err))
+                    return err;
+                return launchTile(s_tensor_64x16[mode], 64, 16, dim3(64), 0);
+            }
+            if (caps.maxInvocations >= 128) {
+                bool launched = false;
+                hipError_t err = hipSuccess;
+                if (trySplitK(s_tensor_splitk[mode], 64, 32, 8, dim3(128), 0, launched, err))
+                    return err;
+                return launchTile(s_tensor[mode], 64, 32, dim3(128), 0);
+            }
+        }
         if (!fp32 && caps.maxInvocations >= 64) {
-            const size_t cm2Shared = bfb ? 2048 : 0;
             const char* tile = std::getenv("AURORA_HIP_CM2_TILE");
             const bool force32 = tile && std::strcmp(tile, "32") == 0;
             const bool force64 = tile && std::strcmp(tile, "64") == 0;
-            if (force64 || (!force32 && m >= 48 && n >= 48)) {
-                const auto* wide = bfb ? bfb_tensor64 : bf ? bf_tensor64 :
-                                   isHalfOut ? h_tensor64 : hf_tensor64;
-                return launchTile(wide[mode], 64, 64, dim3(64), cm2Shared);
+            unsigned bm = 64, bn = 32, rm = 2;
+            const Shader* direct = bfb ? bfb_tensor : bf ? bf_tensor :
+                                   isHalfOut ? h_tensor : hf_tensor;
+            const Shader* splitk = bf ? bf_tensor_splitk : hf_tensor_splitk;
+            if (force64) {
+                bm = 64; bn = 64; rm = 4;
+                direct = bfb ? bfb_tensor64 : bf ? bf_tensor64 :
+                         isHalfOut ? h_tensor64 : hf_tensor64;
+                splitk = bf ? bf_tensor64_splitk : hf_tensor64_splitk;
+            } else if (!force32) {
+                if (m <= 16 && n > 16) {
+                    bm = 16; bn = 64; rm = 1;
+                    direct = bfb ? bfb_tensor_16x64 : bf ? bf_tensor_16x64 :
+                             isHalfOut ? h_tensor_16x64 : hf_tensor_16x64;
+                    splitk = bf ? bf_tensor_16x64_splitk : hf_tensor_16x64_splitk;
+                } else if (n <= 16 && m > 16) {
+                    bm = 64; bn = 16; rm = 2;
+                    direct = bfb ? bfb_tensor_64x16 : bf ? bf_tensor_64x16 :
+                             isHalfOut ? h_tensor_64x16 : hf_tensor_64x16;
+                    splitk = bf ? bf_tensor_64x16_splitk : hf_tensor_64x16_splitk;
+                } else if (m <= 16 && n <= 16) {
+                    bm = 16; bn = 64; rm = 1;
+                    direct = bfb ? bfb_tensor_16x64 : bf ? bf_tensor_16x64 :
+                             isHalfOut ? h_tensor_16x64 : hf_tensor_16x64;
+                    splitk = bf ? bf_tensor_16x64_splitk : hf_tensor_16x64_splitk;
+                } else if (m >= 48 && n >= 48) {
+                    bm = 64; bn = 64; rm = 4;
+                    direct = bfb ? bfb_tensor64 : bf ? bf_tensor64 :
+                             isHalfOut ? h_tensor64 : hf_tensor64;
+                    splitk = bf ? bf_tensor64_splitk : hf_tensor64_splitk;
+                } else if (m < 48 && n >= 48) {
+                    bm = 32; bn = 64; rm = 2;
+                    direct = bfb ? bfb_tensor_32x64 : bf ? bf_tensor_32x64 :
+                             isHalfOut ? h_tensor_32x64 : hf_tensor_32x64;
+                    splitk = bf ? bf_tensor_32x64_splitk : hf_tensor_32x64_splitk;
+                }
             }
-            if (!force32 && m < 48 && n >= 48) {
-                const auto* tall = bfb ? bfb_tensor_32x64 : bf ? bf_tensor_32x64 :
-                                   isHalfOut ? h_tensor_32x64 : hf_tensor_32x64;
-                return launchTile(tall[mode], 32, 64, dim3(64), cm2Shared);
-            }
-            const auto* tensor = bfb ? bfb_tensor : bf ? bf_tensor :
-                                 isHalfOut ? h_tensor : hf_tensor;
-            return launchTile(tensor[mode], 64, 32, dim3(64), cm2Shared);
+            bool launched = false;
+            hipError_t err = hipSuccess;
+            if (trySplitK(splitk[mode], bm, bn, 16, dim3(64), 0, launched, err)) return err;
+            const size_t cm2Shared = bfb ? size_t(2u * rm * 16u * 16u * sizeof(float)) : 0;
+            return launchTile(direct[mode], bm, bn, dim3(64), cm2Shared);
         }
     }
 
-    if (m < 16 || n < 16 || k < (fp32 ? 8 : 16)) return hipSuccess;
+    if (((m < 16 || n < 16) && !loraMatrix) || k < (fp32 ? 8 : 16)) return hipSuccess;
     // Hybrid cooperative tail: aligned interior tiles load and store directly
     // without barriers or shared-memory staging; only boundary/unaligned tiles stage.
-    if (coop && fp32 && sg * 2 <= caps.maxInvocations)
+    if (coop && fp32 && sg * 2 <= caps.maxInvocations) {
+        bool launched = false;
+        hipError_t err = hipSuccess;
+        if (trySplitK(s_coop_tail_splitk[mode], 32, 32, 16, dim3(sg * 2), 8704, launched, err))
+            return err;
         return launchTile(s_coop_tail[mode], 32, 32, dim3(sg * 2), 8704);
+    }
     if (coop && !fp32 && sg * 2 <= caps.maxInvocations) {
+        bool launched = false;
+        hipError_t err = hipSuccess;
+        if (n <= 16) {
+            const auto* sk = bf ? bf_coop_tail_64x16_splitk : hf_coop_tail_64x16_splitk;
+            if (trySplitK(sk[mode], 64, 16, 16, dim3(sg * 2), 7168, launched, err)) return err;
+        } else if (m <= 16) {
+            const auto* sk = bf ? bf_coop_tail_16x64_splitk : hf_coop_tail_16x64_splitk;
+            if (trySplitK(sk[mode], 16, 64, 16, dim3(sg * 2), 7168, launched, err)) return err;
+        } else if (n <= 32) {
+            const auto* sk = bf ? bf_coop_tail_64x32_splitk : hf_coop_tail_64x32_splitk;
+            if (trySplitK(sk[mode], 64, 32, 16, dim3(sg * 2), 11776, launched, err)) return err;
+        } else {
+            const auto* sk = bf ? bf_coop_tail_splitk : hf_coop_tail_splitk;
+            if (trySplitK(sk[mode], 64, 64, 16, dim3(sg * 2), 20992, launched, err)) return err;
+        }
         if (n <= 32) {
             const auto* tail = bfb ? bfb_coop_tail_64x32 : bf ? bf_coop_tail_64x32 :
                                isHalfOut ? h_coop_tail_64x32 : hf_coop_tail_64x32;
@@ -293,8 +514,14 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     }
 
     if (caps.maxInvocations < 256) return hipSuccess;
-    if (fp32 && alignedAB && m % 64 == 0 && n % 64 == 0 && k % 16 == 0)
-        return launchTile(s_port_sm[mode], 64, 64, dim3(16, 16), 9472);
+    if (fp32) {
+        bool launched = false;
+        hipError_t err = hipSuccess;
+        if (trySplitK(s_port_tail_splitk[mode], 64, 64, 16, dim3(16, 16), 8704, launched, err))
+            return err;
+        if (alignedAB && m % 64 == 0 && n % 64 == 0 && k % 16 == 0)
+            return launchTile(s_port_sm[mode], 64, 64, dim3(16, 16), 9472);
+    }
     const auto* tail = fp32 ? s_port_tail : bfb ? bfb_port_tail : bf ? bf_port_tail :
                        isHalfOut ? h_port_tail : hf_port_tail;
     return launchTile(tail[mode], 64, 64, dim3(16, 16), 8704);

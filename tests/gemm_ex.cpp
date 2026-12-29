@@ -234,6 +234,186 @@ void checkTransformerShape(hipblasHandle_t handle, hipDataType input, hipDataTyp
     CHECK(hipFree(dB) == hipSuccess);
     CHECK(hipFree(dC) == hipSuccess);
 }
+
+// Verify stridedBatched with broadcast operands (strideA == 0 or strideB == 0),
+// allocating only a single batch for the broadcast matrix so any OOB batch index fails.
+template<class In, class Out>
+void checkStridedBroadcast(hipblasHandle_t handle, hipDataType input, hipDataType output,
+                           hipblasComputeType_t ct, hipblasOperation_t opA, hipblasOperation_t opB,
+                           int m, int n, int k, int batches, bool zeroStrideA, bool zeroStrideB,
+                           float aScale, float bScale, double tol) {
+    const bool ta = opA != HIPBLAS_OP_N;
+    const bool tb = opB != HIPBLAS_OP_N;
+    const int lda = ta ? k : m;
+    const int ldb = tb ? n : k;
+    const int ldc = m;
+    const long long unitA = static_cast<long long>(lda) * (ta ? m : k);
+    const long long unitB = static_cast<long long>(ldb) * (tb ? k : n);
+    const long long strideA = zeroStrideA ? 0 : unitA;
+    const long long strideB = zeroStrideB ? 0 : unitB;
+    const long long strideC = static_cast<long long>(ldc) * n;
+    const size_t sizeA = size_t(zeroStrideA ? 1 : batches) * size_t(unitA);
+    const size_t sizeB = size_t(zeroStrideB ? 1 : batches) * size_t(unitB);
+    const size_t sizeC = size_t(batches) * size_t(strideC);
+
+    std::vector<In> hA(sizeA), hB(sizeB);
+    std::vector<Out> hC(sizeC);
+    for (int b = 0; b < (zeroStrideA ? 1 : batches); ++b) {
+        const size_t a0 = size_t(b) * size_t(unitA);
+        const float bSign = (b & 1) ? -1.0f : 1.0f;
+        for (int p = 0; p < k; ++p)
+            for (int r = 0; r < m; ++r) {
+                float v = bSign * float(((r % 7) * 3 + (p % 13)) % 9 - 4) * 0.0625f;
+                hA[a0 + (ta ? size_t(r) * lda + p : size_t(p) * lda + r)] = static_cast<In>(v);
+            }
+    }
+    for (int b = 0; b < (zeroStrideB ? 1 : batches); ++b) {
+        const size_t b0 = size_t(b) * size_t(unitB);
+        const float bSign = (b & 1) ? -1.0f : 1.0f;
+        for (int p = 0; p < k; ++p)
+            for (int c = 0; c < n; ++c) {
+                float v = bSign * float(((c % 5) * 5 + (p % 13)) % 7 - 3) * 0.0625f;
+                hB[b0 + (tb ? size_t(p) * ldb + c : size_t(c) * ldb + p)] = static_cast<In>(v);
+            }
+    }
+    for (int b = 0; b < batches; ++b) {
+        const size_t c0 = size_t(b) * size_t(strideC);
+        for (int c = 0; c < n; ++c)
+            for (int r = 0; r < m; ++r)
+                hC[c0 + size_t(c) * ldc + r] =
+                    bScale == 0.0f ? static_cast<Out>(std::numeric_limits<float>::quiet_NaN())
+                                   : static_cast<Out>(float((r + c + b) % 5 - 2) * 0.25f);
+    }
+
+    In *dA{}, *dB{};
+    Out *dC{};
+    CHECK(hipMalloc(&dA, sizeA * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dB, sizeB * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dC, sizeC * sizeof(Out)) == hipSuccess);
+    CHECK(hipMemcpy(dA, hA.data(), sizeA * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dB, hB.data(), sizeB * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dC, hC.data(), sizeC * sizeof(Out), hipMemcpyHostToDevice) == hipSuccess);
+
+    const bool halfCoeff = ct == HIPBLAS_COMPUTE_16F || ct == HIPBLAS_COMPUTE_16F_PEDANTIC;
+    const half ah = static_cast<half>(aScale), bh = static_cast<half>(bScale);
+    const void* pa = halfCoeff ? static_cast<const void*>(&ah) : static_cast<const void*>(&aScale);
+    const void* pb = halfCoeff ? static_cast<const void*>(&bh) : static_cast<const void*>(&bScale);
+    const float effAlpha = halfCoeff ? float(ah) : aScale;
+    const float effBeta = halfCoeff ? float(bh) : bScale;
+
+    CHECK(hipblasGemmStridedBatchedEx(handle, opA, opB, m, n, k, pa, dA, input, lda, strideA,
+                                      dB, input, ldb, strideB, pb, dC, output, ldc, strideC,
+                                      batches, ct, algo) == HIPBLAS_STATUS_SUCCESS);
+
+    std::vector<Out> got(sizeC);
+    CHECK(hipMemcpy(got.data(), dC, sizeC * sizeof(Out), hipMemcpyDeviceToHost) == hipSuccess);
+
+    double dots[5][7]{};
+    for (int c = 0; c < std::min(5, n); ++c) {
+        for (int r = 0; r < std::min(7, m); ++r) {
+            double s = 0.0;
+            for (int p = 0; p < k; ++p) {
+                double av = double(float(static_cast<In>(float(((r % 7) * 3 + (p % 13)) % 9 - 4) * 0.0625f)));
+                double bv = double(float(static_cast<In>(float(((c % 5) * 5 + (p % 13)) % 7 - 3) * 0.0625f)));
+                s += av * bv;
+            }
+            dots[c][r] = s;
+        }
+    }
+    for (int b = 0; b < batches; ++b) {
+        const double sA = (!zeroStrideA && (b & 1)) ? -1.0 : 1.0;
+        const double sB = (!zeroStrideB && (b & 1)) ? -1.0 : 1.0;
+        const size_t c0 = size_t(b) * size_t(strideC);
+        for (int c = 0; c < n; ++c) {
+            for (int r = 0; r < m; ++r) {
+                double ref = double(effAlpha) * sA * sB * dots[c % 5][r % 7];
+                if (effBeta != 0.0f) ref += double(effBeta) * double(float(hC[c0 + size_t(c) * ldc + r]));
+                double actual = double(float(got[c0 + size_t(c) * ldc + r]));
+                if (!(std::isfinite(actual) && std::fabs(actual - ref) <= tol)) {
+                    std::fprintf(stderr, "broadcast shape %dx%dx%d b=%d zA=%d zB=%d (%d,%d): got=%g ref=%g\n",
+                                 m, n, k, b, int(zeroStrideA), int(zeroStrideB), r, c, actual, ref);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    CHECK(hipFree(dA) == hipSuccess);
+    CHECK(hipFree(dB) == hipSuccess);
+    CHECK(hipFree(dC) == hipSuccess);
+}
+
+// Verify Split-K-eligible GEMMs work cleanly under HIP graph capture both before
+// scratch allocation (must skip Split-K without hipMalloc) and after warmup.
+template<class In, class Out>
+void checkSplitKGraphCapture(hipDataType input, hipDataType output, bool prewarm, double tol) {
+    constexpr int m = 512, n = 16, k = 2048;
+    std::vector<In> hA(size_t(m) * k), hB(size_t(n) * k);
+    std::vector<Out> hC(size_t(m) * n, static_cast<Out>(0.5f));
+    for (size_t i = 0; i < hA.size(); ++i)
+        hA[i] = static_cast<In>(float(int((i * 7 + 1) % 9) - 4) * 0.0625f);
+    for (size_t i = 0; i < hB.size(); ++i)
+        hB[i] = static_cast<In>(float(int((i * 5 + 3) % 7) - 3) * 0.0625f);
+
+    In *dA{}, *dB{};
+    Out *dC{};
+    CHECK(hipMalloc(&dA, hA.size() * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dB, hB.size() * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dC, hC.size() * sizeof(Out)) == hipSuccess);
+    CHECK(hipMemcpy(dA, hA.data(), hA.size() * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dB, hB.data(), hB.size() * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dC, hC.data(), hC.size() * sizeof(Out), hipMemcpyHostToDevice) == hipSuccess);
+
+    hipblasHandle_t h{};
+    CHECK(hipblasCreate(&h) == HIPBLAS_STATUS_SUCCESS);
+    hipStream_t stream{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    CHECK(hipblasSetStream(h, stream) == HIPBLAS_STATUS_SUCCESS);
+    float one = 1.0f, zero = 0.0f;
+    if (prewarm) {
+        CHECK(hipblasGemmEx(h, HIPBLAS_OP_N, HIPBLAS_OP_T, m, n, k, &one,
+                            dA, input, m, dB, input, n, &zero,
+                            dC, output, m, compute, algo) == HIPBLAS_STATUS_SUCCESS);
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    }
+
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
+    CHECK(hipblasGemmEx(h, HIPBLAS_OP_N, HIPBLAS_OP_T, m, n, k, &one,
+                        dA, input, m, dB, input, n, &one,
+                        dC, output, m, compute, algo) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+    CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+    CHECK(hipGraphDestroy(graph) == hipSuccess);
+
+    CHECK(hipMemcpy(dC, hC.data(), hC.size() * sizeof(Out), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    std::vector<Out> got(hC.size());
+    CHECK(hipMemcpy(got.data(), dC, got.size() * sizeof(Out), hipMemcpyDeviceToHost) == hipSuccess);
+    for (int col : {0, 7, 15}) {
+        for (int row : {0, 17, 255, 511}) {
+            double sum = 0.0;
+            for (int p = 0; p < k; ++p)
+                sum += double(float(hA[size_t(p) * m + row])) * double(float(hB[size_t(p) * n + col]));
+            double ref = sum + 0.5;
+            double actual = double(float(got[size_t(col) * m + row]));
+            if (!(std::isfinite(actual) && std::fabs(actual - ref) <= tol)) {
+                std::fprintf(stderr, "splitk capture prewarm=%d (%d,%d): got=%g ref=%g\n",
+                             int(prewarm), row, col, actual, ref);
+                std::exit(1);
+            }
+        }
+    }
+
+    CHECK(hipGraphExecDestroy(exec) == hipSuccess);
+    CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+    CHECK(hipFree(dA) == hipSuccess);
+    CHECK(hipFree(dB) == hipSuccess);
+    CHECK(hipFree(dC) == hipSuccess);
+}
 } // namespace
 
 int main() {
@@ -277,7 +457,122 @@ int main() {
         // Vocab-scale GEMV (m > 65535) exercises grid-strided SKINNY reduction.
         checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
                                           HIPBLAS_OP_T, HIPBLAS_OP_N, 70000, 1, 128, 1, 1.0f, 0.0f, 0.05);
+
+        // Training backward & LoRA GEMM coverage: NN (dX), NT (dW, beta=0/1), TT,
+        // LoRA r=8/16/32 (16x64, 64x16, small-K Y += H @ B^T, large-K Split-K),
+        // aligned & unaligned K/M/N, and BF16 vectorized vs odd-M scalar epilogues.
+        for (float b : {0.0f, 1.0f}) {
+            // Backward dX (NN), dW (NT), and TT across FP16, BF16, and FP32.
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_N, 512, 128, 512, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 128, 512, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_T, HIPBLAS_OP_T, 512, 128, 512, 1, 1.0f, b, 0.05);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 128, 512, 1, 1.0f, b, 0.25);
+
+            // Small-K LoRA Y += H @ B^T and dX += dH @ A (r=8/16/32, even & odd M).
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_N, 1024, 128, 16, 1, 0.5f, b, 0.05);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 1024, 128, 16, 1, 0.5f, b, 0.15);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_N, 2570, 64, 16, 1, 0.5f, b, 0.15);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_N, 2571, 65, 16, 1, 0.5f, b, 0.15);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 16, 1024, 32, 1, 0.5f, b, 0.15);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 1024, 16, 32, 1, 0.5f, b, 0.15);
+
+            // Split-K LoRA dA/dB/dW: 512x16, 1024x16, 16x1024, 4096x16, 4096x32,
+            // LoRA r=8 (4096x8, 8x1024), 768x768, and unaligned K/M/N.
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 16, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 16, 2048, 1, 1.0f, b, 1e-2);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 16, 2048, 1, 1.0f, b, 0.25);
+            checkTransformerShape<hipblasBfloat16, float>(
+                handle, HIP_R_16BF, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 16, 2048, 1, 1.0f, b, 1e-2);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_N, 16, 1024, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_OP_T, HIPBLAS_OP_T, 16, 1024, 2048, 1, 1.0f, b, 1e-2);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_N, 16, 1024, 2048, 1, 1.0f, b, 0.25);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 4096, 16, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 4096, 32, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 4096, 8, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_OP_T, HIPBLAS_OP_N, 8, 1024, 2048, 1, 1.0f, b, 1e-2);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 1024, 8, 2048, 1, 1.0f, b, 0.25);
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 768, 768, 2048, 1, 1.0f, b, 0.05);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 768, 768, 2048, 1, 1.0f, b, 0.25);
+            // Unaligned K and odd M/N Split-K (exercises TAIL Split-K + scalar BF16 reduce).
+            checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                              HIPBLAS_OP_N, HIPBLAS_OP_T, 515, 19, 2055, 1, 1.0f, b, 0.05);
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_N, HIPBLAS_OP_T, 515, 19, 2055, 1, 1.0f, b, 0.25);
+        }
+
+        // StridedBatched with broadcast operands (strideA == 0 or strideB == 0),
+        // covering both standard and Split-K batched paths.
+        checkStridedBroadcast<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                          HIPBLAS_OP_N, HIPBLAS_OP_N, 128, 64, 128, 4, true, false,
+                                          1.0f, 0.0f, 0.05);
+        checkStridedBroadcast<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
+                                          HIPBLAS_OP_N, HIPBLAS_OP_T, 128, 16, 2048, 4, false, true,
+                                          1.0f, 1.0f, 0.05);
+        checkStridedBroadcast<hipblasBfloat16, hipblasBfloat16>(
+            handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+            HIPBLAS_OP_T, HIPBLAS_OP_N, 128, 16, 2048, 4, true, false, 1.0f, 1.0f, 0.25);
+        checkStridedBroadcast<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                           HIPBLAS_OP_T, HIPBLAS_OP_T, 16, 128, 2048, 3, false, true,
+                                           0.75f, 0.5f, 1e-2);
+
+        for (bool prewarm : {false, true}) {
+            checkSplitKGraphCapture<half, half>(HIP_R_16F, HIP_R_16F, prewarm, 0.05);
+            checkSplitKGraphCapture<half, float>(HIP_R_16F, HIP_R_32F, prewarm, 1e-2);
+            checkSplitKGraphCapture<hipblasBfloat16, hipblasBfloat16>(HIP_R_16BF, HIP_R_16BF, prewarm, 0.25);
+        }
     }
+    // FP32 backward, Split-K, broadcast stridedBatched, and graph capture.
+    for (float b : {0.0f, 1.0f}) {
+        checkTransformerShape<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                            HIPBLAS_OP_N, HIPBLAS_OP_N, 256, 64, 2048, 1, 1.0f, b, 1e-2);
+        checkTransformerShape<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                            HIPBLAS_OP_N, HIPBLAS_OP_T, 512, 16, 2048, 1, 1.0f, b, 1e-2);
+        checkTransformerShape<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                            HIPBLAS_OP_T, HIPBLAS_OP_T, 515, 67, 2055, 1, 1.0f, b, 1e-2);
+    }
+    checkStridedBroadcast<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                        HIPBLAS_OP_N, HIPBLAS_OP_T, 128, 64, 2048, 3, true, false,
+                                        1.0f, 1.0f, 1e-2);
+    checkStridedBroadcast<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                        HIPBLAS_OP_N, HIPBLAS_OP_N, 128, 64, 2048, 3, false, true,
+                                        1.0f, 0.0f, 1e-2);
+    checkSplitKGraphCapture<float, float>(HIP_R_32F, HIP_R_32F, false, 1e-2);
+    checkSplitKGraphCapture<float, float>(HIP_R_32F, HIP_R_32F, true, 1e-2);
     if (props.hasHalf) {
         bfloatReplay(handle);
         constexpr float zero = 0, two = 2;

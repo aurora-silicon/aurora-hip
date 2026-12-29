@@ -8,6 +8,7 @@ namespace aurora {
 // Clang HIP bundles are compiled for a fixed wave32 ISA profile.
 bool hasClangBundles();
 bool requireWave32();
+unsigned appleGpuCores(const char* name);
 hipError_t recordError(hipError_t error);
 void* hostMapping(const void* devPtr);
 hipError_t allocateVmm(void** ptr, size_t bytes);
@@ -54,6 +55,9 @@ struct CompiledGraph;
 hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentBytes,
                               uint32_t descriptorSets, uint32_t descriptorBuffers,
                               std::shared_ptr<CompiledGraph>& out);
+// Compiled dispatches and transfers leave synchronization to the DAG planner.
+void graphBarrier(CompiledGraph& graph);
+uint64_t recordedGraphBarriers();
 hipError_t endCompiledGraph(CompiledGraph& graph);
 hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGraph>& graph);
 
