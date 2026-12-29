@@ -2,10 +2,12 @@
 // different values in binary16, so reusing HGEMM's scalar path would fail.
 #include <hipblas/hipblas.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -126,11 +128,111 @@ void unsupported(hipblasHandle_t h) {
     check(HIP_R_16F, HIP_R_32F, HIP_R_32F);
     check(HIP_R_32F, HIP_R_32F, HIP_R_16F);
     check(HIP_R_16F, HIP_R_16F, HIP_R_16BF);
-    check(HIP_R_16BF, HIP_R_16BF, HIP_R_16BF);
     check(HIP_R_16BF, HIP_R_16BF, HIP_R_16F);
     check(HIP_R_16BF, HIP_R_16F, HIP_R_32F);
     check(HIP_R_16F, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_64F);
     check(HIP_R_32F, HIP_R_32F, HIP_R_32F, compute, static_cast<hipblasGemmAlgo_t>(161));
+}
+template<class In, class Out>
+void checkTransformerShape(hipblasHandle_t handle, hipDataType input, hipDataType output,
+                           hipblasComputeType_t ct, hipblasOperation_t opA, hipblasOperation_t opB,
+                           int m, int n, int k, int batches, float aScale, float bScale, double tol) {
+    const bool ta = opA != HIPBLAS_OP_N;
+    const bool tb = opB != HIPBLAS_OP_N;
+    const int lda = ta ? k : m;
+    const int ldb = tb ? n : k;
+    const int ldc = m;
+    const long long strideA = static_cast<long long>(lda) * (ta ? m : k);
+    const long long strideB = static_cast<long long>(ldb) * (tb ? k : n);
+    const long long strideC = static_cast<long long>(ldc) * n;
+    const size_t sizeA = size_t(batches) * size_t(strideA);
+    const size_t sizeB = size_t(batches) * size_t(strideB);
+    const size_t sizeC = size_t(batches) * size_t(strideC);
+
+    std::vector<In> hA(sizeA), hB(sizeB);
+    std::vector<Out> hC(sizeC);
+    // Periodic inputs (mod 7 along M, mod 5 along N, mod 13 along K) let us
+    // verify every output element exactly in O(7*5*k + m*n) time.
+    for (int b = 0; b < batches; ++b) {
+        const size_t a0 = size_t(b) * size_t(strideA);
+        const size_t b0 = size_t(b) * size_t(strideB);
+        const size_t c0 = size_t(b) * size_t(strideC);
+        const float bSign = (b & 1) ? -1.0f : 1.0f;
+        for (int p = 0; p < k; ++p) {
+            for (int r = 0; r < m; ++r) {
+                float v = bSign * float(((r % 7) * 3 + (p % 13)) % 9 - 4) * 0.0625f;
+                hA[a0 + (ta ? size_t(r) * lda + p : size_t(p) * lda + r)] = static_cast<In>(v);
+            }
+            for (int c = 0; c < n; ++c) {
+                float v = float(((c % 5) * 5 + (p % 13)) % 7 - 3) * 0.0625f;
+                hB[b0 + (tb ? size_t(p) * ldb + c : size_t(c) * ldb + p)] = static_cast<In>(v);
+            }
+        }
+        for (int c = 0; c < n; ++c)
+            for (int r = 0; r < m; ++r)
+                hC[c0 + size_t(c) * ldc + r] =
+                    bScale == 0.0f ? static_cast<Out>(std::numeric_limits<float>::quiet_NaN())
+                                   : static_cast<Out>(float((r + c + b) % 5 - 2) * 0.25f);
+    }
+
+    In *dA{}, *dB{};
+    Out *dC{};
+    CHECK(hipMalloc(&dA, sizeA * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dB, sizeB * sizeof(In)) == hipSuccess);
+    CHECK(hipMalloc(&dC, sizeC * sizeof(Out)) == hipSuccess);
+    CHECK(hipMemcpy(dA, hA.data(), sizeA * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dB, hB.data(), sizeB * sizeof(In), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dC, hC.data(), sizeC * sizeof(Out), hipMemcpyHostToDevice) == hipSuccess);
+
+    const bool halfCoeff = ct == HIPBLAS_COMPUTE_16F || ct == HIPBLAS_COMPUTE_16F_PEDANTIC;
+    const half ah = static_cast<half>(aScale), bh = static_cast<half>(bScale);
+    const void* pa = halfCoeff ? static_cast<const void*>(&ah) : static_cast<const void*>(&aScale);
+    const void* pb = halfCoeff ? static_cast<const void*>(&bh) : static_cast<const void*>(&bScale);
+    const float effAlpha = halfCoeff ? float(ah) : aScale;
+    const float effBeta = halfCoeff ? float(bh) : bScale;
+
+    hipblasStatus_t st = batches == 1
+        ? hipblasGemmEx(handle, opA, opB, m, n, k, pa, dA, input, lda, dB, input, ldb,
+                        pb, dC, output, ldc, ct, algo)
+        : hipblasGemmStridedBatchedEx(handle, opA, opB, m, n, k, pa, dA, input, lda, strideA,
+                                      dB, input, ldb, strideB, pb, dC, output, ldc, strideC,
+                                      batches, ct, algo);
+    CHECK(st == HIPBLAS_STATUS_SUCCESS);
+
+    std::vector<Out> got(sizeC);
+    CHECK(hipMemcpy(got.data(), dC, sizeC * sizeof(Out), hipMemcpyDeviceToHost) == hipSuccess);
+
+    double dots[5][7]{};
+    for (int c = 0; c < std::min(5, n); ++c) {
+        for (int r = 0; r < std::min(7, m); ++r) {
+            double s = 0.0;
+            for (int p = 0; p < k; ++p) {
+                double av = double(float(static_cast<In>(float(((r % 7) * 3 + (p % 13)) % 9 - 4) * 0.0625f)));
+                double bv = double(float(static_cast<In>(float(((c % 5) * 5 + (p % 13)) % 7 - 3) * 0.0625f)));
+                s += av * bv;
+            }
+            dots[c][r] = s;
+        }
+    }
+    for (int b = 0; b < batches; ++b) {
+        const double bSign = (b & 1) ? -1.0 : 1.0;
+        const size_t c0 = size_t(b) * size_t(strideC);
+        for (int c = 0; c < n; ++c) {
+            for (int r = 0; r < m; ++r) {
+                double ref = double(effAlpha) * bSign * dots[c % 5][r % 7];
+                if (effBeta != 0.0f) ref += double(effBeta) * double(float(hC[c0 + size_t(c) * ldc + r]));
+                double actual = double(float(got[c0 + size_t(c) * ldc + r]));
+                if (!(std::isfinite(actual) && std::fabs(actual - ref) <= tol)) {
+                    std::fprintf(stderr, "transformer shape %dx%dx%d b=%d (%d,%d): got=%g ref=%g\n",
+                                 m, n, k, b, r, c, actual, ref);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    CHECK(hipFree(dA) == hipSuccess);
+    CHECK(hipFree(dB) == hipSuccess);
+    CHECK(hipFree(dC) == hipSuccess);
 }
 } // namespace
 
@@ -146,7 +248,35 @@ int main() {
             product<half, half>(handle, HIP_R_16F, HIP_R_16F, device);
             product<half, float>(handle, HIP_R_16F, HIP_R_32F, device);
             product<hipblasBfloat16, float>(handle, HIP_R_16BF, HIP_R_32F, device);
+            product<hipblasBfloat16, hipblasBfloat16>(handle, HIP_R_16BF, HIP_R_16BF, device);
         }
+    }
+    // Realistic transformer OP_T/OP_N shapes (llama.cpp / PyTorch).
+    checkTransformerShape<float, float>(handle, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                        HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 130, 512, 1, 1.0f, 0.5f, 1e-3);
+    if (props.hasHalf) {
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 2560, 128, 2560, 1, 1.0f, 0.0f, 0.05);
+        checkTransformerShape<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                           HIPBLAS_OP_T, HIPBLAS_OP_N, 2560, 128, 2560, 1, 1.0f, -0.5f, 1e-2);
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 6912, 128, 2560, 1, 1.0f, 0.0f, 0.05);
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 6912, 32, 2560, 1, 1.0f, 0.25f, 0.05);
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 130, 2560, 1, 1.0f, 0.0f, 0.05);
+        checkTransformerShape<half, float>(handle, HIP_R_16F, HIP_R_32F, HIPBLAS_COMPUTE_32F,
+                                           HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 130, 2560, 1, 0.75f, -0.25f, 1e-2);
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 24, 512, 1, 1.0f, 0.5f, 0.05);
+        checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+            handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+            HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 130, 512, 1, 1.0f, 0.5f, 0.15);
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 130, 70, 128, 4, 0.5f, -0.25f, 0.05);
+        // Vocab-scale GEMV (m > 65535) exercises grid-strided SKINNY reduction.
+        checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
+                                          HIPBLAS_OP_T, HIPBLAS_OP_N, 70000, 1, 128, 1, 1.0f, 0.0f, 0.05);
     }
     if (props.hasHalf) {
         bfloatReplay(handle);

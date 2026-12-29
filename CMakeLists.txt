@@ -476,6 +476,7 @@ install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hi
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)
 install(DIRECTORY include/ DESTINATION include)
+install(FILES tools/hip_spv_wmma.py DESTINATION bin)
 install(PROGRAMS tools/hipcc tools/hipvk.py tools/hip_clang_spv.py tools/hiprtc-compile DESTINATION bin)
 
 # Keep the core SDK independent of framework wheels. PyTorch and Triton

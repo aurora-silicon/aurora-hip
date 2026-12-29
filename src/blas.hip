@@ -1377,6 +1377,30 @@ __global__ void bf16_gemm_kernel(unsigned m, unsigned n, unsigned k, float alpha
     }
 }
 
+__global__ void bf16_out_gemm_kernel(unsigned m, unsigned n, unsigned k, float alpha,
+                             const __hip_bfloat16* a, unsigned a0, unsigned ar, unsigned ac,
+                             const __hip_bfloat16* b, unsigned b0, unsigned br, unsigned bc,
+                             float beta, __hip_bfloat16* c, unsigned c0, unsigned cr, unsigned ldc,
+                             unsigned batches, unsigned sa, unsigned sb, unsigned sc) {
+    for (unsigned batch = blockIdx.z; batch < batches; batch += gridDim.z) {
+        unsigned ai = a0 + batch * sa;
+        unsigned bi = b0 + batch * sb;
+        unsigned ci = c0 + batch * sc;
+        for (unsigned col = blockIdx.y * blockDim.y + threadIdx.y; col < n; col += gridDim.y * blockDim.y) {
+            for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x; row < m; row += gridDim.x * blockDim.x) {
+                float sum = 0.0f;
+                for (unsigned p = 0u; p < k; ++p)
+                    sum += __bfloat162float(a[ai + row * ar + p * ac]) *
+                           __bfloat162float(b[bi + p * br + col * bc]);
+                unsigned i = ci + col * ldc + row * cr;
+                float result = alpha * sum;
+                if (beta != 0.0f) result += beta * __bfloat162float(c[i]);
+                c[i] = __float2bfloat16(result);
+            }
+        }
+    }
+}
+
 // A 16 x 8 block covers 32 rows and 32 columns. Adjacent lanes read
 // adjacent rows, reusing each A value four times and each B value twice.
 // Keep the same reduction order and FP32 accumulation as the scalar kernels.
@@ -1453,8 +1477,10 @@ hipblasStatus_t dispatch_gemm(Kernel kernel, hipblasHandle_t handle, hipblasOper
     } else {
         constexpr auto input = integer ? HIP_R_8I : std::is_same_v<T, float> ? HIP_R_32F :
                                std::is_same_v<T, __half> ? HIP_R_16F : HIP_R_16BF;
+        constexpr bool halfOut = std::is_same_v<Output, __half> ||
+                                 std::is_same_v<Output, __hip_bfloat16>;
         bool handled = false;
-        auto fast = aurora::fastGemm(input, std::is_same_v<Output, __half>, ta, tb,
+        auto fast = aurora::fastGemm(input, halfOut, ta, tb,
                                      m, n, k, aurora::bits(scaleA), va.base, va.offset, lda, strideA,
                                      vb.base, vb.offset, ldb, strideB, aurora::bits(scaleC), vc.base,
                                      vc.offset, ldc, strideC, batchCount, stream, handled,
@@ -3055,6 +3081,11 @@ static hipblasStatus_t gemmEx(
                     static_cast<const __hip_bfloat16*>(a), lda, strideA,
                     static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
                     static_cast<float*>(c), ldc, strideC, batchCount, epilogue, bias, arrays);
+    if (aType == HIP_R_16BF && cType == HIP_R_16BF)
+        return gemm(bf16_out_gemm_kernel, handle, transA, transB, m, n, k, x,
+                    static_cast<const __hip_bfloat16*>(a), lda, strideA,
+                    static_cast<const __hip_bfloat16*>(b), ldb, strideB, y,
+                    static_cast<__hip_bfloat16*>(c), ldc, strideC, batchCount, epilogue, bias, arrays);
     if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
     auto ha = static_cast<const hipblasHalf*>(a);
     auto hb = static_cast<const hipblasHalf*>(b);

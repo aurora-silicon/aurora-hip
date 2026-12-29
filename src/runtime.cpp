@@ -74,6 +74,9 @@ using Hints = std::map<uintptr_t, Advice>;
 
 struct Allocation {
     uint64_t signalUse{};
+    // Created lazily on first compiled graph use. An async free ends the
+    // generation as soon as it leaves the public map, before pool reuse.
+    std::shared_ptr<void> graphGeneration;
     bool symbol{}; // Owned by a global variable, never by hipFree.
     bool syncMemops{};
     bool uncached{}; // CPU reads bypass the cache. See copyRow.
@@ -253,13 +256,17 @@ struct Command {
     void* freeAddress{};
     std::shared_ptr<const KernelAttributes> attributes;
     hipGraphNodeType type;
-    std::function<hipError_t(Runtime&)> run;
+    using Run = std::function<hipError_t(Runtime&, aurora::CompiledGraph*)>;
+    Run run;
+    bool gpuOnly{};
+    size_t indirectBytes{}, scratchBytes{};
+    uint32_t descriptorSets{}, descriptorBuffers{};
     std::shared_ptr<const Graph> child;
     hipEvent_t event{};
     std::shared_ptr<const NodeParams> params;
     // Replacing a node must retire only its own buffer references.
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
-    Command(hipGraphNodeType type, std::function<hipError_t(Runtime&)> fn)
+    Command(hipGraphNodeType type, Run fn)
         : type(type), run(std::move(fn)) {}
 };
 struct Graph {
@@ -315,6 +322,13 @@ struct Executable {
     std::vector<hipGraphNode_t> nodes;
     std::vector<unsigned char> disabled;
     unsigned long long flags;
+    struct Replay {
+        std::shared_ptr<aurora::CompiledGraph> recording;
+        std::vector<std::weak_ptr<void>> generations;
+        VkDeviceAddress scratchAddr{};
+        size_t scratchCapacity{};
+        bool fallback{};
+    } replay;
 };
 
 struct Runtime {
@@ -322,7 +336,8 @@ struct Runtime {
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
-    bool nativeHip{}, wave32{};
+    bool nativeHip{}, wave32{}, wmma{};
+    uint32_t wmmaShapes{}; // Native bundle subgroup bits 16..26, see hip_spv_wmma.py.
     uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{}, coopMatrixMask{};
     size_t totalGlobalMem{};
     VkPhysicalDevice physical{};
@@ -456,6 +471,7 @@ struct Runtime {
                 continue;
             }
             auto node = allocations.extract(it->first);
+            node.mapped()->graphGeneration.reset();
             node.key() = aurora::submitted();
             pending.insert(std::move(node));
             it = graphMemory.erase(it);
@@ -626,6 +642,7 @@ struct Runtime {
             destructors.stop();
         }
         if (device) {
+            executables.clear();
             aurora::clearPipelines(device);
             sharedScratch = {};
             events.clear();
@@ -870,6 +887,21 @@ struct Runtime {
                             if (!getCoopProps(gpu, &count, shapes.data())) {
                                 for (const auto& s : shapes) {
                                     if (s.scope != VK_SCOPE_SUBGROUP_KHR) continue;
+                                    if (s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
+                                        s.CType == s.ResultType) {
+                                        if (hasHalf && !s.saturatingAccumulation &&
+                                            s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && s.AType == s.BType) {
+                                            if (s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR) wmmaShapes |= 1u << 16;
+                                            if (s.CType == VK_COMPONENT_TYPE_FLOAT16_KHR) wmmaShapes |= 1u << 17;
+                                        }
+                                        auto byte = [](VkComponentTypeKHR t) {
+                                            return t == VK_COMPONENT_TYPE_UINT8_KHR || t == VK_COMPONENT_TYPE_SINT8_KHR;
+                                        };
+                                        if (int8Arithmetic && storage8.storageBuffer8BitAccess &&
+                                            byte(s.AType) && byte(s.BType) && s.CType == VK_COMPONENT_TYPE_SINT32_KHR)
+                                            wmmaShapes |= 1u << (19 + (s.AType == VK_COMPONENT_TYPE_SINT8_KHR) +
+                                                2 * (s.BType == VK_COMPONENT_TYPE_SINT8_KHR) + 4 * !!s.saturatingAccumulation);
+                                    }
                                     if (hasHalf && s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
                                         s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                                         s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -948,6 +980,10 @@ struct Runtime {
                     if (!getAddress) return hipErrorInitializationError;
                 }
                 coopMatrixMask = detectedCoopMask;
+                if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) wmmaShapes |= 1u << 18;
+                if (!arithmetic.shaderInt8) wmmaShapes &= (1u << 19) - 1;
+                const char* opt = std::getenv("AURORA_HIP_WMMA");
+                wmma = nativeHip && opt && !std::strcmp(opt, "1") && (wmmaShapes & (1u << 16));
                 timestampBits = families[family].timestampValidBits;
                 vkGetDeviceQueue(device, family, 0, &queue);
                 VkPhysicalDeviceSubgroupProperties subgroups{
@@ -1061,13 +1097,14 @@ struct Runtime {
         }
         constexpr VkMemoryPropertyFlags flags =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        // The CPU reads host and managed storage directly. Prefer a cached
-        // type for it where the driver also lists write-combined memory.
-        // Device storage keeps the driver's own order.
-        const bool preferCached = type != hipMemoryTypeDevice;
-        for (uint32_t n = preferCached ? 0 : memory.memoryTypeCount; n < 2 * memory.memoryTypeCount; ++n) {
+        // Host and managed storage prefer CPU-cached memory. Device storage
+        // prefers DEVICE_LOCAL (ReBAR VRAM on discrete GPUs instead of PCIe
+        // GTT), falling back to any coherent host-visible type.
+        const VkMemoryPropertyFlags preferred = type != hipMemoryTypeDevice
+            ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        for (uint32_t n = 0; n < 2 * memory.memoryTypeCount; ++n) {
             const uint32_t i = n % memory.memoryTypeCount;
-            const auto wanted = n < memory.memoryTypeCount ? flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : flags;
+            const auto wanted = n < memory.memoryTypeCount ? flags | preferred : flags;
             if (!(req.memoryTypeBits & (1u << i)) ||
                 (memory.memoryTypes[i].propertyFlags & wanted) != wanted)
                 continue;
@@ -1669,9 +1706,9 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     // Report the compiler target for code selection. The device name and
     // PCI IDs continue to identify the physical Vulkan device.
     if (runtime().nativeHip) {
-        std::strcpy(p->gcnArchName, "gfx1030");
-        p->major = 10;
-        p->minor = 3;
+        std::strcpy(p->gcnArchName, runtime().wmma ? "gfx1100" : "gfx1030");
+        p->major = runtime().wmma ? 11 : 10;
+        p->minor = runtime().wmma ? 0 : 3;
         p->asicRevision = 0;
     }
     for (int i = 0; i < 3; ++i) {
@@ -1936,6 +1973,7 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
             return rc;
         }
         auto node = r.allocations.extract(it);
+        node.mapped()->graphGeneration.reset();
         const auto serial = r.tail(stream);
         r.depend(stream, serial);
         node.key() = serial;
@@ -2398,6 +2436,13 @@ bool copiesWords(Runtime::Span d, size_t dpitch, Runtime::Span s, size_t spitch,
            (d.alloc != s.alloc || d.offset + (height - 1) * dpitch + width <= s.offset ||
             s.offset + (height - 1) * spitch + width <= d.offset);
 }
+// Only called after both endpoints qualify for a Vulkan buffer copy.
+// Explicit host copies keep their ordinary per-launch behavior.
+bool graphDeviceCopy(hipMemcpyKind kind) {
+    return kind == hipMemcpyDefault || kind == hipMemcpyDeviceToDevice ||
+           kind == hipMemcpyDeviceToDeviceNoCU;
+}
+
 hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
     // Host-mapped and managed storage can participate on either side.
     auto host = [](Runtime::Span span) {
@@ -2474,7 +2519,7 @@ struct Volume {
 // Fill regions that a Vulkan word transfer cannot address.
 void prepareHostFill(Command& command, char* dst, size_t pitch, size_t bytes, size_t height, unsigned word) {
     // The word repeats every four bytes from the start of each row.
-    command.run = [=](Runtime& ctx) {
+    command.run = [=](Runtime& ctx, aurora::CompiledGraph*) {
         if (auto rc = aurora::synchronize(ctx.device)) return rc;
         for (size_t y = 0; y < height; ++y)
             for (size_t x = 0; x < bytes; x += sizeof(word))
@@ -2489,7 +2534,7 @@ void prepareHostCopy(Graph& graph, Command& cmd, const hipMemcpy3DParms& p, Volu
     if (d.span.alloc) graph.remember(cmd, d.span.alloc);
     if (s.span.alloc) graph.remember(cmd, s.span.alloc);
     cmd.params = std::make_shared<NodeParams>(p);
-    cmd.run = [d, s, e = p.extent](Runtime& ctx) {
+    cmd.run = [d, s, e = p.extent](Runtime& ctx, aurora::CompiledGraph*) {
         if (auto rc = aurora::synchronize(ctx.device)) return rc;
         for (size_t z = 0; z < e.depth; ++z)
             for (size_t y = 0; y < e.height; ++y)
@@ -2527,15 +2572,16 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
         if ((async || deferred) && d.span.alloc && d.aligned(e) && e.width % 4 == 0 &&
             (fill || (s.span.alloc && s.aligned(e) &&
                       (s.span.alloc != d.span.alloc || s.end <= d.span.offset || d.end <= s.span.offset)))) {
-            auto submit = [=](Runtime& ctx) {
+            auto submit = [=](Runtime& ctx, aurora::CompiledGraph* recording = nullptr) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
                     d.span.offset, fill ? VK_NULL_HANDLE : s.span.alloc->buffer, s.span.offset,
                     e.width, (value & 255u) * 0x01010101u, e.height, d.pitch, s.pitch,
-                    e.depth, d.slice, s.slice);
+                    e.depth, d.slice, s.slice, recording);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(fill ? hipGraphNodeTypeMemset : hipGraphNodeTypeMemcpy, submit);
                 auto& cmd = r.capture->data->commands.back();
+                cmd.gpuOnly = fill || graphDeviceCopy(p.kind);
                 if (!fill) cmd.params = std::make_shared<NodeParams>(p);
                 else if (e.depth == 1 || e.height == p.dstPtr.ysize)
                     cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
@@ -2553,7 +2599,7 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
             if (fill) {
                 auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemset, nullptr);
                 graph.remember(cmd, d.span.alloc);
-                cmd.run = [=](Runtime& ctx) {
+                cmd.run = [=](Runtime& ctx, aurora::CompiledGraph*) {
                     if (auto rc = aurora::synchronize(ctx.device)) return rc;
                     for (size_t z = 0; z < e.depth; ++z)
                         for (size_t y = 0; y < e.height; ++y)
@@ -3257,9 +3303,11 @@ static hipError_t checkLaunch(Runtime& r, Graph* capture, size_t staticBytes, si
     const bool allowSpill = r.hasBda && (staticSpillBytes > 0 || canSpillDynamic);
     const size_t limit = r.sharedLimit(allowSpill);
     if ((dynamic && (!shared || shared % 4)) || staticBytes > hwLimit ||
-        staticSpillBytes > limit || staticBytes > limit - staticSpillBytes ||
-        shared > limit - (staticBytes + staticSpillBytes) ||
-        (!canSpillDynamic && shared > hwLimit - staticBytes))
+        staticSpillBytes > limit ||
+        (canSpillDynamic ? shared > limit - staticSpillBytes
+                         : (staticBytes > limit - staticSpillBytes ||
+                            shared > limit - (staticBytes + staticSpillBytes) ||
+                            shared > hwLimit - staticBytes)))
         return hipErrorInvalidConfiguration;
     return hipSuccess;
 }
@@ -3388,16 +3436,22 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         }
         // Module handles and wrapper arguments need not survive capture.
         std::vector<uint32_t> words(code, code + bytes / 4);
-        capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared, words = std::move(words),
-                                          buffers = std::move(buffers),
-                                          scalars = std::move(scalars)](Runtime& ctx) {
+        const bool gpuOnly = staged.empty() && textures.empty();
+        const uint32_t descSets = buffers.empty() ? 0u : 1u;
+        const uint32_t descBufs = static_cast<uint32_t>(buffers.size());
+        auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared,
+                                          words = std::move(words), buffers = std::move(buffers),
+                                          scalars = std::move(scalars)](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::dispatch(ctx.device, ctx.queue, ctx.family, ctx.props.limits, grid, block,
                             words.data(), words.size() * 4, buffers, scalars,
-                            static_cast<uint32_t>(shared / 4));
+                            static_cast<uint32_t>(shared / 4), recording);
         });
-        capture->commands.back().params = std::move(params);
+        cmd.gpuOnly = gpuOnly;
+        cmd.descriptorSets = descSets;
+        cmd.descriptorBuffers = descBufs;
+        cmd.params = std::move(params);
         capture->allocations.insert(refs.begin(), refs.end());
-        capture->commands.back().refs = std::move(refs);
+        cmd.refs = std::move(refs);
         return hipSuccess;
     }
     if (start) {
@@ -3446,6 +3500,14 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
     if (!r.hasBda || (needsDouble && !r.hasDouble) ||
         (needsAtomics64 && !(r.bufferAtomics64 && r.sharedAtomics64))) return hipErrorNotSupported;
     if ((argBytes && !argData) || (count && !tracked)) return hipErrorInvalidValue;
+    if (const auto shapes = subgroupOps & 0x07ff0000u) {
+        if (!r.wmma || (shapes & ~r.wmmaShapes)) return hipErrorNotSupported;
+        subgroupOps &= ~shapes;
+        const uint64_t threads = uint64_t(block.x) * block.y * block.z;
+        if (threads % 32 || threads > r.props.limits.maxComputeWorkGroupInvocations)
+            return hipErrorInvalidConfiguration;
+        staticBytes += threads * 32; // One 1024-byte staging tile per full wave.
+    }
     const bool canSpillDynamic = dynamic && spillCode != nullptr && spillBytes != 0;
     if (auto rc = checkLaunch(r, capture, staticBytes, shared, dynamic, needsHalf,
                               subgroupOps, minWarpSize, start, stop,
@@ -3530,12 +3592,13 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
         std::vector<uint32_t> words(activeCode, activeCode + activeBytes / 4);
         std::vector<unsigned char> args(activeArgBytes);
         if (argBytes) std::memcpy(args.data(), argData, argBytes);
-        // Replay allocates its own batch slot. Neither a wrapper's stack nor
-        // the original recording's ring is live at graph execution time.
+        // Staged pointers and texture snapshots require work on every launch.
+        const bool gpuOnly = staged.empty() && textures.empty();
         auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel,
             [grid, block, activeDynamicWords, activeIndirect, useScratch, totalScratch,
              perWgScratch, activeScratchOffset, words = std::move(words), args = std::move(args),
-             staged = std::move(staged), textures = std::move(textures)](Runtime& ctx) mutable {
+             staged = std::move(staged), textures = std::move(textures)]
+            (Runtime& ctx, aurora::CompiledGraph* recording) mutable {
                 if (useScratch && totalScratch) {
                     VkDeviceAddress scratchAddr{};
                     if (auto rc = ctx.ensureSharedScratch(totalScratch, scratchAddr)) return rc;
@@ -3546,9 +3609,12 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                 if (auto rc = prepareLaunch(ctx, staged, textures)) return rc;
                 if (auto rc = aurora::dispatchBda(ctx.device, ctx.queue, ctx.family, ctx.props.limits,
                         grid, block, words.data(), words.size() * 4, args.data(), args.size(),
-                        activeIndirect, activeDynamicWords)) return rc;
+                        activeIndirect, activeDynamicWords, recording)) return rc;
                 return finishLaunch(ctx, staged);
             });
+        cmd.gpuOnly = gpuOnly;
+        cmd.indirectBytes = activeIndirect ? aurora::argumentStride(activeArgBytes) : 0;
+        cmd.scratchBytes = totalScratch;
         cmd.params = std::move(params);
         capture->allocations.insert(refs.begin(), refs.end());
         cmd.refs = std::move(refs);
@@ -4057,14 +4123,15 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
         if (auto e = validateCopy(d, s, kind))
             return e;
         if (copiesWords(d, dpitch, s, spitch, width, height)) {
-            auto submit = [=](Runtime& ctx) {
+            auto submit = [=](Runtime& ctx, aurora::CompiledGraph* recording = nullptr) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
                                         d.offset, s.alloc->buffer, s.offset, width, 0, height,
-                                        dpitch, spitch);
+                                        dpitch, spitch, 1, 0, 0, recording);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(hipGraphNodeTypeMemcpy, submit);
                 auto& cmd = r.capture->data->commands.back();
+                cmd.gpuOnly = graphDeviceCopy(kind);
                 hipMemcpy3DParms p{};
                 p.srcPtr = make_hipPitchedPtr(const_cast<void*>(src), spitch, width, height);
                 p.dstPtr = make_hipPitchedPtr(dst, dpitch, width, height);
@@ -4164,14 +4231,15 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
             uint32_t word = uint32_t(value);
             if constexpr (sizeof(T) == 1) word *= 0x01010101u;
             if constexpr (sizeof(T) == 2) word *= 0x00010001u;
-            auto submit = [=](Runtime& ctx) {
+            auto submit = [=](Runtime& ctx, aurora::CompiledGraph* recording = nullptr) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
                                         d.offset, VK_NULL_HANDLE, 0, width,
-                                        word, height, pitch, 0);
+                                        word, height, pitch, 0, 1, 0, 0, recording);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(hipGraphNodeTypeMemset, submit);
                 auto& cmd = r.capture->data->commands.back();
+                cmd.gpuOnly = true;
                 cmd.params = std::make_shared<NodeParams>(hipMemsetParams{
                     dst, sizeof(T), height, pitch, unsigned(value), count});
                 r.capture->data->remember(cmd, d.alloc);
@@ -4811,7 +4879,10 @@ hipError_t nodeEnabled(hipGraphExec_t exec, hipGraphNode_t node, unsigned* flag,
         if (update) {
             if (!*flag && instance.disabled.empty())
                 instance.disabled.resize(instance.data->commands.size());
-            if (!instance.disabled.empty()) instance.disabled[i] = !*flag;
+            if (!instance.disabled.empty() && instance.disabled[i] != !*flag) {
+                instance.disabled[i] = !*flag;
+                instance.replay = {};
+            }
         } else {
             *flag = instance.disabled.empty() || !instance.disabled[i];
         }
@@ -5086,6 +5157,85 @@ hipError_t appendNode(hipGraphNode_t* out, hipGraph_t graph, const hipGraphNode_
     });
 }
 
+// Flatten in exactly the same order as submitGraph. Finish eligibility
+// checks before invoking any command, including those in child snapshots.
+struct GraphPlan {
+    std::vector<const Command*> commands;
+    size_t argumentBytes{}, scratchBytes{};
+    uint32_t descriptorSets{}, descriptorBuffers{};
+
+    bool collect(const Graph& graph, const std::vector<unsigned char>& disabled) {
+        for (size_t step = 0; step < graph.commands.size(); ++step) {
+            size_t i = step < graph.order.size() ? graph.order[step] : step;
+            if (!disabled.empty() && disabled[i]) continue;
+            const auto& cmd = graph.commands[i];
+            if (cmd.child) {
+                if (!collect(*cmd.child, {})) return false;
+            } else if (cmd.type != hipGraphNodeTypeEmpty) {
+                if (!cmd.gpuOnly || cmd.indirectBytes > SIZE_MAX - argumentBytes ||
+                    cmd.descriptorSets > UINT32_MAX - descriptorSets ||
+                    cmd.descriptorBuffers > UINT32_MAX - descriptorBuffers) return false;
+                argumentBytes += cmd.indirectBytes;
+                scratchBytes = std::max(scratchBytes, cmd.scratchBytes);
+                descriptorSets += cmd.descriptorSets;
+                descriptorBuffers += cmd.descriptorBuffers;
+                commands.push_back(&cmd);
+            }
+        }
+        return true;
+    }
+};
+
+hipError_t prepareReplay(Runtime& r, Executable& instance) {
+    auto& replay = instance.replay;
+    if (replay.recording) {
+        for (const auto& generation : replay.generations)
+            if (generation.expired()) return hipErrorInvalidDevicePointer;
+        if (!replay.scratchCapacity || (replay.scratchAddr == r.sharedScratch.address &&
+                                        replay.scratchCapacity == r.sharedScratch.capacity))
+            return hipSuccess;
+        replay = {};
+    }
+    if (auto rc = checkGraphInputs(r, *instance.data)) return rc;
+    if (replay.fallback) return hipSuccess;
+
+    GraphPlan plan;
+    if (!plan.collect(*instance.data, instance.disabled) || plan.commands.empty() ||
+        plan.argumentBytes > r.totalGlobalMem || (r.maxBufferSize && plan.argumentBytes > r.maxBufferSize)) {
+        replay.fallback = true;
+        return hipSuccess;
+    }
+    Executable::Replay next;
+    // Reserve the largest spill before recording the first address. Growing
+    // the slab mid-recording would invalidate all earlier scratch arguments.
+    if (plan.scratchBytes) {
+        if (auto rc = r.ensureSharedScratch(plan.scratchBytes, next.scratchAddr)) return rc;
+        next.scratchCapacity = r.sharedScratch.capacity;
+    }
+    // checkGraphInputs validated each distinct address and generation under
+    // the device mutex. Subsequent launches only need a linear liveness pass.
+    next.generations.reserve(instance.data->allocations.size());
+    for (const auto& ref : instance.data->allocations) {
+        auto& generation = r.allocations.at(ref.first)->graphGeneration;
+        if (!generation) generation = std::make_shared<char>();
+        next.generations.emplace_back(generation);
+    }
+    auto rc = aurora::beginCompiledGraph(r.device, r.family, plan.argumentBytes,
+                                         plan.descriptorSets, plan.descriptorBuffers, next.recording);
+    if (rc == hipErrorOutOfMemory) {
+        // A large graph may exceed the maximum size of a single buffer.
+        // Ordinary replay can still split its arguments across small batches.
+        replay.fallback = true;
+        return hipSuccess;
+    }
+    if (rc) return rc;
+    for (auto* cmd : plan.commands)
+        if (auto error = cmd->run(r, next.recording.get())) return error;
+    if (auto error = aurora::endCompiledGraph(*next.recording)) return error;
+    replay = std::move(next);
+    return hipSuccess;
+}
+
 hipError_t submitGraph(Runtime& r, hipStream_t stream, const Graph& graph,
                        const std::vector<unsigned char>& disabled, bool autoFree = false) {
     for (size_t step = 0; step < graph.commands.size(); ++step) {
@@ -5105,7 +5255,7 @@ hipError_t submitGraph(Runtime& r, hipStream_t stream, const Graph& graph,
                 r.depend(stream, r.events.at(command.event)->marker);
             }
         } else if (command.run) {
-            if (auto rc = command.run(r)) return rc;
+            if (auto rc = command.run(r, nullptr)) return rc;
             r.mark(stream);
         }
     }
@@ -5261,8 +5411,10 @@ hipError_t replaceNode(const hipGraphExec_t* exec, hipGraphNode_t node,
             command.attributes = old.commands[i].attributes;
             next->commands[i] = std::move(command);
             if (auto rc = rebuildInputs(*next)) return rc;
-            if (target) target->data = std::move(next);
-            else {
+            if (target) {
+                target->data = std::move(next);
+                target->replay = {};
+            } else {
                 if (auto c = r.capturingView(view); c && view.embedded.count(node)) return c->invalidate();
                 if (auto rc = publishEdit(r, view, std::move(next))) return rc;
                 r.retireChild(view, node);
@@ -5371,9 +5523,10 @@ static auto prepareMemset(const hipMemsetParams* params) {
             prepareHostFill(command, d.host(), pitch, bytes, p.height, word);
             return hipSuccess;
         }
-        command.run = [=](Runtime& ctx) {
+        command.gpuOnly = true;
+        command.run = [=](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
-                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0);
+                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0, 1, 0, 0, recording);
         };
         return hipSuccess;
     };
@@ -5418,10 +5571,11 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params, const HIP_MEMCPY3D* dr
         command.params = original;
         inputs.remember(command, d.span.alloc);
         inputs.remember(command, s.span.alloc);
-        command.run = [=](Runtime& ctx) {
+        command.gpuOnly = graphDeviceCopy(p.kind);
+        command.run = [=](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
                                     d.span.offset, s.span.alloc->buffer, s.span.offset,
-                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice);
+                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice, recording);
         };
         return hipSuccess;
     };
@@ -5575,7 +5729,7 @@ static auto prepareHost(const hipHostNodeParams* params) {
     return [params](Runtime&, Graph&, Command& command) {
         if (!params || !params->fn) return hipErrorInvalidValue;
         command.params = std::make_shared<NodeParams>(*params);
-        command.run = [p = *params](Runtime& r) {
+        command.run = [p = *params](Runtime& r, aurora::CompiledGraph*) {
             return aurora::enqueueHost(r.device, r.queue, p);
         };
         return hipSuccess;
@@ -5622,7 +5776,7 @@ static auto prepareBatch(const hipBatchMemOpNodeParams* params) {
         if (auto rc = decodeValues(r, params->count, params->paramArray, UINT64_MAX, *ops, writesOnly)) return rc;
         command.params = std::make_shared<NodeParams>(std::in_place_type<BatchParams>, *params);
         for (auto& op : *ops) inputs.remember(command, op.allocation);
-        command.run = [ops](Runtime& ctx) { return enqueueValues(ctx, nullptr, ops); };
+        command.run = [ops](Runtime& ctx, aurora::CompiledGraph*) { return enqueueValues(ctx, nullptr, ops); };
         return hipSuccess;
     };
 }
@@ -6228,6 +6382,7 @@ hipError_t hipGraphExecUpdate(hipGraphExec_t exec, hipGraph_t graph, hipGraphNod
         // Swap the immutable sequence only after checking the entire chain.
         // Existing node controls still refer to the instantiating graph.
         current->second.data = next->second.data;
+        current->second.replay = {};
         r.retireGraphMemory();
         *result = hipGraphExecUpdateSuccess;
         return hipSuccess;
@@ -6257,8 +6412,8 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
         auto it = r.executables.find(exec);
         if (!r.valid(stream) || it == r.executables.end())
             return hipErrorInvalidValue;
-        if (auto rc = checkGraphInputs(r, *it->second.data)) return rc;
-        const auto& instance = it->second;
+        auto& instance = it->second;
+        if (auto rc = prepareReplay(r, instance)) return rc;
         // Record the submitted prefix even when a later command fails.
         struct LastUse {
             const Graph& graph;
@@ -6268,8 +6423,14 @@ hipError_t hipGraphLaunch(hipGraphExec_t exec, hipStream_t stream) {
                 for (auto* payload : graph.childUsers) payload->through = aurora::submitted();
             }
         } lastUse{*instance.data};
-        auto rc = submitGraph(r, stream, *instance.data, instance.disabled,
-                              instance.flags & hipGraphInstantiateFlagAutoFreeOnLaunch);
+        hipError_t rc;
+        if (instance.replay.recording) {
+            rc = aurora::submitCompiledGraph(r.queue, instance.replay.recording);
+            if (!rc) r.mark(stream);
+        } else {
+            rc = submitGraph(r, stream, *instance.data, instance.disabled,
+                             instance.flags & hipGraphInstantiateFlagAutoFreeOnLaunch);
+        }
         if (!r.graphMemory.empty()) r.retireGraphMemory();
         return rc;
     });

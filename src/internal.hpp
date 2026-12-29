@@ -48,6 +48,15 @@ hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
 hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
                    const std::shared_ptr<Timestamp>& stop, float period, uint32_t validBits);
 
+// A recording is immutable after endCompiledGraph. Each pending submission
+// retains it independently, even if the executable is updated or destroyed.
+struct CompiledGraph;
+hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentBytes,
+                              uint32_t descriptorSets, uint32_t descriptorBuffers,
+                              std::shared_ptr<CompiledGraph>& out);
+hipError_t endCompiledGraph(CompiledGraph& graph);
+hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGraph>& graph);
+
 struct CopyRegion {
     VkBuffer dst, src;
     VkDeviceSize dstOffset, srcOffset;
@@ -60,7 +69,11 @@ hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
-                    size_t spitch, size_t depth = 1, size_t dslice = 0, size_t sslice = 0);
+                    size_t spitch, size_t depth = 1, size_t dslice = 0, size_t sslice = 0,
+                    CompiledGraph* graph = nullptr);
+// Graph sizing and batch packing must agree on the BDA argument alignment.
+constexpr size_t argumentStride(size_t bytes) { return (bytes + 15) & ~size_t(15); }
+
 // A batch owns the mapped argument storage until its fence retires.
 struct ArgumentRing {
     std::shared_ptr<void> mapping;
@@ -73,7 +86,7 @@ hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 blo
 hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                        const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
-                       bool indirect, uint32_t dynamicWords);
+                       bool indirect, uint32_t dynamicWords, CompiledGraph* graph = nullptr);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,
@@ -82,5 +95,6 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
-                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords);
+                    const std::vector<uint32_t>& scalars, uint32_t dynamicWords,
+                    CompiledGraph* graph = nullptr);
 } // namespace aurora
