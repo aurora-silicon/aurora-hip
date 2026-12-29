@@ -2,7 +2,7 @@
 
 Aurora HIP provides a native C++ `PrivateUse1` PyTorch backend (`torch_aurora`)
 so unmodified PyTorch models train and fine-tune directly on Apple Silicon
-Linux (Borealis / Vulkan on M5 Max 128 GB and M5 Ultra 512 GB) as well as
+Linux (Borealis / Vulkan on Apple Silicon such as M5 Max 128 GB) as well as
 standard Vulkan 1.1+ GPUs (e.g. RADV on Linux x86_64) using standard
 `device="aurora"` tensors — with zero custom tensor wrappers.
 
@@ -68,7 +68,7 @@ For the earlier Python `torch.compile` / `AuroraDeviceTensor` bridge, see
   that every forward, backward, gradient-clipping, and AdamW op stays resident
   on the GPU (`cpu_fallback_count() == 0`).
 - **Unified memory advantage on Apple Silicon:** On a 128 GB M5 Max (~103 GiB
-  usable GPU memory) or 512 GB M5 Ultra, frozen BF16 7B base weights (~14 GiB)
+  usable GPU memory), frozen BF16 7B base weights (~14 GiB) or 32B weights (~60 GiB)
   fit comfortably alongside LoRA adapters, FP32 AdamW states, and long-context
   activations without CPU offloading or multi-GPU sharding.
 
@@ -179,7 +179,7 @@ via `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`,
 | `125m` | 12 | 768 | 12 / 4 | 2,048 | 32,000 | 1,024 | 124.67 M | `pretrain` / `bf16` | Standard pretraining throughput benchmark |
 | `1b` | 22 | 2,048 | 16 / 4 | 5,632 | 32,000 | 2,048 | 1.06 B | `pretrain` / `bf16` | Full 1B pretraining on M5 Max / Ultra |
 | `7b-lora` | 32 | 4,096 | 32 / 8 | 11,264 | 151,936 | 2,048 | 7.05 B (37.22 M LoRA) | `lora` / `bf16` | 7B Qwen/Llama-scale LoRA on unified memory |
-| `32b-lora` | 64 | 5,120 | 40 / 8 | 25,600 | 151,936 | 2,048 | 30.88 B (127.93 M LoRA) | `lora` / `bf16` | 32B-class LoRA (128 GB M5 Max w/ ckpt+chunked-ce; 512 GB M5 Ultra uncheckpointed) |
+| `32b-lora` | 64 | 5,120 | 40 / 8 | 25,600 | 151,936 | 2,048 | 30.88 B (127.93 M LoRA) | `lora` / `bf16` | 32B-class LoRA (128 GB M5 Max w/ `--grad-checkpoint --chunked-ce`) |
 
 ### Common commands
 
@@ -230,7 +230,7 @@ python3 examples/train_llm_aurora.py \
   --peak-tflops 60.0 --strict
 ```
 
-#### 3. 7B and 32B LoRA fine-tuning on M5 Max (128 GB) & M5 Ultra (512 GB)
+#### 3. 7B and 32B LoRA fine-tuning on M5 Max (128 GB)
 
 Freezes the base weights directly in BF16 (~14 GiB for 7B, ~61.5 GiB for 32B)
 and injects rank-16 FP32 master LoRA adapters (`q_proj`, `k_proj`, `v_proj`,
@@ -251,7 +251,7 @@ python3 examples/train_llm_aurora.py \
   --batch-size 1 --seq-len 2048 --grad-checkpoint --chunked-ce \
   --warmup 2 --steps 5 --peak-tflops 60.0 --strict
 
-# 32B-class LoRA on 512 GB M5 Ultra (fits without activation checkpointing)
+# 32B-class LoRA on high-RAM unified-memory machines (without activation checkpointing)
 python3 examples/train_llm_aurora.py \
   --device aurora --preset 32b-lora --mode lora --dtype bf16 \
   --batch-size 2 --seq-len 2048 --chunked-ce \
