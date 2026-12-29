@@ -95,6 +95,7 @@ void point(hipStream_t, Args, void *, const void *, const void *, const void *);
 void strided(hipStream_t, Args, void *, const void *, View, View);
 void reduce(hipStream_t, Args, void *, const void *, const void *, void *);
 void scan(hipStream_t, Args, void *, const void *);
+void histc_int(hipStream_t, I, const int *, int *, I, I, I);
 struct IndexPlan {
     View base;
     I size[4], stride[4];
@@ -649,6 +650,17 @@ __global__ void scan_kernel(Args t, void *dst, const void *src) {
         }
     }
 }
+// Fixed integer bounds let the router count assignments without reading
+// device extrema. The last bin includes the upper endpoint.
+__global__ void histc_int_kernel(I n, const int *src, int *dst, I bins, I lo, I hi) {
+    EACH(n) {
+        I v = src[i];
+        if (v >= lo && v <= hi) {
+            I bin = v == hi ? bins - 1 : (v - lo) * bins / (hi - lo);
+            atomicAdd(dst + bin, 1);
+        }
+    }
+}
 // The base view maps unindexed dimensions to the original contiguous
 // tensor. All advanced indices share one broadcast subspace.
 __global__ void indexed_kernel(Args t, IndexPlan p, void *dst, const void *src, const I *a,
@@ -1093,6 +1105,10 @@ void sample(hipStream_t s, Args t, void *ids, void *weights) {
 void columns(hipStream_t s, Args t, Conv p, void *dst, const void *src) {
     if (t.n)
         columns_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src);
+}
+void histc_int(hipStream_t s, I n, const int *src, int *dst, I bins, I lo, I hi) {
+    if (n)
+        histc_int_kernel<<<blocks(n), 128, 0, s>>>(n, src, dst, bins, lo, hi);
 }
 void unscale(hipStream_t s, Args t, void *grad, void *found, const void *inv) {
     if (t.n)

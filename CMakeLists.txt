@@ -522,6 +522,27 @@ target_link_libraries(aurora_moe PUBLIC aurora_hip aurora_hipblas aurora_train)
 set_target_properties(aurora_moe PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME moe)
 
+set(fp8_obj "${CMAKE_CURRENT_BINARY_DIR}/fp8_kernels.o")
+add_custom_command(
+  OUTPUT "${fp8_obj}"
+  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
+          "${PROJECT_SOURCE_DIR}/tools/hipcc"
+          --clang-spv -x c++ -fPIC -O3 -c
+          "${PROJECT_SOURCE_DIR}/src/fp8_kernels.cu"
+          -o "${fp8_obj}"
+  DEPENDS src/fp8_kernels.cu include/aurora/fp8.h
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          include/hip/aurora_device_runtime.h
+          include/hip/hip_bfloat16.h
+          include/hip/hip_runtime.h include/hip/library_types.h
+  VERBATIM)
+set_source_files_properties("${fp8_obj}" PROPERTIES
+  GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(aurora_fp8 src/fp8.cpp "${fp8_obj}")
+target_link_libraries(aurora_fp8 PUBLIC aurora_hip aurora_hipblas Vulkan::Vulkan)
+set_target_properties(aurora_fp8 PROPERTIES
+  INSTALL_RPATH "$ORIGIN" EXPORT_NAME fp8)
+
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   add_executable(test_train_kernels tests/train_kernels.cpp)
   target_link_libraries(test_train_kernels PRIVATE aurora_train)
@@ -532,6 +553,9 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   add_executable(test_moe tests/moe.cpp)
   target_link_libraries(test_moe PRIVATE aurora_moe)
   add_test(NAME moe COMMAND test_moe)
+  add_executable(test_fp8 tests/fp8.cpp)
+  target_link_libraries(test_fp8 PRIVATE aurora_fp8)
+  add_test(NAME fp8 COMMAND test_fp8)
   add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/graph_direct.inc"
     COMMAND "${GLSLC}" -fshader-stage=compute -std=460core --target-env=vulkan1.2
             -DGRAPH_SHADER -mfmt=c "${PROJECT_SOURCE_DIR}/tests/graph_perf.cpp"
@@ -565,7 +589,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   endif()
 endif()
 install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse
-        aurora_rocprim aurora_miopen aurora_hipsolver aurora_train aurora_qlora aurora_moe
+        aurora_rocprim aurora_miopen aurora_hipsolver aurora_train aurora_qlora aurora_moe aurora_fp8
         EXPORT AuroraHIPTargets DESTINATION lib)
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)

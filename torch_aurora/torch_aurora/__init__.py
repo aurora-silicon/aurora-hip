@@ -128,6 +128,10 @@ def is_available() -> bool:
     return bool(device_count() > 0)
 
 
+def is_initialized() -> bool:
+    return is_available()
+
+
 def current_device() -> int:
     return 0
 
@@ -373,22 +377,32 @@ def graph(g):
         g.capture_end()
 
 
-for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen"):
+for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen", "moe_swiglu"):
     if hasattr(_C, _op_name):
         globals()[_op_name] = getattr(_C, _op_name)
 
 from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
 from .optim import AdamW8bit  # noqa: E402
+from . import profiler  # noqa: E402
 
 try:
     from .qlora import (
         QloraLinear,
+        export_peft_adapter,
+        from_pretrained_qlora,
         load_lora_adapters,
         load_lora_state_dict,
+        load_peft_adapter,
         lora_state_dict,
         quantize_model_qlora,
         save_lora_adapters,
     )
+except ImportError:
+    pass
+
+try:
+    from .compile import compile, compile_stats, register_compile_backend
+    register_compile_backend()
 except ImportError:
     pass
 

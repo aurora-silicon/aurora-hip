@@ -297,75 +297,36 @@ def _build_hf_config(preset: QloraPreset, arch: str, seq_len: int, attn_impl: st
     raise ValueError(f"Unsupported --arch: {arch}")
 
 
-def build_qlora_model(
-    preset: QloraPreset,
-    arch: str,
-    runtime: DeviceRuntime,
-    args: argparse.Namespace,
-) -> tuple[nn.Module, dict[str, Any]]:
-    """Construct a HuggingFace CausalLM on ``meta`` and stream-quantize layer-by-layer to NF4/INT4."""
-    from torch_aurora.qlora import (  # type: ignore[import-not-found]
-        DEFAULT_QLORA_TARGET_MODULES,
-        QloraLinear,
-        quantize_model_qlora,
-    )
-
-    seq_len = args.seq_len or preset.seq_len
-    cfg, model_cls, tf_version = _build_hf_config(preset, arch, seq_len, args.attn_impl)
-    compute_dtype = DTYPE_MAP[args.dtype]
-
-    t0 = time.perf_counter()
-    with torch.device("meta"):
-        model = model_cls(cfg)
-    model.config.use_cache = False
-
-    quantize_model_qlora(
-        model,
-        target_modules=DEFAULT_QLORA_TARGET_MODULES,
-        r=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        block_size=args.block_size,
-        fmt=args.qlora_format,
-        compute_dtype=compute_dtype,
-        lora_dtype=torch.float32,
-        device=runtime.device,
-        from_meta_init=True,
-        init_std=0.02,
-        seed=args.seed,
-        freeze_base=True,
-        release_temp_cache=True,
-    )
-
-    if args.grad_checkpoint:
-        if hasattr(model, "activation_checkpointing_enable"):
-            try:
-                model.activation_checkpointing_enable(
-                    activation_checkpointing_kwargs={"use_reentrant": False}
-                )
-            except TypeError:
-                model.activation_checkpointing_enable(use_reentrant=False)
-        else:
-            model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
+def _enable_grad_checkpointing(model: nn.Module) -> None:
+    if hasattr(model, "activation_checkpointing_enable"):
+        try:
+            model.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False}
             )
-        if hasattr(model, "enable_input_require_grads"):
-            model.enable_input_require_grads()
-
-    patch_summary: dict[str, Any] | None = None
-    if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
-
-        patch_summary = torch_aurora.patch_hf(
-            model,
-            ce_chunk_size=args.ce_chunk_size,
-            qlora=False,  # Already stream-quantized from meta above
+        except TypeError:
+            model.activation_checkpointing_enable(use_reentrant=False)
+    else:
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
         )
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
 
-    runtime.synchronize()
-    init_time_s = time.perf_counter() - t0
 
-    # Measure exact quantized vs dense BF16 weight footprint.
+def _collect_qlora_model_meta(
+    model: nn.Module,
+    *,
+    preset_name: str,
+    arch: str,
+    tf_version: str,
+    seq_len: int,
+    args: argparse.Namespace,
+    runtime: DeviceRuntime,
+    init_time_s: float,
+    patch_summary: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+
     quant_linear_bytes = 0
     dense_bf16_linear_bytes = 0
     quant_linear_params = 0
@@ -400,9 +361,10 @@ def build_qlora_model(
     total_base_params = quant_linear_params + non_qlora_base_params
     total_qlora_weight_bytes = quant_linear_bytes + non_qlora_base_bytes
     total_dense_bf16_bytes = dense_bf16_linear_bytes + non_qlora_base_params * 2
+    load_info = getattr(model, "_aurora_qlora_load_info", None)
 
-    meta: dict[str, Any] = {
-        "preset": preset.name,
+    return {
+        "preset": preset_name,
         "arch": getattr(model.config, "model_type", arch),
         "transformers_version": tf_version,
         "n_layers": int(model.config.num_hidden_layers),
@@ -427,7 +389,11 @@ def build_qlora_model(
         "lora_rank": args.lora_rank,
         "lora_alpha": args.lora_alpha,
         "init_time_s": init_time_s,
-        "init_peak_memory_bytes": runtime.max_memory_allocated(),
+        "init_peak_memory_bytes": (
+            load_info["peak_vram_bytes"]
+            if isinstance(load_info, dict) and load_info.get("peak_vram_bytes")
+            else runtime.max_memory_allocated()
+        ),
         "total_base_params": total_base_params,
         "quant_linear_params": quant_linear_params,
         "trainable_params": trainable_params,
@@ -446,7 +412,124 @@ def build_qlora_model(
             else 1.0
         ),
         "patch_hf": patch_summary,
+        "load_info": load_info,
     }
+
+
+def build_qlora_model(
+    preset: QloraPreset,
+    arch: str,
+    runtime: DeviceRuntime,
+    args: argparse.Namespace,
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Construct a HuggingFace CausalLM on ``meta`` and stream-quantize layer-by-layer to NF4/INT4."""
+    from torch_aurora.qlora import (  # type: ignore[import-not-found]
+        DEFAULT_QLORA_TARGET_MODULES,
+        quantize_model_qlora,
+    )
+
+    seq_len = args.seq_len or preset.seq_len
+    cfg, model_cls, tf_version = _build_hf_config(preset, arch, seq_len, args.attn_impl)
+    compute_dtype = DTYPE_MAP[args.dtype]
+
+    t0 = time.perf_counter()
+    with torch.device("meta"):
+        model = model_cls(cfg)
+    model.config.use_cache = False
+
+    quantize_model_qlora(
+        model,
+        target_modules=DEFAULT_QLORA_TARGET_MODULES,
+        r=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        block_size=args.block_size,
+        fmt=args.qlora_format,
+        compute_dtype=compute_dtype,
+        lora_dtype=torch.float32,
+        device=runtime.device,
+        from_meta_init=True,
+        init_std=0.02,
+        seed=args.seed,
+        freeze_base=True,
+        release_temp_cache=True,
+    )
+
+    if args.grad_checkpoint:
+        _enable_grad_checkpointing(model)
+
+    patch_summary: dict[str, Any] | None = None
+    if args.patch_hf and runtime.device_name == "aurora":
+        import torch_aurora  # type: ignore[import-not-found]
+
+        patch_summary = torch_aurora.patch_hf(
+            model,
+            ce_chunk_size=args.ce_chunk_size,
+            qlora=False,  # Already stream-quantized from meta above
+        )
+
+    runtime.synchronize()
+    init_time_s = time.perf_counter() - t0
+    meta = _collect_qlora_model_meta(
+        model,
+        preset_name=preset.name,
+        arch=arch,
+        tf_version=tf_version,
+        seq_len=seq_len,
+        args=args,
+        runtime=runtime,
+        init_time_s=init_time_s,
+        patch_summary=patch_summary,
+    )
+    return model, meta
+
+
+def load_qlora_checkpoint(
+    checkpoint: str,
+    runtime: DeviceRuntime,
+    args: argparse.Namespace,
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Stream-load a real HuggingFace safetensors checkpoint via ``from_pretrained_qlora``."""
+    import transformers
+    from torch_aurora.qlora import from_pretrained_qlora  # type: ignore[import-not-found]
+
+    compute_dtype = DTYPE_MAP[args.dtype]
+    t0 = time.perf_counter()
+    model = from_pretrained_qlora(
+        checkpoint,
+        r=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        block_size=args.block_size,
+        fmt=args.qlora_format,
+        compute_dtype=compute_dtype,
+        device=runtime.device,
+        patch=(args.patch_hf and runtime.device_name == "aurora"),
+        ce_chunk_size=args.ce_chunk_size,
+    )
+    model.config.use_cache = False
+
+    if args.grad_checkpoint:
+        _enable_grad_checkpointing(model)
+
+    runtime.synchronize()
+    init_time_s = time.perf_counter() - t0
+
+    max_pos = int(getattr(model.config, "max_position_embeddings", 1024))
+    seq_len = args.seq_len or min(1024, max_pos)
+    patch_rec = getattr(model, "_torch_aurora_hf_patch_record", None)
+    patch_summary = getattr(patch_rec, "summary", None) if patch_rec is not None else None
+    meta = _collect_qlora_model_meta(
+        model,
+        preset_name=f"checkpoint:{checkpoint}",
+        arch=str(getattr(model.config, "model_type", "unknown")),
+        tf_version=getattr(transformers, "__version__", "unknown"),
+        seq_len=seq_len,
+        args=args,
+        runtime=runtime,
+        init_time_s=init_time_s,
+        patch_summary=patch_summary,
+    )
     return model, meta
 
 
@@ -1063,6 +1146,449 @@ def verify_adapter_roundtrip(
 
 
 # ---------------------------------------------------------------------------
+# Streaming sharded real-checkpoint + stock PEFT end-to-end verification
+# ---------------------------------------------------------------------------
+
+def _write_sharded_hf_checkpoint(
+    model: nn.Module,
+    ckpt_dir: Path,
+    *,
+    num_shards: int = 4,
+    omit_lm_head_when_tied: bool = True,
+) -> dict[str, Any]:
+    """Save ``model`` as a real multi-shard HuggingFace safetensors checkpoint."""
+    from safetensors.torch import save_file
+
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    model.config.save_pretrained(str(ckpt_dir))
+
+    raw_sd = model.state_dict()
+    tie_emb = bool(getattr(model.config, "tie_word_embeddings", False))
+    items: list[tuple[str, torch.Tensor]] = []
+    for key, tensor in raw_sd.items():
+        if tie_emb and omit_lm_head_when_tied and key == "lm_head.weight":
+            continue
+        # Clone so shared storages (if any) serialize cleanly with safetensors.
+        items.append((key, tensor.detach().to("cpu").contiguous().clone()))
+
+    actual_shards = max(1, min(int(num_shards), len(items)))
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for shard_idx in range(actual_shards):
+        shard_name = f"model-{shard_idx + 1:05d}-of-{actual_shards:05d}.safetensors"
+        shard_tensors: dict[str, torch.Tensor] = {}
+        for idx in range(shard_idx, len(items), actual_shards):
+            k, v = items[idx]
+            shard_tensors[k] = v
+            weight_map[k] = shard_name
+            total_size += v.numel() * v.element_size()
+        save_file(shard_tensors, str(ckpt_dir / shard_name), metadata={"format": "pt"})
+
+    index_payload = {
+        "metadata": {"total_size": total_size},
+        "weight_map": weight_map,
+    }
+    with open(ckpt_dir / "model.safetensors.index.json", "w", encoding="utf-8") as fh:
+        json.dump(index_payload, fh, indent=2)
+        fh.write("\n")
+
+    return {
+        "num_shards": actual_shards,
+        "num_tensors": len(items),
+        "total_size_bytes": total_size,
+        "omitted_lm_head": tie_emb and omit_lm_head_when_tied,
+    }
+
+
+@torch.no_grad()
+def _build_dequantized_dense_hf_model(
+    qlora_model: nn.Module,
+    cfg: Any,
+    model_cls: type[nn.Module],
+    compute_dtype: torch.dtype,
+) -> nn.Module:
+    """Build a fresh dense CPU HF model holding exact dequantized base weights (no LoRA)."""
+    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+
+    dense_model = model_cls(cfg)
+    dense_model.config.use_cache = False
+    src_modules = dict(qlora_model.named_modules())
+
+    for name, dst_mod in list(dense_model.named_modules()):
+        if not name:
+            continue
+        src_mod = src_modules.get(name)
+        if src_mod is None:
+            continue
+        if isinstance(src_mod, QloraLinear):
+            assert isinstance(dst_mod, nn.Linear)
+            w_deq = src_mod.dequantize_weight(dtype=compute_dtype).detach().to("cpu").contiguous()
+            dst_mod.weight = nn.Parameter(w_deq, requires_grad=False)
+            if src_mod.bias is not None:
+                b_cpu = src_mod.bias.detach().to("cpu", dtype=compute_dtype).contiguous()
+                dst_mod.bias = nn.Parameter(b_cpu, requires_grad=False)
+            continue
+
+        for pname, p in list(dst_mod._parameters.items()):
+            if p is None:
+                continue
+            sp = src_mod._parameters.get(pname)
+            if sp is not None:
+                dt = compute_dtype if sp.is_floating_point() else sp.dtype
+                dst_mod._parameters[pname] = nn.Parameter(
+                    sp.detach().to("cpu", dtype=dt).clone(),
+                    requires_grad=False,
+                )
+        non_persistent = getattr(dst_mod, "_non_persistent_buffers_set", set())
+        for bname, b in list(dst_mod._buffers.items()):
+            if b is None:
+                continue
+            sb = src_mod._buffers.get(bname)
+            if sb is not None:
+                dst_mod.register_buffer(
+                    bname,
+                    sb.detach().to("cpu").clone(),
+                    persistent=(bname not in non_persistent),
+                )
+
+    if bool(getattr(cfg, "tie_word_embeddings", False)) and hasattr(dense_model, "tie_weights"):
+        dense_model.tie_weights()
+    return dense_model
+
+
+def _run_single_streaming_sharded_case(
+    arch: str,
+    tie_word_embeddings: bool,
+    runtime: DeviceRuntime,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Run one streaming multi-shard + AdamW8bit + stock PeftModel verification case."""
+    from peft import PeftModel
+    from torch_aurora.qlora import (  # type: ignore[import-not-found]
+        QloraLinear,
+        export_peft_adapter,
+        from_pretrained_qlora,
+        load_peft_adapter,
+        lora_state_dict,
+    )
+
+    compute_dtype = DTYPE_MAP[args.dtype]
+    base_preset = QLORA_PRESETS["tiny-qlora"]
+    test_preset = QloraPreset(
+        name=f"streaming-{arch}-tie{int(tie_word_embeddings)}",
+        default_arch=arch,
+        n_layers=base_preset.n_layers,
+        d_model=base_preset.d_model,
+        n_heads=base_preset.n_heads,
+        n_kv_heads=base_preset.n_kv_heads,
+        d_ff=base_preset.d_ff,
+        vocab_size=base_preset.vocab_size,
+        seq_len=args.seq_len or 64,
+        rope_theta=base_preset.rope_theta,
+        rms_norm_eps=1e-6 if arch == "qwen3" else 1e-5,
+        tie_embeddings=tie_word_embeddings,
+        default_batch_size=args.batch_size or 2,
+    )
+    cfg, model_cls, _ = _build_hf_config(
+        test_preset, arch, test_preset.seq_len, args.attn_impl
+    )
+
+    print(
+        f"\n[streaming-sharded] Case: arch={arch}, tie_word_embeddings={tie_word_embeddings}, "
+        f"fmt={args.qlora_format}, dtype={args.dtype}, strict={args.strict}"
+    )
+
+    with tempfile.TemporaryDirectory(prefix=f"aurora-w5-{arch}-") as tmp:
+        tmp_path = Path(tmp)
+        ckpt_dir = tmp_path / "checkpoint"
+        peft_dir = tmp_path / "peft_adapter"
+
+        # 1. Build a seeded dense HF CausalLM on CPU and serialize as 4 shards.
+        torch.manual_seed(args.seed + (101 if tie_word_embeddings else 0))
+        dense_src = model_cls(cfg)
+        dense_src.config.use_cache = False
+        dense_src.to(dtype=compute_dtype)
+        ckpt_info = _write_sharded_hf_checkpoint(
+            dense_src,
+            ckpt_dir,
+            num_shards=4,
+            omit_lm_head_when_tied=True,
+        )
+        del dense_src
+
+        if args.strict:
+            runtime.set_strict_mode(True)
+
+        # 2. Stream-load directly from the 4-shard safetensors directory into QLoRA.
+        torch.manual_seed(args.seed + 7)
+        if runtime.device_name == "aurora":
+            torch.aurora.manual_seed(args.seed + 7)
+        qlora_model = from_pretrained_qlora(
+            ckpt_dir,
+            r=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            block_size=args.block_size,
+            fmt=args.qlora_format,
+            compute_dtype=compute_dtype,
+            device=runtime.device,
+            patch=(args.patch_hf and runtime.device_name == "aurora"),
+            ce_chunk_size=args.ce_chunk_size,
+            local_files_only=True,
+        )
+        qlora_model.config.use_cache = False
+        runtime.synchronize()
+
+        load_info = getattr(qlora_model, "_aurora_qlora_load_info", None)
+        assert isinstance(load_info, dict), "Missing model._aurora_qlora_load_info"
+        assert load_info["shards_loaded"] == ckpt_info["num_shards"], (
+            f"Expected {ckpt_info['num_shards']} shards loaded, got {load_info['shards_loaded']}"
+        )
+        expected_q_layers = test_preset.n_layers * 7
+        assert load_info["quantized_layers"] == expected_q_layers, (
+            f"Expected {expected_q_layers} quantized layers, got {load_info['quantized_layers']}"
+        )
+
+        meta_params = [n for n, p in qlora_model.named_parameters() if p.is_meta]
+        meta_bufs = [n for n, b in qlora_model.named_buffers() if b.is_meta]
+        assert not meta_params and not meta_bufs, (
+            f"Meta tensors remained: params={meta_params}, buffers={meta_bufs}"
+        )
+
+        in_emb_w = qlora_model.get_input_embeddings().weight
+        out_emb_w = qlora_model.get_output_embeddings().weight
+        if tie_word_embeddings:
+            assert out_emb_w is in_emb_w, (
+                "tie_word_embeddings=True failed: lm_head.weight is not tied to embed_tokens.weight"
+            )
+        else:
+            assert out_emb_w is not in_emb_w, (
+                "tie_word_embeddings=False failed: lm_head.weight unexpectedly tied"
+            )
+
+        # 3. Verify initial forward logits parity against dense dequantized model.
+        dequant_base = _build_dequantized_dense_hf_model(
+            qlora_model, cfg, model_cls, compute_dtype
+        )
+        dequant_base.eval()
+        qlora_model.eval()
+
+        x_probe_cpu = make_synthetic_input_ids(
+            2, test_preset.seq_len, test_preset.vocab_size, args.seed + 500, torch.device("cpu")
+        )
+        x_probe_dev = (
+            x_probe_cpu.clone()
+            if runtime.device.type == "cpu"
+            else x_probe_cpu.to(runtime.device)
+        )
+
+        with torch.no_grad():
+            logits_base_cpu = dequant_base(input_ids=x_probe_cpu, use_cache=False).logits
+            logits_qlora_init = qlora_model(input_ids=x_probe_dev, use_cache=False).logits
+            runtime.synchronize()
+
+        init_max_abs, init_max_rel, init_cos = tensor_diff_metrics(
+            logits_base_cpu, logits_qlora_init
+        )
+        print(
+            f"  [1/4] Loaded {load_info['shards_loaded']} shards ({load_info['quantized_layers']} QLoRA layers, "
+            f"NF4={load_info['nf4_bytes'] / (1024 ** 2):.2f} MiB vs dense={load_info['dense_bytes'] / (1024 ** 2):.2f} MiB, "
+            f"load={load_info['load_time_s']:.3f}s) | init logits Δ={init_max_abs:.3e} cos={init_cos:.6f}"
+        )
+        assert init_cos > 0.999, f"Initial logits cosine too low: {init_cos}"
+        init_abs_tol = 5e-3 if args.dtype == "fp32" else 0.15
+        assert init_max_abs <= init_abs_tol, (
+            f"Initial logits max_abs {init_max_abs:.3e} exceeded {init_abs_tol}"
+        )
+
+        # 4. Train with AdamW8bit under --strict: 1 warmup + 2 steady-state steps.
+        qlora_model.train()
+        trainable = [p for p in qlora_model.parameters() if p.requires_grad]
+        assert len(trainable) == 2 * expected_q_layers, (
+            f"Expected {2 * expected_q_layers} trainable LoRA params, got {len(trainable)}"
+        )
+        optimizer = make_optimizer(
+            trainable,
+            "adamw8bit",
+            max(args.lr, 1e-3),  # Ensure noticeable adapter update in 2-3 steps
+            args.weight_decay,
+            runtime.device_name,
+        )
+        train_batches = [
+            make_synthetic_input_ids(
+                test_preset.default_batch_size,
+                test_preset.seq_len,
+                test_preset.vocab_size,
+                args.seed + 900,
+                runtime.device,
+            )
+        ]
+
+        # Warmup step initializes optimizer states & allocator slabs.
+        warmup_loss = run_qlora_step(
+            qlora_model, optimizer, runtime, train_batches, args.dtype, args.max_grad_norm
+        )
+        runtime.synchronize()
+
+        fallbacks_before = runtime.cpu_fallback_count()
+        hip_mallocs_before = runtime.hip_malloc_count()
+        losses: list[float] = [warmup_loss]
+        for _ in range(2):
+            losses.append(
+                run_qlora_step(
+                    qlora_model, optimizer, runtime, train_batches, args.dtype, args.max_grad_norm
+                )
+            )
+            runtime.synchronize()
+        fallbacks_after = runtime.cpu_fallback_count()
+        hip_mallocs_after = runtime.hip_malloc_count()
+        steady_hip_mallocs = (
+            None
+            if hip_mallocs_before is None or hip_mallocs_after is None
+            else hip_mallocs_after - hip_mallocs_before
+        )
+        assert all(math.isfinite(x) for x in losses), f"Non-finite training loss: {losses}"
+        if args.strict and runtime.device_name == "aurora":
+            assert fallbacks_after == 0, f"Strict zero-fallback violated: {fallbacks_after}"
+            assert steady_hip_mallocs == 0, (
+                f"Expected 0 steady hipMallocs during 2 training steps, got {steady_hip_mallocs}"
+            )
+        max_lora_b = max(
+            float(m.lora_B.detach().abs().max().item())
+            for m in qlora_model.modules()
+            if isinstance(m, QloraLinear) and m.lora_B is not None
+        )
+        assert max_lora_b > 1e-6, f"Expected non-zero lora_B after training, got {max_lora_b}"
+        print(
+            f"  [2/4] Trained AdamW8bit (1 warmup + 2 steady steps): "
+            f"loss {losses[0]:.4f} -> {losses[-1]:.4f} | max|lora_B|={max_lora_b:.3e} | "
+            f"fallbacks={fallbacks_after} | steady_hipMallocs={steady_hip_mallocs}"
+        )
+
+        # 5. Export standard PEFT adapter & verify load_peft_adapter bit-exact round-trip.
+        export_peft_adapter(
+            qlora_model,
+            peft_dir,
+            base_model_name_or_path=str(ckpt_dir),
+            task_type="CAUSAL_LM",
+        )
+        cfg_file = peft_dir / "adapter_config.json"
+        weights_file = peft_dir / "adapter_model.safetensors"
+        assert cfg_file.is_file() and weights_file.is_file(), "Missing exported PEFT files"
+        with open(cfg_file, "r", encoding="utf-8") as fh:
+            exported_cfg = json.load(fh)
+        assert exported_cfg["peft_type"] == "LORA"
+        assert exported_cfg["r"] == args.lora_rank
+        assert float(exported_cfg["lora_alpha"]) == float(args.lora_alpha)
+        assert exported_cfg["bias"] == "none"
+        assert exported_cfg["task_type"] == "CAUSAL_LM"
+        assert exported_cfg["inference_mode"] is True
+
+        before_lora = {k: v.detach().cpu().clone() for k, v in lora_state_dict(qlora_model).items()}
+        with torch.no_grad():
+            for p in trainable:
+                p.zero_()
+        runtime.synchronize()
+        loaded_count = load_peft_adapter(qlora_model, peft_dir)
+        runtime.synchronize()
+        assert loaded_count == 2 * expected_q_layers, (
+            f"load_peft_adapter returned {loaded_count}, expected {2 * expected_q_layers}"
+        )
+        after_lora = {k: v.detach().cpu() for k, v in lora_state_dict(qlora_model).items()}
+        peft_rt_max_diff = max(
+            float((before_lora[k] - after_lora[k]).abs().max().item()) for k in before_lora
+        )
+        assert peft_rt_max_diff == 0.0, f"load_peft_adapter roundtrip diff={peft_rt_max_diff}"
+        print(
+            f"  [3/4] Exported PEFT adapter ({weights_file.stat().st_size / 1024:.1f} KiB, "
+            f"{loaded_count} tensors) | load_peft_adapter round-trip Δ={peft_rt_max_diff:.3e}"
+        )
+
+        # 6. Load exported adapter into stock HuggingFace peft.PeftModel.from_pretrained
+        #    and verify exact logit parity with our trained QloraLinear model!
+        #    Pass torch_device="cpu" explicitly so safetensors loads onto CPU
+        #    (matching dequant_base) rather than peft's infer_device() -> "aurora".
+        peft_model = PeftModel.from_pretrained(
+            dequant_base, str(peft_dir), torch_device="cpu"
+        )
+        peft_model.eval()
+        qlora_model.eval()
+
+        with torch.no_grad():
+            logits_qlora_trained = qlora_model(input_ids=x_probe_dev, use_cache=False).logits
+            runtime.synchronize()
+            logits_peft = peft_model(input_ids=x_probe_cpu, use_cache=False).logits
+
+        # Confirm training genuinely changed model logits (non-trivial PEFT check).
+        delta_from_init, _, _ = tensor_diff_metrics(logits_qlora_init, logits_qlora_trained)
+        assert delta_from_init > 1e-4, (
+            f"Expected trained adapter to shift logits (>1e-4), got {delta_from_init:.3e}"
+        )
+
+        peft_max_abs, peft_max_rel, peft_cos = tensor_diff_metrics(
+            logits_peft, logits_qlora_trained
+        )
+        print(
+            f"  [4/4] Stock peft.PeftModel.from_pretrained parity: "
+            f"max_abs Δ={peft_max_abs:.3e} | cos={peft_cos:.6f} | "
+            f"adapter_shift={delta_from_init:.3e}"
+        )
+        assert peft_cos > 0.999, f"Stock PEFT logit cosine too low: {peft_cos}"
+        peft_abs_tol = 5e-3 if args.dtype == "fp32" else 0.15
+        assert peft_max_abs <= peft_abs_tol, (
+            f"Stock PEFT logit max_abs {peft_max_abs:.3e} exceeded {peft_abs_tol}"
+        )
+
+        if args.patch_hf and runtime.device_name == "aurora":
+            import torch_aurora  # type: ignore[import-not-found]
+
+            torch_aurora.unpatch_hf(qlora_model)
+        del qlora_model, peft_model, dequant_base, optimizer
+        runtime.empty_cache()
+
+        return {
+            "passed": True,
+            "arch": arch,
+            "tie_word_embeddings": tie_word_embeddings,
+            "shards_loaded": load_info["shards_loaded"],
+            "quantized_layers": load_info["quantized_layers"],
+            "nf4_bytes": load_info["nf4_bytes"],
+            "dense_bytes": load_info["dense_bytes"],
+            "load_time_s": load_info["load_time_s"],
+            "peak_vram_bytes": load_info["peak_vram_bytes"],
+            "init_logits_max_abs": init_max_abs,
+            "init_logits_cos": init_cos,
+            "train_losses": losses,
+            "cpu_fallback_count": fallbacks_after,
+            "steady_hip_mallocs": steady_hip_mallocs,
+            "peft_roundtrip_max_diff": peft_rt_max_diff,
+            "peft_loaded_tensors": loaded_count,
+            "peft_logits_max_abs": peft_max_abs,
+            "peft_logits_cos": peft_cos,
+            "adapter_logits_shift": delta_from_init,
+        }
+
+
+def run_streaming_sharded_test(
+    runtime: DeviceRuntime,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Run multi-shard streaming loader + AdamW8bit + stock PeftModel verification suite."""
+    arches = [args.arch] if args.arch is not None else ["llama", "qwen3"]
+    cases: list[dict[str, Any]] = []
+    for arch in arches:
+        for tie_emb in (False, True):
+            cases.append(
+                _run_single_streaming_sharded_case(arch, tie_emb, runtime, args)
+            )
+    print(f"\n[streaming-sharded] ALL {len(cases)} CASE(S) PASSED!")
+    return {
+        "passed": all(c["passed"] for c in cases),
+        "cases": cases,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Benchmark loop & telemetry reporting
 # ---------------------------------------------------------------------------
 
@@ -1362,6 +1888,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Save LoRA adapters to PATH (e.g. adapter.safetensors) and verify bit-exact reload.",
     )
     parser.add_argument(
+        "--from-checkpoint",
+        type=str,
+        default=None,
+        help="Load a real HuggingFace safetensors checkpoint (local dir or HF repo ID) via from_pretrained_qlora.",
+    )
+    parser.add_argument(
+        "--export-peft",
+        type=str,
+        default=None,
+        help="Export standard HuggingFace PEFT adapter (adapter_config.json + adapter_model.safetensors) to DIR.",
+    )
+    parser.add_argument(
+        "--test-streaming-sharded",
+        action="store_true",
+        help=(
+            "Build a real 4-shard HF safetensors checkpoint (untied & tied embeddings), "
+            "stream-load via from_pretrained_qlora, train with AdamW8bit, export PEFT, "
+            "and cross-check exact logit parity against stock peft.PeftModel.from_pretrained."
+        ),
+    )
+    parser.add_argument(
         "--peak-tflops",
         type=float,
         default=None,
@@ -1386,15 +1933,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.grad_accum <= 0:
         raise ValueError("--grad-accum must be >= 1")
 
-    preset = QLORA_PRESETS[args.size]
-    arch = args.arch or preset.default_arch
-    if args.batch_size is None:
-        args.batch_size = preset.default_batch_size
-
     # Initialize backend first so device="aurora" is registered before any allocation.
     runtime = DeviceRuntime(args.device)
 
-    model, meta = build_qlora_model(preset, arch, runtime, args)
+    if args.test_streaming_sharded:
+        res = run_streaming_sharded_test(runtime, args)
+        if args.json is not None:
+            payload = json.dumps({"streaming_sharded": res}, indent=2)
+            if args.json == "-":
+                print(payload)
+            else:
+                with open(args.json, "w", encoding="utf-8") as fh:
+                    fh.write(payload + "\n")
+        return 0 if res["passed"] else 1
+
+    preset = QLORA_PRESETS[args.size]
+    arch = args.arch or preset.default_arch
+    if args.batch_size is None:
+        args.batch_size = 1 if args.from_checkpoint is not None else preset.default_batch_size
+
+    if args.from_checkpoint is not None:
+        model, meta = load_qlora_checkpoint(args.from_checkpoint, runtime, args)
+    else:
+        model, meta = build_qlora_model(preset, arch, runtime, args)
     stats = compute_qlora_stats(meta, args.batch_size, args.grad_accum, args.grad_checkpoint)
 
     print(
@@ -1433,6 +1994,26 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             results["adapter"] = verify_adapter_roundtrip(model, runtime, args.save_adapter)
+
+    if args.export_peft is not None and exit_code == 0:
+        from torch_aurora.qlora import export_peft_adapter  # type: ignore[import-not-found]
+
+        peft_out = export_peft_adapter(
+            model,
+            args.export_peft,
+            base_model_name_or_path=(args.from_checkpoint or ""),
+            task_type="CAUSAL_LM",
+        )
+        weights_file = peft_out / "adapter_model.safetensors"
+        size_bytes = weights_file.stat().st_size if weights_file.is_file() else 0
+        print(
+            f"[peft] Exported standard PEFT adapter -> {peft_out} "
+            f"(adapter_model.safetensors={size_bytes / (1024 ** 2):.2f} MiB)"
+        )
+        results["peft_export"] = {
+            "path": str(peft_out),
+            "weights_bytes": size_bytes,
+        }
 
     if args.json is not None:
         payload = json.dumps(results, indent=2)

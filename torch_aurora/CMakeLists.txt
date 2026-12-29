@@ -10,7 +10,7 @@ add_custom_command(OUTPUT aten_kernels.o
           --clang-spv -O2 -fPIC -c "${CMAKE_CURRENT_SOURCE_DIR}/csrc/aten_kernels.cu"
           -o aten_kernels.o
   DEPENDS csrc/aten_kernels.cu "${HIPCC}" VERBATIM)
-Python3_add_library(_C MODULE csrc/device.cpp csrc/allocator.cpp csrc/ops.cpp
+Python3_add_library(_C MODULE csrc/device.cpp csrc/allocator.cpp csrc/ops.cpp csrc/jit_launch.cpp
                    ${CMAKE_CURRENT_BINARY_DIR}/aten_kernels.o)
 target_compile_features(_C PRIVATE cxx_std_20)
 target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} AuroraHIP::runtime AuroraHIP::blas)

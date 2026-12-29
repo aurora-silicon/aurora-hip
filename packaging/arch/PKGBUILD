@@ -68,7 +68,8 @@ build() {
     aurora_miopen \
     aurora_train \
     aurora_qlora \
-    aurora_moe
+    aurora_moe \
+    aurora_fp8
 }
 
 package() {

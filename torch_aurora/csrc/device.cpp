@@ -252,6 +252,7 @@ PYBIND11_MODULE(_C, m) {
 #endif
 #ifdef AURORA_HAS_MOE
     m.attr("adamw_8bit_step") = ops.attr("adamw_8bit_step");
+    m.attr("moe_swiglu") = py::module_::import("torch").attr("ops").attr("aurora").attr("moe_swiglu");
 #endif
 #ifdef AURORA_HAS_FLASH_ATTN
     m.attr("flash_attn_varlen") = ops.attr("flash_attn_varlen");
@@ -325,5 +326,7 @@ PYBIND11_MODULE(_C, m) {
         .def("capture_begin", &Graph::begin)
         .def("capture_end", &Graph::end)
         .def("replay", &Graph::replay);
+    extern void register_jit_module(py::module_ &);
+    register_jit_module(m);
 }
 } // namespace ta

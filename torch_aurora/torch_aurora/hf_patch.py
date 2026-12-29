@@ -17,6 +17,8 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
 5. Optional 4-bit QLoRA (``qlora=True``) -> replaces target ``nn.Linear``
    projections with :class:`torch_aurora.qlora.QloraLinear` backed by
    ``libaurora_qlora`` NF4/INT4 kernels and trainable LoRA adapters.
+6. Qwen3MoE and Mixtral sparse blocks -> GPU routing and grouped expert GEMMs
+   with the model's original parameters and optimizer state.
 
 Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
 module method, modeling-module function, and merged QLoRA linear layer.
@@ -35,7 +37,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 _RMS_NORM_CLASSES: frozenset[str] = frozenset(
-    {"Qwen3RMSNorm", "Qwen2RMSNorm", "LlamaRMSNorm", "MistralRMSNorm"}
+    {"Qwen3RMSNorm", "Qwen2RMSNorm", "LlamaRMSNorm", "MistralRMSNorm",
+     "Qwen3MoeRMSNorm", "MixtralRMSNorm"}
 )
 _MLP_CLASSES: frozenset[str] = frozenset(
     {"Qwen3MLP", "Qwen2MLP", "LlamaMLP", "MistralMLP"}
@@ -75,6 +78,8 @@ class _RopeModulePatch:
 
 @dataclass
 class _ModelPatchRecord:
+    moe_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
+    moe_blocks: int = 0
     rms_norm_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     swiglu_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     rope_modules: list[types.ModuleType] = field(default_factory=list)
@@ -194,6 +199,84 @@ def _patch_swiglu_module(mod: nn.Module, fused_swiglu_fn: Any) -> tuple[nn.Modul
 
     mod.forward = types.MethodType(_aurora_swiglu_forward, mod)
     return (mod, had_instance_fwd, orig_fwd)
+
+
+def _patch_moe_block(block: nn.Module, record: _ModelPatchRecord, op: Any) -> None:
+    """Keep PEFT parameter wrappers in the call path, including adapters added later."""
+    gate = block.gate
+    if hasattr(gate, "get_base_layer"):
+        gate = gate.get_base_layer()
+    experts = block.experts
+    if hasattr(experts, "get_base_layer"):
+        experts = experts.get_base_layer()
+    legacy = isinstance(experts, nn.ModuleList)
+    k = getattr(gate, "top_k", getattr(block, "top_k", None))
+    norm = getattr(gate, "norm_topk_prob", getattr(block, "norm_topk_prob", True))
+    if legacy:
+        names = ("w1", "w3", "w2") if hasattr(experts[0], "w1") else (
+            "gate_proj", "up_proj", "down_proj"
+        )
+        count = len(experts)
+    else:
+        if (type(experts).__name__ not in ("Qwen3MoeExperts", "MixtralExperts")
+                or not _is_silu_activation(experts.act_fn)):
+            return
+        count = experts.num_experts
+    if k is None or not (2 <= count <= 256 and 1 <= k <= min(count, 16)):
+        return
+
+    def replace(mod, fn):
+        record.moe_restores.append((mod, "forward" in mod.__dict__, mod.__dict__.get("forward")))
+        mod.forward = types.MethodType(fn, mod)
+
+    if not legacy:
+        original_experts = experts.forward
+
+        def expert_forward(self, hidden_states, *args, _aurora_logits=None, **kwargs):
+            if _aurora_logits is None:
+                return original_experts(hidden_states, *args, **kwargs)
+            # Read the parameters inside Module.__call__ so PEFT's ParamWrapper
+            # has already installed its differentiable low-rank parametrization.
+            wg, wu = self.gate_up_proj.chunk(2, dim=1)
+            return op(hidden_states, _aurora_logits, wg, wu, self.down_proj, k, norm)
+
+        replace(experts, expert_forward)
+
+    original = block.forward
+
+    def block_forward(self, hidden_states):
+        if hidden_states.device.type != "aurora" or hidden_states.dtype not in _FP_DTYPES:
+            return original(hidden_states)
+        if legacy:
+            # A legacy expert can itself be a LoRA linear with dropout. Never
+            # silently bypass a module's adapter by reading its base weight.
+            if any(not _is_silu_activation(expert.act_fn) or
+                   any(not _is_plain_unbiased_linear(getattr(expert, n)) for n in names)
+                   for expert in self.experts):
+                return original(hidden_states)
+        jitter = getattr(self, "jitter_noise", 0.0)
+        if self.training and jitter:
+            hidden_states = hidden_states * torch.empty_like(hidden_states).uniform_(
+                1.0 - jitter, 1.0 + jitter
+            )
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+        router = self.gate
+        if legacy:
+            logits = router(flat)
+            weights = [torch.stack([getattr(expert, n).weight for expert in self.experts])
+                       for n in names]
+            return op(flat, logits, *weights, k, norm).view_as(hidden_states), logits
+        if (type(router).__name__ in ("Qwen3MoeTopKRouter", "MixtralTopKRouter")
+                and not router._forward_hooks and not router._forward_pre_hooks
+                and "forward" not in router.__dict__):
+            logits = F.linear(flat, router.weight)
+        else:
+            # HF collects router logits via hooks for the load-balancing loss.
+            logits = router(flat)[0]
+        return self.experts(flat, _aurora_logits=logits).view_as(hidden_states)
+
+    replace(block, block_forward)
+    record.moe_blocks += 1
 
 
 def _make_rope_wrapper(orig_fn: Any, fused_rope_fn: Any):
@@ -340,6 +423,9 @@ def _patch_causal_lm_forward(
         lm_head = getattr(self, "lm_head", None)
         use_fast = (
             labels is not None
+            and not kwargs.get(
+                "output_router_logits", getattr(getattr(self, "config", None), "output_router_logits", False)
+            )
             and isinstance(logits_to_keep, int)
             and logits_to_keep == 0
             and lm_head is not None
@@ -478,6 +564,7 @@ def patch_hf(
     qlora_format: str | int = "nf4",
     qlora_target_modules: Sequence[str] | None = None,
     qlora_compute_dtype: torch.dtype | None = None,
+    moe: bool = True,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
@@ -490,7 +577,7 @@ def patch_hf(
     ``torch.device("meta")`` models).
 
     Returns:
-        Summary dict ``{"rms_norm": int, "swiglu": int, "rope": bool, "chunked_ce": bool, "qlora": int}``.
+        Summary of replacements. The optional ``moe`` count is present for fused sparse blocks.
     """
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
@@ -554,6 +641,12 @@ def patch_hf(
             ):
                 record.swiglu_restores.append(_patch_swiglu_module(sub, fused_swiglu_fn))
 
+    moe_op = getattr(torch.ops.aurora, "moe_swiglu", None) if moe else None
+    if moe_op is not None:
+        for sub in causal_lm.modules():
+            if type(sub).__name__ in ("Qwen3MoeSparseMoeBlock", "MixtralSparseMoeBlock"):
+                _patch_moe_block(sub, record, moe_op)
+
     # 3. Fused RoPE
     fused_rope_fn = _get_torch_aurora_op("fused_rope") if rope else None
     if rope and fused_rope_fn is not None:
@@ -582,6 +675,8 @@ def patch_hf(
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": len(record.qlora_restores),
     }
+    if record.moe_blocks:
+        summary["moe"] = record.moe_blocks
     record.summary = summary
     setattr(causal_lm, _PATCH_RECORD_ATTR, record)
     return summary
@@ -613,6 +708,9 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
     for mod, had_fwd, orig_fwd in record.swiglu_restores:
         _restore_forward(mod, had_fwd, orig_fwd)
 
+    for mod, had_fwd, orig_fwd in record.moe_restores:
+        _restore_forward(mod, had_fwd, orig_fwd)
+
     rope_restored = False
     for py_mod in record.rope_modules:
         mid = id(py_mod)
@@ -642,5 +740,7 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": qlora_restored,
     }
+    if record.moe_blocks:
+        restored_summary["moe"] = record.moe_blocks
     delattr(causal_lm, _PATCH_RECORD_ATTR)
     return restored_summary

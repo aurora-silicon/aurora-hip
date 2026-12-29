@@ -21,10 +21,12 @@ Key properties:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -250,6 +252,25 @@ def _aurora_empty_cache() -> None:
     fn = _get_torch_aurora_op("empty_cache")
     if callable(fn):
         fn()
+
+
+def _aurora_synchronize() -> None:
+    fn = _get_torch_aurora_op("synchronize")
+    if callable(fn):
+        fn()
+
+
+def _aurora_reset_peak_memory_stats() -> None:
+    fn = _get_torch_aurora_op("reset_peak_memory_stats")
+    if callable(fn):
+        fn()
+
+
+def _aurora_max_memory_allocated() -> int:
+    fn = _get_torch_aurora_op("max_memory_allocated")
+    if callable(fn):
+        return int(fn())
+    return 0
 
 
 class QloraLinear(nn.Module):
@@ -778,6 +799,232 @@ def load_lora_adapters(
     return loaded
 
 
+def _peft_module_prefix(mod_name: str) -> str:
+    if mod_name.startswith("base_model.model."):
+        return mod_name
+    if mod_name:
+        return f"base_model.model.{mod_name}"
+    return "base_model.model"
+
+
+def _normalize_peft_adapter_key(key: str) -> str:
+    """Normalize PEFT LoRA safetensors key to ``base_model.model.<path>.lora_{A,B}.weight``."""
+    out = key
+    if not out.startswith("base_model.model."):
+        out = f"base_model.model.{out}"
+    # Handle optional adapter-name segment like `.lora_A.default.weight`.
+    for marker in (".lora_A.", ".lora_B."):
+        idx = out.rfind(marker)
+        if idx != -1 and out.endswith(".weight"):
+            suffix = out[idx + len(marker) :]
+            if suffix != "weight" and suffix.endswith(".weight"):
+                out = out[: idx + len(marker)] + "weight"
+    return out
+
+
+def export_peft_adapter(
+    model: nn.Module,
+    out_dir: str | os.PathLike[str],
+    *,
+    base_model_name_or_path: str = "",
+    task_type: str = "CAUSAL_LM",
+) -> Path:
+    """Export trainable QLoRA adapters in standard HuggingFace ``peft`` format.
+
+    Writes:
+    - ``adapter_config.json`` (standard PEFT ``LORA`` config)
+    - ``adapter_model.safetensors`` with exact PEFT key naming
+      (``base_model.model.<module_path>.lora_A.weight`` / ``.lora_B.weight``)
+
+    The exported directory loads directly into stock
+    ``peft.PeftModel.from_pretrained(base_model, out_dir)`` as well as
+    :func:`load_peft_adapter`.
+    """
+    from safetensors.torch import save_file
+
+    qlora_mods: list[tuple[str, QloraLinear]] = [
+        (name, mod)
+        for name, mod in model.named_modules()
+        if isinstance(mod, QloraLinear)
+        and mod.r > 0
+        and mod.lora_A is not None
+        and mod.lora_B is not None
+    ]
+    if not qlora_mods:
+        raise ValueError(
+            "Cannot export PEFT adapter: model has no trainable QloraLinear (r > 0) modules."
+        )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # Determine whether leaf names (e.g. "q_proj") uniquely cover all exported modules
+    # or if full module paths are required for a partial subset.
+    all_linear_by_leaf: dict[str, set[str]] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, (nn.Linear, QloraLinear)):
+            leaf = name.rpartition(".")[2] if name else name
+            all_linear_by_leaf.setdefault(leaf, set()).add(name)
+
+    exported_by_leaf: dict[str, set[str]] = {}
+    for name, _ in qlora_mods:
+        leaf = name.rpartition(".")[2] if name else name
+        exported_by_leaf.setdefault(leaf, set()).add(name)
+
+    target_modules_set: set[str] = set()
+    for leaf, exported_names in exported_by_leaf.items():
+        if exported_names == all_linear_by_leaf.get(leaf):
+            target_modules_set.add(leaf)
+        else:
+            target_modules_set.update(exported_names)
+
+    first_mod = qlora_mods[0][1]
+    base_r = int(first_mod.r)
+    base_alpha = float(first_mod.lora_alpha)
+    base_dropout = float(first_mod.lora_dropout_p)
+
+    rank_pattern: dict[str, int] = {}
+    alpha_pattern: dict[str, int | float] = {}
+    tensors: dict[str, torch.Tensor] = {}
+
+    for mod_name, mod in qlora_mods:
+        assert mod.lora_A is not None and mod.lora_B is not None
+        prefix = _peft_module_prefix(mod_name)
+        tensors[f"{prefix}.lora_A.weight"] = mod.lora_A.detach().to("cpu").contiguous()
+        tensors[f"{prefix}.lora_B.weight"] = mod.lora_B.detach().to("cpu").contiguous()
+        if int(mod.r) != base_r:
+            rank_pattern[mod_name] = int(mod.r)
+        if float(mod.lora_alpha) != base_alpha:
+            alpha_pattern[mod_name] = (
+                int(mod.lora_alpha)
+                if float(mod.lora_alpha).is_integer()
+                else float(mod.lora_alpha)
+            )
+
+    alpha_cfg: int | float = (
+        int(base_alpha) if base_alpha.is_integer() else base_alpha
+    )
+    adapter_config: dict[str, Any] = {
+        "peft_type": "LORA",
+        "auto_mapping": None,
+        "base_model_name_or_path": str(base_model_name_or_path),
+        "revision": None,
+        "task_type": str(task_type),
+        "inference_mode": True,
+        "r": base_r,
+        "lora_alpha": alpha_cfg,
+        "lora_dropout": base_dropout,
+        "fan_in_fan_out": False,
+        "bias": "none",
+        "target_modules": sorted(target_modules_set),
+        "modules_to_save": None,
+        "init_lora_weights": True,
+    }
+    if rank_pattern:
+        adapter_config["rank_pattern"] = rank_pattern
+    if alpha_pattern:
+        adapter_config["alpha_pattern"] = alpha_pattern
+
+    with open(out_path / "adapter_config.json", "w", encoding="utf-8") as fh:
+        json.dump(adapter_config, fh, indent=2)
+        fh.write("\n")
+
+    save_file(
+        tensors,
+        str(out_path / "adapter_model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    return out_path
+
+
+@torch.no_grad()
+def load_peft_adapter(
+    model: nn.Module,
+    adapter_dir: str | os.PathLike[str],
+) -> int:
+    """Load a standard HuggingFace PEFT LoRA adapter into ``QloraLinear`` modules.
+
+    Performs strict verification on tensor key coverage, count, and shapes before
+    copying weights in-place. Returns the number of loaded LoRA parameter tensors.
+    """
+    from safetensors.torch import load_file
+
+    ad_path = Path(adapter_dir)
+    if ad_path.is_dir():
+        weights_path = ad_path / "adapter_model.safetensors"
+        config_path = ad_path / "adapter_config.json"
+    else:
+        weights_path = ad_path
+        config_path = ad_path.parent / "adapter_config.json"
+
+    if not weights_path.is_file():
+        raise FileNotFoundError(
+            f"PEFT adapter weights not found at {weights_path}"
+        )
+
+    raw_state = load_file(str(weights_path), device="cpu")
+    normalized: dict[str, torch.Tensor] = {}
+    for k, v in raw_state.items():
+        nk = _normalize_peft_adapter_key(k)
+        if nk in normalized:
+            raise RuntimeError(f"Duplicate normalized PEFT adapter key: {nk}")
+        normalized[nk] = v
+
+    expected: dict[str, tuple[str, QloraLinear, nn.Parameter]] = {}
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, QloraLinear) and mod.r > 0:
+            prefix = _peft_module_prefix(mod_name)
+            if mod.lora_A is not None:
+                expected[f"{prefix}.lora_A.weight"] = (mod_name, mod, mod.lora_A)
+            if mod.lora_B is not None:
+                expected[f"{prefix}.lora_B.weight"] = (mod_name, mod, mod.lora_B)
+
+    if not expected:
+        raise ValueError(
+            "Cannot load PEFT adapter: model has no trainable QloraLinear (r > 0) modules."
+        )
+
+    missing = [k for k in expected if k not in normalized]
+    unexpected = [k for k in normalized if k not in expected]
+    if missing or unexpected or len(normalized) != len(expected):
+        raise RuntimeError(
+            f"PEFT adapter key/count mismatch: expected {len(expected)} tensors, "
+            f"got {len(normalized)} (missing={missing[:5]} [{len(missing)}], "
+            f"unexpected={unexpected[:5]} [{len(unexpected)}])"
+        )
+
+    # Validate every tensor shape before mutating any parameter.
+    for key, (_, _, param) in expected.items():
+        src = normalized[key]
+        if tuple(src.shape) != tuple(param.shape):
+            raise RuntimeError(
+                f"PEFT adapter shape mismatch for {key}: "
+                f"expected {tuple(param.shape)}, got {tuple(src.shape)}"
+            )
+
+    for key, (_, _, param) in expected.items():
+        src = normalized[key]
+        param.copy_(src.to(device=param.device, dtype=param.dtype))
+
+    # Sync lora_alpha / scaling if adapter_config.json is present.
+    if config_path.is_file():
+        with open(config_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if isinstance(cfg, dict) and "lora_alpha" in cfg and cfg["lora_alpha"] is not None:
+            default_alpha = float(cfg["lora_alpha"])
+            alpha_pattern = cfg.get("alpha_pattern") or {}
+            seen_mods: set[int] = set()
+            for mod_name, mod, _ in expected.values():
+                if id(mod) in seen_mods:
+                    continue
+                seen_mods.add(id(mod))
+                mod_alpha = float(alpha_pattern.get(mod_name, default_alpha))
+                mod.lora_alpha = mod_alpha
+                mod.scaling = (mod_alpha / float(mod.r)) if mod.r > 0 else 0.0
+
+    return len(expected)
+
+
 def _matches_target(full_name: str, child_name: str, target_set: set[str]) -> bool:
     if child_name in target_set or full_name in target_set:
         return True
@@ -1097,4 +1344,445 @@ def quantize_model_qlora(
         freeze_base=freeze_base,
         release_temp_cache=release_temp_cache,
     )
+    return model
+
+
+def _is_hub_not_found_error(exc: Exception) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    cls_name = type(exc).__name__
+    if cls_name in ("EntryNotFoundError", "LocalEntryNotFoundError", "RemoteEntryNotFoundError"):
+        return True
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) == 404:
+        return True
+    return False
+
+
+def _find_param_key_for_module(
+    target_mod: nn.Module | None,
+    param_name: str,
+    model: nn.Module,
+) -> str | None:
+    if target_mod is None:
+        return None
+    for mod_name, mod in model.named_modules():
+        if mod is target_mod:
+            return f"{mod_name}.{param_name}" if mod_name else param_name
+    return None
+
+
+@torch.no_grad()
+def from_pretrained_qlora(
+    model_name_or_path: str | os.PathLike[str],
+    *,
+    r: int = 16,
+    lora_alpha: float = 32.0,
+    lora_dropout: float = 0.0,
+    block_size: int = 64,
+    fmt: str = "nf4",
+    compute_dtype: torch.dtype = torch.bfloat16,
+    device: str | torch.device = "aurora",
+    target_modules: Sequence[str] | None = None,
+    patch: bool = True,
+    ce_chunk_size: int = 1024,
+    local_files_only: bool = False,
+    revision: str | None = None,
+    token: str | bool | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    trust_remote_code: bool = False,
+) -> nn.Module:
+    """Stream-load a real HuggingFace ``.safetensors`` checkpoint directly into 4-bit QLoRA.
+
+    Constructs the model skeleton on ``torch.device("meta")`` (zero RAM), opens
+    one ``.safetensors`` shard at a time, and quantizes each matching linear
+    layer one tensor at a time on ``device`` before immediately freeing the
+    temporary dense CPU and GPU tensors. Full BF16 weights are never
+    materialized in host RAM or GPU VRAM.
+
+    Supports both local checkpoint directories and HuggingFace Hub repo IDs
+    (both sharded ``model.safetensors.index.json`` and single-file
+    ``model.safetensors`` checkpoints).
+
+    Attaches load telemetry on ``model._aurora_qlora_load_info``.
+    """
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    if block_size not in (64, 128):
+        raise ValueError(f"QLoRA block_size must be 64 or 128, got {block_size}")
+    if r < 0:
+        raise ValueError(f"LoRA rank r must be >= 0, got {r}")
+    if not 0.0 <= float(lora_dropout) < 1.0:
+        raise ValueError(f"lora_dropout must be in [0, 1), got {lora_dropout}")
+    if ce_chunk_size <= 0:
+        raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
+
+    fmt_id = parse_qlora_format(fmt)
+    target_device = torch.device(device)
+    target_set = set(
+        DEFAULT_QLORA_TARGET_MODULES if target_modules is None else target_modules
+    )
+
+    t_start = time.perf_counter()
+
+    path_candidate = Path(model_name_or_path)
+    is_local_dir = path_candidate.is_dir()
+    local_dir: Path | None = path_candidate if is_local_dir else None
+    repo_id = str(model_name_or_path)
+
+    def _resolve_file(filename: str) -> Path:
+        if local_dir is not None:
+            p = local_dir / filename
+            if not p.is_file():
+                raise FileNotFoundError(
+                    f"Checkpoint file {filename!r} not found in local directory {local_dir}"
+                )
+            return p
+        from huggingface_hub import hf_hub_download
+
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "filename": filename,
+            "local_files_only": local_files_only,
+        }
+        if revision is not None:
+            dl_kwargs["revision"] = revision
+        if token is not None:
+            dl_kwargs["token"] = token
+        if cache_dir is not None:
+            dl_kwargs["cache_dir"] = str(cache_dir)
+        return Path(hf_hub_download(**dl_kwargs))
+
+    # 1. Load config.json and build zero-RAM meta skeleton.
+    cfg_kwargs: dict[str, Any] = {
+        "local_files_only": True if is_local_dir else local_files_only,
+        "trust_remote_code": trust_remote_code,
+    }
+    if not is_local_dir:
+        if revision is not None:
+            cfg_kwargs["revision"] = revision
+        if token is not None:
+            cfg_kwargs["token"] = token
+        if cache_dir is not None:
+            cfg_kwargs["cache_dir"] = str(cache_dir)
+
+    cfg = AutoConfig.from_pretrained(repo_id, **cfg_kwargs)
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(
+            cfg,
+            trust_remote_code=trust_remote_code,
+        )
+
+    # 2. Discover safetensors shard list (sharded index or single-file).
+    weight_map: dict[str, str] | None = None
+    try:
+        index_path = _resolve_file("model.safetensors.index.json")
+    except Exception as exc:
+        if not _is_hub_not_found_error(exc):
+            raise
+        try:
+            _resolve_file("model.safetensors")
+        except Exception as single_exc:
+            if _is_hub_not_found_error(single_exc):
+                raise FileNotFoundError(
+                    f"Checkpoint {model_name_or_path!r} contains neither "
+                    "'model.safetensors.index.json' nor 'model.safetensors'."
+                ) from single_exc
+            raise
+        shard_files = ["model.safetensors"]
+    else:
+        with open(index_path, "r", encoding="utf-8") as fh:
+            index_data = json.load(fh)
+        raw_map = index_data.get("weight_map")
+        if not isinstance(raw_map, dict) or not raw_map:
+            raise ValueError(
+                f"Invalid or empty weight_map in {index_path}"
+            )
+        weight_map = {str(k): str(v) for k, v in raw_map.items()}
+        shard_files = list(dict.fromkeys(weight_map.values()))
+
+    # 3. Pre-index meta model targets before opening any shard.
+    qlora_weight_keys: dict[str, tuple[nn.Module, str, str, nn.Linear]] = {}
+    qlora_bias_keys: dict[str, str] = {}
+    param_targets: dict[str, tuple[nn.Module, str, nn.Parameter]] = {}
+    buffer_targets: dict[str, tuple[nn.Module, str, torch.Tensor]] = {}
+
+    def _index_module(mod: nn.Module, prefix: str) -> None:
+        for pname, param in mod._parameters.items():
+            if param is None:
+                continue
+            key = f"{prefix}.{pname}" if prefix else pname
+            param_targets[key] = (mod, pname, param)
+        for bname, buf in mod._buffers.items():
+            if buf is None:
+                continue
+            key = f"{prefix}.{bname}" if prefix else bname
+            buffer_targets[key] = (mod, bname, buf)
+        for child_name, child in mod._modules.items():
+            if child is None:
+                continue
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            if (
+                type(child) is nn.Linear
+                and _matches_target(full_name, child_name, target_set)
+                and child.in_features % block_size == 0
+                and child.in_features % 2 == 0
+            ):
+                qlora_weight_keys[f"{full_name}.weight"] = (
+                    mod,
+                    child_name,
+                    full_name,
+                    child,
+                )
+                if child.bias is not None:
+                    qlora_bias_keys[f"{full_name}.bias"] = full_name
+                continue
+            _index_module(child, full_name)
+
+    _index_module(model, "")
+
+    tie_embeddings = bool(getattr(cfg, "tie_word_embeddings", False))
+    out_emb_mod = (
+        model.get_output_embeddings()
+        if hasattr(model, "get_output_embeddings")
+        else None
+    )
+    in_emb_mod = (
+        model.get_input_embeddings()
+        if hasattr(model, "get_input_embeddings")
+        else None
+    )
+    out_emb_key = _find_param_key_for_module(out_emb_mod, "weight", model)
+    in_emb_key = _find_param_key_for_module(in_emb_mod, "weight", model)
+
+    if target_device.type == "aurora":
+        _aurora_reset_peak_memory_stats()
+
+    # 4. Stream one shard at a time, quantizing one tensor at a time.
+    quantized_modules: dict[str, QloraLinear] = {}
+    pending_biases: dict[str, torch.Tensor] = {}
+    loaded_qlora_weights: set[str] = set()
+    loaded_qlora_biases: set[str] = set()
+    shards_loaded = 0
+
+    for shard_name in shard_files:
+        shard_path = _resolve_file(shard_name)
+        shards_loaded += 1
+        with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+            shard_keys = list(sf.keys())
+            has_in_emb_in_ckpt = (
+                in_emb_key is not None
+                and (
+                    (weight_map is not None and in_emb_key in weight_map)
+                    or (weight_map is None and in_emb_key in shard_keys)
+                )
+            )
+            skip_tied_out_emb = (
+                tie_embeddings
+                and out_emb_key is not None
+                and in_emb_key is not None
+                and out_emb_key != in_emb_key
+                and has_in_emb_in_ckpt
+            )
+
+            for key in shard_keys:
+                if key in qlora_weight_keys:
+                    parent, child_name, full_name, child = qlora_weight_keys[key]
+                    w_cpu = sf.get_tensor(key)
+                    expected_shape = (child.out_features, child.in_features)
+                    if tuple(w_cpu.shape) != expected_shape:
+                        raise RuntimeError(
+                            f"Checkpoint shape mismatch for {key}: "
+                            f"expected {expected_shape}, got {tuple(w_cpu.shape)}"
+                        )
+                    if w_cpu.dtype != compute_dtype:
+                        w_cpu = w_cpu.to(dtype=compute_dtype)
+                    w_dev = w_cpu.to(device=target_device).contiguous()
+                    del w_cpu
+
+                    packed, scales = _quantize_weight(w_dev, block_size, fmt_id)
+                    del w_dev
+
+                    bias_dev = pending_biases.pop(full_name, None)
+                    qmod = QloraLinear(
+                        child.in_features,
+                        child.out_features,
+                        weight_packed=packed,
+                        weight_scales=scales,
+                        bias=bias_dev,
+                        r=r,
+                        lora_alpha=lora_alpha,
+                        lora_dropout=lora_dropout,
+                        block_size=block_size,
+                        fmt=fmt_id,
+                        compute_dtype=compute_dtype,
+                        lora_dtype=torch.float32,
+                        device=target_device,
+                    )
+                    child._parameters.clear()
+                    setattr(parent, child_name, qmod)
+                    quantized_modules[full_name] = qmod
+                    loaded_qlora_weights.add(full_name)
+                    continue
+
+                if key in qlora_bias_keys:
+                    full_name = qlora_bias_keys[key]
+                    b_cpu = sf.get_tensor(key)
+                    if b_cpu.dtype != compute_dtype:
+                        b_cpu = b_cpu.to(dtype=compute_dtype)
+                    b_dev = b_cpu.to(device=target_device).contiguous()
+                    del b_cpu
+
+                    qmod = quantized_modules.get(full_name)
+                    if qmod is not None:
+                        qmod.register_buffer(
+                            "bias",
+                            b_dev.reshape(qmod.out_features).contiguous(),
+                        )
+                    else:
+                        pending_biases[full_name] = b_dev
+                    loaded_qlora_biases.add(full_name)
+                    continue
+
+                if key in param_targets:
+                    if skip_tied_out_emb and key == out_emb_key:
+                        continue
+                    mod, pname, meta_param = param_targets[key]
+                    t_cpu = sf.get_tensor(key)
+                    if tuple(t_cpu.shape) != tuple(meta_param.shape):
+                        raise RuntimeError(
+                            f"Checkpoint shape mismatch for {key}: "
+                            f"expected {tuple(meta_param.shape)}, got {tuple(t_cpu.shape)}"
+                        )
+                    if t_cpu.is_floating_point() and t_cpu.dtype != compute_dtype:
+                        t_cpu = t_cpu.to(dtype=compute_dtype)
+                    t_dev = t_cpu.to(device=target_device).contiguous()
+                    del t_cpu
+                    mod._parameters[pname] = nn.Parameter(t_dev, requires_grad=False)
+                    continue
+
+                if key in buffer_targets:
+                    mod, bname, meta_buf = buffer_targets[key]
+                    t_cpu = sf.get_tensor(key)
+                    if t_cpu.dtype != meta_buf.dtype:
+                        t_cpu = t_cpu.to(dtype=meta_buf.dtype)
+                    t_dev = t_cpu.to(device=target_device).contiguous()
+                    del t_cpu
+                    non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
+                    mod.register_buffer(
+                        bname,
+                        t_dev,
+                        persistent=(bname not in non_persistent),
+                    )
+                    continue
+
+    # 5. Validate all expected QLoRA weights & biases were loaded.
+    missing_qlora_w = [
+        k for k, (_, _, full_name, _) in qlora_weight_keys.items()
+        if full_name not in loaded_qlora_weights
+    ]
+    missing_qlora_b = [
+        k for k, full_name in qlora_bias_keys.items()
+        if full_name not in loaded_qlora_biases
+    ]
+    if missing_qlora_w or missing_qlora_b or pending_biases:
+        raise RuntimeError(
+            f"Incomplete QLoRA checkpoint load: "
+            f"missing_weights={missing_qlora_w[:5]} ({len(missing_qlora_w)}), "
+            f"missing_biases={missing_qlora_b[:5]} ({len(missing_qlora_b)}), "
+            f"orphan_biases={list(pending_biases.keys())[:5]}"
+        )
+
+    # 6. Tie word embeddings when configured (handles omitted lm_head.weight).
+    if tie_embeddings:
+        if hasattr(model, "tie_weights"):
+            model.tie_weights()
+        if (
+            out_emb_mod is not None
+            and in_emb_mod is not None
+            and hasattr(out_emb_mod, "weight")
+            and hasattr(in_emb_mod, "weight")
+            and out_emb_mod.weight is not None
+            and in_emb_mod.weight is not None
+            and (out_emb_mod.weight.is_meta or out_emb_mod.weight is not in_emb_mod.weight)
+        ):
+            out_emb_mod.weight = in_emb_mod.weight
+
+    # 7. Re-initialize non-persistent buffers (rotary_emb.inv_freq, etc.) on device.
+    for mod in model.modules():
+        needs_rotary = (
+            "RotaryEmbedding" in type(mod).__name__
+            and (
+                any(b is not None and b.is_meta for b in mod._buffers.values())
+                or (
+                    hasattr(mod, "original_inv_freq")
+                    and isinstance(mod.original_inv_freq, torch.Tensor)
+                    and mod.original_inv_freq.is_meta
+                )
+            )
+        )
+        if needs_rotary:
+            _materialize_rotary_embedding(mod, target_device)
+
+    # 8. Verify zero meta tensors remain in parameters or buffers.
+    meta_params = [n for n, p in model.named_parameters() if p.is_meta]
+    meta_bufs = [n for n, b in model.named_buffers() if b.is_meta]
+    if meta_params or meta_bufs:
+        raise RuntimeError(
+            f"Unmaterialized meta tensors remain after from_pretrained_qlora: "
+            f"params={meta_params[:5]} ({len(meta_params)}), "
+            f"buffers={meta_bufs[:5]} ({len(meta_bufs)})"
+        )
+
+    # 9. Freeze all base parameters; leave only QLoRA adapter weights trainable.
+    lora_param_ids: set[int] = set()
+    for mod in quantized_modules.values():
+        if mod.r > 0:
+            if mod.lora_A is not None:
+                mod.lora_A.requires_grad_(True)
+                lora_param_ids.add(id(mod.lora_A))
+            if mod.lora_B is not None:
+                mod.lora_B.requires_grad_(True)
+                lora_param_ids.add(id(mod.lora_B))
+    for p in model.parameters():
+        if id(p) not in lora_param_ids:
+            p.requires_grad_(False)
+
+    # 10. Release temporary single-layer quantization slab & record VRAM stats.
+    if target_device.type == "aurora":
+        _aurora_synchronize()
+        peak_vram_bytes = _aurora_max_memory_allocated()
+        _aurora_empty_cache()
+    else:
+        peak_vram_bytes = 0
+
+    # 11. Optionally apply fused HF kernel patches (RMSNorm, RoPE, SwiGLU, ChunkedCE).
+    if patch:
+        from .hf_patch import patch_hf
+
+        patch_hf(
+            model,
+            rms_norm=True,
+            rope=True,
+            swiglu=True,
+            chunked_ce=True,
+            ce_chunk_size=ce_chunk_size,
+            qlora=False,
+        )
+
+    nf4_bytes = sum(m.quantized_weight_bytes() for m in quantized_modules.values())
+    dense_bytes = sum(
+        m.dense_weight_bytes(compute_dtype) for m in quantized_modules.values()
+    )
+    load_time_s = time.perf_counter() - t_start
+
+    model._aurora_qlora_load_info = {
+        "shards_loaded": int(shards_loaded),
+        "quantized_layers": int(len(quantized_modules)),
+        "nf4_bytes": int(nf4_bytes),
+        "dense_bytes": int(dense_bytes),
+        "load_time_s": float(load_time_s),
+        "peak_vram_bytes": int(peak_vram_bytes),
+    }
     return model

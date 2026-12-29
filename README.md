@@ -42,7 +42,11 @@ exact commands and full methodology.
 | **`70B` QLoRA NF4 (`Llama-3-70B`)** | BF16 + NF4 (`bs=64`), `70.55B`, `B=1, S=1024`, `AdamW8bit` | **78.9 tok/s** (`22.66 TF/s`) | **37.77% MFU / ~57% HFU** (**42.58 GiB** peak!) |
 | Real HF `Qwen3-7B` + `peft` LoRA | BF16, `patch_hf(model)`, `B=2, S=2048` | **853.0 tok/s** (`24.71 TF/s`) | **41.18% MFU** (`34.03 GiB`) |
 | Real HF `Qwen3-1B` + `peft` LoRA | 1-line `patch_hf(model)` speedup | **1,913 → 3,349 tok/s** (**1.75×**) | VRAM `12.33 → 9.25 GiB` (**-25%**) |
-| Unmodified `trl` + `diffusers` + `DDP` | `trl 1.20` (`SFT`/`GRPO`), `diffusers 0.44` (UNet/DiT), 2-rank Gloo `DDP` | **5 / 5 PASS** (`DDP` err `0.0`) | **0 CPU fallbacks** |
+| Unmodified `trl` + `diffusers` + `DDP` / `FSDP2` | `trl 1.20` (`SFT`/`GRPO`), `diffusers 0.44` (UNet/DiT), 2-rank `DDP` & `FSDP2` | **6 / 6 PASS** (`50%` FSDP2 shard) | **0 CPU fallbacks** |
+| **`torch.compile(backend="aurora")`** | Custom GatedResidual / DeltaGate / 4M Huber (Fwd+Bwd+SGD, FP32/BF16) | **1.62–2.36× faster** (exact BF16) | Automatic `aot_autograd` → HIPRTC/SPIR-V |
+| **Real HF `Qwen3Moe` (128 experts, BF16)** | 1-line `patch_hf(model, moe=True)` (`torch_aurora.moe_swiglu`) | **3,936 → 9,767 tok/s** (**2.48×**) | **0 CPU fallbacks** |
+| **`libaurora_fp8` (OCP E4M3FN, `bs=128`)** | `7B`/`70B` MLP (`T=2048`), **10 native Borealis FP8 CoopMat modes** | **56.3 / 55.4 TF/s** FP16 · **49.5–53.9 TF/s** BF16 | **-48.4%** weight size (up to **228%** dense) |
+| **Vulkan GPU-Timestamp Perfetto Profiler** | `torch_aurora.profiler` on `Qwen3-125m` LoRA (`B=2, S=512`) | **97.3% GPU util**, `2,129` GPU timestamps | **0 mid-step syncs**, Chrome/Perfetto JSON |
 | 70B-scale QLoRA NF4 (`28672×8192`) | BF16, `T=2048`, `126 MiB` vs `448 MiB` | **50.6–55.2 TFLOP/s** | Up to **222.7%** of dense down-proj |
 | `AdamW8bit` (`libaurora_moe`) | FP32, `16.8M` params, `bs=256` | **526.63 GB/s** (`0.512 ms`) | **98.8%** of triad (**3.94×** smaller state) |
 | `Qwen3-30B-A3B` GPU-Driven Grouped MoE | FP16 / BF16, `T=2048, E=128, topK=8` | **16.40 / 20.25 ms** (`28.28 / 22.91 TF/s`) | **4.18× FP16 / 3.27× BF16** vs host loop |
@@ -105,8 +109,11 @@ torch_aurora.patch_hf(model, qlora=True)  # 1-line 4-bit NF4 QLoRA + fused RMSNo
 optimizer = torch_aurora.AdamW8bit(model.parameters(), lr=1e-4)
 ```
 
-Flagship training examples:
-- [examples/train_70b_qlora_aurora.py](examples/train_70b_qlora_aurora.py) — End-to-end 4-bit NF4 QLoRA fine-tuning (`tiny-qlora`, `7b-qlora`, `32b-qlora`, **`70b-qlora`** `Llama-3-70B` in `42.58 GiB` via streaming `meta` init).
+Flagship training & developer examples:
+- [examples/train_70b_qlora_aurora.py](examples/train_70b_qlora_aurora.py) — End-to-end 4-bit NF4 QLoRA fine-tuning (`tiny-qlora`, `7b-qlora`, `32b-qlora`, **`70b-qlora`** `Llama-3-70B` in `42.58 GiB`), streaming sharded `.safetensors` checkpoint loader (`from_pretrained_qlora`), and standard HuggingFace `peft` adapter export (`export_peft_adapter`).
+- [examples/bench_torch_compile_aurora.py](examples/bench_torch_compile_aurora.py) — `torch.compile(model, backend="aurora")` `aot_autograd` forward+backward FX fusion benchmark on custom architectures.
+- [examples/train_moe_fsdp2_aurora.py](examples/train_moe_fsdp2_aurora.py) — Real HuggingFace `Qwen3MoeForCausalLM` (`patch_hf(..., moe=True)`) and 2-rank PyTorch `FSDP2` (`fully_shard` / `DTensor`).
+- [examples/profile_train_aurora.py](examples/profile_train_aurora.py) — Vulkan hardware-timestamp GPU profiler exporting Chrome / Perfetto JSON traces with CPU→GPU flow arrows and live VRAM timelines.
 - [examples/train_ecosystem_trl_diffusers.py](examples/train_ecosystem_trl_diffusers.py) — Unmodified upstream `trl` (`SFTTrainer`, `GRPOTrainer`), `diffusers` (UNet & DiT LoRA), and 2-rank Gloo `DDP` (`--strict`, 0 fallbacks).
 - [examples/train_llm_aurora.py](examples/train_llm_aurora.py) — Pretraining & LoRA (`tiny`, `125m`, `1b`, `7b-lora`, `32b-lora`) with `--fused-ops`, `--chunked-ce`, `--graph`, `--strict`, and `--check-parity`.
 - [examples/train_hf_peft_aurora.py](examples/train_hf_peft_aurora.py) — Unmodified HuggingFace `transformers` (`Qwen3`/`Llama`) + `peft` LoRA with CPU parity and `safetensors` checkpoint round-trip.
@@ -155,7 +162,8 @@ Linux with `-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON` using
 - **Training Kernel Libraries**:
   - `libaurora_train` ([include/aurora/train.h](include/aurora/train.h)): 29 fused BDA entry points (chunked CrossEntropy up to 256K vocab, RMSNorm/LayerNorm, SwiGLU/SiLU/GELU, RoPE, Embedding, fused AdamW, grad norm & clip).
   - `libaurora_qlora` ([include/aurora/qlora.h](include/aurora/qlora.h)): exact `bitsandbytes` NF4 & symmetric INT4 blockwise quant/dequant and tiled dequant + CoopMat QLoRA Linear Fwd/Bwd (`≤32 MiB` slab).
-  - `libaurora_moe` ([include/aurora/moe.h](include/aurora/moe.h)): fused Top-K softmax router, deterministic token permute/unpermute, grouped expert GEMM (`FWD`/`BWD_X`/`BWD_W`), and blockwise 8-bit AdamW.
+  - `libaurora_moe` ([include/aurora/moe.h](include/aurora/moe.h)): fused Top-K softmax router, deterministic token permute/unpermute, single-dispatch GPU-driven grouped CoopMat GEMM (`FWD`/`BWD_X`/`BWD_W`), and blockwise 8-bit AdamW.
+  - `libaurora_fp8` ([include/aurora/fp8.h](include/aurora/fp8.h)): Vulkan FP8 cooperative-matrix capability probe + OCP E4M3FN per-block/per-row quantization and tiled CoopMat FP8 Linear Fwd/Bwd.
   - **FlashAttention-2** ([include/aurora/flash_attn.h](include/aurora/flash_attn.h)): FP16/BF16 dense and packed `varlen` (`cu_seqlens`) + sliding-window Fwd (FP32 LSE) & atomics-free $O(N)$ Bwd (`D=64/128/256`, GQA, `≤32 KiB` SRAM, zero scratch).
 - **HIP / ROCm Math Libraries**:
   - [hipBLAS / rocBLAS](docs/blas.md) (`VK_KHR_cooperative_matrix` & `NV_coopmat2` GEMM, Split-K LoRA tiles, FP16/BF16/FP32/complex)
