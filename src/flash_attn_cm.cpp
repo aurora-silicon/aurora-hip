@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -26,6 +27,7 @@ struct Span {
     }
 
     bool overlaps(Span other) const {
+        if (!bytes || !other.bytes) return false;
         const auto a = uintptr_t(data), b = uintptr_t(other.data);
         return a <= b ? b - a < bytes : a - b < other.bytes;
     }
@@ -38,33 +40,51 @@ struct Attention {
     int causal;
     hipStream_t stream;
 
+    bool packed = false;
+    int windowLeft = -1;
+    const int32_t *cuQ{}, *cuKV{};
+
     size_t qBytes{}, kvBytes{}, lseBytes{};
     hipDeviceProp_t props{};
     aurora::CoopMatrixCaps caps{};
 
     hipError_t setup() {
+        const int minLength = packed ? 0 : 1;
+        const uint32_t sequences = packed ? 1 : batch;
         if ((dtype != HIP_R_16F && dtype != HIP_R_16BF) || batch <= 0 || heads <= 0 ||
-            kvHeads <= 0 || heads % kvHeads || nq <= 0 || nk <= 0 ||
+            kvHeads <= 0 || heads % kvHeads || nq < minLength || nk < minLength ||
             (dim != 64 && dim != 128 && dim != 256) || (causal != 0 && causal != 1) ||
-            !std::isfinite(scale) || uint32_t(batch) > UINT32_MAX / 2 / dim / nq / heads ||
-            uint32_t(batch) > UINT32_MAX / 2 / dim / nk / kvHeads)
+            !std::isfinite(scale) ||
+            sequences > UINT32_MAX / 2 / dim / std::max(nq, 1) / heads ||
+            sequences > UINT32_MAX / 2 / dim / std::max(nk, 1) / kvHeads)
             return hipErrorInvalidValue;
         if (scale <= 0) scale = 1.0f / std::sqrt(float(dim));
-        qBytes = size_t(batch) * heads * nq * dim * 2;
-        kvBytes = size_t(batch) * kvHeads * nk * dim * 2;
-        lseBytes = size_t(batch) * heads * nq * sizeof(float);
+        // Packed totals are device data and may change on replay. Validate
+        // one token here and check the actual descriptor bounds in the shader.
+        const size_t qRows = packed ? (nq ? heads : 0) : size_t(batch) * heads * nq;
+        const size_t kRows = packed ? (nk ? kvHeads : 0) : size_t(batch) * kvHeads * nk;
+        qBytes = qRows * dim * 2;
+        kvBytes = kRows * dim * 2;
+        lseBytes = qRows * sizeof(float);
         return hipSuccess;
     }
 
     hipError_t validate(std::initializer_list<Span> inputs, std::initializer_list<Span> outputs) {
+        const size_t cuBytes = (size_t(batch) + 1) * sizeof(int32_t);
+        const Span offsetsQ{cuQ, cuBytes, 4}, offsetsKV{cuKV, cuBytes, 4};
+        if (packed && (!offsetsQ.valid() || !offsetsKV.valid()))
+            return hipErrorInvalidDevicePointer;
         bool aligned = true;
         for (auto& src : inputs) {
+            if (!src.bytes) continue;
             if (!src.valid()) return hipErrorInvalidDevicePointer;
             if (src.alignment == 2) aligned &= uintptr_t(src.data) % 16 == 0;
         }
         for (auto dst = outputs.begin(); dst != outputs.end(); ++dst) {
             if (!dst->bytes) continue; // Optional forward LSE.
             if (!dst->valid()) return hipErrorInvalidDevicePointer;
+            if (packed && (dst->overlaps(offsetsQ) || dst->overlaps(offsetsKV)))
+                return hipErrorInvalidValue;
             for (auto& src : inputs)
                 if (dst->overlaps(src)) return hipErrorInvalidValue;
             for (auto prev = outputs.begin(); prev != dst; ++prev)
@@ -78,6 +98,17 @@ struct Attention {
     hipError_t enqueue(const Shader* table, std::vector<const void*> buffers) const {
         const bool forward = table == fwd;
         const bool kv = table == dkv;
+        if (packed) {
+            if (!(kv ? nk : nq)) return hipSuccess;
+            // A zero maximum permits null tensors on that side. Bind an
+            // existing descriptor of suitable alignment for the unused slots.
+            if (!nk) buffers[1] = buffers[2] = buffers[0];
+            if (!nq) {
+                buffers[0] = buffers[3] = buffers[5] = buffers[1];
+                buffers[4] = cuQ;
+            }
+            table = forward ? var_fwd : kv ? var_dkv : var_dq;
+        }
         const auto bit = dtype == HIP_R_16BF ? aurora::CoopMatBF16_16x16x16_F32
                                              : aurora::CoopMatFP16_16x16x16_F32;
         // Tables are indexed by dtype, head dimension and subgroup (0/32/64).
@@ -90,26 +121,58 @@ struct Attention {
                           cm.shared <= props.sharedMemPerBlock;
         const Shader& shader = coop ? cm : variants[0];
         const uint32_t tiles = ((kv ? nk : nq) + shader.rows - 1) / shader.rows;
-        const uint32_t total = tiles * (kv ? kvHeads : heads) * batch;
-        const uint32_t x = std::min(total, uint32_t(props.maxGridSize[0]));
-        const dim3 grid(x, (total + x - 1) / x);
+        dim3 grid(tiles, batch, kv ? kvHeads : heads);
+        const bool save = buffers[4] != nullptr;
+        std::vector<uint32_t> params{uint32_t(nq), uint32_t(nk), uint32_t(heads / kvHeads),
+                                     uint32_t(causal), aurora::bits(scale)};
+        if (packed) {
+            params.insert(params.end(), {uint32_t(heads), uint32_t(kvHeads), save,
+                                         windowLeft < 0 ? uint32_t(INT32_MAX) : uint32_t(windowLeft)});
+        } else {
+            const uint32_t total = tiles * (kv ? kvHeads : heads) * batch;
+            const uint32_t x = std::min(total, uint32_t(props.maxGridSize[0]));
+            grid = dim3(x, (total + x - 1) / x);
+            params.insert(params.end(), {tiles, total, save});
+        }
         // Bind Q as an unused descriptor for inference. Its prefix is in
         // half units even on a two-byte subview. No null storage allocation.
-        const bool save = buffers[4] != nullptr;
         if (!save) buffers[4] = buffers[0];
         // Matrix kernels index Q/K/V and backward O/dO in 16-byte vectors.
         // Gradient stores still support arbitrary half-aligned subviews.
         const uint32_t vectors = coop ? (forward ? 7u : 0x2fu) : 0u;
         const uint32_t halves = ((1u << buffers.size()) - 1) & ~vectors & ~(save ? 16u : 0u);
+        // Offset arrays have four-byte elements, outside the half mask.
+        if (packed) buffers.insert(buffers.end(), {cuQ, cuKV});
         constexpr uint32_t basic = 0x01u, shuffle = 0x10u;
         return aurora::launch(grid, dim3(shader.threads), 0, stream, shader.words, shader.bytes,
-                              buffers, {uint32_t(nq), uint32_t(nk), uint32_t(heads / kvHeads),
-                                        uint32_t(causal), aurora::bits(scale), tiles, total, save},
+                              buffers, std::move(params),
                               shader.shared, /*dynamic=*/false, /*subviews=*/true, halves,
                               /*needsHalf=*/true, coop ? basic | (forward ? shuffle : 0u) : 0u,
                               coop ? sg : 0u, /*vec2Mask=*/0, vectors);
     }
 };
+
+hipError_t forward(Attention a, const void* q, const void* k, const void* v,
+                   void* out, float* lse) {
+    if (auto err = a.setup()) return err;
+    if (auto err = a.validate({{q, a.qBytes}, {k, a.kvBytes}, {v, a.kvBytes}},
+                              {{out, a.qBytes}, {lse, lse ? a.lseBytes : 0, 4}}))
+        return err;
+    return a.enqueue(fwd, {q, k, v, out, lse});
+}
+
+hipError_t backward(Attention a, const void* q, const void* k, const void* v,
+                    const void* out, const void* dOut, const float* lse,
+                    void* dQ, void* dK, void* dV) {
+    if (auto err = a.setup()) return err;
+    if (auto err = a.validate({{q, a.qBytes}, {k, a.kvBytes}, {v, a.kvBytes}, {out, a.qBytes},
+                               {dOut, a.qBytes}, {lse, a.lseBytes, 4}},
+                              {{dQ, a.qBytes}, {dK, a.kvBytes}, {dV, a.kvBytes}}))
+        return err;
+    if (auto err = a.enqueue(dkv, {q, k, v, out, lse, dOut, dK, dV}))
+        return err;
+    return a.enqueue(dq, {q, k, v, out, lse, dOut, dQ});
+}
 } // namespace
 
 extern "C" hipError_t auroraFlashAttentionForward(
@@ -117,11 +180,7 @@ extern "C" hipError_t auroraFlashAttentionForward(
     int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
     float scale, int causal, hipStream_t stream) {
     Attention a{dtype, batch, heads, kvHeads, seqLenQ, seqLenKV, headDim, scale, causal, stream};
-    if (auto err = a.setup()) return err;
-    if (auto err = a.validate({{q, a.qBytes}, {k, a.kvBytes}, {v, a.kvBytes}},
-                              {{out, a.qBytes}, {lse, lse ? a.lseBytes : 0, 4}}))
-        return err;
-    return a.enqueue(aurora::flash_spv::fwd, {q, k, v, out, lse});
+    return forward(a, q, k, v, out, lse);
 }
 
 extern "C" hipError_t auroraFlashAttentionFP16(
@@ -139,12 +198,27 @@ extern "C" hipError_t auroraFlashAttentionBackward(
     int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
     float scale, int causal, hipStream_t stream) {
     Attention a{dtype, batch, heads, kvHeads, seqLenQ, seqLenKV, headDim, scale, causal, stream};
-    if (auto err = a.setup()) return err;
-    if (auto err = a.validate({{q, a.qBytes}, {k, a.kvBytes}, {v, a.kvBytes}, {out, a.qBytes},
-                               {dOut, a.qBytes}, {lse, a.lseBytes, 4}},
-                              {{dQ, a.qBytes}, {dK, a.kvBytes}, {dV, a.kvBytes}}))
-        return err;
-    if (auto err = a.enqueue(aurora::flash_spv::dkv, {q, k, v, out, lse, dOut, dK, dV}))
-        return err;
-    return a.enqueue(aurora::flash_spv::dq, {q, k, v, out, lse, dOut, dQ});
+    return backward(a, q, k, v, out, dOut, lse, dQ, dK, dV);
+}
+
+extern "C" hipError_t auroraFlashAttentionVarlenForward(
+    const void* q, const void* k, const void* v, void* out, float* lse,
+    const int32_t* cuSeqlensQ, const int32_t* cuSeqlensKV,
+    hipDataType dtype, int batch, int heads, int kvHeads,
+    int maxSeqLenQ, int maxSeqLenKV, int headDim,
+    float scale, int causal, int windowLeft, hipStream_t stream) {
+    Attention a{dtype, batch, heads, kvHeads, maxSeqLenQ, maxSeqLenKV, headDim, scale, causal,
+                stream, true, windowLeft, cuSeqlensQ, cuSeqlensKV};
+    return forward(a, q, k, v, out, lse);
+}
+
+extern "C" hipError_t auroraFlashAttentionVarlenBackward(
+    const void* q, const void* k, const void* v, const void* out, const void* dOut,
+    const float* lse, const int32_t* cuSeqlensQ, const int32_t* cuSeqlensKV,
+    void* dQ, void* dK, void* dV, hipDataType dtype,
+    int batch, int heads, int kvHeads, int maxSeqLenQ, int maxSeqLenKV,
+    int headDim, float scale, int causal, int windowLeft, hipStream_t stream) {
+    Attention a{dtype, batch, heads, kvHeads, maxSeqLenQ, maxSeqLenKV, headDim, scale, causal,
+                stream, true, windowLeft, cuSeqlensQ, cuSeqlensKV};
+    return backward(a, q, k, v, out, dOut, lse, dQ, dK, dV);
 }

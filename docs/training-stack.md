@@ -93,7 +93,8 @@ cmake -S . -B build-shared \
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build-shared \
-  --target aurora_hip aurora_hipblas aurora_miopen aurora_train \
+  --target aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse \
+           aurora_rocprim aurora_miopen aurora_hipsolver aurora_train \
   --parallel "$(nproc)"
 
 cmake --install build-shared --prefix "$PWD/build-shared/prefix"
@@ -119,21 +120,49 @@ cmake -S torch_aurora -B build-torch-aurora \
 
 cmake --build build-torch-aurora --parallel "$(nproc)"
 
-export PYTHONPATH="$PWD/build-torch-aurora:${PYTHONPATH:-}"
+# Option A: Install via pyproject.toml to enable PyTorch `torch.autoload`
+cp build-torch-aurora/torch_aurora/_C*.so torch_aurora/torch_aurora/
+uv pip install --no-build-isolation --no-deps ./torch_aurora
 export LD_LIBRARY_PATH="$PWD/build-shared/prefix/lib:${LD_LIBRARY_PATH:-}"
+
+# Option B: Use the CMake build tree directly without installing
+# export PYTHONPATH="$PWD/build-torch-aurora:${PYTHONPATH:-}"
 ```
 
-Verify the backend loads and exposes `device="aurora"`:
+### 3. PyTorch `torch.autoload` & Device Ecosystem APIs
+
+`torch_aurora/pyproject.toml` registers the `[project.entry-points."torch.backends"]`
+entry point `aurora = "torch_aurora:_autoload"`. Once installed into a Python
+environment, PyTorch automatically loads the backend on `import torch` so
+`device="aurora"` works without an explicit `import torch_aurora` (disable with
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0`; explicit `import torch_aurora` remains
+idempotent):
 
 ```sh
 python3 -c '
-import torch, torch_aurora
+import torch  # torch_aurora autoloads via torch.backends entry point
 x = torch.randn(64, 64, device="aurora")
 y = x @ x.T
 torch.aurora.synchronize()
-print("OK:", y.device, y.shape, "fallbacks:", torch_aurora.cpu_fallback_count())
+free, total = torch.aurora.mem_get_info()
+props = torch.aurora.get_device_properties()
+print("OK:", y.device, props.name, f"free={free/1e9:.1f}/{total/1e9:.1f} GB",
+      "bf16:", torch.aurora.is_bf16_supported(),
+      "fallbacks:", torch.aurora.cpu_fallback_count())
 '
 ```
+
+`torch.aurora` exposes standard accelerator queries expected by `transformers`,
+`accelerate`, `peft`, and `trl`:
+
+- `mem_get_info(device=None) -> (free_bytes, total_bytes)`
+- `get_device_properties(device=None) -> DeviceProperties` (`.name`, `.total_memory`,
+  `.multi_processor_count`, `.major`, `.minor`, `.warp_size`, `.gcnArchName`)
+- `get_device_name(device=None)` and `get_device_capability(device=None)`
+- `is_bf16_supported()`
+- `torch.aurora.amp.autocast(...)` and `torch.aurora.amp.GradScaler(...)`
+- Top-level helpers: `torch_aurora.patch_hf`, `torch_aurora.unpatch_hf`, and
+  `torch_aurora.AdamW8bit`
 
 ---
 
@@ -298,6 +327,149 @@ python3 examples/train_hf_peft_aurora.py \
 
 ---
 
+## 1-Line HuggingFace Acceleration (`patch_hf`), `AdamW8bit`, and SFT / GRPO Post-Training
+
+### Liger-Style `torch_aurora.patch_hf(model)`
+
+Unmodified HuggingFace `transformers` models upcast every `RMSNorm` activation
+to FP32 in Python, apply unfused `rotate_half`/`cat` RoPE, compute unfused
+`silu(gate) * up`, and materialize the full `[B * S, vocab_size]` FP32 logits
+tensor inside `ForCausalLMLoss`. One call to `torch_aurora.patch_hf(model)`
+replaces all four hot paths in-place for `Qwen3ForCausalLM`, `Qwen2ForCausalLM`,
+`LlamaForCausalLM`, and `MistralForCausalLM` (both raw and wrapped in
+`peft.PeftModel`, whether called before or after `get_peft_model`):
+
+```python
+import torch, torch_aurora
+from transformers import AutoModelForCausalLM
+from peft import LoraConfig, get_peft_model
+
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B", dtype=torch.bfloat16)
+model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, task_type="CAUSAL_LM"))
+summary = torch_aurora.patch_hf(model, ce_chunk_size=1024)
+# {'rms_norm': 129, 'swiglu': 32, 'rope': True, 'chunked_ce': True}
+model = model.to("aurora")
+```
+
+What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce_chunk_size=1024)` accelerates:
+
+1. **RMSNorm (`Qwen3`/`Qwen2`/`Llama`/`Mistral`):** calls `F.rms_norm` directly
+   in BF16/FP16/FP32, dispatching Aurora's fused BDA `auroraRmsNormForward` /
+   `Backward` without Python FP32 activation upcasts.
+2. **SwiGLU MLP:** calls `torch_aurora.fused_swiglu(gate, up)` when `act_fn` is
+   SiLU on `device="aurora"`.
+3. **RoPE (`apply_rotary_pos_emb`):** dispatches `torch_aurora.fused_rope` for
+   standard `[1, S, D]` / broadcast `[B, S, D]` tables (`unsqueeze_dim` 1 or 2),
+   falling back cleanly without D2H syncs when per-batch `position_ids` differ.
+4. **Chunked LM Head + Cross-Entropy:** when `labels is not None` and `lm_head`
+   is an unbiased `nn.Linear`, shifts hidden states and labels and calls
+   `torch_aurora.chunked_cross_entropy(..., chunk_size=ce_chunk_size)` directly,
+   returning `CausalLMOutputWithPast(loss=loss, logits=None)` without ever
+   materializing `[B * S, vocab_size]` logits. When `labels is None` (e.g.,
+   generation or RL logprob scoring), full logits are returned normally.
+
+Call `torch_aurora.unpatch_hf(model)` to restore every patched method and
+modeling-module function cleanly. On `ewb-pc` (RX 7900 XTX, RADV), an
+interleaved A/B on real HuggingFace `Qwen3-1B` + `peft` LoRA (`B=4, S=1024`,
+BF16, `V=32,000`) measured **1.24× speedup** (`1,665 -> 2,061 tok/s`) and
+**-25.0% peak VRAM** (`12.33 -> 9.25 GiB`, **3.08 GiB saved**) with **0 CPU
+fallbacks** and **0 steady-state `hipMalloc` calls** (larger vocabularies such
+as 151,936 on Qwen3-7B save even more VRAM and bandwidth).
+
+### Blockwise 8-Bit Optimizer (`torch_aurora.AdamW8bit`)
+
+`torch_aurora.AdamW8bit` implements blockwise 8-bit quantized AdamW
+(`block_size=256` default), storing centered `uint8` first moments and
+`sqrt(v)`-domain `uint8` second moments with one FP32 scale per block:
+
+- **~4× optimizer state reduction:** `2.03 bytes/param` vs `8 bytes/param` for
+  FP32 `AdamW` (**3.94× measured compression** on `device="aurora"`).
+- **Zero CPU fallbacks:** dispatches to native `_C.adamw_8bit_step`
+  (`auroraAdamW8bitStep`) when compiled into `_C`, and otherwise runs a
+  zero-fallback GPU PyTorch kernel entirely on `device="aurora"`.
+
+```python
+optimizer = torch_aurora.AdamW8bit(
+    [p for p in model.parameters() if p.requires_grad],
+    lr=2e-4, betas=(0.9, 0.95), weight_decay=0.01,
+)
+```
+
+### SFT & GRPO (RLVR) Post-Training Showcase (`examples/train_trl_sft_grpo_aurora.py`)
+
+`examples/train_trl_sft_grpo_aurora.py` demonstrates both supervised and
+reinforcement post-training on `device="aurora"` with `patch_hf` enabled by
+default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
+
+- **`--task sft`:** Real HF `Qwen3ForCausalLM` / `LlamaForCausalLM` + `peft`
+  LoRA on a chat-formatted dataset with user prompt tokens masked to `-100` in
+  `labels` (loss computed solely on assistant response tokens), plus automatic
+  `safetensors` LoRA adapter save/reload bit-equality verification.
+- **`--task grpo`:** Full Group Relative Policy Optimization (DeepSeek-R1 /
+  `trl.GRPOTrainer` RLVR loop):
+  - Generates `G` completions per prompt on GPU via Gumbel-Max temperature
+    sampling (mathematically identical to categorical sampling, zero CPU
+    fallbacks).
+  - Scores completions with a deterministic verifiable reward function and
+    computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
+  - Evaluates per-token policy and frozen reference log-probabilities via fused
+    unreduced cross-entropy (`-F.cross_entropy(..., reduction="none")`), reusing
+    the frozen base weights via `model.disable_adapter()` in LoRA mode (zero
+    extra reference-model VRAM).
+  - Minimizes the clipped PPO/GRPO surrogate loss plus unbiased Schulman KL
+    penalty across `--grpo-epochs` inner updates, with `--check-parity`
+    verifying exact CPU-vs-Aurora loss, KL, and gradient parity.
+
+```sh
+# SFT numerical parity (Qwen3 + PEFT LoRA + patch_hf + safetensors roundtrip)
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task sft --arch qwen3 --size tiny --mode lora --dtype bf16 \
+  --patch-hf --device aurora --strict --check-parity --steps 3
+
+# Interleaved A/B benchmark: unpatched HF vs patch_hf on Qwen3-1B + PEFT LoRA
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task sft --arch qwen3 --size 1b --mode lora --dtype bf16 \
+  --batch-size 4 --seq-len 1024 --warmup 2 --steps 5 \
+  --ab-patch-hf --device aurora --strict --peak-tflops 60.0
+
+# SFT with 8-bit quantized optimizer state (AdamW8bit)
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task sft --arch qwen3 --size 1b --mode lora --dtype bf16 \
+  --optimizer adamw8bit --patch-hf --device aurora --strict
+
+# GRPO (RLVR) CPU-vs-Aurora parity + live rollout training
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task grpo --arch qwen3 --size tiny --mode lora --dtype bf16 \
+  --patch-hf --device aurora --strict --check-parity --steps 2 --group-size 4
+
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task grpo --arch qwen3 --size tiny --mode lora --dtype bf16 \
+  --patch-hf --device aurora --strict --steps 5 --group-size 4 \
+  --prompt-len 32 --completion-len 16
+```
+
+### Advanced Training Stack Features (QLoRA, MoE, Varlen FlashAttention-2)
+
+Beyond standard dense pretraining, LoRA SFT, and GRPO, the Aurora HIP training
+stack is structured around three additional large-model post-training primitives:
+
+- **QLoRA (4-bit / 8-bit base weights + FP32/BF16 LoRA adapters):** Frozen base
+  linear weights can be stored in quantized NF4/INT4 or INT8 blocks and
+  dequantized on-the-fly for GEMMs while LoRA adapters train in higher
+  precision alongside `AdamW8bit` optimizer states, allowing 32B–70B+ fine-tuning
+  within single-node unified memory budgets.
+- **Mixture-of-Experts (MoE):** Sparse top-$k$ router dispatch, token
+  permutation/unpermutation, and grouped expert MLP projections pair with
+  `fused_swiglu` and `patch_hf` to train Qwen3-MoE and Mixtral-family models
+  without dense-compute waste.
+- **Variable-length FlashAttention-2 (`cu_seqlens`):** Packed multi-sample
+  sequences (common in SFT and GRPO datasets with variable prompt/response
+  lengths) use cumulative sequence length offsets in `aurora_miopen`
+  FlashAttention-2 forward/backward to eliminate padding FLOPs and preserve
+  sample-isolated causal attention masks.
+
+---
+
 ## Measured Apple M5 Max Results (`ewb-m5`, Borealis)
 
 All measurements below were captured on an Apple M5 Max (40-core G17C, 128 GB
@@ -315,7 +487,12 @@ with **zero CPU fallbacks**, **zero steady-state `hipMalloc` calls**, and
 | `7B-LoRA` (151,936 vocab, no ckpt) | BF16, `B=2, S=2048` | **949.5 tok/s** | **27.51 TFLOP/s** | **45.84%** | 29.72 GiB peak (down from 42.93 GiB) |
 | `7B-LoRA` (151,936 vocab, no ckpt) | BF16, `B=4, S=2048` (8,192 tok/step) | **962.1 tok/s** | **27.87 TFLOP/s** | **46.45%** | 45.58 GiB peak (down from 72.27 GiB) |
 | `32B-LoRA` (30.88B, 151,936 vocab) | BF16, `B=1, S=2048`, `--grad-checkpoint` | **164.2 tok/s** | **21.12 TFLOP/s** | **35.20% MFU** (~53% HFU) | **60.72 GiB peak** on 128 GB M5 Max |
-| Real HF `Qwen3-1B` + `peft` LoRA | `transformers 5.27.1`, `peft 0.22.0`, `B=4, S=1024` | **1,910 tok/s** | **9.26 TFLOP/s** | **15.43%** | 12.33 GiB peak, **0 CPU fallbacks** |
+| Real HF `Qwen3-1B` + `peft` LoRA (unpatched → `patch_hf`) | `transformers 5.27.1`, `peft 0.22.0`, `B=4, S=1024` | **1,914 → 3,349 tok/s** (**1.75×**) | **9.28 → 16.24 TFLOP/s** | **15.5% → 27.06%** | `12.33 → 9.25 GiB` (**-25%**), **0 CPU fallbacks** |
+| Real HF `Qwen3-7B` + `peft` LoRA (`patch_hf`) | `transformers 5.27.1`, `peft 0.22.0`, `B=2, S=2048`, 151,936 vocab | **853.0 tok/s** | **24.71 TFLOP/s** | **41.18%** | **34.03 GiB peak**, **0 CPU fallbacks**, 448-tensor `safetensors` PASS |
+| 70B-scale QLoRA NF4 (`aurora_qlora`) | BF16, `28672×8192`, `T=2048`, `bs=64` | **18.5 / 17.6 ms** (Fwd / Bwd) | **51.95 / 54.57 TFLOP/s** | **86–223%** of dense GEMM | 126 MiB packed+scales vs 448 MiB dense ($\le 32\text{ MiB}$ slab) |
+| `AdamW8bit` (`aurora_moe`) | FP32, `16.8M` params, `bs=256` | **526.63 GB/s** (`0.512 ms`) | — | **98.8%** (of 533 GB/s) | 2.03 B/param state (**3.94×** smaller than FP32) |
+| `Qwen3-30B-A3B` Fused MoE (`aurora_moe`) | BF16, `T=2048`, `E=128`, `topK=8`, `d=2048`, `ff=768` | **24.5 / 42.6 ms** (Fwd / Bwd) | **6.96 TFLOP/s** combined | — | 128-expert router + permute + grouped GEMM |
+| Packed `varlen` FA2 (`cu_seqlens`) | BF16 causal, `[64, 128, 256, 1024]` vs `4×1024`, `H=32/8`, `D=128` | **3.21 vs 8.87 ms** | — | **2.76× faster** | Zero padding FLOPs, GPU-resident `cuSeqlens` |
 | `CompiledGraph` wavefront barrier elision | 232-node DAG (`VkCommandBuffer`) | — | — | **-68.8% barriers** | **-23.8%** wall time on M5 Max (**-38.9%** on RX 7900 XTX) |
 
 ---
@@ -349,7 +526,7 @@ HIP + Mesa Borealis:
 - **Apple M5 Max (40-core G17C, 128 GB, 614 GB/s):** ~58.6 TFLOP/s wall /
   62.8 TFLOP/s GPU on 4096³ FP16 GEMM (`--peak-tflops 60.0` is a practical
   reference ceiling), ~533 GB/s sustained triad bandwidth.
-- **Apple M5 Ultra (80-core, 512 GB):** ~1,027 GB/s sustained triad bandwidth
+- **Apple M5 Ultra (80-core):** ~1,027 GB/s sustained triad bandwidth
   and >86 TFLOP/s cooperative-matrix FP16 GEMM in standalone screening.
 
 When benchmarking sustained training on a laptop-chassis Mac (such as the 16"

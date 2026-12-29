@@ -1,21 +1,102 @@
-"""Aurora HIP as a PyTorch PrivateUse1 accelerator. Import before creating tensors.
+"""Aurora HIP as a PyTorch PrivateUse1 accelerator.
 
-With libaurora_train, fused_rope accepts BHSD or BSHD activations and [S, R/2]
-or [1, 1, S, D] tables. fused_swiglu computes silu(gate) * up. For an [N, D]
-hidden state, [V, D] output weight and [N] int64 targets, chunked_cross_entropy
-returns a mean FP32 loss and recomputes each chunk during backward.
+Once installed via ``pyproject.toml``, PyTorch autoloads this backend via the
+``torch.backends`` entry point so ``device="aurora"`` works automatically
+without an explicit ``import torch_aurora``. Explicit imports remain fully
+idempotent.
+
+With ``libaurora_train``, ``fused_rope`` accepts BHSD or BSHD activations and
+``[S, R/2]`` or ``[1, 1, S, D]`` tables, ``fused_swiglu`` computes
+``silu(gate) * up``, and ``chunked_cross_entropy`` computes mean FP32
+cross-entropy from ``[N, D]`` hidden states and ``[V, D]`` LM-head weights
+without materializing full ``[N, V]`` logits.
 """
 
+from __future__ import annotations
+
 import contextlib
+from dataclasses import dataclass
+import os
+from pathlib import Path
 import sys
+from typing import Any
 
 import torch
 
-torch.utils.rename_privateuse1_backend("aurora")
+
+def _extend_package_path() -> None:
+    """Support both CMake out-of-tree builds and editable pip installs.
+
+    ``torch_aurora/CMakeLists.txt`` copies ``__init__.py`` next to ``_C.*.so``
+    in ``build-torch-aurora/torch_aurora/`` while sibling Python modules
+    (``hf_patch.py``, ``optim.py``) live in ``torch_aurora/torch_aurora/``.
+    Conversely, an editable install points at ``torch_aurora/torch_aurora/``
+    while ``_C.*.so`` may live in ``build-torch-aurora/torch_aurora/``.
+    """
+    pkg_dir = Path(__file__).resolve().parent
+    candidates: list[Path] = []
+
+    env_src = os.environ.get("TORCH_AURORA_SRC")
+    if env_src:
+        candidates.append(Path(env_src))
+    env_build = os.environ.get("TORCH_AURORA_BUILD_DIR")
+    if env_build:
+        candidates.append(Path(env_build) / "torch_aurora")
+        candidates.append(Path(env_build))
+
+    # Relative layout when imported from <repo>/build-torch-aurora/torch_aurora
+    # or <repo>/torch_aurora/torch_aurora.
+    repo_root = pkg_dir.parent.parent
+    candidates.append(repo_root / "torch_aurora" / "torch_aurora")
+    candidates.append(repo_root / "build-torch-aurora" / "torch_aurora")
+
+    for cand in candidates:
+        cand_str = str(cand)
+        if cand.is_dir() and cand_str not in __path__:
+            __path__.append(cand_str)
+
+
+_extend_package_path()
+
+
+def _get_privateuse1_backend_name() -> str | None:
+    getter = getattr(torch._C, "_get_privateuse1_backend_name", None)
+    if callable(getter):
+        try:
+            return str(getter())
+        except Exception:
+            return None
+    return None
+
+
+def _register_backend() -> None:
+    """Idempotently register the Aurora PrivateUse1 backend with PyTorch."""
+    cur_name = _get_privateuse1_backend_name()
+    if cur_name != "aurora":
+        try:
+            torch.utils.rename_privateuse1_backend("aurora")
+        except RuntimeError:
+            if _get_privateuse1_backend_name() != "aurora":
+                raise
+
+
+_register_backend()
 from . import _C  # noqa: E402
 
-torch._register_device_module("aurora", sys.modules[__name__])
-torch.utils.generate_methods_for_privateuse1_backend()
+if getattr(torch, "aurora", None) is not sys.modules[__name__]:
+    try:
+        torch._register_device_module("aurora", sys.modules[__name__])
+    except RuntimeError:
+        pass
+
+if not hasattr(torch.Tensor, "aurora"):
+    torch.utils.generate_methods_for_privateuse1_backend()
+
+
+def _autoload() -> None:
+    """PyTorch ``torch.backends`` autoload entry point."""
+    _register_backend()
+
 
 device_count = _C.device_count
 strict_mode = _C.strict_mode
@@ -30,104 +111,240 @@ if hasattr(_C, "fused_rope"):
     chunked_cross_entropy = _C.chunked_cross_entropy
 
 
-def is_available():
-    return device_count() > 0
+@dataclass(frozen=True)
+class DeviceProperties:
+    """Properties of an Aurora HIP accelerator device."""
+
+    name: str
+    total_memory: int
+    multi_processor_count: int
+    major: int
+    minor: int
+    warp_size: int
+    gcnArchName: str
 
 
-def current_device():
+def is_available() -> bool:
+    return bool(device_count() > 0)
+
+
+def current_device() -> int:
     return 0
 
 
-def _check(device):
+def _check(device: Any) -> None:
     if device is not None and device != 0 and torch.device(device) not in (
-        torch.device("aurora"), torch.device("aurora:0")
+        torch.device("aurora"),
+        torch.device("aurora:0"),
     ):
         raise ValueError(f"Invalid Aurora device {device}")
 
 
-def synchronize(device=None):
+def set_device(device: Any) -> None:
+    _check(device)
+
+
+def synchronize(device: Any = None) -> None:
     _check(device)
     _C.synchronize()
 
 
-def memory_stats(device=None):
+def memory_stats(device: Any = None) -> dict[str, int]:
     _check(device)
     return _C.memory_stats()
 
 
-def hip_malloc_count():
-    return memory_stats()["hip_malloc_calls"]
+def hip_malloc_count() -> int:
+    return int(memory_stats()["hip_malloc_calls"])
 
 
-def memory_allocated(device=None):
-    return memory_stats(device)["allocated_bytes"]
+def memory_allocated(device: Any = None) -> int:
+    return int(memory_stats(device)["allocated_bytes"])
 
 
-def max_memory_allocated(device=None):
-    return memory_stats(device)["max_allocated_bytes"]
+def max_memory_allocated(device: Any = None) -> int:
+    return int(memory_stats(device)["max_allocated_bytes"])
 
 
-def memory_reserved(device=None):
-    return memory_stats(device)["reserved_bytes"]
+def memory_reserved(device: Any = None) -> int:
+    return int(memory_stats(device)["reserved_bytes"])
 
 
-def reset_peak_memory_stats(device=None):
+def reset_peak_memory_stats(device: Any = None) -> None:
     _check(device)
     _C.reset_peak()
 
 
-def _is_in_bad_fork():
+def _fallback_total_memory() -> int:
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return page_size * phys_pages
+        except (ValueError, OSError):
+            pass
+    return int(memory_reserved())
+
+
+def mem_get_info(device: Any = None) -> tuple[int, int]:
+    """Return ``(free_bytes, total_bytes)`` of global memory on the Aurora device."""
+    _check(device)
+    if hasattr(_C, "mem_get_info"):
+        try:
+            free, total = _C.mem_get_info()
+        except TypeError:
+            free, total = _C.mem_get_info(0)
+        return (int(free), int(total))
+    total = _fallback_total_memory()
+    used = memory_allocated(device)
+    free = max(0, total - used)
+    return (int(free), int(total))
+
+
+def _prop_get(obj: Any, names: tuple[str, ...], default: Any) -> Any:
+    if isinstance(obj, dict):
+        for k in names:
+            if k in obj and obj[k] is not None:
+                return obj[k]
+        return default
+    for k in names:
+        if hasattr(obj, k):
+            val = getattr(obj, k)
+            if val is not None:
+                return val
+    return default
+
+
+def get_device_properties(device: Any = None) -> DeviceProperties:
+    """Return :class:`DeviceProperties` for the specified Aurora device."""
+    _check(device)
+    if hasattr(_C, "device_properties"):
+        try:
+            raw = _C.device_properties()
+        except TypeError:
+            raw = _C.device_properties(0)
+        return DeviceProperties(
+            name=str(_prop_get(raw, ("name",), "Aurora HIP Device")),
+            total_memory=int(
+                _prop_get(raw, ("total_memory", "totalGlobalMem"), mem_get_info(device)[1])
+            ),
+            multi_processor_count=int(
+                _prop_get(raw, ("multi_processor_count", "multiProcessorCount"), 1)
+            ),
+            major=int(_prop_get(raw, ("major",), 9)),
+            minor=int(_prop_get(raw, ("minor",), 0)),
+            warp_size=int(_prop_get(raw, ("warp_size", "warpSize"), 32)),
+            gcnArchName=str(_prop_get(raw, ("gcnArchName", "gcn_arch_name"), "aurora")),
+        )
+    _, total = mem_get_info(device)
+    return DeviceProperties(
+        name="Aurora HIP Device",
+        total_memory=total,
+        multi_processor_count=1,
+        major=9,
+        minor=0,
+        warp_size=32,
+        gcnArchName="aurora",
+    )
+
+
+def get_device_name(device: Any = None) -> str:
+    return get_device_properties(device).name
+
+
+def get_device_capability(device: Any = None) -> tuple[int, int]:
+    props = get_device_properties(device)
+    return (props.major, props.minor)
+
+
+def is_bf16_supported(including_emulation: bool = True) -> bool:
+    del including_emulation
+    if hasattr(_C, "is_bf16_supported"):
+        return bool(_C.is_bf16_supported())
+    return is_available()
+
+
+def _is_in_bad_fork() -> bool:
     return False
 
 
-def manual_seed(seed):
+def manual_seed(seed: int) -> None:
     _C.manual_seed(int(seed) & ((1 << 64) - 1))
 
 
 manual_seed_all = manual_seed
 
 
-def get_rng_state(device=None):
+def get_rng_state(device: Any = None) -> torch.Tensor:
     _check(device)
     return torch.frombuffer(bytearray(_C.rng()), dtype=torch.uint8)
 
 
-def set_rng_state(state, device=None):
+def set_rng_state(state: torch.Tensor, device: Any = None) -> None:
     _check(device)
     _C.set_rng(bytes(state.tolist()))
 
 
-def get_amp_supported_dtype():
+def get_amp_supported_dtype() -> list[torch.dtype]:
     return [torch.float16, torch.bfloat16]
 
 
 class amp:
     @staticmethod
-    def autocast(enabled=True, dtype=torch.float16, cache_enabled=True):
-        return torch.amp.autocast("aurora", dtype=dtype, enabled=enabled,
-                                  cache_enabled=cache_enabled)
+    def autocast(
+        enabled: bool = True,
+        dtype: torch.dtype = torch.float16,
+        cache_enabled: bool = True,
+    ):
+        return torch.amp.autocast(
+            "aurora",
+            dtype=dtype,
+            enabled=enabled,
+            cache_enabled=cache_enabled,
+        )
+
+    class GradScaler(torch.amp.GradScaler):
+        """Mixed-precision gradient scaler bound to ``device="aurora"``."""
+
+        def __init__(
+            self,
+            init_scale: float = 2.0**16,
+            growth_factor: float = 2.0,
+            backoff_factor: float = 0.5,
+            growth_interval: int = 2000,
+            enabled: bool = True,
+        ) -> None:
+            super().__init__(
+                "aurora",
+                init_scale=init_scale,
+                growth_factor=growth_factor,
+                backoff_factor=backoff_factor,
+                growth_interval=growth_interval,
+                enabled=enabled,
+            )
 
 
-def Stream(device=None, priority=0):
+def Stream(device: Any = None, priority: int = 0):
     _check(device)
     return torch.Stream(device="aurora", priority=priority)
 
 
-def Event(enable_timing=False):
+def Event(enable_timing: bool = False):
     return torch.Event(device="aurora", enable_timing=enable_timing)
 
 
-def current_stream(device=None):
+def current_stream(device: Any = None):
     _check(device)
     return torch.accelerator.current_stream()
 
 
-def default_stream(device=None):
+def default_stream(device: Any = None):
     _check(device)
     return torch.Stream(stream_id=0, device_index=0, device_type=current_stream().device_type)
 
 
-def set_stream(s):
+def set_stream(s) -> None:
     _check(s.device)
     torch.accelerator.set_stream(s)
 
@@ -150,3 +367,11 @@ def graph(g):
         yield g
     finally:
         g.capture_end()
+
+
+for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen"):
+    if hasattr(_C, _op_name):
+        globals()[_op_name] = getattr(_C, _op_name)
+
+from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
+from .optim import AdamW8bit  # noqa: E402

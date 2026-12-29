@@ -15,6 +15,7 @@ enum Op {
     BitOr,
     LogicalAnd,
     LogicalOr,
+    NanToNum,
     IsNan,
     IsInf,
     IsFinite,
@@ -90,7 +91,29 @@ void point(hipStream_t, Args, void *, const void *, const void *, const void *);
 void strided(hipStream_t, Args, void *, const void *, View, View);
 void reduce(hipStream_t, Args, void *, const void *, const void *, void *);
 void scan(hipStream_t, Args, void *, const void *);
-void pairs(hipStream_t, Args, void *, const void *, const I *, const I *);
+struct IndexPlan {
+    View base;
+    I size[4], stride[4];
+    int count;
+};
+struct Conv {
+    I batch, channels, h, w, kh, kw, oh, ow, sh, sw, ph, pw, dh, dw;
+};
+struct Adam {
+    I n;
+    int param, grad, moment;
+    float lr, beta1, beta2, decay, eps, sign;
+};
+void indexed(hipStream_t, Args, IndexPlan, void *, const void *, const void *const *);
+void compact_mask(hipStream_t, Args, View, void *, const void *, const void *, const void *);
+void order(hipStream_t, Args, void *, const void *, void *, void *);
+void sample(hipStream_t, Args, void *, void *);
+void columns(hipStream_t, Args, Conv, void *, const void *);
+void unscale(hipStream_t, Args, void *, void *, const void *);
+void update_scale(hipStream_t, Args, void *, void *, const void *);
+void scaled_adam(hipStream_t, Adam, void *, void *, void *, void *, const void *, const void *,
+                 const void *);
+void scale_cast(hipStream_t, I, void *, const void *, int);
 void gather(hipStream_t, Args, void *, const void *, const void *, I, I, bool);
 void loss(hipStream_t, Args, void *, const void *, const void *, const void *, void *, const void *, I);
 #ifndef TORCH_AURORA_DECLARATIONS
@@ -334,6 +357,9 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
         float c = t.c < 0 ? t.z : load(pc, t.c, i);
         float v = a;
         switch (t.op) {
+        case NanToNum:
+            v = isnan(a) ? t.x : isinf(a) ? (a > 0 ? t.y : t.z) : a;
+            break;
         case IsNan:
             v = isnan(a);
             break;
@@ -475,6 +501,23 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
 __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *grad, void *indices) {
     EACH(t.n) {
         I start = (i / t.inner) * t.width * t.inner + i % t.inner;
+        // Bincount derives its allocation size from the largest index. Do
+        // not round adjacent integers to the same float above 2^24.
+        if ((t.a == I64 || t.a == I32) && (t.op == Max || t.op == Min)) {
+            I best = 0;
+            I value = index(src, t.a, start);
+            for (I j = 1; j < t.width; ++j) {
+                I next = index(src, t.a, start + j * t.inner);
+                if (t.op == Max ? next > value : next < value) {
+                    value = next;
+                    best = j;
+                }
+            }
+            if (t.y)
+                ((I *)indices)[i] = best;
+            transfer(dst, t.out, i, src, t.a, start + best * t.inner);
+            continue;
+        }
         float s = t.op == All ? 1.f : 0.f;
         I arg = 0;
         for (I j = 0; j < t.width; ++j) {
@@ -532,12 +575,13 @@ __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *gr
 __global__ void scan_kernel(Args t, void *dst, const void *src) {
     EACH(t.n) {
         I start = (i / t.inner) * t.width * t.inner + i % t.inner;
-        I total = 0;
-        float sum = 0;
+        I total = t.op;
+        float sum = t.op;
         for (I j = 0; j < t.width; ++j) {
             I k = start + j * t.inner;
             if (t.out >= I32) {
-                total += t.out == I64 || t.out == I32 ? index(src, t.out, k) : I(load(src, t.out, k));
+                I v = t.out == I64 || t.out == I32 ? index(src, t.out, k) : I(load(src, t.out, k));
+                total = t.op ? total * v : total + v;
                 if (t.out == I64)
                     ((I *)dst)[k] = total;
                 else if (t.out == I32)
@@ -545,23 +589,228 @@ __global__ void scan_kernel(Args t, void *dst, const void *src) {
                 else
                     ((unsigned char *)dst)[k] = (unsigned char)total;
             } else {
-                sum += load(src, t.out, k);
+                float v = load(src, t.out, k);
+                sum = t.op ? sum * v : sum + v;
                 store(dst, t.out, k, sum);
             }
         }
     }
 }
-__global__ void pairs_kernel(Args t, void *dst, const void *src, const I *row, const I *col) {
+// The base view maps unindexed dimensions to the original contiguous
+// tensor. All advanced indices share one broadcast subspace.
+__global__ void indexed_kernel(Args t, IndexPlan p, void *dst, const void *src, const I *a,
+                               const I *b, const I *c, const I *d) {
     EACH(t.n) {
-        I r = row[i], c = col[i];
-        if (r < 0)
-            r += t.width;
-        if (c < 0)
-            c += t.inner;
-        if (r >= 0 && r < t.width && c >= 0 && c < t.inner)
-            transfer(dst, t.a, i, src, t.a, r * t.inner + c);
+        I j = i / t.inner % t.width;
+        I k = address(p.base, i);
+        bool valid = true;
+        for (int r = 0; r < p.count; ++r) {
+            I v = r == 0 ? a[j] : r == 1 ? b[j] : r == 2 ? c[j] : d[j];
+            if (t.c && v < 0)
+                v += p.size[r];
+            valid &= v >= 0 && v < p.size[r];
+            k += v * p.stride[r];
+        }
+        if (!valid) {
+            if (!t.op)
+                store(dst, t.out, i, 0);
+            continue;
+        }
+        if (!t.op)
+            transfer(dst, t.out, i, src, t.a, k);
+        else if (t.op == 1)
+            transfer(dst, t.out, k, src, t.a, i);
+        else if (t.out == I64) {
+            // No lane reads the result until dispatch completes. Accumulate
+            // both limbs and carry separately on devices without int64 atomics.
+            unsigned *words = (unsigned *)dst + 2 * k;
+            unsigned long long delta = index(src, t.a, i) * t.seed;
+            unsigned low = unsigned(delta);
+            unsigned old = atomicAdd(words, low);
+            atomicAdd(words + 1, unsigned(delta >> 32) + unsigned(old + low < old));
+        } else if (t.out == I32)
+            atomicAdd((int *)dst + k, int(index(src, t.a, i) * I(t.seed)));
         else
-            store(dst, t.a, i, 0);
+            atomicAdd((float *)dst + k, load(src, t.a, i) * t.x);
+    }
+}
+__global__ void compact_mask_kernel(Args t, View v, void *dst, const void *src, const I *prefix,
+                                    const I *offsets) {
+    EACH(t.n) {
+        if (prefix[i] == (i % t.width ? prefix[i - 1] : 0))
+            continue;
+        I j = offsets[i / t.width] + prefix[i] - 1;
+        if (!t.op) {
+            I k = i;
+            for (int d = v.rank - 1; d >= 0; --d) {
+                ((I *)dst)[j * v.rank + d] = k % v.size[d];
+                k /= v.size[d];
+            }
+        } else if (t.op == 1)
+            transfer(dst, t.a, j, src, t.a, i);
+        else
+            transfer(dst, t.a, i, src, t.a, j);
+    }
+}
+// Stable merge by rank. Each lane binary-searches the opposite run, so
+// long vocabularies do not serialize an entire sort on a single lane.
+__device__ inline bool before(const void *src, int dt, I a, I b, int descending) {
+    if (dt == I64 || dt == I32) {
+        I x = index(src, dt, a), y = index(src, dt, b);
+        return x == y ? a < b : descending ? x > y : x < y;
+    }
+    float x = load(src, dt, a), y = load(src, dt, b);
+    if (isnan(x) != isnan(y))
+        return descending ? isnan(x) : isnan(y);
+    return x == y || isnan(x) ? a < b : descending ? x > y : x < y;
+}
+// Single-winner routing needs neither merge passes nor a permutation buffer.
+__global__ void first_kernel(Args t, void *values, const void *src, I *ids) {
+    EACH(t.n / t.width) {
+        I row = i * t.width, best = 0;
+        for (I j = 1; j < t.width; ++j)
+            if (before(src, t.a, row + j, row + best, t.op))
+                best = j;
+        ids[i] = best;
+        transfer(values, t.a, i, src, t.a, row + best);
+    }
+}
+__global__ void merge_kernel(Args t, I run, const void *src, I *next, const I *prev) {
+    EACH(t.n) {
+        I j = i % t.width, row = i - j;
+        I start = j / (2 * run) * (2 * run);
+        bool right = j - start >= run;
+        I other = right ? start : start + run;
+        I lo = other, hi = other + run < t.width ? other + run : t.width;
+        I id = run == 1 ? j : prev[i];
+        while (lo < hi) {
+            I mid = (lo + hi) / 2;
+            I b = run == 1 ? mid : prev[row + mid];
+            if (before(src, t.a, row + b, row + id, t.op))
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        next[row + start + j % run + lo - other] = id;
+    }
+}
+__global__ void take_kernel(Args t, void *values, const void *src, I *ids, const I *sorted) {
+    EACH(t.n) {
+        I row = i / t.inner * t.width;
+        I id = t.width == 1 ? 0 : sorted[row + i % t.inner];
+        ids[i] = id;
+        transfer(values, t.a, i, src, t.a, row + id);
+    }
+}
+__global__ void sample_kernel(Args t, I *ids, float *weights) {
+    EACH(t.n) {
+        float *p = weights + i * t.width;
+        for (I j = 0; j < t.inner; ++j) {
+            float total = 0;
+            for (I k = 0; k < t.width; ++k)
+                total += p[k] > 0 ? p[k] : 0;
+            float u = random01(t.seed, t.offset + i * t.inner + j) * total;
+            float cdf = 0;
+            I selected = -1;
+            for (I k = 0; k < t.width; ++k) {
+                cdf += p[k] > 0 ? p[k] : 0;
+                if (p[k] > 0)
+                    selected = k;
+                if (cdf > u)
+                    break;
+            }
+            if (selected < 0) {
+                // Exhausted positive mass. Pick an unused zero-weight entry.
+                selected = 0;
+                while (selected + 1 < t.width && p[selected] < 0)
+                    ++selected;
+            }
+            ids[i * t.inner + j] = selected;
+            if (!t.op && j + 1 < t.inner)
+                p[selected] = -1;
+        }
+    }
+}
+// Columns are [C * kH * kW, N * outH * outW]. A single grouped GEMM
+// therefore reduces across the entire batch for weight gradients.
+__global__ void columns_kernel(Args t, Conv p, void *dst, const void *src) {
+    EACH(t.n) {
+        I cols = p.batch * p.oh * p.ow;
+        if (!t.op) {
+            I q = i / cols, pos = i % cols;
+            I y = pos / p.ow % p.oh * p.sh - p.ph + q / p.kw % p.kh * p.dh;
+            I x = pos % p.ow * p.sw - p.pw + q % p.kw * p.dw;
+            I nc = pos / (p.oh * p.ow) * p.channels + q / (p.kh * p.kw);
+            if (y >= 0 && x >= 0 && y < p.h && x < p.w)
+                transfer(dst, t.a, i, src, t.a, (nc * p.h + y) * p.w + x);
+            else
+                store(dst, t.a, i, 0);
+        } else {
+            I n = i / (p.channels * p.h * p.w), c = i / (p.h * p.w) % p.channels;
+            float sum = 0;
+            for (I r = 0; r < p.kh; ++r) {
+                I y = i / p.w % p.h + p.ph - r * p.dh;
+                if (y < 0 || y % p.sh || y / p.sh >= p.oh)
+                    continue;
+                for (I s = 0; s < p.kw; ++s) {
+                    I x = i % p.w + p.pw - s * p.dw;
+                    if (x >= 0 && !(x % p.sw) && x / p.sw < p.ow) {
+                        I row = (c * p.kh + r) * p.kw + s;
+                        I pos = (n * p.oh + y / p.sh) * p.ow + x / p.sw;
+                        sum += load(src, t.a, row * cols + pos);
+                    }
+                }
+            }
+            store(dst, t.a, i, sum);
+        }
+    }
+}
+__global__ void unscale_kernel(Args t, void *grad, float *found, const float *inv) {
+    EACH(t.n) {
+        float x = load(grad, t.a, i);
+        if (!isfinite(x))
+            atomicExch(found, 1.f);
+        store(grad, t.a, i, x * *inv);
+    }
+}
+__global__ void update_kernel(Args t, float *scale, int *tracker, const float *found) {
+    if (*found != 0) {
+        *scale *= t.y;
+        *tracker = 0;
+    } else if (++*tracker == t.width) {
+        float next = *scale * t.x;
+        if (isfinite(next))
+            *scale = next;
+        *tracker = 0;
+    }
+}
+// GradScaler explicitly uses double().reciprocal().float(). Keep FP64
+// capability local to this shader, away from ordinary casts and arithmetic.
+__global__ void scale_cast_kernel(I n, void *dst, const void *src, int mode) {
+    EACH(n) {
+        if (!mode)
+            ((double *)dst)[i] = ((const float *)src)[i];
+        else if (mode == 1)
+            ((float *)dst)[i] = ((const double *)src)[i];
+        else
+            ((double *)dst)[i] = 1.0 / ((const double *)src)[i];
+    }
+}
+__global__ void adam_kernel(Adam t, void *p, void *g, void *m, void *v, const float *step,
+                            const float *scale, const float *found) {
+    if (*found != 0)
+        return;
+    float bc1 = 1 - powf(t.beta1, *step), bc2 = 1 - powf(t.beta2, *step);
+    EACH(t.n) {
+        float grad = load(g, t.grad, i) / *scale;
+        store(g, t.grad, i, grad);
+        grad *= t.sign;
+        float first = t.beta1 * load(m, t.moment, i) + (1 - t.beta1) * grad;
+        float second = t.beta2 * load(v, t.moment, i) + (1 - t.beta2) * grad * grad;
+        store(m, t.moment, i, first);
+        store(v, t.moment, i, second);
+        float x = load(p, t.param, i) * (1 - t.lr * t.decay);
+        store(p, t.param, i, x - t.lr * (first / bc1) / (sqrtf(second / bc2) + t.eps));
     }
 }
 __global__ void index_kernel(Args t, void *dst, const void *src, const void *ids, I rows, I padding,
@@ -651,7 +900,7 @@ void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
     if (t.n <= 0xffffffffLL) {
         unsigned stride = 1;
         for (int i = v.rank - 1; i >= 0; --i) {
-            if (out.stride[i] > 0xffffffffLL || in.stride[i] > 0xffffffffLL) {
+            if (in.stride[i] < 0 || out.stride[i] > 0xffffffffLL || in.stride[i] > 0xffffffffLL) {
                 copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
                 return;
             }
@@ -674,9 +923,60 @@ void scan(hipStream_t s, Args t, void *dst, const void *src) {
     if (t.n)
         scan_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src);
 }
-void pairs(hipStream_t s, Args t, void *dst, const void *src, const I *r, const I *c) {
+void indexed(hipStream_t s, Args t, IndexPlan p, void *dst, const void *src,
+             const void *const *ids) {
     if (t.n)
-        pairs_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src, r, c);
+        indexed_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src, (const I *)ids[0],
+                                                   (const I *)ids[1], (const I *)ids[2],
+                                                   (const I *)ids[3]);
+}
+void compact_mask(hipStream_t s, Args t, View v, void *dst, const void *src, const void *prefix,
+                  const void *offsets) {
+    if (t.n)
+        compact_mask_kernel<<<blocks(t.n), 128, 0, s>>>(t, v, dst, src, (const I *)prefix,
+                                                        (const I *)offsets);
+}
+void order(hipStream_t s, Args t, void *dst, const void *src, void *ids, void *scratch) {
+    if (!t.n || !t.inner)
+        return;
+    if (t.inner == 1) {
+        first_kernel<<<blocks(t.n / t.width), 128, 0, s>>>(t, dst, src, (I *)ids);
+        return;
+    }
+    I *next = (I *)scratch, *prev = next + t.n;
+    for (I run = 1; run < t.width; run *= 2) {
+        merge_kernel<<<blocks(t.n), 128, 0, s>>>(t, run, src, next, prev);
+        I *tmp = next;
+        next = prev;
+        prev = tmp;
+    }
+    t.n = t.n / t.width * t.inner;
+    take_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src, (I *)ids, prev);
+}
+void sample(hipStream_t s, Args t, void *ids, void *weights) {
+    if (t.n)
+        sample_kernel<<<blocks(t.n), 128, 0, s>>>(t, (I *)ids, (float *)weights);
+}
+void columns(hipStream_t s, Args t, Conv p, void *dst, const void *src) {
+    if (t.n)
+        columns_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src);
+}
+void unscale(hipStream_t s, Args t, void *grad, void *found, const void *inv) {
+    if (t.n)
+        unscale_kernel<<<blocks(t.n), 128, 0, s>>>(t, grad, (float *)found, (const float *)inv);
+}
+void update_scale(hipStream_t s, Args t, void *scale, void *tracker, const void *found) {
+    update_kernel<<<1, 1, 0, s>>>(t, (float *)scale, (int *)tracker, (const float *)found);
+}
+void scale_cast(hipStream_t s, I n, void *dst, const void *src, int mode) {
+    if (n)
+        scale_cast_kernel<<<blocks(n), 128, 0, s>>>(n, dst, src, mode);
+}
+void scaled_adam(hipStream_t s, Adam t, void *p, void *g, void *m, void *v, const void *step,
+                 const void *scale, const void *found) {
+    if (t.n)
+        adam_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, g, m, v, (const float *)step,
+                                                (const float *)scale, (const float *)found);
 }
 void gather(hipStream_t s, Args t, void *d, const void *a, const void *ids, I rows, I pad,
             bool scatter) {

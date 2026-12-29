@@ -1,10 +1,13 @@
 """Run with PYTHONPATH=<cmake-build> python tests/test_privateuse1.py."""
 
 import copy
+import io
 import os
 import statistics
 import time
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -542,6 +545,311 @@ class AuroraTest(unittest.TestCase):
         self.assertIs(mod[0].weight, mod[1].weight)
         self.assertEqual(mod[0].weight.device.type, "aurora")
         self.assertEqual(len(list(mod.parameters())), 1)
+
+    def test_device_properties(self):
+        free, total = au._C.mem_get_info()
+        props = au._C.device_properties()
+        self.assertEqual(set(props), {"name", "total_memory", "multi_processor_count",
+                                      "major", "minor", "warp_size", "gcn_arch_name"})
+        self.assertTrue(0 <= free <= total and total > 0)
+        self.assertTrue(props["name"] and props["warp_size"] > 0 and props["total_memory"] > 0)
+        self.assertTrue(au._C.is_bf16_supported())
+
+    def test_accelerator_allocator(self):
+        accelerator = torch.accelerator
+        accelerator.empty_cache()
+        baseline = accelerator.memory_allocated()
+        x = torch.ones(32, device="aurora")
+        self.assertEqual(accelerator.memory_allocated(), baseline + x.nbytes)
+        self.assertEqual(accelerator.memory_reserved(), au.memory_reserved())
+        accelerator.reset_peak_memory_stats()
+        self.assertEqual(accelerator.max_memory_allocated(), au.memory_allocated())
+        self.assertEqual(accelerator.get_memory_info()[1], au._C.mem_get_info()[1])
+        del x
+        accelerator.empty_cache()
+        self.assertEqual(accelerator.memory_allocated(), baseline)
+
+    def test_pinned_loader(self):
+        x = torch.arange(64).view(8, 8)
+        loader = torch.utils.data.DataLoader(x, batch_size=4, pin_memory=True)
+        for i, batch in enumerate(loader):
+            self.assertTrue(batch.is_pinned())
+            gpu = batch.to("aurora", non_blocking=True)
+            host = torch.empty_like(batch, pin_memory=True)
+            host.copy_(gpu, non_blocking=True)
+            au.synchronize()
+            torch.testing.assert_close(host, x[4*i:4*i+4])
+            for src in (batch.t(), batch.clone()):
+                gpu = src.to("aurora", dtype=torch.float32, non_blocking=True)
+                target = torch.empty(src.size(1), src.size(0), dtype=src.dtype, pin_memory=True).t()
+                target.copy_(gpu, non_blocking=True)
+                torch.testing.assert_close(target, src)
+
+    def test_save_load(self):
+        x = torch.randn(4, 7)
+        stream = io.BytesIO()
+        torch.save({"param": x.aurora()}, stream)
+        stream.seek(0)
+        y = torch.load(stream, map_location="aurora", weights_only=True)["param"]
+        self.assertEqual(y.device.type, "aurora")
+        torch.testing.assert_close(y.cpu(), x)
+
+    def test_grad_scaler(self):
+        for fused in (False, True):
+            net = nn.Linear(4, 2).aurora()
+            opt = torch.optim.AdamW(net.parameters(), lr=0.01, fused=fused)
+            sc = torch.amp.GradScaler("aurora", init_scale=8., growth_interval=2)
+            for expected, overflow in ((8., False), (16., False), (8., True), (8., False)):
+                opt.zero_grad()
+                old = net.weight.detach().cpu()
+                with torch.autocast("aurora", dtype=torch.float16):
+                    out = net(torch.ones(3, 4, device="aurora"))
+                    self.assertEqual(out.dtype, torch.float16)
+                    loss = out.sum()
+                sc.scale(loss).backward()
+                if overflow:
+                    net.bias.grad[0] = float("inf")
+                sc.step(opt)
+                sc.update()
+                self.assertEqual(sc.get_scale(), expected)
+                self.assertEqual(torch.equal(old, net.weight.detach().cpu()), overflow)
+            self.assertEqual(opt.state[net.weight]["step"].item(), 3)
+        found = torch.zeros((), device="aurora")
+        inv = torch.full((), .25, device="aurora")
+        xs = [torch.tensor([[4., 8.], [0., float("nan")]], dtype=dt).aurora().t()
+              for dt in (torch.float16, torch.bfloat16, torch.float32)]
+        torch._amp_foreach_non_finite_check_and_unscale_(xs, found, inv)
+        self.assertEqual(found.item(), 1.)
+        for x in xs:
+            self.assertEqual(x[1, 0].item(), 2.)
+
+    def test_amp_graph(self):
+        grad = torch.ones(10, device="aurora", dtype=torch.float16)
+        inv = torch.full((), .5, device="aurora")
+        scale = torch.full((), 8., device="aurora")
+        found = torch.zeros((), device="aurora")
+        tracker = torch.zeros((), dtype=torch.int32, device="aurora")
+        graph = au.Graph()
+        with au.graph(graph):
+            torch._amp_foreach_non_finite_check_and_unscale_([grad], found, inv)
+            torch._amp_update_scale_(scale, tracker, found, 2., .5, 2)
+        graph.replay()
+        self.assertEqual((scale.item(), grad[0].item(), tracker.item(), found.item()), (8., .5, 1, 0.))
+        grad[0] = float("inf")
+        graph.replay()
+        self.assertEqual((scale.item(), tracker.item(), found.item()), (4., 0, 1.))
+
+    def test_padded_qwen(self):
+        try:
+            from transformers import Qwen3Config, Qwen3ForCausalLM
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        cfg = Qwen3Config(vocab_size=128, hidden_size=64, intermediate_size=128,
+                          num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+                          head_dim=16, max_position_embeddings=64, use_cache=False)
+        ref = Qwen3ForCausalLM(cfg)
+        net = copy.deepcopy(ref).aurora()
+        tokens = torch.randint(1, 128, (2, 16))
+        mask = torch.ones_like(tokens)
+        mask[0, -3:] = 0
+        mask[1, -1:] = 0
+        targets = tokens.masked_fill(mask == 0, -100)
+        loss = net(input_ids=tokens.aurora(), attention_mask=mask.aurora(),
+                   labels=targets.aurora()).loss
+        loss.backward()
+        expected = ref(input_ids=tokens, attention_mask=mask, labels=targets).loss
+        torch.testing.assert_close(loss.detach().cpu(), expected.detach(), atol=2e-5, rtol=2e-5)
+        self.assertTrue(torch.isfinite(net.lm_head.weight.grad).all().item())
+
+    def compare_grad(self, fn, *inputs):
+        def run(device):
+            xs = [x.to(device).detach().requires_grad_(x.is_floating_point()) for x in inputs]
+            y = fn(*xs)
+            grad = torch.arange(y.numel(), dtype=torch.float32).reshape(y.shape) / max(1, y.numel())
+            y.backward(grad.to(device, dtype=y.dtype))
+            return [y.detach().cpu()] + [x.grad.cpu() for x in xs if x.requires_grad]
+        ref, gpu = run("cpu"), run("aurora")
+        for actual, expected in zip(gpu, ref, strict=True):
+            torch.testing.assert_close(actual, expected)
+
+    def test_advanced_index(self):
+        x = torch.randn(3, 4, 5, 6)
+        i = torch.tensor([[0], [-1]])
+        j = torch.tensor([2, 1, 0])
+        self.compare_grad(lambda a, b, c: a[b, :, c], x, i, j)
+        self.compare_grad(lambda a, b, c: a[:, b, c], x, i, j)
+        self.compare_grad(lambda a, b, c: a[b, c, b, c], x, i, j)
+        self.compare_grad(lambda a, b: a[b], x, torch.tensor([True, False, True]))
+
+    def test_gather_scatter(self):
+        x = torch.randn(3, 5)
+        ids = torch.tensor([[0, 1], [4, 0], [2, 1]])
+        src = torch.randn(3, 2)
+        self.compare_grad(lambda a, b: a.gather(-1, b), x, ids)
+        self.compare_grad(lambda a, b, c: a.clone().scatter_(1, b, c), x, ids, src)
+        self.compare_grad(lambda a, b, c: a.clone().scatter_add_(1, b, c), x, ids * 0, src)
+        self.compare_grad(lambda a, b, c: a.clone().index_add_(1, b, c, alpha=2.),
+                          x, torch.tensor([3, 3]), src)
+        for accum in (False, True):
+            self.compare_grad(lambda a, b, c, d: a.clone().index_put_((b, c), d, accumulate=accum),
+                              x, torch.tensor([0, 0 if accum else 1]), torch.tensor([2, 2]), src[0])
+        self.compare_grad(lambda a, b: a.gather(-1, b), x.bfloat16(), ids * 0)
+        wide = torch.tensor([2**40, 2**34, -5, -2**40])
+        target = torch.zeros(2, dtype=torch.long)
+        idx = torch.tensor([0, 0, 1, 0])
+        torch.testing.assert_close(target.aurora().scatter_add_(0, idx.aurora(), wide.aurora()).cpu(),
+                                   target.scatter_add_(0, idx, wide))
+
+    def test_routing(self):
+        x = torch.randperm(105).view(3, 5, 7)
+        for dt in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64):
+            a = x.to(dt)
+            if dt == torch.int64:
+                a = a + 2**40
+            for dim in (0, 1, -1):
+                for descending in (True, False):
+                    top = a.aurora().topk(2, dim, largest=descending, sorted=False)
+                    ref = a.topk(2, dim, largest=descending)
+                    torch.testing.assert_close(top.values.cpu().sort(dim).values,
+                                               ref.values.sort(dim).values)
+                    vals, ids = a.aurora().sort(dim, descending=descending)
+                    expected = a.sort(dim, descending=descending)
+                    torch.testing.assert_close(vals.cpu(), expected.values)
+                    torch.testing.assert_close(ids.cpu(), expected.indices)
+                    torch.testing.assert_close(a.aurora().argsort(dim, descending=descending).cpu(),
+                                               expected.indices)
+        self.compare_grad(lambda a: a.topk(1, -1).values, x.float())
+        self.compare_grad(lambda a: a.topk(2, 1).values, x.float())
+        self.compare_grad(lambda a: a.sort(-1).values, x.float())
+        ties = torch.tensor([1., 1., float("nan"), 0., 0.])
+        torch.testing.assert_close(ties.aurora().argsort(stable=True).cpu(),
+                                   ties.argsort(stable=True))
+
+    def test_sampling(self):
+        p = torch.tensor([[0., 1., 3., 0.], [1., 0., 0., 1.]])
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            probs = p.to(dtype).aurora()
+            gen = torch.Generator(device="aurora").manual_seed(12)
+            samples = torch.multinomial(probs, 2, generator=gen)
+            self.assertTrue(torch.all(p.gather(1, samples.cpu()) > 0))
+            self.assertTrue(torch.all(samples.cpu()[:, 0] != samples.cpu()[:, 1]))
+            gen.manual_seed(12)
+            repeated = torch.multinomial(probs, 2, generator=gen)
+            torch.testing.assert_close(samples.cpu(), repeated.cpu())
+            draws = torch.multinomial(probs[0], 2048, replacement=True)
+            bins = torch.bincount(draws, minlength=5)
+            torch.testing.assert_close(bins.cpu(), torch.bincount(draws.cpu(), minlength=5))
+            self.assertTrue(0.70 < bins[2].item() / 2048 < 0.80)
+            torch.testing.assert_close(probs.cpu(), p.to(dtype))
+        vocab = torch.zeros(2, 151936)
+        vocab[:, -2] = 1.
+        gpu_vocab = vocab.aurora()
+        torch.testing.assert_close(torch.multinomial(gpu_vocab, 1).cpu(),
+                                   torch.full((2, 1), vocab.size(1) - 2))
+        torch.testing.assert_close(gpu_vocab.cpu(), vocab)
+        wide = torch.tensor([2**40, 2**40 + 1], device="aurora")
+        self.assertEqual(wide.max(0).values.item(), 2**40 + 1)
+        ids, wt = torch.tensor([2, 0, 2]), torch.tensor([1., .5, 4.])
+        torch.testing.assert_close(torch.bincount(ids.aurora(), wt.aurora()).cpu(),
+                                   torch.bincount(ids, wt))
+
+    def test_scan_and_mask(self):
+        x = torch.randn(35, 37)
+        mask = torch.rand(1, 37) > .4
+        self.compare_grad(lambda a, b: a.masked_select(b), x, mask)
+        self.compare_grad(lambda a: a.flip((0, 1)), x)
+        self.compare_grad(lambda a: a.cumprod(1), torch.randn(3, 4))
+        self.compare_grad(lambda a: a.nan_to_num(), torch.tensor([float("inf"), 3., float("nan")]))
+        for a in (x > 0, x.t() > 0, torch.zeros(2, 4), torch.empty(0), torch.tensor(1)):
+            torch.testing.assert_close(a.aurora().nonzero().cpu(), a.nonzero())
+        for a in (torch.randn(4, 5), torch.arange(20).view(4, 5)):
+            torch.testing.assert_close(a.aurora().cumprod(0).cpu(), a.cumprod(0))
+        for dt in (torch.float32, torch.bfloat16, torch.float16):
+            a = torch.tensor([float("inf"), -float("inf"), float("nan"), 1.], dtype=dt)
+            torch.testing.assert_close(a.aurora().nan_to_num().cpu(), a.nan_to_num())
+            torch.testing.assert_close(a.aurora().nan_to_num_(3, 4, -4).cpu(), a.nan_to_num(3, 4, -4))
+
+    def check_module(self, ref, shape, dtype, autocast=False):
+        cpu = torch.randn(shape).to(dtype).float().requires_grad_()
+        if not autocast:
+            ref.to(dtype).float()
+        gpu = copy.deepcopy(ref).to("aurora", dtype=torch.float32 if autocast else dtype)
+        x = cpu.detach().to("aurora", dtype=torch.float32 if autocast else dtype).requires_grad_()
+        y = ref(cpu)
+        with torch.autocast("aurora", dtype=dtype, enabled=autocast):
+            z = gpu(x)
+        self.assertEqual(z.dtype, dtype)
+        grad = torch.randn_like(y).to(dtype).float()
+        y.backward(grad)
+        z.backward(grad.to("aurora", dtype=dtype))
+        tol = {torch.float32: 3e-5, torch.float16: .01, torch.bfloat16: .08}[dtype]
+        for a, b in [(z, y), (x.grad, cpu.grad)] + [
+                (p.grad, q.grad) for p, q in zip(gpu.parameters(), ref.parameters(), strict=True)]:
+            torch.testing.assert_close(a.detach().cpu().float(), b.detach(), atol=tol, rtol=tol)
+
+    def test_convolutions(self):
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            self.check_module(nn.Conv1d(4, 6, 3, stride=2, padding=1), (2, 4, 17), dt)
+            self.check_module(nn.Conv1d(4, 4, 4, padding=3, groups=4, bias=False), (2, 4, 11), dt)
+            self.check_module(nn.Conv2d(4, 6, (2, 3), stride=(2, 1), padding=(0, 2),
+                                        dilation=(1, 2), groups=2), (2, 4, 8, 9), dt)
+            if dt != torch.float32:
+                self.check_module(nn.Conv1d(4, 6, 3), (2, 4, 13), dt, autocast=True)
+                self.check_module(nn.Conv2d(3, 8, 4, 4), (2, 3, 8, 8), dt, autocast=True)
+
+    def test_group_norm(self):
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            self.check_module(nn.GroupNorm(3, 6), (2, 6, 4, 5), dt)
+        self.check_module(nn.GroupNorm(2, 4, affine=False), (2, 4, 11), torch.float32)
+
+    def test_grpo_step(self):
+        net = nn.Linear(16, 64).aurora()
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-3, fused=True)
+        before = net.weight.detach().cpu()
+        x = torch.randn(12, 16, device="aurora")
+        with torch.no_grad():
+            logits = net(x)
+            tokens = torch.multinomial(logits.softmax(-1), 1)
+            old = logits.log_softmax(-1).gather(-1, tokens)
+            ref = old + .01
+        logp = net(x).log_softmax(-1).gather(-1, tokens)
+        ratio = (logp - old).exp()
+        advantage = torch.randn_like(old)
+        kl = (ref - logp).exp() - (ref - logp) - 1
+        surrogate = torch.minimum(ratio * advantage, ratio.clamp(.8, 1.2) * advantage)
+        loss = (.04 * kl - surrogate).mean()
+        loss.backward()
+        opt.step()
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertFalse(torch.equal(net.weight.detach().cpu(), before))
+
+    @unittest.skipUnless(hasattr(au, "fused_swiglu"), "requires libaurora_train")
+    @patch.dict(os.environ, ACCELERATE_TORCH_DEVICE="aurora")
+    def test_trainer_step(self):
+        try:
+            import accelerate  # noqa: F401
+            from transformers import Qwen3Config, Qwen3ForCausalLM, Trainer, TrainingArguments
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        cfg = Qwen3Config(vocab_size=128, hidden_size=64, intermediate_size=128,
+                          num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+                          head_dim=16, max_position_embeddings=64, use_cache=False)
+        rows = []
+        for length in (12, 14, 10, 11):
+            tokens = torch.randint(1, 128, (16,))
+            mask = torch.arange(16) < length
+            rows.append(dict(input_ids=tokens, attention_mask=mask.long(),
+                             labels=tokens.masked_fill(~mask, -100)))
+        with TemporaryDirectory() as output:
+            args = TrainingArguments(output_dir=output, max_steps=1, per_device_train_batch_size=2,
+                                     report_to="none", save_strategy="no", optim="adamw_torch_fused",
+                                     dataloader_pin_memory=True, disable_tqdm=True)
+            trainer = Trainer(model=Qwen3ForCausalLM(cfg), args=args, train_dataset=rows)
+            self.assertEqual(trainer.args.device.type, "aurora")
+            result = trainer.train()
+            self.assertEqual(result.global_step, 1)
+            self.assertTrue(0 < result.training_loss < float("inf"))
+            self.assertEqual(trainer.model.lm_head.weight.device.type, "aurora")
 
     def test_strict_rejects_fallback(self):
         with self.assertRaisesRegex(RuntimeError, "Aurora strict mode"):

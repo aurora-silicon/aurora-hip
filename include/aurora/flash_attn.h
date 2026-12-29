@@ -32,3 +32,32 @@ extern "C" hipError_t auroraFlashAttentionBackward(
     const float* lse, void* dQ, void* dK, void* dV, hipDataType dtype,
     int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
     float scale, int causal, hipStream_t stream);
+
+// Packed FP16/BF16 training tensors use [totalQ, heads, headDim] for Q and
+// out, [totalKV, kvHeads, headDim] for K and V, and [totalQ, heads] for
+// optional FP32 lse. Device int32[batch+1] offsets start at zero, never
+// decrease and end at the corresponding total. The caller must provide
+// storage for those totals and bound each length by its maxSeqLen argument.
+// Offsets are read on the GPU, including on every graph replay. A zero
+// maximum permits null tensor pointers for that side (offsets still required).
+//
+// Positions are local to each sequence, aligned at the upper left. A
+// negative windowLeft disables windowing. Otherwise query i sees keys
+// [i-windowLeft, i] if causal or [i-windowLeft, i+windowLeft] otherwise.
+// Empty rows have zero output, lse and gradients. The dense training API's
+// head dimensions, grouping, scale and disjoint-write rules apply.
+extern "C" hipError_t auroraFlashAttentionVarlenForward(
+    const void* q, const void* k, const void* v, void* out, float* lse,
+    const int32_t* cuSeqlensQ, const int32_t* cuSeqlensKV,
+    hipDataType dtype, int batch, int heads, int kvHeads,
+    int maxSeqLenQ, int maxSeqLenKV, int headDim,
+    float scale, int causal, int windowLeft, hipStream_t stream);
+
+// Use out and lse from the matching packed forward. Each gradient uses
+// its primal's layout. Neither pass requires device workspace.
+extern "C" hipError_t auroraFlashAttentionVarlenBackward(
+    const void* q, const void* k, const void* v, const void* out, const void* dOut,
+    const float* lse, const int32_t* cuSeqlensQ, const int32_t* cuSeqlensKV,
+    void* dQ, void* dK, void* dV, hipDataType dtype,
+    int batch, int heads, int kvHeads, int maxSeqLenQ, int maxSeqLenKV,
+    int headDim, float scale, int causal, int windowLeft, hipStream_t stream);

@@ -154,7 +154,29 @@ at::Generator &generator() {
     static auto g = at::make_generator<AuroraGeneratorImpl>();
     return g;
 }
+// hipHostFree waits for outstanding DMA before releasing the Vulkan allocation.
+// Thus a DataLoader can drop its last tensor reference immediately after copy_.
+struct PinnedAllocator final : Allocator {
+    DataPtr allocate(size_t n) override {
+        void *p = nullptr;
+        if (n)
+            check(hipHostMalloc(&p, n));
+        return {p, p, [](void *ptr) { hipHostFree(ptr); }, Device(kCPU)};
+    }
+    void copy_data(void *dst, const void *src, size_t n) const override {
+        std::memcpy(dst, src, n);
+    }
+};
 struct Hooks final : at::PrivateUse1HooksInterface {
+    Allocator *getPinnedMemoryAllocator() const override {
+        static PinnedAllocator allocator;
+        return &allocator;
+    }
+    bool isPinnedPtr(const void *p) const override {
+        hipPointerAttribute_t info;
+        return p && hipPointerGetAttributes(&info, p) == hipSuccess &&
+               info.type == hipMemoryTypeHost;
+    }
     bool isBuilt() const override { return true; }
     bool isAvailable() const override { return count() > 0; }
     DeviceIndex deviceCount() const override { return count(); }
@@ -216,12 +238,37 @@ PYBIND11_MODULE(_C, m) {
     static Hooks hooks;
     register_allocator();
     at::RegisterPrivateUse1HooksInterface(&hooks);
-#ifdef AURORA_HAS_TRAIN_LIB
+#if defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA) || defined(AURORA_HAS_MOE) || defined(AURORA_HAS_FLASH_ATTN)
     // Use the dispatcher bindings so the extension needs no libtorch_python linkage.
     auto ops = py::module_::import("torch").attr("ops").attr("torch_aurora");
+#ifdef AURORA_HAS_TRAIN_LIB
     for (auto name : {"fused_rope", "fused_swiglu", "chunked_cross_entropy"})
         m.attr(name) = ops.attr(name);
 #endif
+#ifdef AURORA_HAS_QLORA
+    for (auto name : {"qlora_quantize", "qlora_linear"})
+        m.attr(name) = ops.attr(name);
+#endif
+#ifdef AURORA_HAS_MOE
+    m.attr("adamw_8bit_step") = ops.attr("adamw_8bit_step");
+#endif
+#ifdef AURORA_HAS_FLASH_ATTN
+    m.attr("flash_attn_varlen") = ops.attr("flash_attn_varlen");
+#endif
+#endif
+    // UntypedStorage.to enters the backend's device context during checkpoint
+    // loading. Aurora has one device, so there is no active index to restore.
+    auto backend = py::module_::import("torch_aurora");
+    if (!py::hasattr(backend, "device")) {
+        backend.attr("device") = py::cpp_function([](py::object device) {
+            if (py::isinstance<py::int_>(device)) {
+                TORCH_CHECK(device.cast<int>() == 0, "Invalid Aurora device");
+            } else if (!device.is_none()) {
+                validate(Device(py::str(device).cast<std::string>()));
+            }
+            return py::module_::import("contextlib").attr("nullcontext")();
+        });
+    }
     m.def("device_count", &count);
     m.def(
         "synchronize", [] { check(hipDeviceSynchronize()); }, py::call_guard<py::gil_scoped_release>());
@@ -248,6 +295,25 @@ PYBIND11_MODULE(_C, m) {
         std::lock_guard lock(g.mutex());
         g.set_state(at::from_blob(s.data(), {16}, at::kByte));
     });
+    m.def("mem_get_info", [] {
+        size_t free, total;
+        check(hipMemGetInfo(&free, &total));
+        return py::make_tuple(free, total);
+    });
+    m.def("device_properties", [] {
+        hipDeviceProp_t p{};
+        check(hipGetDeviceProperties(&p, 0));
+        py::dict props;
+        props["name"] = p.name;
+        props["total_memory"] = p.totalGlobalMem;
+        props["multi_processor_count"] = p.multiProcessorCount;
+        props["major"] = p.major;
+        props["minor"] = p.minor;
+        props["warp_size"] = p.warpSize;
+        props["gcn_arch_name"] = p.gcnArchName;
+        return props;
+    });
+    m.def("is_bf16_supported", [] { return true; });
     m.def("memory_stats", &stats);
     m.def("empty_cache", &empty_cache);
     m.def("reset_peak", &reset_peak);

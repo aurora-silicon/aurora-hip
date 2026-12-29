@@ -1,6 +1,8 @@
 // Same-stream reuse follows HIP submission order. Graphs own an extra
 // reference to every captured allocation, including transient workspaces.
 #include <ATen/ATen.h>
+#include <c10/core/CachingDeviceAllocator.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <hip/hip_runtime.h>
 #include <bit>
 #include <unordered_map>
@@ -21,12 +23,54 @@ struct Block {
     std::vector<hipStream_t> users;
 };
 using Pins = std::vector<Block *>;
-struct AuroraCachingAllocator final : c10::Allocator {
+// Accelerate routes cache management through torch.accelerator, which
+// requires this interface even for backends registered via PrivateUse1.
+struct AuroraCachingAllocator final : c10::DeviceAllocator {
     std::mutex mutex;
     std::unordered_map<hipStream_t, std::unordered_map<size_t, Pins>> bins;
     std::unordered_map<hipStream_t, Pins *> captures;
     std::unordered_map<hipStream_t, std::vector<std::unique_ptr<Slab>>> slabs;
-    size_t allocated = 0, reserved = 0, peak = 0, calls = 0, mallocs = 0;
+    c10::CachingDeviceAllocator::DeviceStats counters;
+    size_t calls = 0, mallocs = 0;
+
+    bool initialized() override { return true; }
+    void emptyCache(c10::MempoolId_t id) override {
+        TORCH_CHECK(id == c10::MempoolId_t{}, "Unknown Aurora memory pool");
+        std::lock_guard lock(mutex);
+        purge();
+    }
+    void recordStream(const c10::DataPtr &p, c10::Stream s) override {
+        c10::impl::getDeviceGuardImpl(at::kPrivateUse1)->recordDataPtrOnStream(p, s);
+    }
+    c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex) override {
+        std::lock_guard lock(mutex);
+        auto stats = counters;
+        stats.requested_bytes = stats.allocated_bytes;
+        stats.active_bytes = stats.allocated_bytes;
+        stats.active = stats.allocation;
+        return stats;
+    }
+    void resetAccumulatedStats(c10::DeviceIndex) override {
+        std::lock_guard lock(mutex);
+        counters.allocation[0].reset_accumulated();
+        counters.segment[0].reset_accumulated();
+        counters.allocated_bytes[0].reset_accumulated();
+        counters.reserved_bytes[0].reset_accumulated();
+        counters.num_device_alloc = counters.num_device_free = 0;
+        counters.num_alloc_retries = counters.num_ooms = 0;
+    }
+    void resetPeakStats(c10::DeviceIndex) override {
+        std::lock_guard lock(mutex);
+        counters.allocation[0].reset_peak();
+        counters.segment[0].reset_peak();
+        counters.allocated_bytes[0].reset_peak();
+        counters.reserved_bytes[0].reset_peak();
+    }
+    std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex) override {
+        size_t free, total;
+        check(hipMemGetInfo(&free, &total));
+        return {free, total};
+    }
 
     static size_t round(size_t n) {
         TORCH_CHECK(n <= SIZE_MAX / 2, "Allocation too large");
@@ -53,7 +97,9 @@ struct AuroraCachingAllocator final : c10::Allocator {
                 if (slab->live)
                     return false;
                 check(hipFree(slab->base));
-                reserved -= slab->bytes;
+                counters.reserved_bytes[0].decrease(slab->bytes);
+                counters.segment[0].decrease(1);
+                ++counters.num_device_free;
                 return true;
             });
         }
@@ -78,13 +124,20 @@ struct AuroraCachingAllocator final : c10::Allocator {
             ++mallocs;
             auto rc = hipMalloc(&base, bytes);
             if (rc == hipErrorOutOfMemory && captures.empty()) {
+                ++counters.num_alloc_retries;
                 hipGetLastError();
                 purge();
                 ++mallocs;
                 rc = hipMalloc(&base, bytes);
             }
+            if (rc == hipErrorOutOfMemory) {
+                ++counters.num_ooms;
+                hipGetLastError();
+            }
             check(rc);
-            reserved += bytes;
+            counters.reserved_bytes[0].increase(bytes);
+            counters.segment[0].increase(1);
+            ++counters.num_device_alloc;
             chunks.emplace_back(new Slab{base, bytes});
             slab = chunks.back().get();
         }
@@ -132,8 +185,8 @@ struct AuroraCachingAllocator final : c10::Allocator {
             ++b->refs;
         }
         ++calls;
-        allocated += n;
-        peak = std::max(peak, allocated);
+        counters.allocated_bytes[0].increase(n);
+        counters.allocation[0].increase(1);
         return {b->ptr, b, release, device};
     }
     void copy_data(void *d, const void *p, size_t bytes) const override {
@@ -145,7 +198,8 @@ static auto &pool = *new AuroraCachingAllocator;
 void AuroraCachingAllocator::release(void *context) {
     auto b = static_cast<Block *>(context);
     std::lock_guard lock(pool.mutex);
-    pool.allocated -= b->requested;
+    pool.counters.allocated_bytes[0].decrease(b->requested);
+    pool.counters.allocation[0].decrease(1);
     pool.unref(b);
 }
 void record_stream(const c10::DataPtr &ptr, hipStream_t s) {
@@ -174,20 +228,14 @@ void drop_pool(void *p) {
 }
 std::map<std::string, size_t> stats() {
     std::lock_guard lock(pool.mutex);
-    return {{"allocated_bytes", pool.allocated},
-            {"reserved_bytes", pool.reserved},
-            {"max_allocated_bytes", pool.peak},
+    return {{"allocated_bytes", size_t(pool.counters.allocated_bytes[0].current)},
+            {"reserved_bytes", size_t(pool.counters.reserved_bytes[0].current)},
+            {"max_allocated_bytes", size_t(pool.counters.allocated_bytes[0].peak)},
             {"alloc_calls", pool.calls},
             {"hip_malloc_calls", pool.mallocs}};
 }
-void empty_cache() {
-    std::lock_guard lock(pool.mutex);
-    pool.purge();
-}
-void reset_peak() {
-    std::lock_guard lock(pool.mutex);
-    pool.peak = pool.allocated;
-}
+void empty_cache() { pool.emptyCache({}); }
+void reset_peak() { pool.resetPeakStats(0); }
 void register_allocator() { c10::SetAllocator(at::kPrivateUse1, &pool); }
 void resize_storage(const c10::Storage &storage, size_t n) {
     TORCH_CHECK(storage.resizable(), "Storage is not resizable");

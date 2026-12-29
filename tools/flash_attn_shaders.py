@@ -3,6 +3,7 @@
 # Independent implementation inspired by Tri Dao's FlashAttention-2, algorithm 1
 # (Dao-AILab/flash-attention, MIT), and ggml-org/llama.cpp's Vulkan
 # ggml-vulkan/vulkan-shaders/flash_attn_cm2.comp (MIT).
+from itertools import product
 import struct
 import subprocess
 import sys
@@ -54,17 +55,29 @@ uint narrow(float x) {
 #endif
 layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
 layout(push_constant) uniform Params {
+#if VARLEN
+    uint maxQ, maxKV, groupSize, causal;
+#else
     uint nq, nk, groupSize, causal;
+#endif
     float scale;
+#if VARLEN
+    uint heads, kvHeads, saveLse, window;
+#else
     uint tiles, total, saveLse;
+#endif
     uint q0, k0, v0, o0, l0;
 #if BACKWARD
-    uint do0, grad0, dv0;
+    uint do0, grad0;
+#if KV
+    uint dv0;
+#endif
+#endif
+#if VARLEN
+    uint cq0, ck0;
 #endif
 };
-"""
 
-FORWARD = r"""
 #if SG
 #define Input uvec4
 #else
@@ -73,9 +86,121 @@ FORWARD = r"""
 layout(binding=0) readonly buffer Queries { Input q[]; };
 layout(binding=1) readonly buffer Keys { Input k[]; };
 layout(binding=2) readonly buffer Values { Input v[]; };
+#if BACKWARD
+layout(binding=3) readonly buffer Output { Input o[]; };
+layout(binding=4) readonly buffer Norm { float lse[]; };
+layout(binding=5) readonly buffer DOutput { Input dout[]; };
+layout(binding=6) writeonly buffer Gradient { Storage grad[]; };
+#if KV
+layout(binding=7) writeonly buffer DValues { Storage dv[]; };
+#endif
+
+#else
 layout(binding=3) writeonly buffer Output { Storage o[]; };
 layout(binding=4) writeonly buffer Norm { float lse[]; };
+#endif
+
+#if VARLEN
+#define CU (5 + BACKWARD * 2 + KV)
+layout(binding=CU) readonly buffer QOffsets { uint cuQ[]; };
+layout(binding=CU+1) readonly buffer KVOffsets { uint cuKV[]; };
+uint nq, nk;
+#define QSTEP heads
+#define KSTEP kvHeads
+#define HSTEP 1u
+#else
+#define QSTEP 1u
+#define KSTEP 1u
+#define HSTEP nq
+#endif
+
+// Base addresses count head rows. Dense heads contain contiguous sequences,
+// while consecutive packed tokens are separated by all heads of that tensor.
+bool locate(out uint first, out uint qHead, out uint kHead) {
+#if VARLEN
+    uint b = gl_WorkGroupID.y, head = gl_WorkGroupID.z;
+    uint qs = cuQ[cq0+b], qe = cuQ[cq0+b+1];
+    uint ks = cuKV[ck0+b], ke = cuKV[ck0+b+1];
+    nq = qe - qs;
+    nk = ke - ks;
+    first = gl_WorkGroupID.x * BQ;
+    if (first >= (KV != 0 ? nk : nq)) return false;
+    if (qs > qe || ks > ke || nq > maxQ || nk > maxKV) return false;
+    // Device offsets may change between graph launches. Check before
+    // multiplying by the strides so even a bad prefix cannot wrap.
+#if SG
+#define WIDTH_IN (D/8)
+#else
+#define WIDTH_IN D
+#endif
+    if (qe > (q.length()-q0)/WIDTH_IN/heads ||
+        ke > (k.length()-k0)/WIDTH_IN/kvHeads ||
+        ke > (v.length()-v0)/WIDTH_IN/kvHeads ||
+        (saveLse != 0 && qe > (lse.length()-l0)/heads)) return false;
+#if BACKWARD
+    if (qe > (o.length()-o0)/WIDTH_IN/heads ||
+        qe > (dout.length()-do0)/WIDTH_IN/heads) return false;
+#if KV
+    if (ke > (grad.length()-grad0)/D/kvHeads || ke > (dv.length()-dv0)/D/kvHeads) return false;
+#else
+    if (qe > (grad.length()-grad0)/D/heads) return false;
+#endif
+#else
+    if (qe > (o.length()-o0)/D/heads) return false;
+#endif
+    qHead = qs * heads + (KV != 0 ? head * groupSize : head);
+    kHead = ks * kvHeads + (KV != 0 ? head : head / groupSize);
+#else
+    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (index >= total) return false;
+    uint head = index / tiles;
+    first = (index % tiles) * BQ;
+    qHead = (KV != 0 ? head * groupSize : head) * nq;
+    kHead = (KV != 0 ? head : head / groupSize) * nk;
+#endif
+    return true;
+}
+
+// Transposing the mask for dKV swaps the left and right radii. Stream
+// from the first visible token, including for unaligned window sizes.
+uint lower(uint pos) {
+#if VARLEN
+    uint radius = KV != 0 && causal != 0 ? 0 : window;
+    return pos - min(pos, radius);
+#else
+    return KV != 0 && causal != 0 ? pos : 0;
+#endif
+}
+uint upper(uint pos) {
+#if VARLEN
+    uint radius = KV == 0 && causal != 0 ? 0 : window;
+    return min(KV != 0 ? nq : nk, pos + radius);
+#else
+    return KV != 0 ? nq : causal != 0 ? min(nk, pos) : nk;
+#endif
+}
+"""
+
+FORWARD = r"""
 const float masked = -3.40282346e38;
+bool interior(uint first, uint j) {
+#if VARLEN
+    return j >= lower(first + BQ - 1) && j + BK <= upper(first + 1);
+#else
+    return false; // Dense rows only need a single upper-bound comparison.
+#endif
+}
+float weight(float score, float peak) {
+#if VARLEN
+    // A row may not see a key until a later tile, or at all.
+    if (score == masked) return 0;
+#endif
+#if SG
+    return exp2((score - peak) * 1.44269504089);
+#else
+    return exp(score - peak);
+#endif
+}
 """
 
 COOP = r"""
@@ -84,13 +209,20 @@ COOP = r"""
 #define NT (SG * (BQ / 16))
 #define PARTS (BK * (D/8) / NT)
 
-// Q becomes register resident before K and V take turns using its storage.
+// Q becomes register resident before K and V reuse its storage.
 // Each subgroup owns all the output columns for 16 query rows.
 // The 8-half pad spreads matrix loads over shared-memory banks. V is
 // staged transposed, so both operands of P*V have contiguous inner axes.
 #define STRIDE (D + 8)
 #define VSTRIDE (BK + 8)
-shared T tile[max(BQ * STRIDE, D * VSTRIDE)];
+// SG32 at D<=128 fits K and transposed V side by side. They can be
+// published together, leaving only subgroup-local scratch dependencies.
+#if SG == 32 && D <= 128
+#define VBASE (BK * STRIDE)
+#else
+#define VBASE 0
+#endif
+shared T tile[max(BQ * STRIDE, VBASE + D * VSTRIDE)];
 shared float scratch[BQ * BK];
 shared T prob[BQ * (BK+8)];
 shared float rebase[BQ];
@@ -105,9 +237,17 @@ void stage(uint i, uvec4 data, bool transpose) {
 #endif
         for (int m = 0; m < 2; ++m) {
             uint col = x + 2*b + m;
-            tile[transpose ? col * VSTRIDE + y : y * STRIDE + col] = T(pair[m]);
+            tile[transpose ? VBASE + col * VSTRIDE + y : y * STRIDE + col] = T(pair[m]);
         }
     }
+}
+
+uint kvIndex(uint head, uint j, uint i) {
+#if VARLEN
+    return (head + min(j + i/(D/8), nk-1) * KSTEP) * (D/8) + i%(D/8);
+#else
+    return head * (D/8) + min(j * (D/8) + i, nk * (D/8) - 1);
+#endif
 }
 
 void main() {
@@ -115,16 +255,13 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint r = gl_SubgroupID * 16;
     uint row = r + lane % 16;
-    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (index >= total) return;
-    uint head = index / tiles;
-    uint first = (index % tiles) * BQ;
-    uint qbase = (head * nq + first) * D;
-    uint kvbase = (head / groupSize) * nk * (D / 8);
-    uint end = causal != 0 ? min(nk, first + BQ) : nk;
-    uint limit = causal != 0 ? min(nk, first + row + 1) : nk;
+    uint first, qHead, kHead;
+    if (!locate(first, qHead, kHead)) return;
+    uint qbase = (qHead + first * QSTEP) * D;
+    uint begin = lower(first), end = upper(min(nq, first + BQ));
+    uint left = lower(first + row), limit = upper(first + row + 1);
     for (uint i = t; i < BQ * (D/8); i += NT)
-        stage(i, q[q0 + qbase/8 + min(i, (nq-first)*(D/8)-1)], false);
+        stage(i, q[q0 + qbase/8 + min(i/(D/8), nq-first-1)*QSTEP*(D/8) + i%(D/8)], false);
     barrier();
 
     A query[D/16];
@@ -134,18 +271,19 @@ void main() {
         result[d] = C(0.0);
     }
     float peak = masked, mass = 0;
-    // Prefetch V during Q*K and the next K during softmax and P*V.
-    // Clamp speculative and padded reads to a valid vector of this head.
-    // Only valid queries are stored, and invalid keys get zero probability.
     uvec4 vk[PARTS], vv[PARTS];
-    uint last = nk * (D/8) - 1;
-    for (int i = 0; i < PARTS; ++i)
-        vk[i] = k[k0 + kvbase + min(t + i*NT, last)];
-    for (uint j = 0; j < end; j += BK) {
+    if (begin < end)
+        for (int i = 0; i < PARTS; ++i)
+            vk[i] = k[k0 + kvIndex(kHead, begin, t + i*NT)];
+    for (uint j = begin; j < end; j += BK) {
+        bool full = interior(first, j);
         barrier();
         for (int i = 0; i < PARTS; ++i) {
             stage(t + i*NT, vk[i], false);
-            vv[i] = v[v0 + kvbase + min(j * (D/8) + t + i*NT, last)];
+            vv[i] = v[v0 + kvIndex(kHead, j, t + i*NT)];
+#if VBASE
+            stage(t + i*NT, vv[i], true);
+#endif
         }
         barrier();
         C scores[BK/16];
@@ -159,12 +297,19 @@ void main() {
         }
         for (int b = 0; b < BK/16; ++b)
             coopMatStore(scores[b], scratch, r * BK + b * 256, 16, COL);
+#if VBASE
+        subgroupBarrier();
+#else
         barrier();
-
-        for (int i = 0; i < PARTS; ++i) {
+        for (int i = 0; i < PARTS; ++i)
             stage(t + i*NT, vv[i], true);
-            vk[i] = k[k0 + kvbase + min((j+BK) * (D/8) + t + i*NT, last)];
-        }
+#endif
+        // Dense heads can prefetch unconditionally with the clamped index.
+#if VARLEN
+        if (j + BK < end)
+#endif
+            for (int i = 0; i < PARTS; ++i)
+                vk[i] = k[k0 + kvIndex(kHead, j + BK, t + i*NT)];
 
         // Transposed scores give consecutive lanes consecutive addresses.
         // A row spans 2 or 4 lanes, independent of matrix fragment layout.
@@ -173,7 +318,7 @@ void main() {
         for (int i = 0; i < COUNT; ++i) {
             uint col = i * LANES + lane / 16;
             float s = scratch[r * BK + lane + i * SG];
-            weights[i] = j + col < limit ? s * scale : masked;
+            weights[i] = full || (j + col >= left && j + col < limit) ? s * scale : masked;
             top = max(top, weights[i]);
         }
         for (uint delta = 16; delta < SG; delta *= 2)
@@ -182,7 +327,7 @@ void main() {
         peak = top;
         float sum = 0;
         for (int i = 0; i < COUNT; ++i) {
-            float p = exp2((weights[i] - top) * 1.44269504089);
+            float p = weight(weights[i], top);
             sum += p;
             prob[row * (BK+8) + i * LANES + lane / 16] = T(p);
         }
@@ -190,7 +335,11 @@ void main() {
             sum += subgroupShuffleXor(sum, delta);
         mass = mass * correction + sum;
         if (lane < 16) rebase[row] = correction;
+#if VBASE
+        subgroupBarrier();
+#else
         barrier();
+#endif
 
         // A zero column stride broadcasts the 16 row factors to every
         // column without assuming a vendor-specific lane-to-row mapping.
@@ -204,7 +353,7 @@ void main() {
             coopMatLoad(p, prob, r * (BK+8) + b * 16, BK+8, ROW);
             for (int d = 0; d < D/16; ++d) {
                 B values;
-                coopMatLoad(values, tile, d * 16 * VSTRIDE + b * 16, VSTRIDE, COL);
+                coopMatLoad(values, tile, VBASE + d * 16 * VSTRIDE + b * 16, VSTRIDE, COL);
                 result[d] = coopMatMulAdd(p, values, result[d]);
             }
         }
@@ -213,9 +362,9 @@ void main() {
     // Reuse the score space in BK-column slices for the bounded epilogue.
     subgroupBarrier();
     if (lane < 16) {
-        rebase[row] = 1.0 / mass;
+        rebase[row] = mass > 0 ? 1.0 / mass : 0;
         if (saveLse != 0 && first + row < nq)
-            lse[l0 + head * nq + first + row] = peak + log(mass);
+            lse[l0 + qHead + (first + row) * QSTEP] = mass > 0 ? peak + log(mass) : 0;
     }
     subgroupBarrier();
     for (int base = 0; base < D; base += BK) {
@@ -225,7 +374,7 @@ void main() {
         for (uint i = lane; i < 16 * BK; i += SG) {
             uint y = r + i / BK;
             if (first + y < nq)
-                o[o0 + qbase + y * D + base + i % BK] =
+                o[o0 + qbase + y * QSTEP * D + base + i % BK] =
                     WRITE(scratch[r * BK + i] * rebase[y]);
         }
         subgroupBarrier();
@@ -243,26 +392,24 @@ shared float score[BQ * BK];
 void main() {
     uint t = gl_LocalInvocationIndex;
     uint row = t / 8, lane = t % 8;
-    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (index >= total) return;
-    uint head = index / tiles;
-    uint first = (index % tiles) * BQ;
-    uint qbase = (head * nq + first) * D;
-    uint kvbase = (head / groupSize) * nk * D;
-    uint end = causal != 0 ? min(nk, first + BQ) : nk;
-    uint limit = causal != 0 ? min(nk, first + row + 1) : nk;
+    uint first, qHead, kHead;
+    if (!locate(first, qHead, kHead)) return;
+    uint qbase = (qHead + first * QSTEP) * D;
+    uint begin = lower(first), end = upper(min(nq, first + BQ));
+    uint left = lower(first + row), limit = upper(first + row + 1);
     for (uint i = t; i < BQ * (D/4); i += NT) {
-        uint x = q0 + qbase + i * 4;
+        uint x = q0 + qbase + i/(D/4)*QSTEP*D + i%(D/4)*4;
         qt[i] = first + i / (D/4) < nq ?
             LOAD4(q, x) : Vec(0);
     }
     vec4 acc[D/32];
     for (int d = 0; d < D/32; ++d) acc[d] = vec4(0);
     float peak = masked, mass = 0;
-    for (uint j = 0; j < end; j += BK) {
+    for (uint j = begin; j < end; j += BK) {
+        bool full = interior(first, j);
         for (uint i = t; i < BK * (D/4); i += NT) {
-            uint x = k0 + kvbase + j * D + i * 4;
-            uint y = v0 + kvbase + j * D + i * 4;
+            uint pos = (kHead + (j + i/(D/4))*KSTEP)*D + i%(D/4)*4;
+            uint x = k0 + pos, y = v0 + pos;
             bool valid = j + i / (D/4) < nk;
             kt[i] = valid ? LOAD4(k, x) : Vec(0);
             vt[i] = valid ? LOAD4(v, y) : Vec(0);
@@ -276,9 +423,9 @@ void main() {
             s.y += dot(x, vec4(kt[(lane+8) * (D/4) + d]));
 #endif
         }
-        score[row*BK + lane] = j+lane < limit ? s.x * scale : masked;
+        score[row*BK + lane] = full || (j+lane >= left && j+lane < limit) ? s.x * scale : masked;
 #if BK == 16
-        score[row*BK + lane+8] = j+lane+8 < limit ? s.y * scale : masked;
+        score[row*BK + lane+8] = full || (j+lane+8 >= left && j+lane+8 < limit) ? s.y * scale : masked;
 #endif
         barrier();
         float top = peak;
@@ -288,7 +435,7 @@ void main() {
         peak = top;
         for (int d = 0; d < D/32; ++d) acc[d] *= correction;
         for (int i = 0; i < BK; ++i) {
-            float p = exp(score[row*BK + i] - peak);
+            float p = weight(score[row*BK + i], peak);
             mass += p;
             for (int d = 0; d < D/32; ++d)
                 acc[d] += p * vec4(vt[i * (D/4) + d * 8 + lane]);
@@ -296,38 +443,31 @@ void main() {
         barrier();
     }
     if (saveLse != 0 && lane == 0 && first + row < nq)
-        lse[l0 + head * nq + first + row] = peak + log(mass);
+        lse[l0 + qHead + (first + row) * QSTEP] = mass > 0 ? peak + log(mass) : 0;
     if (first + row < nq)
         for (int d = 0; d < D/32; ++d)
             for (int i = 0; i < 4; ++i)
-                o[o0 + qbase + row * D + 32*d + 4*lane + i] = WRITE(acc[d][i]/mass);
+                o[o0 + qbase + row * QSTEP * D + 32*d + 4*lane + i] = WRITE(mass > 0 ? acc[d][i]/mass : 0);
 }
 """
 
 
 BACKWARD = r"""
+// At D=64 a single SG32 subgroup owns every shared array. There is
+// no other subgroup to rendezvous with, including during the reduction.
+#if SG == 32 && D == 64
+#define tileBarrier subgroupBarrier
+#else
+#define tileBarrier barrier
+#endif
+
 // Rows always index the owned gradient. For dKV the score tile is K*Q^T
 // and dP is V*dO^T. For dQ they are Q*K^T and dO*V^T. This way the
 // gradient products can use the same row-major layout in both passes.
 #if SG
-#define Input uvec4
-#else
-#define Input Storage
-#endif
-layout(binding=0) readonly buffer Queries { Input q[]; };
-layout(binding=1) readonly buffer Keys { Input k[]; };
-layout(binding=2) readonly buffer Values { Input v[]; };
-layout(binding=3) readonly buffer Output { Input o[]; };
-layout(binding=4) readonly buffer Norm { float lse[]; };
-layout(binding=5) readonly buffer DOutput { Input dout[]; };
-layout(binding=6) writeonly buffer Gradient { Storage grad[]; };
-#if KV
-layout(binding=7) writeonly buffer DValues { Storage dv[]; };
-#endif
-
-#if SG
-// Each subgroup owns 64 output columns. Split the inner dimension
-// identically for the two dot products to bound accumulator pressure.
+// Split the two inner products over the same 64 columns as the output.
+// A 32-column split at D=128 pushed SG32 dKV past 16 KiB per group
+// and slowed the RX 7900 XTX wave32 control.
 #define PARTS (D/64)
 #define NT (SG * PARTS)
 // Offset adjacent rows by one vector to spread matrix loads across banks.
@@ -361,8 +501,8 @@ shared Weight prob[BQ * BQ];
 shared float partial[NT], delta[BQ], norm[BQ];
 
 #if SG
-// One lane owns the same two (SG64) or four (SG32) eight-half
-// vectors in every tile. Keep the next tile in registers while its
+// One lane owns two (SG64) or four (SG32) eight-half vectors
+// in every tile. Keep the next tile in registers while its
 // predecessor uses the padded shared arrays in both orientations.
 #define LANES (NT/BQ)
 #define NVECS (D/8/LANES)
@@ -382,7 +522,7 @@ vec4 expand(uvec2 v) {
 
 Tile fetch(uint base, uint count, bool query) {
     uint t = gl_LocalInvocationIndex;
-    uint row = base + min(t / LANES, count-1);
+    uint row = base + min(t / LANES, count-1) * (query ? QSTEP : KSTEP);
     Tile data;
     data.sum = 0;
     data.logSumExp = query ? lse[l0 + row] : 0;
@@ -411,7 +551,7 @@ void stage(Tile data, bool query) {
         partial[t] = data.sum;
         if (lane == 0) norm[r] = data.logSumExp;
     }
-    barrier();
+    tileBarrier();
     // Publish delta at the next existing barrier (after the fixed
     // operands or the matrix products), before any weights read it.
     if (query && t < BQ) {
@@ -428,7 +568,7 @@ void stage(uint base, uint count, bool query) {
     float sum = 0;
     uint r = t / (NT/BQ);
     uint lane = t % (NT/BQ);
-    uint row = base + min(r, count-1);
+    uint row = base + min(r, count-1) * (query ? QSTEP : KSTEP);
     if (query && lane == 0) norm[r] = lse[l0 + row];
     for (uint c = lane; c < WIDTH; c += NT/BQ) {
         uint i = row * D + c * 4;
@@ -439,28 +579,30 @@ void stage(uint base, uint count, bool query) {
     }
     if (query) {
         partial[t] = sum;
-        barrier();
+        tileBarrier();
         if (t < BQ) {
             float totalDot = 0;
             for (int i = 0; i < NT/BQ; ++i) totalDot += partial[t*(NT/BQ)+i];
             delta[t] = totalDot;
         }
     }
-    barrier();
+    tileBarrier();
 }
 #endif
 
 void weights(uint i, uint first, uint j, float score, float dp) {
 #if KV
-    uint r = i % BQ, qi = j + r, ki = first + i / BQ;
+    uint r = i % BQ;
 #else
-    uint r = i / BQ, qi = first + r, ki = j + i % BQ;
+    uint r = i / BQ;
 #endif
-    // Only a partial streamed tile or the causal diagonal needs masking.
-    // Out-of-range owned rows are discarded in the epilogue.
-    bool edge = j + BQ > (KV != 0 ? nq : nk) || (causal != 0 && j == first);
+    // The lower and upper bounds are monotone across the owned rows.
+    bool edge = j < lower(first + BQ - 1) || j + BQ > upper(first + 1);
     float p = exp(score * scale - norm[r]);
-    if (edge && (qi >= nq || ki >= nk || (causal != 0 && ki > qi))) p = 0;
+    if (edge) {
+        uint owned = first + i / BQ, streamed = j + i % BQ;
+        if (streamed < lower(owned) || streamed >= upper(owned + 1)) p = 0;
+    }
     ds[i] = Weight(p * (dp - delta[r]));
 #if KV
     prob[i] = Weight(p);
@@ -469,17 +611,15 @@ void weights(uint i, uint first, uint j, float score, float dp) {
 
 void main() {
     uint t = gl_LocalInvocationIndex;
-    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (index >= total) return;
-    uint head = index / tiles, first = (index % tiles) * BQ;
+    uint first, qHead, kHead;
+    if (!locate(first, qHead, kHead)) return;
+    uint begin = lower(first), end = upper(min(KV != 0 ? nk : nq, first + BQ));
 #if KV
-    uint base = head * nk + first, count = nk - first;
-    uint begin = causal != 0 ? first : 0, end = nq;
-    uint src = head * groupSize * nq, groups = groupSize;
+    uint base = kHead + first * KSTEP, count = nk - first;
+    uint src = qHead, groups = groupSize, stepIn = QSTEP, stepOut = KSTEP;
 #else
-    uint base = head * nq + first, count = nq - first;
-    uint begin = 0, end = causal != 0 ? min(nk, first + BQ) : nk;
-    uint src = (head / groupSize) * nk, groups = 1;
+    uint base = qHead + first * QSTEP, count = nq - first;
+    uint src = kHead, groups = 1, stepIn = KSTEP, stepOut = QSTEP;
 #endif
 #if SG
     stage(fetch(base, count, KV == 0), KV == 0);
@@ -509,15 +649,15 @@ void main() {
     for (uint g = 0; g < groups; ++g) {
 #if SG
         if (begin >= end) break;
-        uint start = src + g*nq;
-        Tile next = fetch(start + begin, end - begin, KV != 0);
+        uint start = src + g*HSTEP;
+        Tile next = fetch(start + begin*stepIn, end - begin, KV != 0);
 #endif
         for (uint j = begin; j < end; j += BQ) {
-            barrier();
+            tileBarrier();
 #if SG
             stage(next, KV != 0);
             if (j + BQ < end)
-                next = fetch(start + j + BQ, end - j - BQ, KV != 0);
+                next = fetch(start + (j + BQ)*stepIn, end - j - BQ, KV != 0);
             C s = C(0.0), dp = C(0.0);
             for (int h = 0; h < 4; ++h) {
                 B u, w;
@@ -528,7 +668,7 @@ void main() {
             }
             coopMatStore(s, scores, slot, 16, ROW);
             coopMatStore(dp, dots, slot, 16, ROW);
-            barrier();
+            tileBarrier();
             for (uint i = t; i < 256; i += NT) {
                 float score = 0, dotp = 0;
                 for (int b = 0; b < PARTS; ++b) {
@@ -537,7 +677,7 @@ void main() {
                 }
                 weights(i, first, j, score, dotp);
             }
-            barrier();
+            tileBarrier();
             A deriv;
             coopMatLoad(deriv, ds, 0, 16, ROW);
 #if KV
@@ -555,14 +695,14 @@ void main() {
 #endif
             }
 #else
-            stage(src + g*nq + j, end - j, KV != 0);
+            stage(src + g*HSTEP + j*stepIn, end - j, KV != 0);
             float s = 0, dp = 0;
             for (int h = 0; h < WIDTH; ++h) {
                 s += dot(expand(fixedX[row*WIDTH+h]), expand(x[lane*WIDTH+h]));
                 dp += dot(expand(fixedY[row*WIDTH+h]), expand(y[lane*WIDTH+h]));
             }
             weights(t, first, j, s, dp);
-            barrier();
+            tileBarrier();
             for (int i = 0; i < BQ; ++i) {
                 for (int h = 0; h < D/32; ++h) {
                     acc[h] += ds[row*BQ+i] * expand(x[i*WIDTH+h*8+lane]);
@@ -576,7 +716,7 @@ void main() {
     }
 #if SG
     // Reuse the two partial product buffers for FP32 accumulator stores.
-    barrier();
+    tileBarrier();
     for (int h = 0; h < 4; ++h) {
         coopMatStore(acc[h], scores, slot, 16, ROW);
 #if KV
@@ -585,7 +725,7 @@ void main() {
         subgroupBarrier();
         for (uint i = gl_SubgroupInvocationID; i < 256; i += SG) {
             if (i/16 >= count) continue;
-            uint pos = (base + i/16) * D + col + h*16 + i%16;
+            uint pos = (base + i/16 * stepOut) * D + col + h*16 + i%16;
             grad[grad0+pos] = WRITE(scores[slot+i] * scale);
 #if KV
             dv[dv0+pos] = WRITE(dots[slot+i]);
@@ -597,7 +737,7 @@ void main() {
     if (row >= count) return;
     for (int h = 0; h < D/32; ++h) {
         for (int i = 0; i < 4; ++i) {
-            uint pos = (base + row) * D + h*32 + lane*4 + i;
+            uint pos = (base + row * stepOut) * D + h*32 + lane*4 + i;
             grad[grad0+pos] = WRITE(acc[h][i] * scale);
 #if KV
             dv[dv0+pos] = WRITE(val[h][i]);
@@ -622,13 +762,38 @@ def shader(d, sg, bf, mode):
     if sg:
         bq, bk = (32 if d == 256 else 64), 32
         threads = sg * (bq // 16)
-        tile = max(bq * (d + 8), d * (bk + 8)) * 2
+        vbase = bk * (d + 8) if sg == 32 and d <= 128 else 0
+        tile = max(bq * (d + 8), vbase + d * (bk + 8)) * 2
         shared = tile + bq * (bk * 4 + (bk + 8) * 2 + 4)
     else:
         bq = bk = 8 if bf and d == 256 else 16
         threads = bq * 8
         shared = (bq + 2*bk) * d * (4 if bf else 2) + bq * bk * 4
     return FORWARD + (COOP if sg else PORTABLE), bq, bk, threads, shared
+
+
+def workgroup_bytes(binary):
+    """Reflect the fixed scalar/vector arrays that survived optimization."""
+    words = struct.unpack(f'<{len(binary)//4}I', binary)
+    sizes, constants = {}, {}
+    total, pos = 0, 5  # Skip the SPIR-V module header.
+    while pos < len(words):
+        size, op = divmod(words[pos], 65536)
+        args = words[pos+1:pos+size]
+        if op in (21, 22):  # OpTypeInt, OpTypeFloat
+            sizes[args[0]] = args[1] // 8
+        elif op == 23:  # OpTypeVector
+            sizes[args[0]] = sizes[args[1]] * args[2]
+        elif op == 43:  # OpConstant
+            constants[args[1]] = args[2]
+        elif op == 28 and args[1] in sizes and args[2] in constants:  # OpTypeArray
+            sizes[args[0]] = sizes[args[1]] * constants[args[2]]
+        elif op == 32 and args[1] == 4:  # OpTypePointer Workgroup
+            sizes[args[0]] = sizes[args[2]]
+        elif op == 59 and args[2] == 4:  # OpVariable Workgroup
+            total += sizes[args[0]]
+        pos += size
+    return total
 
 
 def main():
@@ -639,29 +804,32 @@ def main():
              "#include <cstdint>", "#include <cstddef>", "namespace aurora::flash_spv {",
              "struct Shader { const uint32_t* words; size_t bytes, shared; unsigned rows, threads; };"]
     tables = []
-    for mode in ('fwd', 'dkv', 'dq'):
+    for prefix, mode in product(('', 'var_'), ('fwd', 'dkv', 'dq')):
         entries = []
         for bf in (0, 1):
             for d in (64, 128, 256):
                 for sg in (0, 32, 64):
                     source, bq, bk, threads, shared = shader(d, sg, bf, mode)
-                    name = f'{mode}_bf{bf}_d{d}_sg{sg}'
+                    name = f'{prefix}{mode}_bf{bf}_d{d}_sg{sg}'
                     if shared > 32768:
                         sys.exit(f"{name} uses {shared} bytes of shared memory")
                     env = 'vulkan1.2' if sg else 'vulkan1.1'
                     cmd = [glslc, '-fshader-stage=compute', f'--target-env={env}', '-O',
                            f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
                            f'-DBACKWARD={int(mode != "fwd")}', f'-DKV={int(mode == "dkv")}',
-                           '-o', '-', '-']
+                           f'-DVARLEN={int(bool(prefix))}', '-o', '-', '-']
                     binary = subprocess.check_output(cmd, input=(HEADER + source).encode())
                     subprocess.run(['spirv-val', '--target-env', env, '-'], input=binary, check=True)
+                    reflected = workgroup_bytes(binary)
+                    if reflected != shared:
+                        sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
                     words = [f'0x{x:08x}' for x, in struct.iter_unpack('<I', binary)]
                     lines.append(f'static constexpr uint32_t {name}[] = {{')
                     for start in range(0, len(words), 8):
                         lines.append('    ' + ', '.join(words[start:start+8]) + ',')
                     lines.append('};')
                     entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
-        tables += [f'static constexpr Shader {mode}[] = {{', *entries, '};']
+        tables += [f'static constexpr Shader {prefix}{mode}[] = {{', *entries, '};']
     lines.extend(tables)
     lines.append('} // namespace aurora::flash_spv\n')
     text = '\n'.join(lines)

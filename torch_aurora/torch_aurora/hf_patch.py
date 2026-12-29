@@ -1,0 +1,566 @@
+"""Liger-Kernel-style 1-line HuggingFace ``transformers`` accelerator for Aurora HIP.
+
+Calling ``torch_aurora.patch_hf(model)`` replaces unfused Python hot paths in
+upstream HuggingFace causal language models (``Qwen3ForCausalLM``,
+``Qwen2ForCausalLM``, ``LlamaForCausalLM``, ``MistralForCausalLM``, both raw
+and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
+
+1. ``RMSNorm`` -> ``F.rms_norm`` (dispatches ``auroraRmsNormForward/Backward``
+   without HF's intermediate FP32 upcast).
+2. ``SwiGLU`` MLP -> ``torch_aurora.fused_swiglu`` (dispatches
+   ``auroraSwigluForward/Backward``).
+3. ``RoPE`` (``apply_rotary_pos_emb``) -> ``torch_aurora.fused_rope``
+   (dispatches ``auroraRopeForward/Backward`` without ``rotate_half`` / ``cat``).
+4. Causal LM loss -> ``torch_aurora.chunked_cross_entropy`` (computes shifted
+   LM-head cross-entropy in token chunks without materializing ``[B*S, V]``
+   logits when ``labels is not None``).
+
+Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
+module method and modeling-module function.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import sys
+import types
+from typing import Any
+import weakref
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_RMS_NORM_CLASSES: frozenset[str] = frozenset(
+    {"Qwen3RMSNorm", "Qwen2RMSNorm", "LlamaRMSNorm", "MistralRMSNorm"}
+)
+_MLP_CLASSES: frozenset[str] = frozenset(
+    {"Qwen3MLP", "Qwen2MLP", "LlamaMLP", "MistralMLP"}
+)
+_ATTN_CLASSES: frozenset[str] = frozenset(
+    {
+        "Qwen3Attention",
+        "Qwen2Attention",
+        "LlamaAttention",
+        "MistralAttention",
+        "Qwen3SdpaAttention",
+        "Qwen2SdpaAttention",
+        "LlamaSdpaAttention",
+        "MistralSdpaAttention",
+    }
+)
+_CAUSAL_LM_CLASSES: frozenset[str] = frozenset(
+    {
+        "Qwen3ForCausalLM",
+        "Qwen2ForCausalLM",
+        "LlamaForCausalLM",
+        "MistralForCausalLM",
+    }
+)
+
+_FP_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_PATCH_RECORD_ATTR = "_torch_aurora_hf_patch_record"
+
+
+@dataclass
+class _RopeModulePatch:
+    module: types.ModuleType
+    orig_fn: Any
+    patched_fn: Any
+    owners: weakref.WeakSet[nn.Module] = field(default_factory=weakref.WeakSet)
+
+
+@dataclass
+class _ModelPatchRecord:
+    rms_norm_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
+    swiglu_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
+    rope_modules: list[types.ModuleType] = field(default_factory=list)
+    causal_lm_restore: tuple[nn.Module, bool, Any] | None = None
+    summary: dict[str, Any] = field(default_factory=dict)
+
+
+# Module-level registry for patched `apply_rotary_pos_emb` functions so
+# multiple models sharing a transformers modeling module cooperate cleanly.
+_ROPE_PATCHES: dict[int, _RopeModulePatch] = {}
+
+
+def _get_torch_aurora_op(name: str):
+    ta = sys.modules.get("torch_aurora")
+    if ta is not None and hasattr(ta, name):
+        return getattr(ta, name)
+    ta_ns = getattr(torch, "aurora", None)
+    if ta_ns is not None and hasattr(ta_ns, name):
+        return getattr(ta_ns, name)
+    return None
+
+
+def _unwrap_causal_lm(model: nn.Module) -> nn.Module:
+    """Unwrap ``peft.PeftModel``, ``LoraModel``, or DDP/compile wrappers."""
+    cur: nn.Module = model
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        # 1. PEFT PeftModel exposes get_base_model() directly to the underlying CausalLM.
+        get_base = getattr(cur, "get_base_model", None)
+        if callable(get_base):
+            try:
+                base = get_base()
+                if isinstance(base, nn.Module) and base is not cur:
+                    cur = base
+                    continue
+            except Exception:
+                pass
+        # 2. Check direct submodules (`_modules`) to avoid PeftModel.__getattr__ delegation.
+        mods = getattr(cur, "_modules", {})
+        unwrapped = False
+        for attr in ("base_model", "module", "_orig_mod"):
+            nxt = mods.get(attr)
+            if isinstance(nxt, nn.Module) and nxt is not cur:
+                cur = nxt
+                unwrapped = True
+                break
+        if unwrapped:
+            continue
+        # 3. Direct CausalLM match (both `model` and `lm_head` are direct submodules).
+        if "model" in mods and "lm_head" in mods:
+            return cur
+        # 4. PEFT LoraModel wraps the CausalLM as direct child `.model` without `.lm_head`.
+        nxt = mods.get("model")
+        if isinstance(nxt, nn.Module) and nxt is not cur:
+            nxt_mods = getattr(nxt, "_modules", {})
+            if "model" in nxt_mods and "lm_head" in nxt_mods:
+                cur = nxt
+                continue
+        break
+    return cur
+
+
+def _is_silu_activation(act_fn: Any) -> bool:
+    if act_fn is F.silu:
+        return True
+    if isinstance(act_fn, nn.SiLU):
+        return True
+    cls_name = type(act_fn).__name__
+    return cls_name in ("SiLU", "SiLUActivation")
+
+
+def _patch_rms_norm_module(mod: nn.Module) -> tuple[nn.Module, bool, Any]:
+    had_instance_fwd = "forward" in mod.__dict__
+    orig_fwd = mod.__dict__.get("forward") if had_instance_fwd else None
+    orig_bound = mod.forward
+
+    def _aurora_rms_norm_forward(self: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            hidden_states.device.type == "aurora"
+            and hidden_states.dtype in _FP_DTYPES
+            and hidden_states.numel() > 0
+            and hasattr(F, "rms_norm")
+        ):
+            w = self.weight
+            if w is not None and w.dtype != hidden_states.dtype:
+                w = w.to(hidden_states.dtype)
+            return F.rms_norm(
+                hidden_states,
+                (self.weight.shape[0],),
+                w,
+                float(self.variance_epsilon),
+            )
+        return orig_bound(hidden_states)
+
+    mod.forward = types.MethodType(_aurora_rms_norm_forward, mod)
+    return (mod, had_instance_fwd, orig_fwd)
+
+
+def _patch_swiglu_module(mod: nn.Module, fused_swiglu_fn: Any) -> tuple[nn.Module, bool, Any]:
+    had_instance_fwd = "forward" in mod.__dict__
+    orig_fwd = mod.__dict__.get("forward") if had_instance_fwd else None
+
+    def _aurora_swiglu_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if (
+            gate.device.type == "aurora"
+            and up.device.type == "aurora"
+            and gate.dtype == up.dtype
+            and gate.dtype in _FP_DTYPES
+            and gate.shape == up.shape
+        ):
+            return self.down_proj(fused_swiglu_fn(gate, up))
+        return self.down_proj(self.act_fn(gate) * up)
+
+    mod.forward = types.MethodType(_aurora_swiglu_forward, mod)
+    return (mod, had_instance_fwd, orig_fwd)
+
+
+def _make_rope_wrapper(orig_fn: Any, fused_rope_fn: Any):
+    def _aurora_apply_rotary_pos_emb(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if "unsqueeze_dim" in kwargs:
+            unsqueeze_dim = kwargs["unsqueeze_dim"]
+        elif len(args) == 1 and isinstance(args[0], int):
+            unsqueeze_dim = args[0]
+        elif len(args) >= 2 and isinstance(args[1], int):
+            unsqueeze_dim = args[1]
+        else:
+            unsqueeze_dim = 1
+
+        if (
+            q.device.type == "aurora"
+            and k.device.type == "aurora"
+            and cos.device.type == "aurora"
+            and sin.device.type == "aurora"
+            and q.dim() == 4
+            and k.dim() == 4
+            and q.dtype == k.dtype
+            and q.dtype in _FP_DTYPES
+            and unsqueeze_dim in (1, 2)
+            and cos.shape == sin.shape
+            and cos.dim() == 3
+            and cos.shape[-1] % 2 == 0
+            and cos.shape[-1] <= q.shape[-1]
+        ):
+            bshd = unsqueeze_dim == 2
+            seq_axis = 1 if bshd else 2
+            seq_len = q.shape[seq_axis]
+            if k.shape[seq_axis] == seq_len and cos.shape[1] >= seq_len:
+                # Standard causal LM training produces cos/sin of shape [1, S, D]
+                # (or a broadcast [B, S, D] view with stride(0) == 0). When B > 1
+                # has non-broadcast per-batch position_ids, fall back cleanly to
+                # HF's reference implementation with zero D2H synchronization.
+                shared_across_batch = (
+                    cos.shape[0] == 1
+                    or q.shape[0] == 1
+                    or (cos.stride(0) == 0 and sin.stride(0) == 0)
+                )
+                if shared_across_batch:
+                    half = cos.shape[-1] // 2
+                    cos_2d = cos[0, :seq_len, :half]
+                    sin_2d = sin[0, :seq_len, :half]
+                    q_out = fused_rope_fn(q, cos_2d, sin_2d, False, bshd)
+                    k_out = fused_rope_fn(k, cos_2d, sin_2d, False, bshd)
+                    return q_out, k_out
+
+        return orig_fn(q, k, cos, sin, *args, **kwargs)
+
+    return _aurora_apply_rotary_pos_emb
+
+
+def _patch_rope_for_model(owner: nn.Module, fused_rope_fn: Any) -> list[types.ModuleType]:
+    patched_modules: list[types.ModuleType] = []
+    seen_mods: set[int] = set()
+    for sub in owner.modules():
+        cls_name = type(sub).__name__
+        if cls_name not in _ATTN_CLASSES and not cls_name.endswith("Attention"):
+            continue
+        mod = sys.modules.get(type(sub).__module__)
+        if mod is None or id(mod) in seen_mods:
+            continue
+        if not hasattr(mod, "apply_rotary_pos_emb"):
+            continue
+        seen_mods.add(id(mod))
+        mid = id(mod)
+        rec = _ROPE_PATCHES.get(mid)
+        if rec is None:
+            orig_fn = getattr(mod, "apply_rotary_pos_emb")
+            wrapped = _make_rope_wrapper(orig_fn, fused_rope_fn)
+            setattr(mod, "apply_rotary_pos_emb", wrapped)
+            rec = _RopeModulePatch(module=mod, orig_fn=orig_fn, patched_fn=wrapped)
+            _ROPE_PATCHES[mid] = rec
+        rec.owners.add(owner)
+        patched_modules.append(mod)
+    return patched_modules
+
+
+def _build_causal_lm_output(loss: torch.Tensor, outputs: Any, return_dict: bool | None) -> Any:
+    if return_dict is False:
+        rest = outputs[1:] if isinstance(outputs, tuple) else ()
+        return (loss, None) + rest
+
+    try:
+        from transformers.modeling_outputs import CausalLMOutputWithPast
+    except ImportError:
+        return (loss, None)
+
+    fields = getattr(CausalLMOutputWithPast, "__dataclass_fields__", {})
+    out_kwargs: dict[str, Any] = {
+        "loss": loss,
+        "logits": None,
+        "hidden_states": getattr(outputs, "hidden_states", None),
+        "attentions": getattr(outputs, "attentions", None),
+    }
+    if "cache" in fields:
+        out_kwargs["cache"] = getattr(outputs, "cache", getattr(outputs, "past_key_values", None))
+    elif "past_key_values" in fields:
+        out_kwargs["past_key_values"] = getattr(
+            outputs, "past_key_values", getattr(outputs, "cache", None)
+        )
+    return CausalLMOutputWithPast(**out_kwargs)
+
+
+def _is_plain_unbiased_linear(mod: nn.Module) -> bool:
+    return (
+        isinstance(mod, nn.Linear)
+        and type(mod) is nn.Linear
+        and mod.bias is None
+    )
+
+
+def _patch_causal_lm_forward(
+    causal_lm: nn.Module,
+    chunked_ce_fn: Any,
+    ce_chunk_size: int,
+) -> tuple[nn.Module, bool, Any]:
+    had_instance_fwd = "forward" in causal_lm.__dict__
+    orig_fwd = causal_lm.__dict__.get("forward") if had_instance_fwd else None
+    orig_bound = causal_lm.forward
+
+    def _aurora_causal_lm_forward(
+        self: nn.Module,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs: Any,
+    ) -> Any:
+        # Fast path only when computing training loss without returning logits.
+        lm_head = getattr(self, "lm_head", None)
+        use_fast = (
+            labels is not None
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and lm_head is not None
+            and _is_plain_unbiased_linear(lm_head)
+            and lm_head.weight.device.type == "aurora"
+            and lm_head.weight.dtype in _FP_DTYPES
+            and (
+                (input_ids is not None and input_ids.device.type == "aurora")
+                or (inputs_embeds is not None and inputs_embeds.device.type == "aurora")
+            )
+        )
+
+        if not use_fast:
+            if past_key_values is not None and "cache" not in kwargs:
+                kwargs["past_key_values"] = past_key_values
+            return orig_bound(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        # Extract loss-specific kwargs before forwarding to `self.model`.
+        model_kwargs = dict(kwargs)
+        num_items_in_batch = model_kwargs.pop("num_items_in_batch", None)
+        ignore_index = int(model_kwargs.pop("ignore_index", -100))
+        shift_labels_arg = model_kwargs.pop("shift_labels", None)
+        return_dict = model_kwargs.get("return_dict", None)
+
+        if past_key_values is not None and "cache" not in model_kwargs:
+            model_kwargs["past_key_values"] = past_key_values
+
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **model_kwargs,
+        )
+
+        hidden_states = (
+            outputs.last_hidden_state
+            if hasattr(outputs, "last_hidden_state")
+            else outputs[0]
+        )
+
+        if (
+            hidden_states.device.type != "aurora"
+            or hidden_states.dtype not in _FP_DTYPES
+            or hidden_states.dim() != 3
+            or (shift_labels_arg is None and hidden_states.shape[1] < 2)
+        ):
+            logits = lm_head(hidden_states)
+            loss = self.loss_function(
+                logits=logits,
+                labels=labels,
+                vocab_size=self.config.vocab_size,
+                num_items_in_batch=num_items_in_batch,
+                ignore_index=ignore_index,
+                shift_labels=shift_labels_arg,
+            )
+            return _build_causal_lm_output(loss, outputs, return_dict)
+
+        if shift_labels_arg is None:
+            shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
+            shift_labels = labels[..., 1:].contiguous().reshape(-1)
+        else:
+            shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
+            shift_labels = shift_labels_arg.contiguous().reshape(-1)
+
+        if shift_labels.device != shift_hidden.device or shift_labels.dtype != torch.long:
+            shift_labels = shift_labels.to(device=shift_hidden.device, dtype=torch.long)
+
+        loss = chunked_ce_fn(
+            shift_hidden,
+            lm_head.weight,
+            shift_labels,
+            ignore_index,
+            0.0,
+            int(ce_chunk_size),
+        )
+
+        if num_items_in_batch is not None:
+            valid = shift_labels.ne(ignore_index).sum().to(loss.dtype)
+            if isinstance(num_items_in_batch, torch.Tensor):
+                denom = num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
+            else:
+                denom = float(num_items_in_batch)
+            loss = loss * (valid / denom)
+
+        return _build_causal_lm_output(loss, outputs, return_dict)
+
+    causal_lm.forward = types.MethodType(_aurora_causal_lm_forward, causal_lm)
+    return (causal_lm, had_instance_fwd, orig_fwd)
+
+
+def patch_hf(
+    model: nn.Module,
+    rms_norm: bool = True,
+    rope: bool = True,
+    swiglu: bool = True,
+    chunked_ce: bool = True,
+    ce_chunk_size: int = 1024,
+) -> dict[str, Any]:
+    """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
+
+    Safe to call either before or after ``peft.get_peft_model(...)``. Idempotent
+    on already-patched models (re-patching first unpatches cleanly).
+
+    Returns:
+        Summary dict ``{"rms_norm": int, "swiglu": int, "rope": bool, "chunked_ce": bool}``.
+    """
+    if ce_chunk_size <= 0:
+        raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
+
+    causal_lm = _unwrap_causal_lm(model)
+
+    # If already patched, cleanly restore first so repeated calls are idempotent.
+    if hasattr(causal_lm, _PATCH_RECORD_ATTR):
+        unpatch_hf(causal_lm)
+
+    record = _ModelPatchRecord()
+
+    # 1. Fused RMSNorm
+    if rms_norm and hasattr(F, "rms_norm"):
+        for sub in causal_lm.modules():
+            if (
+                type(sub).__name__ in _RMS_NORM_CLASSES
+                and hasattr(sub, "weight")
+                and hasattr(sub, "variance_epsilon")
+            ):
+                record.rms_norm_restores.append(_patch_rms_norm_module(sub))
+
+    # 2. Fused SwiGLU MLP
+    fused_swiglu_fn = _get_torch_aurora_op("fused_swiglu") if swiglu else None
+    if swiglu and fused_swiglu_fn is not None:
+        for sub in causal_lm.modules():
+            if (
+                type(sub).__name__ in _MLP_CLASSES
+                and hasattr(sub, "gate_proj")
+                and hasattr(sub, "up_proj")
+                and hasattr(sub, "down_proj")
+                and hasattr(sub, "act_fn")
+                and _is_silu_activation(sub.act_fn)
+            ):
+                record.swiglu_restores.append(_patch_swiglu_module(sub, fused_swiglu_fn))
+
+    # 3. Fused RoPE
+    fused_rope_fn = _get_torch_aurora_op("fused_rope") if rope else None
+    if rope and fused_rope_fn is not None:
+        record.rope_modules = _patch_rope_for_model(causal_lm, fused_rope_fn)
+
+    # 4. Fused Chunked LM Head + CrossEntropy
+    chunked_ce_fn = _get_torch_aurora_op("chunked_cross_entropy") if chunked_ce else None
+    if (
+        chunked_ce
+        and chunked_ce_fn is not None
+        and hasattr(causal_lm, "model")
+        and hasattr(causal_lm, "lm_head")
+        and (
+            type(causal_lm).__name__ in _CAUSAL_LM_CLASSES
+            or type(causal_lm).__name__.endswith("ForCausalLM")
+        )
+    ):
+        record.causal_lm_restore = _patch_causal_lm_forward(
+            causal_lm, chunked_ce_fn, ce_chunk_size
+        )
+
+    summary: dict[str, Any] = {
+        "rms_norm": len(record.rms_norm_restores),
+        "swiglu": len(record.swiglu_restores),
+        "rope": len(record.rope_modules) > 0,
+        "chunked_ce": record.causal_lm_restore is not None,
+    }
+    record.summary = summary
+    setattr(causal_lm, _PATCH_RECORD_ATTR, record)
+    return summary
+
+
+def _restore_forward(mod: nn.Module, had_instance_fwd: bool, orig_fwd: Any) -> None:
+    if had_instance_fwd:
+        mod.forward = orig_fwd
+    elif "forward" in mod.__dict__:
+        del mod.__dict__["forward"]
+
+
+def unpatch_hf(model: nn.Module) -> dict[str, Any]:
+    """Restore every method and function patched by :func:`patch_hf`."""
+    causal_lm = _unwrap_causal_lm(model)
+    record: _ModelPatchRecord | None = getattr(causal_lm, _PATCH_RECORD_ATTR, None)
+    if record is None:
+        return {"rms_norm": 0, "swiglu": 0, "rope": False, "chunked_ce": False}
+
+    for mod, had_fwd, orig_fwd in record.rms_norm_restores:
+        _restore_forward(mod, had_fwd, orig_fwd)
+
+    for mod, had_fwd, orig_fwd in record.swiglu_restores:
+        _restore_forward(mod, had_fwd, orig_fwd)
+
+    rope_restored = False
+    for py_mod in record.rope_modules:
+        mid = id(py_mod)
+        rope_rec = _ROPE_PATCHES.get(mid)
+        if rope_rec is not None:
+            rope_rec.owners.discard(causal_lm)
+            if len(rope_rec.owners) == 0:
+                if getattr(py_mod, "apply_rotary_pos_emb", None) is rope_rec.patched_fn:
+                    setattr(py_mod, "apply_rotary_pos_emb", rope_rec.orig_fn)
+                _ROPE_PATCHES.pop(mid, None)
+                rope_restored = True
+
+    if record.causal_lm_restore is not None:
+        mod, had_fwd, orig_fwd = record.causal_lm_restore
+        _restore_forward(mod, had_fwd, orig_fwd)
+
+    restored_summary = {
+        "rms_norm": len(record.rms_norm_restores),
+        "swiglu": len(record.swiglu_restores),
+        "rope": rope_restored,
+        "chunked_ce": record.causal_lm_restore is not None,
+    }
+    delattr(causal_lm, _PATCH_RECORD_ATTR)
+    return restored_summary

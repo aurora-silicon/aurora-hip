@@ -472,10 +472,59 @@ target_link_libraries(aurora_train PUBLIC aurora_hip)
 set_target_properties(aurora_train PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME train)
 
+set(qlora_obj "${CMAKE_CURRENT_BINARY_DIR}/qlora_kernels.o")
+add_custom_command(
+  OUTPUT "${qlora_obj}"
+  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
+          "${PROJECT_SOURCE_DIR}/tools/hipcc"
+          --clang-spv -x c++ -fPIC -O3 -c
+          "${PROJECT_SOURCE_DIR}/src/qlora_kernels.cu"
+          -o "${qlora_obj}"
+  DEPENDS src/qlora_kernels.cu include/aurora/qlora.h
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          include/hip/aurora_device_runtime.h
+          include/hip/hip_bfloat16.h
+          include/hip/hip_runtime.h include/hip/library_types.h
+  VERBATIM)
+set_source_files_properties("${qlora_obj}" PROPERTIES
+  GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(aurora_qlora src/qlora.cpp "${qlora_obj}")
+target_link_libraries(aurora_qlora PUBLIC aurora_hip aurora_hipblas)
+set_target_properties(aurora_qlora PROPERTIES
+  INSTALL_RPATH "$ORIGIN" EXPORT_NAME qlora)
+
+set(moe_obj "${CMAKE_CURRENT_BINARY_DIR}/moe_kernels.o")
+add_custom_command(
+  OUTPUT "${moe_obj}"
+  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
+          "${PROJECT_SOURCE_DIR}/tools/hipcc"
+          --clang-spv -x c++ -fPIC -O3 -c
+          "${PROJECT_SOURCE_DIR}/src/moe_kernels.cu"
+          -o "${moe_obj}"
+  DEPENDS src/moe_kernels.cu include/aurora/moe.h
+          include/aurora/train.h
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          include/hip/aurora_device_runtime.h
+          include/hip/hip_bfloat16.h
+          include/hip/hip_runtime.h include/hip/library_types.h
+  VERBATIM)
+set_source_files_properties("${moe_obj}" PROPERTIES
+  GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(aurora_moe src/moe.cpp "${moe_obj}")
+target_link_libraries(aurora_moe PUBLIC aurora_hip aurora_hipblas aurora_train)
+set_target_properties(aurora_moe PROPERTIES
+  INSTALL_RPATH "$ORIGIN" EXPORT_NAME moe)
+
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   add_executable(test_train_kernels tests/train_kernels.cpp)
   target_link_libraries(test_train_kernels PRIVATE aurora_train)
   add_test(NAME train_kernels COMMAND test_train_kernels)
+  add_executable(test_qlora tests/qlora.cpp)
+  target_link_libraries(test_qlora PRIVATE aurora_qlora)
+  add_test(NAME qlora COMMAND test_qlora)
+  add_executable(test_moe tests/moe.cpp)
+  target_link_libraries(test_moe PRIVATE aurora_moe)
+  add_test(NAME moe COMMAND test_moe)
   add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/graph_direct.inc"
     COMMAND "${GLSLC}" -fshader-stage=compute -std=460core --target-env=vulkan1.2
             -DGRAPH_SHADER -mfmt=c "${PROJECT_SOURCE_DIR}/tests/graph_perf.cpp"
@@ -509,7 +558,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   endif()
 endif()
 install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse
-        aurora_rocprim aurora_miopen aurora_hipsolver aurora_train
+        aurora_rocprim aurora_miopen aurora_hipsolver aurora_train aurora_qlora aurora_moe
         EXPORT AuroraHIPTargets DESTINATION lib)
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)

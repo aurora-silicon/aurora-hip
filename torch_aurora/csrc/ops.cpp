@@ -6,6 +6,8 @@
 #include <ATen/native/CPUFallback.h>
 #include <ATen/ops/as_strided_native.h>
 #include <ATen/ops/view_native.h>
+#include <ATen/ops/set_native.h>
+#include <ATen/native/Resize.h>
 #include <ATen/ops/_reshape_alias_native.h>
 #include <torch/library.h>
 #include <hipblas/hipblas.h>
@@ -17,7 +19,13 @@
 #ifdef AURORA_HAS_FLASH_ATTN
 #include <aurora/flash_attn.h>
 #endif
-#if defined(AURORA_HAS_FLASH_ATTN) || defined(AURORA_HAS_TRAIN_LIB)
+#ifdef AURORA_HAS_QLORA
+#include <aurora/qlora.h>
+#endif
+#ifdef AURORA_HAS_MOE
+#include <aurora/moe.h>
+#endif
+#if defined(AURORA_HAS_FLASH_ATTN) || defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA)
 #include <torch/csrc/autograd/custom_function.h>
 #endif
 
@@ -112,9 +120,9 @@ static View view_of(const Tensor &t) {
     }
     return v;
 }
-// Host transfers finish before returning. Broadcast, striding and device
+// Only direct, pinned host buffers may outlive a non-blocking copy. Device
 // casts always use a shader, including during command buffer capture.
-static Tensor copy_to(const Tensor &src, const Tensor &dst, bool = false) {
+static Tensor copy_to(const Tensor &src, const Tensor &dst, bool non_blocking = false) {
     auto a = src.expand(dst.sizes());
     if (!dst.numel() || src.is_same(dst))
         return dst;
@@ -127,9 +135,10 @@ static Tensor copy_to(const Tensor &src, const Tensor &dst, bool = false) {
             dst.is_contiguous() && dst.dtype() == a.dtype() ? dst : make(dst.sizes(), a.scalar_type());
         check(hipMemcpyAsync(tmp.data_ptr(), host.data_ptr(), host.nbytes(), hipMemcpyHostToDevice,
                              stream()));
-        check(hipStreamSynchronize(stream()));
         if (!tmp.is_same(dst))
             copy_to(tmp, dst);
+        if (!non_blocking || !host.is_pinned())
+            check(hipStreamSynchronize(stream()));
     } else if (dst.is_cpu()) {
         Tensor gpu = a;
         if (!a.is_contiguous() || dst.dtype() != a.dtype())
@@ -137,12 +146,20 @@ static Tensor copy_to(const Tensor &src, const Tensor &dst, bool = false) {
         auto host = dst.is_contiguous() ? dst : at::empty(dst.sizes(), dst.options());
         check(hipMemcpyAsync(host.data_ptr(), gpu.data_ptr(), host.nbytes(), hipMemcpyDeviceToHost,
                              stream()));
-        check(hipStreamSynchronize(stream()));
+        if (!non_blocking || !host.is_same(dst) || !host.is_pinned())
+            check(hipStreamSynchronize(stream()));
         if (!host.is_same(dst))
             dst.copy_(host);
     } else {
         Args t{};
         t.n = dst.numel();
+        if ((a.scalar_type() == at::kDouble || dst.scalar_type() == at::kDouble) &&
+            a.is_contiguous() && dst.is_contiguous() &&
+            (a.scalar_type() == at::kFloat || dst.scalar_type() == at::kFloat)) {
+            scale_cast(stream(), t.n, dst.data_ptr(), a.data_ptr(), a.scalar_type() == at::kDouble);
+            check(hipGetLastError());
+            return dst;
+        }
         t.a = type(a);
         t.out = type(dst);
         strided(stream(), t, dst.data_ptr(), a.data_ptr(), view_of(dst), view_of(a));
@@ -275,6 +292,13 @@ static void pointwise(const Handle &h, Stack *stack) {
         }
     } else {
         a = input(0, t.x);
+        if (name == "reciprocal" && a.scalar_type() == at::kDouble && a.is_contiguous()) {
+            auto out = inplace ? a : make(a.sizes(), at::kDouble);
+            scale_cast(stream(), a.numel(), out.data_ptr(), a.data_ptr(), 2);
+            check(hipGetLastError());
+            s = {out};
+            return;
+        }
         if (t.op == Clamp) {
             t.y = -INFINITY;
             t.z = INFINITY;
@@ -639,7 +663,7 @@ static Tensor cat(const at::ITensorListRef &values, int64_t dim) {
     }
     return out;
 }
-static Tensor cumulative(const Tensor &x, int64_t dim, std::optional<ScalarType> dtype) {
+static Tensor cumulative(const Tensor &x, int64_t dim, std::optional<ScalarType> dtype, bool product) {
     dim = at::maybe_wrap_dim(dim, x.dim());
     auto dt = dtype.value_or(at::isIntegralType(x.scalar_type(), true) ? at::kLong : x.scalar_type());
     TORCH_CHECK(dt != at::kBool, "cumsum does not support boolean output");
@@ -648,6 +672,7 @@ static Tensor cumulative(const Tensor &x, int64_t dim, std::optional<ScalarType>
     if (!x.numel())
         return out;
     Args t{};
+    t.op = product;
     t.width = x.dim() ? x.size(dim) : 1;
     t.inner = x.dim() && t.width > 1 ? a.stride(dim) : 1;
     t.n = x.numel() / t.width;
@@ -656,47 +681,346 @@ static Tensor cumulative(const Tensor &x, int64_t dim, std::optional<ScalarType>
     check(hipGetLastError());
     return out;
 }
+static void scan_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    s = {cumulative(s[0].toTensor(), s[1].toInt(), s[2].toOptional<ScalarType>(),
+                    h.operator_name().name == "aten::cumprod")};
+}
+static void flip_op(const Handle &, Stack *stack) {
+    auto &s = *stack;
+    auto x = s[0].toTensor().contiguous();
+    TORCH_CHECK(x.dim() <= 8, "flip supports up to eight dimensions");
+    View v{};
+    v.rank = x.dim();
+    std::copy(x.sizes().begin(), x.sizes().end(), v.size);
+    std::copy(x.strides().begin(), x.strides().end(), v.stride);
+    int64_t start = 0;
+    for (auto axis : s[1].toIntVector()) {
+        auto d = at::maybe_wrap_dim(axis, x.dim());
+        if (!x.dim())
+            continue;
+        TORCH_CHECK(v.stride[d] > 0, "Repeated flip dimension");
+        start += (v.size[d] - 1) * v.stride[d];
+        v.stride[d] *= -1;
+    }
+    auto out = make(x.sizes(), x.scalar_type());
+    if (x.numel()) {
+        Args t{};
+        t.n = x.numel();
+        t.a = t.out = type(x);
+        strided(stream(), t, out.data_ptr(),
+                static_cast<char *>(x.data_ptr()) + start * x.element_size(), {}, v);
+        check(hipGetLastError());
+    }
+    s = {out};
+}
+static void replace_nonfinite(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    auto x = s[0].toTensor(), src = x.contiguous();
+    bool inplace = h.operator_name().name.back() == '_';
+    if (!x.is_floating_point()) {
+        s = {inplace ? x : x.clone()};
+        return;
+    }
+    Args t{};
+    t.op = NanToNum;
+    t.n = x.numel();
+    t.out = t.a = type(x);
+    t.b = t.c = -1;
+    float lim = t.a == F16    ? 65504.f
+                : t.a == BF16 ? 0x1.fep127f
+                              : std::numeric_limits<float>::max();
+    t.x = s[1].toOptional<double>().value_or(0);
+    t.y = s[2].toOptional<double>().value_or(lim);
+    t.z = s[3].toOptional<double>().value_or(-lim);
+    auto out = make(x.sizes(), x.scalar_type());
+    point(stream(), t, out.data_ptr(), src.data_ptr(), src.data_ptr(), src.data_ptr());
+    check(hipGetLastError());
+    s = {inplace ? copy_to(out, x) : out};
+}
+// Prefix-scan short tiles independently. Only the combined count crosses
+// the bus, and the second pass emits coordinates in logical row-major order.
+static void mask_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    auto name = h.operator_name().name;
+    auto x = s[0].toTensor();
+    bool coords = name == "aten::nonzero", scatter = s.size() == 3;
+    auto mask = coords ? x.ne(0) : s[1].toTensor();
+    TORCH_CHECK(mask.scalar_type() == at::kBool && mask.device() == x.device(),
+                "Expected a boolean mask");
+    auto shape = at::infer_size(x.sizes(), mask.sizes());
+    auto flat = mask.expand(shape).reshape({-1});
+    int64_t n = flat.numel(), width = std::min<int64_t>(1024, std::max<int64_t>(n, 1));
+    int64_t tiles = (n + width - 1) / width;
+    auto padded = make({tiles * width}, at::kLong);
+    if (tiles * width > n)
+        padded.narrow(0, n, tiles * width - n).zero_();
+    padded.narrow(0, 0, n).copy_(flat);
+    auto prefix = padded.view({tiles, width}).cumsum(1);
+    auto offsets = make({tiles + 1}, at::kLong).zero_();
+    offsets.narrow(0, 1, tiles).copy_(prefix.select(1, width - 1).cumsum(0));
+    auto count = n ? offsets[tiles].item<int64_t>() : 0;
+    Tensor src, out;
+    View v{};
+    if (coords) {
+        TORCH_CHECK(x.dim() <= 8, "nonzero supports up to eight dimensions");
+        v.rank = x.dim();
+        std::copy(x.sizes().begin(), x.sizes().end(), v.size);
+        out = make({count, x.dim()}, at::kLong);
+        src = prefix;
+    } else if (scatter) {
+        src = s[2].toTensor().contiguous();
+        TORCH_CHECK(src.numel() >= count && src.dtype() == x.dtype() && src.device() == x.device(),
+                    "Invalid masked_scatter source");
+        out = x.expand(shape).clone(at::MemoryFormat::Contiguous);
+    } else {
+        src = x.expand(shape).contiguous();
+        out = make({count}, x.scalar_type());
+    }
+    if (count && out.numel()) {
+        Args t{};
+        t.n = n;
+        t.width = width;
+        t.a = type(x);
+        t.op = coords ? 0 : scatter ? 2 : 1;
+        compact_mask(stream(), t, v, out.data_ptr(), src.data_ptr(), prefix.data_ptr(),
+                     offsets.data_ptr());
+        check(hipGetLastError());
+    }
+    s = {name == "aten::masked_scatter_" ? copy_to(out, x) : out};
+}
+static Tensor integer_ids(const Tensor &x) {
+    TORCH_CHECK(x.scalar_type() == at::kLong || x.scalar_type() == at::kInt,
+                "Expected integer indices");
+    return x.to(key, at::kLong);
+}
+static void advanced_index(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    auto name = h.operator_name().name.substr(6);
+    bool put = name == "index_put" || name == "index_put_" || name == "_index_put_impl_";
+    bool advanced = put || name == "index";
+    bool read = name == "index" || name == "gather";
+    bool index_add = name == "index_add" || name == "index_add_";
+    bool add =
+        index_add || name == "scatter_add" || name == "scatter_add_" || (put && s[3].toBool());
+    auto self = s[0].toTensor(), x = self.contiguous();
+    IndexPlan p{};
+    Args t{};
+    t.c = advanced;
+    t.op = read ? 0 : add ? 2 : 1;
+    t.inner = t.width = 1;
+    t.x = 1;
+    t.seed = 1;
+    Shape shape;
+    std::vector<Tensor> ids;
+    auto append = [&](int64_t size, int64_t stride) {
+        TORCH_CHECK(shape.size() < 8, "Index result exceeds eight dimensions");
+        p.base.size[shape.size()] = size;
+        p.base.stride[shape.size()] = stride;
+        shape.push_back(size);
+    };
+    auto add_axis = [&](int64_t d, const Tensor &id) {
+        TORCH_CHECK(ids.size() < 4 && d < x.dim(), "Expected at most four valid index dimensions");
+        p.size[ids.size()] = x.size(d);
+        p.stride[ids.size()] = x.stride(d);
+        ids.push_back(integer_ids(id));
+    };
+    if (advanced) {
+        Shape axes, broadcast;
+        int64_t dim = 0;
+        for (const auto &idx : s[1].toOptionalTensorVector()) {
+            if (!idx || !idx->defined()) {
+                ++dim;
+                continue;
+            }
+            if (idx->scalar_type() == at::kBool) {
+                TORCH_CHECK(idx->dim() && dim + idx->dim() <= x.dim() &&
+                                x.sizes().slice(dim, idx->dim()).equals(idx->sizes()),
+                            "Invalid mask shape");
+                auto coords = idx->to(key).nonzero();
+                for (int64_t j = 0; j < idx->dim(); ++j) {
+                    axes.push_back(dim);
+                    add_axis(dim++, coords.select(1, j));
+                }
+            } else {
+                axes.push_back(dim);
+                add_axis(dim++, *idx);
+            }
+        }
+        TORCH_CHECK(!ids.empty() && dim <= x.dim(), "Invalid index list");
+        for (const auto &id : ids)
+            broadcast = at::infer_size(broadcast, id.sizes());
+        for (auto &id : ids)
+            id = id.expand(broadcast).contiguous();
+        int64_t insert = axes.back() - axes.front() + 1 == int64_t(axes.size()) ? axes.front() : 0;
+        for (int64_t d = 0; d < x.dim(); ++d) {
+            if (d == insert)
+                for (auto size : broadcast)
+                    append(size, 0);
+            if (std::find(axes.begin(), axes.end(), d) == axes.end()) {
+                append(x.size(d), x.stride(d));
+                if (d >= insert)
+                    t.inner *= x.size(d);
+            }
+        }
+        t.width = ids.front().numel();
+    } else {
+        auto dim = at::maybe_wrap_dim(s[1].toInt(), x.dim());
+        auto id = s[2].toTensor();
+        if (!x.dim())
+            x = x.view({1});
+        if (!id.dim())
+            id = id.view({1});
+        TORCH_CHECK(index_add ? id.dim() == 1 : id.dim() == x.dim(), "Invalid index rank");
+        add_axis(dim, id.contiguous());
+        t.width = id.numel();
+        for (int64_t d = 0; d < x.dim(); ++d) {
+            auto size = index_add ? (d == dim ? id.numel() : x.size(d)) : id.size(d);
+            TORCH_CHECK(d == dim || size <= x.size(d), "Index exceeds input shape");
+            append(size, d == dim ? 0 : x.stride(d));
+            if (index_add && d > dim)
+                t.inner *= size;
+        }
+        if (index_add) {
+            t.x = s[4].toScalar().toFloat();
+            if (!x.is_floating_point())
+                t.seed = s[4].toScalar().toLong();
+        }
+    }
+    p.count = ids.size();
+    p.base.rank = shape.size();
+    Tensor out, src;
+    if (read) {
+        src = x;
+        out = make(shape, x.scalar_type());
+    } else {
+        if (!put && !s[3].isTensor())
+            src = at::full(shape, s[3].toScalar(), x.options());
+        else {
+            src = s[put ? 2 : 3].toTensor();
+            if (src.is_cpu() && !src.dim())
+                src = src.to(key);
+            TORCH_CHECK(src.dtype() == x.dtype() && src.device() == x.device(),
+                        "Invalid source dtype or device");
+            if (put)
+                src = src.expand(shape);
+            else {
+                TORCH_CHECK(src.dim() == int64_t(shape.size()), "Invalid source rank");
+                for (int64_t d = 0; d < src.dim(); ++d) {
+                    TORCH_CHECK(index_add ? src.size(d) == shape[d] : src.size(d) >= shape[d],
+                                "Invalid source size");
+                    src = src.narrow(d, 0, shape[d]);
+                }
+            }
+            src = src.contiguous();
+        }
+        TORCH_CHECK(!add || type(x) <= I64, "Unsupported accumulation dtype");
+        out = add && x.is_floating_point() && x.scalar_type() != at::kFloat ? x.to(at::kFloat)
+              : name.back() == '_'                                          ? x
+                                                                            : x.clone();
+    }
+    t.a = type(src);
+    t.out = type(out);
+    t.n = read ? out.numel() : src.numel();
+    const void *raw[4];
+    for (int i = 0; i < 4; ++i)
+        raw[i] = ids[i < p.count ? i : 0].data_ptr();
+    indexed(stream(), t, p, out.data_ptr(), src.data_ptr(), raw);
+    check(hipGetLastError());
+    if (!advanced && read && s[2].toTensor().dim() == 0)
+        out = out.reshape({});
+    if (name.back() == '_') {
+        if (!out.is_same(x) || !self.is_contiguous())
+            copy_to(out.view(self.sizes()), self);
+        out = self;
+    } else if (!read)
+        out = out.to(self.scalar_type()).view(self.sizes());
+    s = {out};
+}
+static void sort_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    auto name = h.operator_name().name;
+    bool top = name == "aten::topk";
+    int axis = top || h.operator_name().overload_name == "stable" ? 2 : 1;
+    auto x = s[0].toTensor();
+    auto dim = at::maybe_wrap_dim(s[axis].toInt(), x.dim());
+    auto a = x.dim() ? x.transpose(dim, -1).contiguous() : x.view({1});
+    Args t{};
+    t.n = a.numel();
+    t.a = type(a);
+    t.op = s[axis + 1].toBool();
+    t.width = a.size(-1);
+    t.inner = top ? s[1].toInt() : t.width;
+    TORCH_CHECK(t.inner >= 0 && t.inner <= t.width, "Invalid topk count");
+    if (!x.dim())
+        t.inner = 1;
+    auto shape = a.sizes().vec();
+    shape.back() = t.inner;
+    auto values = make(shape, x.scalar_type()), ids = make(shape, at::kLong);
+    auto scratch = make({2, t.inner > 1 ? t.n : 0}, at::kLong);
+    // sorted=False permits sorted results. Stable ties also give a total order for NaNs.
+    order(stream(), t, values.data_ptr(), a.data_ptr(), ids.data_ptr(), scratch.data_ptr());
+    check(hipGetLastError());
+    auto restore = [&](const Tensor &v) { return x.dim() ? v.transpose(dim, -1) : v.view({}); };
+    if (name == "aten::argsort")
+        s = {restore(ids)};
+    else
+        s = {restore(values), restore(ids)};
+}
+static void multinomial_op(const Handle &, Stack *stack) {
+    auto &s = *stack;
+    auto x = s[0].toTensor();
+    TORCH_CHECK((x.dim() == 1 || x.dim() == 2) && x.is_floating_point(),
+                "Invalid probability tensor");
+    Args t{};
+    t.n = x.dim() == 1 ? 1 : x.size(0);
+    t.width = x.size(-1);
+    t.inner = s[1].toInt();
+    t.op = s[2].toBool();
+    TORCH_CHECK(t.width && t.inner > 0 && (t.op || t.inner <= t.width), "Invalid sample count");
+    auto g = s[3].isNone() ? generator() : s[3].toGenerator();
+    TORCH_CHECK(g.device().type() == key, "Expected Aurora generator");
+    {
+        std::lock_guard lock(g.mutex());
+        t.seed = g.current_seed();
+        t.offset = g.get_offset();
+        g.set_offset(t.offset + t.n * t.inner);
+    }
+    auto shape = x.sizes().vec();
+    shape.back() = t.inner;
+    auto result = make(shape, at::kLong);
+    auto weights = x.to(at::kFloat).contiguous();
+    if (!t.op && t.inner > 1 && weights.is_alias_of(x))
+        weights = weights.clone();
+    sample(stream(), t, result.data_ptr(), weights.data_ptr());
+    check(hipGetLastError());
+    s = {result};
+}
+static void bincount_op(const Handle &, Stack *stack) {
+    auto &s = *stack;
+    auto x = integer_ids(s[0].toTensor());
+    auto weights = s[1].toOptional<Tensor>();
+    int64_t bins = s[2].toInt();
+    TORCH_CHECK(x.dim() == 1 && bins >= 0, "Invalid bincount arguments");
+    if (x.numel()) {
+        auto bounds = at::stack({std::get<0>(x.min(0)), std::get<0>(x.max(0))}).cpu();
+        auto lo = bounds.data_ptr<int64_t>()[0], hi = bounds.data_ptr<int64_t>()[1];
+        TORCH_CHECK(lo >= 0 && hi < INT64_MAX, "Expected nonnegative bin indices");
+        bins = std::max(bins, hi + 1);
+    }
+    auto out = make({bins}, weights ? at::kFloat : at::kLong).zero_();
+    auto src = weights ? weights->to(at::kFloat) : at::ones_like(x);
+    TORCH_CHECK(src.sizes() == x.sizes(), "Invalid bincount weights");
+    s = {out.scatter_add_(0, x, src)};
+}
 static void indexing(const Handle &h, Stack *stack) {
     auto &s = *stack;
     auto name = h.operator_name().name.substr(6);
-    bool scatter = name == "embedding_dense_backward", advanced = name == "index";
+    bool scatter = name == "embedding_dense_backward";
     auto a = s[0].toTensor().contiguous();
     Tensor ids;
     int64_t dim = 0, rows = a.size(0), pad = -1;
-    if (advanced) {
-        auto indices = s[1].toOptionalTensorVector();
-        if (a.dim() == 2 && indices.size() == 2 && indices[0] && indices[1]) {
-            auto shape = at::infer_size(indices[0]->sizes(), indices[1]->sizes());
-            auto expand = [&](const Tensor &idx) {
-                TORCH_CHECK(idx.scalar_type() == at::kLong || idx.scalar_type() == at::kInt,
-                            "Expected integer indices");
-                return idx.to(key, at::kLong).expand(shape).contiguous();
-            };
-            auto row = expand(*indices[0]), col = expand(*indices[1]);
-            auto out = make(shape, a.scalar_type());
-            Args t{};
-            t.n = out.numel();
-            t.width = a.size(0);
-            t.inner = a.size(1);
-            t.a = type(a);
-            pairs(stream(), t, out.data_ptr(), a.data_ptr(), (const I *)row.data_ptr(),
-                  (const I *)col.data_ptr());
-            check(hipGetLastError());
-            s = {out};
-            return;
-        }
-        int64_t i = 0;
-        for (auto v : indices) {
-            auto x = static_cast<Opt>(v);
-            if (x) {
-                TORCH_CHECK(!ids.defined(), "Only one advanced index supported");
-                dim = i;
-                ids = *x;
-            }
-            ++i;
-        }
-        TORCH_CHECK(ids.defined(), "Missing index");
-    } else if (name == "index_select") {
+    if (name == "index_select") {
         dim = at::maybe_wrap_dim(s[1].toInt(), a.dim());
         ids = s[2].toTensor();
     } else
@@ -708,7 +1032,6 @@ static void indexing(const Handle &h, Stack *stack) {
     t.a = type(a);
     t.b = type(ids);
     t.width = ids.numel();
-    t.x = advanced;
     TORCH_CHECK(t.b == I32 || t.b == I64, "Expected int32 or int64 indices");
     Shape shape = a.sizes().vec();
     if (scatter) {
@@ -753,11 +1076,50 @@ static void indexing(const Handle &h, Stack *stack) {
     check(hipGetLastError());
     s = {out.to(a.scalar_type())};
 }
+static void amp_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    bool update = h.operator_name().name == "aten::_amp_update_scale_";
+    auto found = s[update ? 2 : 1].toTensor(), scale = s[update ? 0 : 2].toTensor();
+    TORCH_CHECK(found.numel() == 1 && scale.numel() == 1 && type(found) == F32 &&
+                    type(scale) == F32,
+                "Expected FP32 AMP scalars");
+    Args t{};
+    if (update) {
+        auto tracker = s[1].toTensor();
+        TORCH_CHECK(tracker.numel() == 1 && type(tracker) == I32, "Expected int32 growth tracker");
+        t.x = s[3].toDouble();
+        t.y = s[4].toDouble();
+        t.width = s[5].toInt();
+        update_scale(stream(), t, scale.data_ptr(), tracker.data_ptr(), found.data_ptr());
+        check(hipGetLastError());
+        s = {scale};
+        return;
+    }
+    for (auto &grad : s[0].toTensorVector()) {
+        auto tmp = grad.contiguous();
+        t.a = type(tmp);
+        t.n = tmp.numel();
+        TORCH_CHECK(t.a <= BF16, "Expected floating point gradients");
+        unscale(stream(), t, tmp.data_ptr(), found.data_ptr(), scale.data_ptr());
+        check(hipGetLastError());
+        if (!tmp.is_same(grad))
+            copy_to(tmp, grad);
+    }
+    s.clear();
+}
 static void foreach_op(const Handle &h, Stack *stack) {
     auto &s = *stack;
     auto &name = h.operator_name().name;
     auto xs = s[0].toTensorVector();
     TORCH_CHECK(!xs.empty(), "Expected at least one tensor");
+    if (name == "aten::_foreach_sub_" && s[1].isTensorList()) {
+        auto ys = s[1].toTensorVector();
+        TORCH_CHECK(ys.size() == xs.size(), "Mismatched tensor list lengths");
+        for (size_t i = 0; i < xs.size(); ++i)
+            xs[i].sub_(ys[i], s[2].toScalar());
+        s.clear();
+        return;
+    }
     if (name == "aten::_foreach_norm") {
         auto order = s[1].toScalar();
         auto dt = s[2].toOptional<ScalarType>();
@@ -997,6 +1359,165 @@ static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets
                             targets.contiguous(), ignore, smoothing, chunk);
 }
 
+#ifdef AURORA_HAS_QLORA
+static std::tuple<Tensor, Tensor> qlora_quantize(Tensor weight, int64_t block_size, int64_t fmt) {
+    TORCH_CHECK(weight.dim() == 2 && weight.device().type() == key,
+                "qlora_quantize expects a 2D Aurora weight tensor");
+    auto wc = weight.contiguous();
+    int64_t rows = wc.size(0), cols = wc.size(1), total = rows * cols;
+    TORCH_CHECK((block_size == 64 || block_size == 128) && (total % block_size == 0) &&
+                    (cols % 2 == 0),
+                "Invalid QLoRA dimensions or block_size");
+    auto packed = make({total / 2}, at::kByte);
+    auto scales = make({total / block_size}, at::kFloat);
+    check(auroraQloraQuantize(wc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+                              blas_type(wc), rows, cols, int(block_size), int(fmt), stream()));
+    return {packed, scales};
+}
+
+struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
+    using Context = torch::autograd::AutogradContext;
+    using Tensors = torch::autograd::variable_list;
+    static Tensor forward(Context *ctx, Tensor x, Tensor packed, Tensor scales, Opt bias,
+                          int64_t out_features, int64_t in_features, int64_t block_size,
+                          int64_t fmt) {
+        auto xc = x.contiguous();
+        auto bc = (bias && bias->defined()) ? bias->to(xc.scalar_type()).contiguous() : Tensor();
+        int64_t tokens = xc.numel() / in_features;
+        auto out_shape = xc.sizes().vec();
+        out_shape.back() = out_features;
+        auto y = make(out_shape, xc.scalar_type());
+        static thread_local Blas blas;
+        blas_check(hipblasSetStream(blas.handle, stream()));
+        check(auroraQloraLinearForward(
+            blas.handle, xc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            bc.defined() ? bc.data_ptr() : nullptr, y.data_ptr(), blas_type(xc), tokens,
+            out_features, in_features, int(block_size), int(fmt), nullptr, 0, stream()));
+        ctx->save_for_backward({packed, scales});
+        ctx->saved_data["out_features"] = out_features;
+        ctx->saved_data["in_features"] = in_features;
+        ctx->saved_data["block_size"] = block_size;
+        ctx->saved_data["fmt"] = fmt;
+        ctx->saved_data["has_bias"] = bc.defined();
+        ctx->saved_data["x_shape"] = xc.sizes().vec();
+        ctx->saved_data["x_dtype"] = static_cast<int64_t>(xc.scalar_type());
+        return y;
+    }
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        auto packed = saved[0], scales = saved[1];
+        int64_t out_features = ctx->saved_data["out_features"].toInt();
+        int64_t in_features = ctx->saved_data["in_features"].toInt();
+        int64_t block_size = ctx->saved_data["block_size"].toInt();
+        int64_t fmt = ctx->saved_data["fmt"].toInt();
+        bool has_bias = ctx->saved_data["has_bias"].toBool();
+        auto x_shape = ctx->saved_data["x_shape"].toIntVector();
+        auto dt = static_cast<ScalarType>(ctx->saved_data["x_dtype"].toInt());
+        auto dy = grads[0].to(dt).contiguous();
+        int64_t tokens = dy.numel() / out_features;
+        Tensor dx;
+        if (ctx->needs_input_grad(0)) {
+            dx = make(x_shape, dt);
+            static thread_local Blas blas;
+            blas_check(hipblasSetStream(blas.handle, stream()));
+            check(auroraQloraLinearBackwardInput(
+                blas.handle, dy.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+                dx.data_ptr(), blas_type(dy), tokens, out_features, in_features, int(block_size),
+                int(fmt), nullptr, 0, stream()));
+        }
+        Tensor db;
+        if (has_bias && ctx->needs_input_grad(3))
+            db = dy.reshape({tokens, out_features}).sum(0);
+        return {dx, Tensor(), Tensor(), db, Tensor(), Tensor(), Tensor(), Tensor()};
+    }
+};
+
+static Tensor qlora_linear(Tensor x, Tensor packed, Tensor scales, Opt bias, int64_t out_features,
+                           int64_t in_features, int64_t block_size, int64_t fmt) {
+    bool autocast = at::autocast::is_autocast_enabled(key);
+    auto dt = autocast ? at::autocast::get_autocast_dtype(key) : x.scalar_type();
+    return QloraLinearFn::apply(x.to(dt), packed.contiguous(), scales.contiguous(), bias,
+                                out_features, in_features, block_size, fmt);
+}
+#endif
+
+#ifdef AURORA_HAS_MOE
+static void adamw_8bit_step_op(Tensor param, Tensor grad, Tensor m_quant, Tensor m_scales,
+                               Tensor v_quant, Tensor v_scales, double lr, double beta1,
+                               double beta2, double eps, double weight_decay, double bc1,
+                               double bc2, int64_t block_size) {
+    TORCH_CHECK(param.is_contiguous() && grad.is_contiguous() && m_quant.is_contiguous() &&
+                    m_scales.is_contiguous() && v_quant.is_contiguous() && v_scales.is_contiguous(),
+                "adamw_8bit_step expects contiguous Aurora tensors");
+    TORCH_CHECK((m_quant.scalar_type() == at::kChar || m_quant.scalar_type() == at::kByte) &&
+                    v_quant.scalar_type() == at::kByte && m_scales.scalar_type() == at::kFloat &&
+                    v_scales.scalar_type() == at::kFloat,
+                "adamw_8bit_step expects int8/uint8 m_quant, uint8 v_quant, float32 scales");
+    check(auroraAdamW8bitStep(param.data_ptr(), grad.data_ptr(),
+                              static_cast<int8_t *>(m_quant.data_ptr()),
+                              m_scales.data_ptr<float>(), v_quant.data_ptr<uint8_t>(),
+                              v_scales.data_ptr<float>(), nullptr, blas_type(param),
+                              blas_type(grad), param.numel(), int(block_size), float(lr),
+                              float(beta1), float(beta2), float(eps), float(weight_decay),
+                              float(bc1), float(bc2), 1.0f, stream()));
+}
+#endif
+
+#ifdef AURORA_HAS_FLASH_ATTN
+struct FlashVarlen : torch::autograd::Function<FlashVarlen> {
+    using Context = torch::autograd::AutogradContext;
+    using Tensors = torch::autograd::variable_list;
+    static Tensor forward(Context *ctx, Tensor q, Tensor k, Tensor v, Tensor cu_q, Tensor cu_kv,
+                          int64_t max_q, int64_t max_kv, double scale, bool causal,
+                          int64_t window_left) {
+        auto qc = q.contiguous(), kc = k.contiguous(), vc = v.contiguous();
+        auto cqc = cu_q.to(at::kInt).contiguous(), ckvc = cu_kv.to(at::kInt).contiguous();
+        int batch = int(cqc.numel()) - 1;
+        int heads = int(qc.size(1)), kv_heads = int(kc.size(1)), dim = int(qc.size(2));
+        auto out = make(qc.sizes(), qc.scalar_type());
+        auto lse = make({qc.size(0), heads}, at::kFloat);
+        check(auroraFlashAttentionVarlenForward(
+            qc.data_ptr(), kc.data_ptr(), vc.data_ptr(), out.data_ptr(), lse.data_ptr<float>(),
+            cqc.data_ptr<int32_t>(), ckvc.data_ptr<int32_t>(), blas_type(qc), batch, heads,
+            kv_heads, int(max_q), int(max_kv), dim, float(scale), int(causal), int(window_left),
+            stream()));
+        ctx->save_for_backward({qc, kc, vc, out, lse, cqc, ckvc});
+        ctx->saved_data["max_q"] = max_q;
+        ctx->saved_data["max_kv"] = max_kv;
+        ctx->saved_data["scale"] = scale;
+        ctx->saved_data["causal"] = causal;
+        ctx->saved_data["window_left"] = window_left;
+        return out;
+    }
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        auto q = saved[0], k = saved[1], v = saved[2], out = saved[3], lse = saved[4];
+        auto cqc = saved[5], ckvc = saved[6];
+        auto dy = grads[0].to(q.scalar_type()).contiguous();
+        auto dq = make(q.sizes(), q.scalar_type());
+        auto dk = make(k.sizes(), k.scalar_type());
+        auto dv = make(v.sizes(), v.scalar_type());
+        int batch = int(cqc.numel()) - 1;
+        check(auroraFlashAttentionVarlenBackward(
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), dy.data_ptr(),
+            lse.data_ptr<float>(), cqc.data_ptr<int32_t>(), ckvc.data_ptr<int32_t>(),
+            dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), blas_type(q), batch, int(q.size(1)),
+            int(k.size(1)), int(ctx->saved_data["max_q"].toInt()),
+            int(ctx->saved_data["max_kv"].toInt()), int(q.size(2)),
+            float(ctx->saved_data["scale"].toDouble()), int(ctx->saved_data["causal"].toBool()),
+            int(ctx->saved_data["window_left"].toInt()), stream()));
+        return {dq, dk, dv, Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor()};
+    }
+};
+
+static Tensor flash_attn_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_q, Tensor cu_kv,
+                                int64_t max_q, int64_t max_kv, bool causal, int64_t window_left,
+                                std::optional<double> scale) {
+    return FlashVarlen::apply(q, k, v, cu_q, cu_kv, max_q, max_kv, scale.value_or(0.0), causal,
+                              window_left);
+}
+#endif
+
 TORCH_LIBRARY(torch_aurora, m) {
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
@@ -1004,6 +1525,25 @@ TORCH_LIBRARY(torch_aurora, m) {
           [](Tensor gate, Tensor up) { return SwiGLU::apply(gate, up); });
     m.def("chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets, int ignore_index=-100, "
           "float label_smoothing=0., int chunk_size=1024) -> Tensor", chunked_cross_entropy);
+#ifdef AURORA_HAS_QLORA
+    m.def("qlora_quantize(Tensor weight, int block_size=64, int format=0) -> (Tensor, Tensor)",
+          qlora_quantize);
+    m.def("qlora_linear(Tensor x, Tensor w_packed, Tensor w_scales, Tensor? bias=None, "
+          "int out_features=0, int in_features=0, int block_size=64, int format=0) -> Tensor",
+          qlora_linear);
+#endif
+#ifdef AURORA_HAS_MOE
+    m.def("adamw_8bit_step(Tensor(a!) param, Tensor grad, Tensor(b!) m_quant, Tensor(c!) m_scales, "
+          "Tensor(d!) v_quant, Tensor(e!) v_scales, float lr, float beta1, float beta2, float eps, "
+          "float weight_decay, float bc1, float bc2, int block_size=256) -> ()",
+          adamw_8bit_step_op);
+#endif
+#ifdef AURORA_HAS_FLASH_ATTN
+    m.def("flash_attn_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens_q, "
+          "Tensor cu_seqlens_kv, int max_seqlen_q, int max_seqlen_kv, bool causal=False, "
+          "int window_left=-1, float? scale=None) -> Tensor",
+          flash_attn_varlen);
+#endif
 }
 
 struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
@@ -1141,13 +1681,43 @@ static void fused_adamw(const Handle &, Stack *stack) {
         s.clear();
         return;
     }
-    if (found_inf.defined() && found_inf.item<float>() != 0.0f) {
+    float gscale = maximize ? -1.0f : 1.0f;
+    // GradScaler passes device scalars. Keep overflow, unscale and bias correction
+    // on the same stream as the gradient checks, including skipped steps.
+    if (found_inf.defined() || grad_scale.defined()) {
+        if (!found_inf.defined())
+            found_inf = make({}, at::kFloat).zero_();
+        if (!grad_scale.defined())
+            grad_scale = make({}, at::kFloat).fill_(1);
+        TORCH_CHECK(type(grad_scale) == F32 && type(found_inf) == F32 && grad_scale.numel() == 1 &&
+                        found_inf.numel() == 1,
+                    "Invalid AMP state");
+        TORCH_CHECK(grads.size() == params.size() && exp_avgs.size() == params.size() &&
+                        exp_avg_sqs.size() == params.size() && state_steps.size() == params.size(),
+                    "Invalid AdamW state");
+        for (size_t i = 0; i < params.size(); ++i) {
+            auto p = params[i].contiguous(), g = grads[i].contiguous();
+            auto m = exp_avgs[i].contiguous(), v = exp_avg_sqs[i].contiguous();
+            auto step = state_steps[i];
+            TORCH_CHECK(type(step) == F32 && step.numel() == 1 && type(p) <= BF16 &&
+                            type(g) <= BF16 && type(m) <= BF16 && type(m) == type(v) &&
+                            p.sizes() == g.sizes() && p.sizes() == m.sizes() &&
+                            p.sizes() == v.sizes(),
+                        "Invalid scaled AdamW operands");
+            Adam args{p.numel(),  type(p),      type(g),      type(m),
+                      lr,         float(beta1), float(beta2), float(weight_decay),
+                      float(eps), gscale};
+            scaled_adam(stream(), args, p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(),
+                        step.data_ptr(), grad_scale.data_ptr(), found_inf.data_ptr());
+            check(hipGetLastError());
+            copy_to(p, params[i]);
+            copy_to(g, grads[i]);
+            copy_to(m, exp_avgs[i]);
+            copy_to(v, exp_avg_sqs[i]);
+        }
         s.clear();
         return;
     }
-    float gscale = maximize ? -1.0f : 1.0f;
-    if (grad_scale.defined())
-        gscale /= grad_scale.item<float>();
     // Fetch all step counters in a single tiny D2H transfer instead of N syncs.
     auto steps_cpu = at::stack(state_steps).to(at::kCPU, at::kFloat).contiguous();
     const float *step_ptr = steps_cpu.data_ptr<float>();
@@ -1188,6 +1758,157 @@ static void fused_adamw(const Handle &, Stack *stack) {
     s.clear();
 }
 #endif
+static void convolution_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    bool back = h.operator_name().name == "aten::convolution_backward";
+    auto x = s[back].toTensor().contiguous(), w = s[1 + back].toTensor().contiguous();
+    auto stride = s[3 + back].toIntVector(), pad = s[4 + back].toIntVector();
+    auto dilation = s[5 + back].toIntVector();
+    int64_t groups = s[8 + back].toInt();
+    bool one = x.dim() == 3;
+    TORCH_CHECK((one || x.dim() == 4) && x.dim() == w.dim() && !s[6 + back].toBool(),
+                "Expected a non-transposed 1D or 2D convolution");
+    TORCH_CHECK(groups > 0 && x.size(1) > 0 && w.size(0) > 0 && x.size(1) % groups == 0 &&
+                    x.size(1) / groups == w.size(1) && w.size(0) % groups == 0 &&
+                    x.device() == w.device() && x.dtype() == w.dtype() && type(x) <= BF16,
+                "Invalid convolution channels, groups or dtype");
+    auto pair = [one](Shape &v, int64_t def) {
+        TORCH_CHECK(v.size() == 1 || (!one && v.size() == 2), "Invalid convolution parameter rank");
+        if (v.size() == 1)
+            v.insert(v.begin(), one ? def : v[0]);
+    };
+    pair(stride, 1);
+    pair(pad, 0);
+    pair(dilation, 1);
+    Conv p{x.size(0),
+           x.size(1),
+           one ? 1 : x.size(-2),
+           x.size(-1),
+           one ? 1 : w.size(-2),
+           w.size(-1),
+           0,
+           0,
+           stride[0],
+           stride[1],
+           pad[0],
+           pad[1],
+           dilation[0],
+           dilation[1]};
+    auto output_size = [](I in, I kernel, I stride, I padding, I dilation) {
+        TORCH_CHECK(in > 0 && kernel > 0 && stride > 0 && padding >= 0 && dilation > 0,
+                    "Invalid convolution geometry");
+        auto extent = in + 2 * padding - dilation * (kernel - 1) - 1;
+        TORCH_CHECK(extent >= 0, "Kernel exceeds padded input");
+        return extent / stride + 1;
+    };
+    p.oh = output_size(p.h, p.kh, p.sh, p.ph, p.dh);
+    p.ow = output_size(p.w, p.kw, p.sw, p.pw, p.dw);
+    int64_t channels = w.size(0), rows = channels / groups;
+    int64_t k = w.size(1) * p.kh * p.kw, cols = p.batch * p.oh * p.ow;
+    auto dt = x.scalar_type();
+    Shape shape{p.batch, channels};
+    if (!one)
+        shape.push_back(p.oh);
+    shape.push_back(p.ow);
+    auto weight = w.view({groups, rows, k});
+    auto unfold = [&] {
+        auto col = make({groups, k, cols}, dt);
+        Args t{};
+        t.a = type(x);
+        t.n = col.numel();
+        columns(stream(), t, p, col.data_ptr(), x.data_ptr());
+        check(hipGetLastError());
+        return col;
+    };
+    if (!back) {
+        auto y = make({groups, rows, cols}, dt);
+        gemm_into(weight, unfold(), y);
+        if (!s[2].isNone() && s[2].toTensor().defined()) {
+            auto bias = s[2].toTensor();
+            TORCH_CHECK(bias.dim() == 1 && bias.numel() == channels && bias.dtype() == x.dtype() &&
+                            bias.device() == x.device(),
+                        "Invalid convolution bias");
+            y.view({channels, cols}).add_(bias.reshape({channels, 1}));
+        }
+        s = {y.view({channels, p.batch, p.oh * p.ow}).transpose(0, 1).contiguous().view(shape)};
+        return;
+    }
+    auto grad = s[0].toTensor();
+    TORCH_CHECK(grad.sizes().equals(shape) && grad.device() == x.device() &&
+                    grad.dtype() == x.dtype(),
+                "Invalid convolution gradient");
+    auto dy = grad.transpose(0, 1).contiguous().view({groups, rows, cols});
+    auto mask = s[10].toBoolList();
+    Tensor dx, dw, db;
+    if (mask[0]) {
+        auto dcol = make({groups, k, cols}, dt);
+        gemm_into(weight.transpose(1, 2), dy, dcol);
+        dx = make(x.sizes(), dt);
+        Args t{};
+        t.op = 1;
+        t.a = type(x);
+        t.n = dx.numel();
+        columns(stream(), t, p, dx.data_ptr(), dcol.data_ptr());
+        check(hipGetLastError());
+    }
+    if (mask[1]) {
+        dw = make(w.sizes(), dt);
+        gemm_into(dy, unfold().transpose(1, 2), dw.view({groups, rows, k}));
+    }
+    if (mask[2])
+        db = dy.view({channels, cols}).sum(1);
+    s = {dx, dw, db};
+}
+static void group_norm_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    bool back = h.operator_name().name == "aten::native_group_norm_backward";
+    auto in = s[back].toTensor();
+    auto w = s[back ? 4 : 1].toOptional<Tensor>();
+    if (w && !w->defined())
+        w.reset();
+    int start = back ? 5 : 3;
+    int64_t n = s[start].toInt(), c = s[start + 1].toInt(), spatial = s[start + 2].toInt();
+    int64_t groups = s[start + 3].toInt();
+    TORCH_CHECK(groups > 0 && c > 0 && c % groups == 0 && in.dim() >= 2 && n == in.size(0) &&
+                    c == in.size(1) && in.numel() == n * c * spatial && type(in) <= BF16,
+                "Invalid GroupNorm dimensions or dtype");
+    auto affine = [&](const Tensor &a) {
+        TORCH_CHECK(a.device() == in.device() && a.dim() == 1 && a.size(0) == c,
+                    "Invalid GroupNorm affine parameter");
+        return a.to(at::kFloat).view({1, c, 1});
+    };
+    auto dt = in.scalar_type();
+    Shape grouped{n, groups, c / groups * spatial}, channels{n, c, spatial};
+    auto x = in.to(at::kFloat).reshape(grouped);
+    if (!back) {
+        auto mean = x.mean(-1, true);
+        auto centered = x - mean;
+        auto inv = (centered.square().mean(-1, true) + s[7].toDouble()).rsqrt();
+        auto y = (centered * inv).view(channels);
+        if (w)
+            y = y * affine(*w);
+        if (!s[2].isNone() && s[2].toTensor().defined())
+            y = y + affine(s[2].toTensor());
+        s = {y.view(in.sizes()).to(dt), mean.view({n, groups}), inv.view({n, groups})};
+        return;
+    }
+    auto dy = s[0].toTensor().to(at::kFloat).reshape(channels);
+    auto mean = s[2].toTensor().to(at::kFloat).view({n, groups, 1});
+    auto inv = s[3].toTensor().to(at::kFloat).view({n, groups, 1});
+    auto z = (x - mean) * inv;
+    auto mask = s[9].toBoolList();
+    auto param_dt = w ? w->scalar_type() : dt;
+    Tensor dx, dw, db;
+    if (mask[0]) {
+        auto g = (w ? dy * affine(*w) : dy).reshape(grouped);
+        dx = ((g - g.mean(-1, true) - z * (g * z).mean(-1, true)) * inv).view(in.sizes()).to(dt);
+    }
+    if (mask[1])
+        dw = (dy * z.view(channels)).sum({0, 2}).to(param_dt);
+    if (mask[2])
+        db = dy.sum({0, 2}).to(param_dt);
+    s = {dx, dw, db};
+}
 static void norm(const Handle &h, Stack *stack) {
     auto &s = *stack;
     bool back = h.operator_name().name == "aten::native_layer_norm_backward";
@@ -1415,6 +2136,27 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("native_dropout_backward",
            [](const Tensor &grad, const Tensor &mask, double scale) { return grad * mask * scale; });
     m.impl("_has_compatible_shallow_copy_type", has_compatible_shallow_copy_type);
+    m.impl("set_.source_Storage",
+           static_cast<Tensor &(*)(Tensor &, at::Storage)>(at::native::set_));
+    m.impl("set_.source_Storage_storage_offset",
+           [](Tensor &x, at::Storage storage, int64_t offset, IntArrayRef sizes,
+              IntArrayRef strides) -> Tensor & {
+               at::detail::check_size_nonnegative(sizes);
+               at::native::checkSetStorage(x, storage, offset, sizes, strides);
+               auto bytes =
+                   strides.empty()
+                       ? at::detail::computeStorageNbytesContiguous(sizes, x.element_size(), offset)
+                       : at::detail::computeStorageNbytes(sizes, strides, x.element_size(), offset);
+               if (bytes > storage.nbytes())
+                   resize_storage(storage, bytes);
+               auto impl = x.unsafeGetTensorImpl();
+               impl->set_storage_offset(offset);
+               if (strides.empty())
+                   impl->set_sizes_contiguous(sizes);
+               else
+                   impl->set_sizes_and_strides(sizes, strides);
+               return x;
+           });
     m.impl("view", at::native::view);
     m.impl("as_strided", at::native::as_strided_tensorimpl);
     m.impl("_reshape_alias", at::native::_reshape_alias);
@@ -1426,12 +2168,32 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     });
     m.impl("cat", ta::cat);
     for (auto name : {"_foreach_norm.Scalar", "_foreach_mul_.Scalar", "_foreach_mul_.Tensor",
-                      "_foreach_add_.Scalar", "_foreach_sub_.Scalar", "_foreach_zero_"})
+                      "_foreach_add_.Scalar", "_foreach_sub_.Scalar", "_foreach_sub_.List", "_foreach_zero_"})
         BOX(name, foreach_op);
-    m.impl("cumsum", cumulative);
+    for (auto name : {"cumsum", "cumprod"})
+        BOX(name, scan_op);
+    for (auto name : {"nonzero", "masked_select", "masked_scatter_", "masked_scatter"})
+        BOX(name, mask_op);
+    for (auto name : {"index.Tensor", "index_put_", "_index_put_impl_", "index_put", "scatter_.src",
+                      "scatter.src", "scatter_.value", "scatter.value", "scatter_add_",
+                      "scatter_add", "gather", "index_add", "index_add_"})
+        BOX(name, advanced_index);
+    for (auto name : {"topk", "sort", "sort.stable", "argsort", "argsort.stable"})
+        BOX(name, sort_op);
+    BOX("multinomial", multinomial_op);
+    BOX("bincount", bincount_op);
+    BOX("flip", flip_op);
+    BOX("convolution", convolution_op);
+    BOX("convolution_backward", convolution_op);
+    BOX("native_group_norm", group_norm_op);
+    BOX("native_group_norm_backward", group_norm_op);
+    BOX("nan_to_num", replace_nonfinite);
+    BOX("nan_to_num_", replace_nonfinite);
+    BOX("_amp_foreach_non_finite_check_and_unscale_", amp_op);
+    BOX("_amp_update_scale_", amp_op);
     for (auto name : {"mm", "bmm", "addmm", "baddbmm"})
         BOX(name, gemm);
-    for (auto name : {"index_select", "index.Tensor", "embedding", "embedding_dense_backward"})
+    for (auto name : {"index_select", "embedding", "embedding_dense_backward"})
         BOX(name, indexing);
     for (auto name : {"nll_loss_forward", "nll_loss_backward"})
         BOX(name, nll);
@@ -1490,6 +2252,9 @@ TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
     KERNEL_PRIVATEUSEONE(bmm, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(addmm, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(linear, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(convolution, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(conv1d, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(conv2d, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(scaled_dot_product_attention, lower_precision_fp)
 #ifndef AURORA_HAS_TRAIN_LIB
     KERNEL_PRIVATEUSEONE(layer_norm, fp32)
