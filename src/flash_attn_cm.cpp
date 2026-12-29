@@ -97,7 +97,9 @@ struct Attention {
         // half units even on a two-byte subview. No null storage allocation.
         const bool save = buffers[4] != nullptr;
         if (!save) buffers[4] = buffers[0];
-        const uint32_t vectors = forward && coop ? 7u : 0u;
+        // Matrix kernels index Q/K/V and backward O/dO in 16-byte vectors.
+        // Gradient stores still support arbitrary half-aligned subviews.
+        const uint32_t vectors = coop ? (forward ? 7u : 0x2fu) : 0u;
         const uint32_t halves = ((1u << buffers.size()) - 1) & ~vectors & ~(save ? 16u : 0u);
         constexpr uint32_t basic = 0x01u, shuffle = 0x10u;
         return aurora::launch(grid, dim3(shader.threads), 0, stream, shader.words, shader.bytes,

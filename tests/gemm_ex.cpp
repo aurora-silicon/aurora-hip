@@ -535,6 +535,61 @@ int main() {
                 HIPBLAS_OP_N, HIPBLAS_OP_T, 515, 19, 2055, 1, 1.0f, b, 0.25);
         }
 
+        // Direct BF16->BF16 H_COOP_DIR suite across all 4 transpose modes (NN, NT, TN, TT),
+        // tile geometries (64x64, 64x32, 32x64, 64x16, 16x64), K=16 (PREFETCH=1 edge),
+        // Split-K (K=1024), and lm_head vocabulary scale (151936x1024x64).
+        for (auto opA : {HIPBLAS_OP_N, HIPBLAS_OP_T}) {
+            for (auto opB : {HIPBLAS_OP_N, HIPBLAS_OP_T}) {
+                for (float b : {0.0f, 1.0f}) {
+                    // 64x64, 64x32, 32x64, 64x16, 16x64 direct tiles
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 128, 128, 64, 1, 1.0f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 128, 32, 64, 1, 1.0f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 32, 128, 64, 1, 1.0f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 128, 16, 64, 1, 1.0f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 16, 128, 64, 1, 1.0f, b, 0.15);
+                    // K=16 (LoRA Y += H @ B^T): 1 prefetch load, 0 inner loop iters, 1 FMA
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 128, 128, 16, 1, 0.5f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 128, 16, 16, 1, 0.5f, b, 0.15);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 16, 128, 16, 1, 0.5f, b, 0.15);
+                    // Split-K eligible aligned LoRA tiles (also hits direct when SPLITK=0)
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 256, 32, 1024, 1, 1.0f, b, 0.25);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 32, 256, 1024, 1, 1.0f, b, 0.25);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 256, 16, 1024, 1, 1.0f, b, 0.25);
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 16, 256, 1024, 1, 1.0f, b, 0.25);
+                }
+            }
+        }
+        // lm_head vocabulary scale (m=151936, tilesM=2374) BF16->BF16.
+        for (float b : {0.0f, 1.0f}) {
+            checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                HIPBLAS_OP_T, HIPBLAS_OP_N, 151936, 1024, 64, 1, 1.0f, b, 0.15);
+        }
+
         // StridedBatched with broadcast operands (strideA == 0 or strideB == 0),
         // covering both standard and Split-K batched paths.
         checkStridedBroadcast<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,

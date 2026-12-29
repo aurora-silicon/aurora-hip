@@ -304,50 +304,72 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     }
                 }
             }
-            if ((!hasCm2 || sg == 64) && k % 16 == 0 && sg <= caps.maxInvocations) {
+            if (k % 16 == 0 && sg <= caps.maxInvocations) {
+                const bool use2sg = (sg == 32 && caps.maxInvocations >= 64);
+                auto launchDir = [&](unsigned bm, unsigned bn,
+                                     const Shader* skHf, const Shader* skBf,
+                                     const Shader* dirH, const Shader* dirHf,
+                                     const Shader* dirBf, const Shader* dirBfb,
+                                     dim3 blk, size_t bfbShared, hipError_t& errOut) -> bool {
+                    bool launched = false;
+                    const auto* sk = bf ? skBf : skHf;
+                    if (trySplitK(sk[mode], bm, bn, 16, blk, 0, launched, errOut)) return true;
+                    if (alignedC) {
+                        const auto* dir = bfb ? dirBfb : bf ? dirBf : isHalfOut ? dirH : dirHf;
+                        errOut = launchTile(dir[mode], bm, bn, blk, bfb ? bfbShared : 0);
+                        return true;
+                    }
+                    return false;
+                };
+                hipError_t err = hipSuccess;
                 if (m % 64 == 0 && n % 32 == 0) {
-                    bool launched = false;
-                    hipError_t err = hipSuccess;
-                    const auto* sk = bf ? bf_coop_dir_4x2_1sg_splitk : hf_coop_dir_4x2_1sg_splitk;
-                    if (trySplitK(sk[mode], 64, 32, 16, dim3(sg), 0, launched, err)) return err;
-                    if (!bfb && alignedC) {
-                        const auto* dir = bf ? bf_coop_dir_4x2_1sg :
-                                          isHalfOut ? h_coop_dir_4x2_1sg : hf_coop_dir_4x2_1sg;
-                        return launchTile(dir[mode], 64, 32, dim3(sg), 0);
-                    }
-                }
-                if (m % 64 == 0 && n % 16 == 0) {
-                    bool launched = false;
-                    hipError_t err = hipSuccess;
-                    const auto* sk = bf ? bf_coop_dir_4x1_1sg_splitk : hf_coop_dir_4x1_1sg_splitk;
-                    if (trySplitK(sk[mode], 64, 16, 16, dim3(sg), 0, launched, err)) return err;
-                    if (!bfb && alignedC) {
-                        const auto* dir = bf ? bf_coop_dir_4x1_1sg :
-                                          isHalfOut ? h_coop_dir_4x1_1sg : hf_coop_dir_4x1_1sg;
-                        return launchTile(dir[mode], 64, 16, dim3(sg), 0);
-                    }
-                }
-                if (m % 32 == 0 && n % 64 == 0) {
-                    bool launched = false;
-                    hipError_t err = hipSuccess;
-                    const auto* sk = bf ? bf_coop_dir_2x4_1sg_splitk : hf_coop_dir_2x4_1sg_splitk;
-                    if (trySplitK(sk[mode], 32, 64, 16, dim3(sg), 0, launched, err)) return err;
-                    if (!bfb && alignedC) {
-                        const auto* dir = bf ? bf_coop_dir_2x4_1sg :
-                                          isHalfOut ? h_coop_dir_2x4_1sg : hf_coop_dir_2x4_1sg;
-                        return launchTile(dir[mode], 32, 64, dim3(sg), 0);
-                    }
-                }
-                if (m % 16 == 0 && n % 64 == 0) {
-                    bool launched = false;
-                    hipError_t err = hipSuccess;
-                    const auto* sk = bf ? bf_coop_dir_1x4_1sg_splitk : hf_coop_dir_1x4_1sg_splitk;
-                    if (trySplitK(sk[mode], 16, 64, 16, dim3(sg), 0, launched, err)) return err;
-                    if (!bfb && alignedC) {
-                        const auto* dir = bf ? bf_coop_dir_1x4_1sg :
-                                          isHalfOut ? h_coop_dir_1x4_1sg : hf_coop_dir_1x4_1sg;
-                        return launchTile(dir[mode], 16, 64, dim3(sg), 0);
-                    }
+                    if (use2sg ? launchDir(64, 32,
+                                           hf_coop_dir_2x2_2sg_m_splitk, bf_coop_dir_2x2_2sg_m_splitk,
+                                           h_coop_dir_2x2_2sg_m, hf_coop_dir_2x2_2sg_m,
+                                           bf_coop_dir_2x2_2sg_m, bfb_coop_dir_2x2_2sg_m,
+                                           dim3(64), 4096, err)
+                               : launchDir(64, 32,
+                                           hf_coop_dir_4x2_1sg_splitk, bf_coop_dir_4x2_1sg_splitk,
+                                           h_coop_dir_4x2_1sg, hf_coop_dir_4x2_1sg,
+                                           bf_coop_dir_4x2_1sg, bfb_coop_dir_4x2_1sg,
+                                           dim3(sg), 4096, err))
+                        return err;
+                } else if (m % 64 == 0 && n % 16 == 0) {
+                    if (use2sg ? launchDir(64, 16,
+                                           hf_coop_dir_2x1_2sg_splitk, bf_coop_dir_2x1_2sg_splitk,
+                                           h_coop_dir_2x1_2sg, hf_coop_dir_2x1_2sg,
+                                           bf_coop_dir_2x1_2sg, bfb_coop_dir_2x1_2sg,
+                                           dim3(64), 4096, err)
+                               : launchDir(64, 16,
+                                           hf_coop_dir_4x1_1sg_splitk, bf_coop_dir_4x1_1sg_splitk,
+                                           h_coop_dir_4x1_1sg, hf_coop_dir_4x1_1sg,
+                                           bf_coop_dir_4x1_1sg, bfb_coop_dir_4x1_1sg,
+                                           dim3(sg), 4096, err))
+                        return err;
+                } else if (m % 32 == 0 && n % 64 == 0) {
+                    if (use2sg ? launchDir(32, 64,
+                                           hf_coop_dir_2x2_2sg_n_splitk, bf_coop_dir_2x2_2sg_n_splitk,
+                                           h_coop_dir_2x2_2sg_n, hf_coop_dir_2x2_2sg_n,
+                                           bf_coop_dir_2x2_2sg_n, bfb_coop_dir_2x2_2sg_n,
+                                           dim3(64), 4096, err)
+                               : launchDir(32, 64,
+                                           hf_coop_dir_2x4_1sg_splitk, bf_coop_dir_2x4_1sg_splitk,
+                                           h_coop_dir_2x4_1sg, hf_coop_dir_2x4_1sg,
+                                           bf_coop_dir_2x4_1sg, bfb_coop_dir_2x4_1sg,
+                                           dim3(sg), 2048, err))
+                        return err;
+                } else if (m % 16 == 0 && n % 64 == 0) {
+                    if (use2sg ? launchDir(16, 64,
+                                           hf_coop_dir_1x2_2sg_splitk, bf_coop_dir_1x2_2sg_splitk,
+                                           h_coop_dir_1x2_2sg, hf_coop_dir_1x2_2sg,
+                                           bf_coop_dir_1x2_2sg, bfb_coop_dir_1x2_2sg,
+                                           dim3(64), 2048, err)
+                               : launchDir(16, 64,
+                                           hf_coop_dir_1x4_1sg_splitk, bf_coop_dir_1x4_1sg_splitk,
+                                           h_coop_dir_1x4_1sg, hf_coop_dir_1x4_1sg,
+                                           bf_coop_dir_1x4_1sg, bfb_coop_dir_1x4_1sg,
+                                           dim3(sg), 1024, err))
+                        return err;
                 }
             }
             if (!hasCm2 && !bf && !bfb && alignedC && m % 32 == 0 && n % 64 == 0 && k % 32 == 0 &&

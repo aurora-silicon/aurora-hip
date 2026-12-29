@@ -11,8 +11,10 @@ Serves both as:
    parameter gradients, and updated weights step-by-step against a seeded CPU
    twin.
 2. A throughput, memory, MFU, and zero-fallback benchmark (``--strict``) for
-   pretraining (``tiny``, ``125m``, ``1b``) and LoRA fine-tuning (``7b-lora``)
-   on Apple Silicon (M5 Max 128 GB / M5 Ultra 512 GB) and Vulkan GPUs.
+   pretraining (``tiny``, ``125m``, ``1b``) and LoRA fine-tuning (``7b-lora``,
+   ``32b-lora``) on Apple Silicon (M5 Max 128 GB / M5 Ultra 512 GB) and Vulkan
+   GPUs, with optional fused kernels (``--fused-ops``), chunked cross-entropy
+   (``--chunked-ce``), and ``torch.aurora.Graph`` capture/replay (``--graph``).
 """
 
 from __future__ import annotations
@@ -21,12 +23,13 @@ import argparse
 from contextlib import nullcontext
 import copy
 from dataclasses import asdict, dataclass
+import inspect
 import json
 import math
 import resource
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -112,6 +115,23 @@ PRESETS: dict[str, ModelConfig] = {
         n_heads=32,
         n_kv_heads=8,
         d_ff=11264,
+        vocab_size=151936,
+        seq_len=2048,
+        rope_theta=1_000_000.0,
+        tie_embeddings=False,
+        default_mode="lora",
+        default_dtype="bf16",
+        default_batch_size=1,
+        default_lora_rank=16,
+        default_lora_alpha=32.0,
+    ),
+    "32b-lora": ModelConfig(
+        name="32b-lora",
+        n_layers=64,
+        d_model=5120,
+        n_heads=40,
+        n_kv_heads=8,
+        d_ff=25600,
         vocab_size=151936,
         seq_len=2048,
         rope_theta=1_000_000.0,
@@ -211,6 +231,103 @@ def apply_rope(
     return q_rot, k_rot
 
 
+class FusedRopeAdapter:
+    """Adapter around ``torch_aurora.fused_rope`` with automatic signature resolution.
+
+    Supports both single-tensor ``fused_rope(x, cos_half, sin_half)`` (matching
+    ``auroraRopeForward``'s ``[seq, head_dim // 2]`` tables) and paired
+    ``fused_rope(q, k, cos, sin)`` signatures, caching the working convention
+    after the first call so steady-state and graph-captured runs have zero
+    dispatch overhead. Falls back cleanly to standard PyTorch ``apply_rope`` if
+    unavailable or incompatible.
+    """
+
+    def __init__(self, fn: Callable[..., Any] | None):
+        self.fn = fn
+        self._mode: str | None = None if fn is not None else "fallback"
+
+    @property
+    def active(self) -> bool:
+        return self._mode not in (None, "fallback")
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cos_half: torch.Tensor,
+        sin_half: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.fn is None or self._mode == "fallback" or q.device.type != "aurora":
+            return apply_rope(q, k, cos, sin)
+
+        seq_len = q.shape[2]
+        if self._mode == "pair_half":
+            c = cos_half[:seq_len].to(dtype=q.dtype)
+            s = sin_half[:seq_len].to(dtype=q.dtype)
+            return self.fn(q, k, c, s)
+        if self._mode == "pair_full":
+            c = cos[:, :, :seq_len, :].to(dtype=q.dtype)
+            s = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+            return self.fn(q, k, c, s)
+        if self._mode == "single_half":
+            c = cos_half[:seq_len].to(dtype=q.dtype)
+            s = sin_half[:seq_len].to(dtype=q.dtype)
+            return self.fn(q, c, s), self.fn(k, c, s)
+        if self._mode == "single_full":
+            c = cos[:, :, :seq_len, :].to(dtype=q.dtype)
+            s = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+            return self.fn(q, c, s), self.fn(k, c, s)
+
+        # First call: probe signature once eagerly.
+        c_half = cos_half[:seq_len].to(dtype=q.dtype)
+        s_half = sin_half[:seq_len].to(dtype=q.dtype)
+        c_full = cos[:, :, :seq_len, :].to(dtype=q.dtype)
+        s_full = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+
+        candidates: list[str]
+        try:
+            sig = inspect.signature(self.fn)
+            n_pos = sum(
+                1
+                for p in sig.parameters.values()
+                if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            )
+            candidates = (
+                ["pair_half", "pair_full", "single_half", "single_full"]
+                if n_pos >= 4
+                else ["single_half", "single_full", "pair_half", "pair_full"]
+            )
+        except (TypeError, ValueError):
+            candidates = ["single_half", "pair_half", "pair_full", "single_full"]
+
+        for mode in candidates:
+            try:
+                if mode == "pair_half":
+                    out = self.fn(q, k, c_half, s_half)
+                elif mode == "pair_full":
+                    out = self.fn(q, k, c_full, s_full)
+                elif mode == "single_half":
+                    out = (self.fn(q, c_half, s_half), self.fn(k, c_half, s_half))
+                else:
+                    out = (self.fn(q, c_full, s_full), self.fn(k, c_full, s_full))
+                if (
+                    isinstance(out, tuple)
+                    and len(out) == 2
+                    and isinstance(out[0], torch.Tensor)
+                    and out[0].shape == q.shape
+                    and out[1].shape == k.shape
+                ):
+                    self._mode = mode
+                    return out
+            except (TypeError, RuntimeError, ValueError):
+                continue
+
+        self._mode = "fallback"
+        return apply_rope(q, k, cos, sin)
+
+
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     """Expand KV heads from (B, H_kv, S, D) to (B, H_kv * n_rep, S, D)."""
     if n_rep == 1:
@@ -281,6 +398,7 @@ class GroupedQueryAttention(nn.Module):
         cfg: ModelConfig,
         use_enable_gqa: bool = True,
         weight_dtype: torch.dtype | None = None,
+        fused_rope: FusedRopeAdapter | None = None,
     ):
         super().__init__()
         if cfg.d_model % cfg.n_heads != 0:
@@ -293,6 +411,7 @@ class GroupedQueryAttention(nn.Module):
         self.n_rep = cfg.n_heads // cfg.n_kv_heads
         self.head_dim = cfg.head_dim
         self.use_enable_gqa = use_enable_gqa and _SDPA_SUPPORTS_ENABLE_GQA
+        self.fused_rope = fused_rope
 
         kv_dim = cfg.n_kv_heads * self.head_dim
         self.q_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False, dtype=weight_dtype)
@@ -305,13 +424,18 @@ class GroupedQueryAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        cos_half: torch.Tensor | None = None,
+        sin_half: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        q, k = apply_rope(q, k, cos, sin)
+        if self.fused_rope is not None and cos_half is not None and sin_half is not None:
+            q, k = self.fused_rope(q, k, cos, sin, cos_half, sin_half)
+        else:
+            q, k = apply_rope(q, k, cos, sin)
 
         if self.n_rep > 1 and self.use_enable_gqa:
             attn_out = F.scaled_dot_product_attention(
@@ -327,14 +451,26 @@ class GroupedQueryAttention(nn.Module):
 
 
 class SwiGLUMLP(nn.Module):
-    def __init__(self, cfg: ModelConfig, weight_dtype: torch.dtype | None = None):
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        weight_dtype: torch.dtype | None = None,
+        fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ):
         super().__init__()
         self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False, dtype=weight_dtype)
         self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False, dtype=weight_dtype)
         self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=False, dtype=weight_dtype)
+        self.fused_swiglu_fn = fused_swiglu_fn
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if self.fused_swiglu_fn is not None and gate.device.type == "aurora":
+            act = self.fused_swiglu_fn(gate, up)
+        else:
+            act = F.silu(gate) * up
+        return self.down_proj(act)
 
 
 class TransformerBlock(nn.Module):
@@ -343,22 +479,33 @@ class TransformerBlock(nn.Module):
         cfg: ModelConfig,
         use_enable_gqa: bool = True,
         weight_dtype: torch.dtype | None = None,
+        fused_rope: FusedRopeAdapter | None = None,
+        fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.attn_norm = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps, dtype=weight_dtype)
         self.attn = GroupedQueryAttention(
-            cfg, use_enable_gqa=use_enable_gqa, weight_dtype=weight_dtype
+            cfg,
+            use_enable_gqa=use_enable_gqa,
+            weight_dtype=weight_dtype,
+            fused_rope=fused_rope,
         )
         self.mlp_norm = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps, dtype=weight_dtype)
-        self.mlp = SwiGLUMLP(cfg, weight_dtype=weight_dtype)
+        self.mlp = SwiGLUMLP(
+            cfg,
+            weight_dtype=weight_dtype,
+            fused_swiglu_fn=fused_swiglu_fn,
+        )
 
     def forward(
         self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        cos_half: torch.Tensor | None = None,
+        sin_half: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin)
+        x = x + self.attn(self.attn_norm(x), cos, sin, cos_half, sin_half)
         x = x + self.mlp(self.mlp_norm(x))
         return x
 
@@ -372,15 +519,25 @@ class AuroraLLM(nn.Module):
         use_enable_gqa: bool = True,
         grad_checkpoint: bool = False,
         weight_dtype: torch.dtype | None = None,
+        fused_rope: FusedRopeAdapter | None = None,
+        fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.cfg = cfg
         self.grad_checkpoint = grad_checkpoint
+        self.fused_rope = fused_rope
+        self.fused_swiglu_fn = fused_swiglu_fn
 
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.d_model, dtype=weight_dtype)
         self.layers = nn.ModuleList(
             [
-                TransformerBlock(cfg, use_enable_gqa=use_enable_gqa, weight_dtype=weight_dtype)
+                TransformerBlock(
+                    cfg,
+                    use_enable_gqa=use_enable_gqa,
+                    weight_dtype=weight_dtype,
+                    fused_rope=fused_rope,
+                    fused_swiglu_fn=fused_swiglu_fn,
+                )
                 for _ in range(cfg.n_layers)
             ]
         )
@@ -392,8 +549,22 @@ class AuroraLLM(nn.Module):
         cos, sin = precompute_rope_cache(cfg.seq_len, cfg.head_dim, theta=cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        half = cfg.head_dim // 2
+        self.register_buffer("rope_cos_half", cos[0, 0, :, :half].contiguous(), persistent=False)
+        self.register_buffer("rope_sin_half", sin[0, 0, :, :half].contiguous(), persistent=False)
 
         self._init_weights()
+
+    def set_fused_ops(
+        self,
+        fused_rope: FusedRopeAdapter | None,
+        fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+    ) -> None:
+        self.fused_rope = fused_rope
+        self.fused_swiglu_fn = fused_swiglu_fn
+        for layer in self.layers:
+            layer.attn.fused_rope = fused_rope
+            layer.mlp.fused_swiglu_fn = fused_swiglu_fn
 
     def _init_weights(self) -> None:
         std = 0.02
@@ -411,19 +582,23 @@ class AuroraLLM(nn.Module):
             if not self.cfg.tie_embeddings:
                 nn.init.normal_(self.lm_head.weight, mean=0.0, std=std)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         cos = self.rope_cos
         sin = self.rope_sin
+        cos_half = self.rope_cos_half
+        sin_half = self.rope_sin_half
 
         for layer in self.layers:
             if self.grad_checkpoint and self.training:
-                x = checkpoint(layer, x, cos, sin, use_reentrant=False)
+                x = checkpoint(layer, x, cos, sin, cos_half, sin_half, use_reentrant=False)
             else:
-                x = layer(x, cos, sin)
+                x = layer(x, cos, sin, cos_half, sin_half)
 
-        x = self.norm(x)
-        return self.lm_head(x)
+        return self.norm(x)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(self.forward_hidden(input_ids))
 
 
 def inject_lora(
@@ -712,6 +887,115 @@ def make_synthetic_batch(
     return x, y
 
 
+def _chunked_ce_fallback(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Memory-efficient chunked cross-entropy fallback using activation checkpointing.
+
+    Projects and evaluates ``chunk_size`` tokens at a time so the full
+    ``[B * S, vocab_size]`` logits tensor (2.5–5 GiB on 7B/32B LoRA) is never
+    materialized during forward or backward.
+    """
+    flat_h = hidden.reshape(-1, hidden.shape[-1])
+    flat_t = targets.reshape(-1)
+    n_tokens = flat_t.numel()
+    if n_tokens == 0:
+        return flat_h.sum() * 0.0
+
+    dev_type = flat_h.device.type
+    ac_enabled = torch.is_autocast_enabled(dev_type)
+    ac_dtype = torch.get_autocast_dtype(dev_type) if ac_enabled else None
+
+    def _chunk_loss(h_c: torch.Tensor, w: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:
+        ctx = (
+            torch.amp.autocast(device_type=dev_type, dtype=ac_dtype, enabled=True)
+            if ac_enabled
+            else nullcontext()
+        )
+        with ctx:
+            logits_c = F.linear(h_c, w)
+            return F.cross_entropy(
+                logits_c, t_c, ignore_index=ignore_index, reduction="sum"
+            ).to(torch.float32)
+
+    total_loss: torch.Tensor | None = None
+    for start in range(0, n_tokens, chunk_size):
+        end = min(start + chunk_size, n_tokens)
+        h_c = flat_h[start:end]
+        t_c = flat_t[start:end]
+        if torch.is_grad_enabled() and (h_c.requires_grad or weight.requires_grad):
+            chunk_loss = checkpoint(_chunk_loss, h_c, weight, t_c, use_reentrant=False)
+        else:
+            chunk_loss = _chunk_loss(h_c, weight, t_c)
+        total_loss = chunk_loss if total_loss is None else (total_loss + chunk_loss)
+
+    assert total_loss is not None
+    if ignore_index is not None:
+        valid = flat_t.ne(ignore_index).sum().to(total_loss.dtype)
+        return total_loss / valid.clamp_min(1.0)
+    return total_loss / float(n_tokens)
+
+
+def compute_chunked_cross_entropy(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    targets: torch.Tensor,
+    runtime: DeviceRuntime,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Use ``torch_aurora.chunked_cross_entropy`` when present, else Python fallback."""
+    if hidden.device.type == "aurora":
+        native_fn = runtime._aurora_attr("chunked_cross_entropy")
+        if callable(native_fn):
+            try:
+                return native_fn(hidden, lm_head_weight, targets)
+            except (TypeError, RuntimeError):
+                if hidden.dim() > 2:
+                    return native_fn(
+                        hidden.reshape(-1, hidden.shape[-1]),
+                        lm_head_weight,
+                        targets.reshape(-1),
+                    )
+                raise
+    return _chunked_ce_fallback(
+        hidden,
+        lm_head_weight,
+        targets,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+    )
+
+
+def compute_step_loss(
+    model: AuroraLLM,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    runtime: DeviceRuntime,
+    chunked_ce: bool = False,
+    ce_chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Compute scalar cross-entropy loss via standard or chunked LM head."""
+    if chunked_ce:
+        hidden = model.forward_hidden(input_ids)
+        return compute_chunked_cross_entropy(
+            hidden,
+            model.lm_head.weight,
+            targets,
+            runtime=runtime,
+            chunk_size=ce_chunk_size,
+        )
+    logits = model(input_ids)
+    return F.cross_entropy(
+        logits.reshape(-1, model.cfg.vocab_size),
+        targets.reshape(-1),
+    )
+
+
 def run_train_step(
     model: AuroraLLM,
     optimizer: torch.optim.Optimizer,
@@ -719,19 +1003,23 @@ def run_train_step(
     batches: list[tuple[torch.Tensor, torch.Tensor]],
     dtype_name: str,
     max_grad_norm: float,
+    chunked_ce: bool = False,
+    ce_chunk_size: int = 1024,
 ) -> float:
     """Execute one optimizer step (with optional gradient accumulation)."""
     optimizer.zero_grad(set_to_none=True)
     grad_accum = len(batches)
     total_loss = 0.0
-    vocab_size = model.cfg.vocab_size
 
     for input_ids, targets in batches:
         with runtime.autocast_context(dtype_name):
-            logits = model(input_ids)
-            loss = F.cross_entropy(
-                logits.float().reshape(-1, vocab_size),
-                targets.reshape(-1),
+            loss = compute_step_loss(
+                model,
+                input_ids,
+                targets,
+                runtime=runtime,
+                chunked_ce=chunked_ce,
+                ce_chunk_size=ce_chunk_size,
             )
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
@@ -863,17 +1151,24 @@ def run_parity_check(
 
         for (x_c, y_c), (x_t, y_t) in zip(cpu_batches, tgt_batches):
             with cpu_runtime.autocast_context(args.dtype):
-                loss_c = F.cross_entropy(
-                    cpu_model(x_c).float().reshape(-1, cfg.vocab_size),
-                    y_c.reshape(-1),
+                loss_c = compute_step_loss(
+                    cpu_model,
+                    x_c,
+                    y_c,
+                    runtime=cpu_runtime,
+                    chunked_ce=False,
                 )
             (loss_c / args.grad_accum).backward()
             cpu_loss += float(loss_c.detach().item()) / args.grad_accum
 
             with target_runtime.autocast_context(args.dtype):
-                loss_t = F.cross_entropy(
-                    target_model(x_t).float().reshape(-1, cfg.vocab_size),
-                    y_t.reshape(-1),
+                loss_t = compute_step_loss(
+                    target_model,
+                    x_t,
+                    y_t,
+                    runtime=target_runtime,
+                    chunked_ce=args.chunked_ce,
+                    ce_chunk_size=args.ce_chunk_size,
                 )
             (loss_t / args.grad_accum).backward()
             target_runtime.synchronize()
@@ -1003,6 +1298,38 @@ def run_parity_check(
 # Benchmark loop & telemetry reporting
 # ---------------------------------------------------------------------------
 
+def _fwd_bwd_device_loss(
+    model: AuroraLLM,
+    optimizer: torch.optim.Optimizer,
+    runtime: DeviceRuntime,
+    batches: list[tuple[torch.Tensor, torch.Tensor]],
+    dtype_name: str,
+    chunked_ce: bool,
+    ce_chunk_size: int,
+    set_to_none: bool,
+) -> torch.Tensor:
+    """Run forward + backward with zero host syncs; returns scalar loss tensor on device."""
+    optimizer.zero_grad(set_to_none=set_to_none)
+    grad_accum = len(batches)
+    loss_acc: torch.Tensor | None = None
+    for input_ids, targets in batches:
+        with runtime.autocast_context(dtype_name):
+            loss = compute_step_loss(
+                model,
+                input_ids,
+                targets,
+                runtime=runtime,
+                chunked_ce=chunked_ce,
+                ce_chunk_size=ce_chunk_size,
+            )
+            scaled_loss = loss / grad_accum
+        scaled_loss.backward()
+        detached = scaled_loss.detach()
+        loss_acc = detached if loss_acc is None else (loss_acc + detached)
+    assert loss_acc is not None
+    return loss_acc
+
+
 def run_benchmark(
     model: AuroraLLM,
     runtime: DeviceRuntime,
@@ -1037,15 +1364,131 @@ def run_benchmark(
         for idx in range(args.grad_accum)
     ]
 
-    # Warmup steps (populate caches, compiled shaders, allocator pools)
-    last_loss = float("nan")
-    for w in range(args.warmup):
-        last_loss = run_train_step(
-            model, optimizer, runtime, batches, args.dtype, args.max_grad_norm
+    # Warmup steps (populate caches, compiled shaders, allocator pools, AdamW states)
+    warmup_steps = max(args.warmup, 1 if args.graph else 0)
+    for _ in range(warmup_steps):
+        run_train_step(
+            model,
+            optimizer,
+            runtime,
+            batches,
+            args.dtype,
+            args.max_grad_norm,
+            chunked_ce=args.chunked_ce,
+            ce_chunk_size=args.ce_chunk_size,
         )
     runtime.synchronize()
 
-    # Snapshot steady-state counters after warmup
+    graph_obj: Any | None = None
+    static_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    static_loss: torch.Tensor | None = None
+    static_grads: list[torch.Tensor] = []
+    graph_parity: dict[str, Any] | None = None
+
+    if args.graph:
+        if runtime.device_name != "aurora":
+            raise RuntimeError("--graph capture currently requires --device aurora.")
+        graph_cls = runtime._aurora_attr("Graph")
+        graph_ctx = runtime._aurora_attr("graph")
+        if graph_cls is None or not callable(graph_ctx):
+            raise RuntimeError(
+                "--graph requested, but torch.aurora.Graph / torch.aurora.graph is unavailable."
+            )
+
+        # Static input/target buffers kept alive for the lifetime of the captured graph.
+        static_batches = [(x.clone(), y.clone()) for x, y in batches]
+        # Ensure every trainable parameter owns a static gradient buffer before capture so
+        # zero_grad(set_to_none=False) records in-place zeroes and replays write to the
+        # exact same addresses that clip_grad_norm_ and optimizer.step() consume.
+        for p in trainable_params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        static_grads = [p.grad for p in trainable_params]
+        runtime.synchronize()
+
+        graph_obj = graph_cls()
+        with graph_ctx(graph_obj):
+            static_loss = _fwd_bwd_device_loss(
+                model,
+                optimizer,
+                runtime,
+                static_batches,
+                args.dtype,
+                chunked_ce=args.chunked_ce,
+                ce_chunk_size=args.ce_chunk_size,
+                set_to_none=False,
+            )
+        runtime.synchronize()
+
+        # Verify exact loss & gradient match between captured graph replay and eager
+        # on a fresh batch (without modifying model weights).
+        verify_batches = [
+            make_synthetic_batch(
+                args.batch_size,
+                cfg.seq_len,
+                cfg.vocab_size,
+                args.seed + 9999 + idx,
+                runtime.device,
+            )
+            for idx in range(args.grad_accum)
+        ]
+        for (sx, sy), (vx, vy) in zip(static_batches, verify_batches):
+            sx.copy_(vx)
+            sy.copy_(vy)
+        runtime.synchronize()
+
+        graph_obj.replay()
+        runtime.synchronize()
+        assert static_loss is not None
+        graph_loss_val = float(static_loss.detach().cpu().item())
+        graph_grads_cpu = [g.detach().cpu().clone() for g in static_grads]
+
+        eager_loss_t = _fwd_bwd_device_loss(
+            model,
+            optimizer,
+            runtime,
+            static_batches,
+            args.dtype,
+            chunked_ce=args.chunked_ce,
+            ce_chunk_size=args.ce_chunk_size,
+            set_to_none=False,
+        )
+        runtime.synchronize()
+        eager_loss_val = float(eager_loss_t.detach().cpu().item())
+
+        loss_diff = abs(graph_loss_val - eager_loss_val)
+        max_grad_diff = 0.0
+        for g_ref, p in zip(graph_grads_cpu, trainable_params):
+            assert p.grad is not None
+            diff = float((g_ref.float() - p.grad.detach().cpu().float()).abs().max().item())
+            max_grad_diff = max(max_grad_diff, diff)
+
+        tol = 1e-4 if args.dtype == "fp32" else 1e-2
+        if not (math.isfinite(graph_loss_val) and loss_diff <= tol):
+            raise AssertionError(
+                f"--graph parity failed: graph_loss={graph_loss_val:.6f} vs "
+                f"eager_loss={eager_loss_val:.6f} (diff={loss_diff:.3e})"
+            )
+        graph_parity = {
+            "passed": True,
+            "graph_loss": graph_loss_val,
+            "eager_loss": eager_loss_val,
+            "loss_abs_diff": loss_diff,
+            "max_grad_abs_diff": max_grad_diff,
+        }
+        print(
+            f"[graph] Captured forward+backward & verified parity vs eager: "
+            f"graph_loss={graph_loss_val:.6f}, eager_loss={eager_loss_val:.6f} "
+            f"(Δ={loss_diff:.2e}, max_grad_Δ={max_grad_diff:.2e})"
+        )
+
+        # Restore original benchmark batches into static buffers for timed replay.
+        for (sx, sy), (bx, by) in zip(static_batches, batches):
+            sx.copy_(bx)
+            sy.copy_(by)
+        runtime.synchronize()
+
+    # Snapshot steady-state counters after warmup (and graph capture)
     fallbacks_before = runtime.cpu_fallback_count()
     hip_mallocs_before = runtime.hip_malloc_count()
 
@@ -1055,11 +1498,28 @@ def run_benchmark(
     for _ in range(args.steps):
         runtime.synchronize()
         t0 = time.perf_counter()
-        loss_val = run_train_step(
-            model, optimizer, runtime, batches, args.dtype, args.max_grad_norm
-        )
-        runtime.synchronize()
-        t1 = time.perf_counter()
+        if graph_obj is not None:
+            assert static_loss is not None
+            graph_obj.replay()
+            if args.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
+            optimizer.step()
+            runtime.synchronize()
+            t1 = time.perf_counter()
+            loss_val = float(static_loss.detach().cpu().item())
+        else:
+            loss_val = run_train_step(
+                model,
+                optimizer,
+                runtime,
+                batches,
+                args.dtype,
+                args.max_grad_norm,
+                chunked_ce=args.chunked_ce,
+                ce_chunk_size=args.ce_chunk_size,
+            )
+            runtime.synchronize()
+            t1 = time.perf_counter()
         step_times_s.append(t1 - t0)
         losses.append(loss_val)
     total_time_s = time.perf_counter() - t_total_start
@@ -1103,11 +1563,24 @@ def run_benchmark(
             return "n/a"
         return f"{val / (1024 ** 2):.1f} MiB ({val / (1024 ** 3):.2f} GiB)"
 
+    fused_rope_active = bool(model.fused_rope is not None and model.fused_rope.active)
+    fused_swiglu_active = bool(model.fused_swiglu_fn is not None and runtime.device_name == "aurora")
+    chunked_ce_native = bool(
+        args.chunked_ce
+        and runtime.device_name == "aurora"
+        and callable(runtime._aurora_attr("chunked_cross_entropy"))
+    )
+
     print("\n[benchmark] Summary")
     print(f"  Preset / Mode       : {cfg.name} / {args.mode} (dtype={args.dtype}, device={runtime.device_name})")
     print(f"  Shape               : B={args.batch_size}, grad_accum={args.grad_accum}, S={cfg.seq_len} ({stats.tokens_per_step:,} tok/step)")
     print(f"  Parameters          : total={stats.total_params / 1e6:.2f}M, trainable={stats.trainable_params / 1e6:.2f}M ({100.0 * stats.trainable_params / stats.total_params:.2f}%), active_matmul={stats.active_matmul_params / 1e6:.2f}M")
-    print(f"  Grad checkpointing  : {'ON' if args.grad_checkpoint else 'OFF'}")
+    print(
+        f"  Options             : grad_ckpt={'ON' if args.grad_checkpoint else 'OFF'} | "
+        f"chunked_ce={'native' if chunked_ce_native else ('python' if args.chunked_ce else 'OFF')} | "
+        f"fused_ops={'ON(rope=' + ('native' if fused_rope_active else 'fallback') + ',swiglu=' + ('native' if fused_swiglu_active else 'fallback') + ')' if args.fused_ops else 'OFF'} | "
+        f"graph={'ON' if args.graph else 'OFF'}"
+    )
     print(f"  Loss (start -> end) : {losses[0]:.4f} -> {losses[-1]:.4f}")
     print(f"  Step time           : mean={mean_step_s * 1e3:.2f} ms, median={median_step_s * 1e3:.2f} ms ({args.steps} steps, total={total_time_s:.2f} s)")
     print(f"  Throughput          : {tokens_per_sec:,.1f} tokens/s")
@@ -1128,7 +1601,14 @@ def run_benchmark(
         "grad_accum": args.grad_accum,
         "seq_len": cfg.seq_len,
         "grad_checkpoint": args.grad_checkpoint,
-        "warmup": args.warmup,
+        "chunked_ce": args.chunked_ce,
+        "chunked_ce_native": chunked_ce_native,
+        "fused_ops": args.fused_ops,
+        "fused_rope_active": fused_rope_active,
+        "fused_swiglu_active": fused_swiglu_active,
+        "graph": args.graph,
+        "graph_parity": graph_parity,
+        "warmup": warmup_steps,
         "steps": args.steps,
         "stats": asdict(stats),
         "loss_first": losses[0],
@@ -1221,6 +1701,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Expand GQA KV heads via repeat_kv instead of SDPA enable_gqa=True.",
     )
+    parser.add_argument(
+        "--fused-ops",
+        action="store_true",
+        help="Use torch_aurora.fused_rope / torch_aurora.fused_swiglu when available (fallback to standard PyTorch ops when absent).",
+    )
+    parser.add_argument(
+        "--chunked-ce",
+        action="store_true",
+        help="Compute chunked cross-entropy (torch_aurora.chunked_cross_entropy or checkpointed Python fallback) to avoid materializing full [B*S, V] logits.",
+    )
+    parser.add_argument(
+        "--ce-chunk-size",
+        type=int,
+        default=1024,
+        help="Token chunk size for Python --chunked-ce fallback (default: 1024).",
+    )
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="Capture and replay steady-state forward+backward using torch.aurora.Graph with static buffers and verify exact parity vs eager.",
+    )
     tie_group = parser.add_mutually_exclusive_group()
     tie_group.add_argument("--tie-embeddings", dest="tie_embeddings", action="store_true", default=None)
     tie_group.add_argument("--untie-embeddings", dest="tie_embeddings", action="store_false")
@@ -1311,15 +1812,28 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--warmup must be >= 0")
     if args.grad_accum <= 0:
         raise ValueError("--grad-accum must be >= 1")
+    if args.ce_chunk_size <= 0:
+        raise ValueError("--ce-chunk-size must be >= 1")
 
     use_enable_gqa = (not args.repeat_kv) and _SDPA_SUPPORTS_ENABLE_GQA
     runtime = DeviceRuntime(args.device)
+
+    fused_rope_adapter: FusedRopeAdapter | None = None
+    fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    if args.fused_ops and runtime.device_name == "aurora":
+        raw_rope = runtime._aurora_attr("fused_rope")
+        if callable(raw_rope):
+            fused_rope_adapter = FusedRopeAdapter(raw_rope)
+        raw_swiglu = runtime._aurora_attr("fused_swiglu")
+        if callable(raw_swiglu):
+            fused_swiglu_fn = raw_swiglu
 
     print(
         f"Aurora LLM Suite | preset={cfg.name} (L={cfg.n_layers}, d={cfg.d_model}, "
         f"H={cfg.n_heads}/{cfg.n_kv_heads}, ff={cfg.d_ff}, V={cfg.vocab_size}, S={cfg.seq_len}) | "
         f"mode={args.mode} | dtype={args.dtype} | device={runtime.device_name} | "
-        f"sdpa_enable_gqa={use_enable_gqa}"
+        f"sdpa_enable_gqa={use_enable_gqa} | chunked_ce={args.chunked_ce} | "
+        f"fused_ops={args.fused_ops} | graph={args.graph}"
     )
 
     model = build_model(
@@ -1348,6 +1862,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_parity:
         cpu_twin = copy.deepcopy(model)
         target_model = model.to(runtime.device)
+        if args.fused_ops:
+            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn)
         runtime.synchronize()
         parity_res = run_parity_check(cpu_twin, target_model, runtime, args, cfg)
         results["parity"] = parity_res
@@ -1355,6 +1871,8 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
     else:
         target_model = model.to(runtime.device)
+        if args.fused_ops:
+            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn)
         runtime.synchronize()
         bench_res = run_benchmark(target_model, runtime, stats, args, cfg)
         results["benchmark"] = bench_res

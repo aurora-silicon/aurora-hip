@@ -175,6 +175,7 @@ enum Kernel {
     CE,
     Norm,
     NormGrad,
+    NormGradBias,
     Activation,
     Rope,
     Embed,

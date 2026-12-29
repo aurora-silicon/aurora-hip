@@ -216,6 +216,12 @@ PYBIND11_MODULE(_C, m) {
     static Hooks hooks;
     register_allocator();
     at::RegisterPrivateUse1HooksInterface(&hooks);
+#ifdef AURORA_HAS_TRAIN_LIB
+    // Use the dispatcher bindings so the extension needs no libtorch_python linkage.
+    auto ops = py::module_::import("torch").attr("ops").attr("torch_aurora");
+    for (auto name : {"fused_rope", "fused_swiglu", "chunked_cross_entropy"})
+        m.attr(name) = ops.attr(name);
+#endif
     m.def("device_count", &count);
     m.def(
         "synchronize", [] { check(hipDeviceSynchronize()); }, py::call_guard<py::gil_scoped_release>());

@@ -129,27 +129,31 @@ template <class T> void ce(I n, bool inplace, float smoothing) {
     }
 }
 
-template <class T> void norms(bool layer, bool affine) {
-    constexpr I rows = 7, n = 513;
+template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0) {
     constexpr float eps = 1e-5f;
     auto d = dtype<T>;
-    Buffer<T> x(rows * n), w(n), b(n), dy(rows * n), y(rows * n), dx(rows * n);
+    Buffer<T> x(rows * n + alignOff), w(n + alignOff), b(n + alignOff), dy(rows * n + alignOff),
+        y(rows * n + alignOff), dx(rows * n + alignOff);
     Buffer<float> mean(rows), inv(rows), dw(n), db(n);
-    x.init(rows * n, 1, .5);
-    w.init(n, 2);
-    b.init(n, 3);
-    dy.init(rows * n, 4);
-    T* weight = affine ? w.p : nullptr;
+    x.init(rows * n + alignOff, 1, .5);
+    w.init(n + alignOff, 2);
+    b.init(n + alignOff, 3);
+    dy.init(rows * n + alignOff, 4);
+    T* xp = x.p + alignOff;
+    T* wp = affine ? w.p + alignOff : nullptr;
+    T* bp = affine ? b.p + alignOff : nullptr;
+    T* dyp = dy.p + alignOff;
+    T* yp = y.p + alignOff;
+    T* dxp = dx.p + alignOff;
     capture(
         [&] {
             if (layer) {
-                OK(auroraLayerNormForward(x.p, weight, affine ? b.p : nullptr, y.p, mean.p, inv.p,
-                                          d, rows, n, eps, stream));
-                OK(auroraLayerNormBackward(dy.p, x.p, weight, mean.p, inv.p, dx.p, dw.p, db.p, d,
-                                           rows, n, stream));
+                OK(auroraLayerNormForward(xp, wp, bp, yp, mean.p, inv.p, d, rows, n, eps, stream));
+                OK(auroraLayerNormBackward(dyp, xp, wp, mean.p, inv.p, dxp, dw.p, db.p, d, rows, n,
+                                           stream));
             } else {
-                OK(auroraRmsNormForward(x.p, weight, y.p, inv.p, d, rows, n, eps, stream));
-                OK(auroraRmsNormBackward(dy.p, x.p, weight, inv.p, dx.p, dw.p, d, rows, n, stream));
+                OK(auroraRmsNormForward(xp, wp, yp, inv.p, d, rows, n, eps, stream));
+                OK(auroraRmsNormBackward(dyp, xp, wp, inv.p, dxp, dw.p, d, rows, n, stream));
             }
         },
         2);
@@ -158,17 +162,17 @@ template <class T> void norms(bool layer, bool affine) {
         double mu = 0, var = 0, dot = 0, avg = 0;
         if (layer)
             for (I j = 0; j < n; ++j)
-                mu += double(x[r * n + j]) / n;
+                mu += double(xp[r * n + j]) / n;
         for (I j = 0; j < n; ++j)
-            var += std::pow(double(x[r * n + j]) - mu, 2) / n;
+            var += std::pow(double(xp[r * n + j]) - mu, 2) / n;
         double s = 1 / std::sqrt(var + eps);
         if (layer)
             check("mean", r, mean[r], mu);
         check("rstd", r, inv[r], s);
         for (I j = 0; j < n; ++j) {
             I i = r * n + j;
-            double z = (double(x[i]) - mu) * s, g = double(dy[i]), a = affine ? double(w[j]) : 1;
-            check("norm", i, y[i], z * a + (layer && affine ? double(b[j]) : 0));
+            double z = (double(xp[i]) - mu) * s, g = double(dyp[i]), a = affine ? double(wp[j]) : 1;
+            check("norm", i, yp[i], z * a + (layer && affine ? double(bp[j]) : 0));
             gw[j] += g * z;
             gb[j] += g;
             dot += g * a * z / n;
@@ -176,15 +180,24 @@ template <class T> void norms(bool layer, bool affine) {
         }
         for (I j = 0; j < n; ++j) {
             I i = r * n + j;
-            double g = double(dy[i]) * (affine ? double(w[j]) : 1);
-            check("norm dx", i, dx[i], s * (g - (layer ? avg : 0) - (double(x[i]) - mu) * s * dot));
+            double g = double(dyp[i]) * (affine ? double(wp[j]) : 1);
+            check("norm dx", i, dxp[i],
+                  s * (g - (layer ? avg : 0) - (double(xp[i]) - mu) * s * dot));
         }
     }
+    double dwAbs = rows > 64 ? 4e-4 : 6e-6;
     for (I j = 0; j < n; ++j) {
-        check("norm dw", j, dw[j], gw[j], 6e-6);
+        check("norm dw", j, dw[j], gw[j], dwAbs, 4e-5);
         if (layer)
-            check("norm db", j, db[j], gb[j]);
+            check("norm db", j, db[j], gb[j], dwAbs, 4e-5);
     }
+}
+
+template <class T> void norms(bool layer, bool affine) {
+    normsWithShape<T>(7, 513, layer, affine, 0);
+    // Multi-row-per-block aligned test (rows > 256) exercises vectorized
+    // register accumulation and deferred atomicAdd in normGrad.
+    normsWithShape<T>(300, 512, layer, affine, 0);
 }
 
 template <class T> void activations() {
@@ -232,39 +245,53 @@ template <class T> void activations() {
     }
 }
 
-template <class T> void rotary() {
-    constexpr I batch = 2, heads = 3, seq = 7, dim = 19, pairs = 7, rows = batch * heads * seq,
-                n = rows * dim;
+template <class T> void rotaryShape(I batch, I heads, I seq, I dim, I pairs, I alignOff = 0) {
+    I rows = batch * heads * seq, n = rows * dim;
     auto d = dtype<T>;
-    Buffer<T> x(n), y(n), dx(n), cs(seq * pairs), sn(seq * pairs);
-    x.init(n, 11);
+    Buffer<T> x(n + alignOff), y(n + alignOff), dx(n + alignOff), cs(seq * pairs + alignOff),
+        sn(seq * pairs + alignOff);
+    x.init(n + alignOff, 11);
+    T* xp = x.p + alignOff;
+    T* yp = y.p + alignOff;
+    T* dxp = dx.p + alignOff;
+    T* csp = cs.p + alignOff;
+    T* snp = sn.p + alignOff;
     for (I i = 0; i < seq * pairs; ++i) {
-        cs[i] = T(std::cos(.31 * i));
-        sn[i] = T(std::sin(.31 * i));
+        csp[i] = T(std::cos(.31 * i));
+        snp[i] = T(std::sin(.31 * i));
     }
     for (int bshd : {0, 1})
         for (int interleaved : {0, 1}) {
             capture([&] {
-                OK(auroraRopeForward(x.p, cs.p, sn.p, y.p, d, batch, heads, seq, dim, 2 * pairs,
+                OK(auroraRopeForward(xp, csp, snp, yp, d, batch, heads, seq, dim, 2 * pairs,
                                      interleaved, bshd, stream));
-                OK(auroraRopeBackward(x.p, cs.p, sn.p, dx.p, d, batch, heads, seq, dim, 2 * pairs,
+                OK(auroraRopeBackward(xp, csp, snp, dxp, d, batch, heads, seq, dim, 2 * pairs,
                                       interleaved, bshd, stream));
             });
             for (I r = 0; r < rows; ++r)
                 for (I j = 0; j < dim; ++j) {
                     I i = r * dim + j, pos = (bshd ? r / heads : r) % seq;
-                    double a = double(x[i]), b = 0;
+                    double a = double(xp[i]), b = 0;
                     if (j < 2 * pairs) {
                         I k = pos * pairs + (interleaved ? j / 2 : j % pairs);
                         bool upper = interleaved ? j % 2 : j >= pairs;
                         I other = i + (upper ? -1 : 1) * (interleaved ? 1 : pairs);
-                        a *= double(cs[k]);
-                        b = (upper ? 1 : -1) * double(x[other]) * double(sn[k]);
+                        a *= double(csp[k]);
+                        b = (upper ? 1 : -1) * double(xp[other]) * double(snp[k]);
                     }
-                    check("rope", i, y[i], a + b);
-                    check("rope dx", i, dx[i], a - b);
+                    check("rope", i, yp[i], a + b);
+                    check("rope dx", i, dxp[i], a - b);
                 }
         }
+}
+
+template <class T> void rotary() {
+    rotaryShape<T>(2, 3, 7, 19, 7, 0);
+    // Vectorized 128-bit and 64-bit aligned RoPE paths (full and partial rotDim).
+    rotaryShape<T>(2, 2, 5, 64, 32, 0);
+    rotaryShape<T>(2, 2, 5, 64, 16, 0);
+    rotaryShape<T>(1, 2, 4, 24, 8, 0);
+    rotaryShape<T>(1, 2, 4, 64, 32, 1);
 }
 
 template <class T> void embedding() {
@@ -612,33 +639,190 @@ template <class F> void benchmark(const char* name, int d, I n, I bytes, F enque
                 ms[3], n / ms[3] / 1.e6, bytes / ms[3] / 1.e6);
 }
 
-template <class T> void performance() {
-    constexpr I rows = 128, vocab = 151936, n = rows * vocab;
+template <class T> void unalignedFallbacks() {
+    constexpr I n = 259;
+    auto d = dtype<T>;
+    // Test unaligned base pointers (offset by 1 element) across vectorized kernels.
+    normsWithShape<T>(5, 64, false, true, 1);
+    Buffer<T> x(n + 1), up(n + 1), y(n + 1), dx(n + 1), dup(n + 1), p(n + 1), g(n + 1);
+    Buffer<float> m(n + 1), v(n + 1), ss(1), loss(2);
+    Buffer<I> ids(2);
+    x.init(n + 1, 5);
+    up.init(n + 1, 6);
+    p.init(n + 1, 7);
+    g.init(n + 1, 8);
+    m.init(n + 1, 2, .1);
+    v.init(n + 1, 4, 2.0);
+    ids[0] = 3;
+    ids[1] = 17;
+    capture([&] {
+        OK(auroraCrossEntropyForwardBackward(x.p + 1, ids.p, loss.p, dx.p + 1, d, 2, 64, -100, 0.f,
+                                             1.f, 1, stream));
+        OK(auroraSwigluForward(x.p + 1, up.p + 1, y.p + 1, d, n, stream));
+        OK(auroraFill(ss.p, HIP_R_32F, 1, 0, stream));
+        OK(auroraGradNormSq(g.p + 1, d, n, ss.p, stream));
+        OK(auroraScaleInplace(g.p + 1, d, n, ss.p, 1.f, stream));
+        OK(auroraAdamWStep(p.p + 1, g.p + 1, m.p + 1, v.p + 1, nullptr, d, d, n, 1e-3f, .9f, .999f,
+                           1e-7f, .01f, .19f, .001999f, 1.f, stream));
+    });
+    double total = 0;
+    Buffer<T> gOrig(n + 1);
+    gOrig.init(n + 1, 8);
+    for (I i = 0; i < n; ++i)
+        total += std::pow(double(gOrig[i + 1]), 2);
+    check("unaligned normSq", 0, ss[0], total);
+    for (I i = 0; i < n; ++i) {
+        double a = double(x[i + 1]), u = double(up[i + 1]);
+        check("unaligned swiglu", i, y[i + 1], a / (1. + std::exp(-a)) * u);
+    }
+}
+
+template <class T> void performanceCE(I rows, I vocab) {
+    I n = rows * vocab;
     constexpr auto d = dtype<T>;
-    // Managed staging is host-cached on a discrete GPU. Keep it out of
-    // the timed dispatches and measure the device-local path.
     T *x, *dx;
+    I* ids;
+    float* loss;
     OK(hipMalloc(&x, n * sizeof(T)));
     OK(hipMalloc(&dx, n * sizeof(T)));
+    OK(hipMalloc(&ids, rows * sizeof(I)));
+    OK(hipMalloc(&loss, rows * sizeof(float)));
     {
         Buffer<T> staging(n);
         staging.init(n, 7);
         OK(hipMemcpy(x, staging.p, n * sizeof(T), hipMemcpyHostToDevice));
+        Buffer<I> idStage(rows);
+        for (I i = 0; i < rows; ++i)
+            idStage[i] = (i * 7919) % vocab;
+        OK(hipMemcpy(ids, idStage.p, rows * sizeof(I), hipMemcpyHostToDevice));
     }
-    Buffer<I> ids(rows);
-    Buffer<float> loss(rows);
-    for (I i = 0; i < rows; ++i)
-        ids[i] = (i * 7919) % vocab;
-    std::printf(
-        "CE %ld x %ld, logits and gradient %zu bytes each, avoided FP32 probabilities %zu bytes\n",
-        long(rows), long(vocab), n * sizeof(T), n * sizeof(float));
-    benchmark("CE fwd+bwd", d, n, 3 * n * sizeof(T), [&] {
-        OK(auroraCrossEntropyForwardBackward(x, ids.p, loss.p, dx, d, rows, vocab, -100, 0, 1, 1,
+    char label[64];
+    std::snprintf(label, sizeof(label), "CE %ldx%ld fwd+bwd", long(rows), long(vocab));
+    benchmark(label, d, n, 3 * n * sizeof(T), [&] {
+        OK(auroraCrossEntropyForwardBackward(x, ids, loss, dx, d, rows, vocab, -100, 0, 1, 1,
                                              stream));
     });
-    benchmark("SiLU", d, n, 2 * n * sizeof(T), [&] { OK(auroraSiluForward(x, dx, d, n, stream)); });
     OK(hipFree(x));
     OK(hipFree(dx));
+    OK(hipFree(ids));
+    OK(hipFree(loss));
+}
+
+template <class T> void performanceNorm(I rows, I cols) {
+    I n = rows * cols;
+    constexpr auto d = dtype<T>;
+    T *x, *w, *y, *dy, *dx;
+    float *inv, *dw;
+    OK(hipMalloc(&x, n * sizeof(T)));
+    OK(hipMalloc(&w, cols * sizeof(T)));
+    OK(hipMalloc(&y, n * sizeof(T)));
+    OK(hipMalloc(&dy, n * sizeof(T)));
+    OK(hipMalloc(&dx, n * sizeof(T)));
+    OK(hipMalloc(&inv, rows * sizeof(float)));
+    OK(hipMalloc(&dw, cols * sizeof(float)));
+    OK(auroraFill(x, d, n, 0.5, stream));
+    OK(auroraFill(w, d, cols, 1.0, stream));
+    OK(auroraFill(dy, d, n, 0.25, stream));
+    OK(hipStreamSynchronize(stream));
+    char label[64];
+    std::snprintf(label, sizeof(label), "RMSNorm %ldx%ld fwd", long(rows), long(cols));
+    benchmark(label, d, n, 2 * n * sizeof(T), [&] {
+        OK(auroraRmsNormForward(x, w, y, inv, d, rows, cols, 1e-5f, stream));
+    });
+    std::snprintf(label, sizeof(label), "RMSNorm %ldx%ld bwd", long(rows), long(cols));
+    benchmark(label, d, n, 3 * n * sizeof(T), [&] {
+        OK(auroraRmsNormBackward(dy, x, w, inv, dx, dw, d, rows, cols, stream));
+    });
+    OK(hipFree(x));
+    OK(hipFree(w));
+    OK(hipFree(y));
+    OK(hipFree(dy));
+    OK(hipFree(dx));
+    OK(hipFree(inv));
+    OK(hipFree(dw));
+}
+
+template <class T> void performanceSwiGLU(I rows, I cols) {
+    I n = rows * cols;
+    constexpr auto d = dtype<T>;
+    T *x, *up, *y, *dy, *dx, *dup;
+    OK(hipMalloc(&x, n * sizeof(T)));
+    OK(hipMalloc(&up, n * sizeof(T)));
+    OK(hipMalloc(&y, n * sizeof(T)));
+    OK(hipMalloc(&dy, n * sizeof(T)));
+    OK(hipMalloc(&dx, n * sizeof(T)));
+    OK(hipMalloc(&dup, n * sizeof(T)));
+    OK(auroraFill(x, d, n, 0.5, stream));
+    OK(auroraFill(up, d, n, 0.25, stream));
+    OK(auroraFill(dy, d, n, 0.125, stream));
+    OK(hipStreamSynchronize(stream));
+    char label[64];
+    std::snprintf(label, sizeof(label), "SwiGLU %ldx%ld fwd", long(rows), long(cols));
+    benchmark(label, d, n, 3 * n * sizeof(T),
+              [&] { OK(auroraSwigluForward(x, up, y, d, n, stream)); });
+    std::snprintf(label, sizeof(label), "SwiGLU %ldx%ld bwd", long(rows), long(cols));
+    benchmark(label, d, n, 5 * n * sizeof(T),
+              [&] { OK(auroraSwigluBackward(dy, x, up, dx, dup, d, n, stream)); });
+    OK(hipFree(x));
+    OK(hipFree(up));
+    OK(hipFree(y));
+    OK(hipFree(dy));
+    OK(hipFree(dx));
+    OK(hipFree(dup));
+}
+
+template <class T> void performanceAdam(I n) {
+    constexpr auto d = dtype<T>;
+    T *p, *g;
+    float *m, *v;
+    OK(hipMalloc(&p, n * sizeof(T)));
+    OK(hipMalloc(&g, n * sizeof(T)));
+    OK(hipMalloc(&m, n * sizeof(float)));
+    OK(hipMalloc(&v, n * sizeof(float)));
+    OK(auroraFill(p, d, n, 0.5, stream));
+    OK(auroraFill(g, d, n, 0.01, stream));
+    OK(auroraFill(m, HIP_R_32F, n, 0.0, stream));
+    OK(auroraFill(v, HIP_R_32F, n, 1e-4, stream));
+    OK(hipStreamSynchronize(stream));
+    I bytes = 3 * n * sizeof(T) + 4 * n * sizeof(float);
+    benchmark("AdamW 16M", d, n, bytes, [&] {
+        OK(auroraAdamWStep(p, g, m, v, nullptr, d, d, n, 1e-3f, .9f, .999f, 1e-8f, .01f, .1f,
+                           .001f, 1.f, stream));
+    });
+    OK(hipFree(p));
+    OK(hipFree(g));
+    OK(hipFree(m));
+    OK(hipFree(v));
+}
+
+template <class T> void performanceGradNormSq(I n) {
+    constexpr auto d = dtype<T>;
+    T* x;
+    float* total;
+    OK(hipMalloc(&x, n * sizeof(T)));
+    OK(hipMalloc(&total, sizeof(float)));
+    OK(auroraFill(x, d, n, 0.25, stream));
+    OK(auroraFill(total, HIP_R_32F, 1, 0.0, stream));
+    OK(hipStreamSynchronize(stream));
+    benchmark("GradNormSq 16M", d, n, n * sizeof(T),
+              [&] { OK(auroraGradNormSq(x, d, n, total, stream)); });
+    OK(hipFree(x));
+    OK(hipFree(total));
+}
+
+void performanceAll() {
+    performanceCE<BF>(128, 151936);
+    performanceCE<F16>(128, 151936);
+    performanceCE<float>(128, 151936);
+    performanceCE<BF>(1024, 151936);
+    performanceCE<F16>(1024, 151936);
+    performanceCE<float>(1024, 151936);
+    performanceNorm<BF>(4096, 4096);
+    performanceNorm<float>(4096, 4096);
+    performanceSwiGLU<BF>(4096, 11264);
+    performanceAdam<float>(16LL * 1024 * 1024);
+    performanceAdam<BF>(16LL * 1024 * 1024);
+    performanceGradNormSq<float>(16LL * 1024 * 1024);
 }
 
 template <class T> void suite() {
@@ -658,6 +842,7 @@ template <class T> void suite() {
     optimizer<T, T>(false);
     reductions<T>();
     primitives<T>();
+    unalignedFallbacks<T>();
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -666,19 +851,23 @@ int main(int argc, char** argv) {
     OK(hipGetDeviceProperties(&prop, 0));
     std::printf("device %s, wave %d\n", prop.name, prop.warpSize);
     OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    suite<float>();
-    suite<F16>();
-    suite<BF>();
-    casting();
-    std::printf("%zu numerical checks passed\n", checks);
+    bool benchOnly = false;
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--bench-only"))
+            benchOnly = true;
+    if (!benchOnly) {
+        suite<float>();
+        suite<F16>();
+        suite<BF>();
+        casting();
+        std::printf("%zu numerical checks passed\n", checks);
+    }
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--wide"))
             wideAddress();
-        else if (!std::strcmp(argv[i], "--bench")) {
-            performance<float>();
-            performance<F16>();
-            performance<BF>();
-        } else
+        else if (!std::strcmp(argv[i], "--bench") || !std::strcmp(argv[i], "--bench-only"))
+            performanceAll();
+        else
             return 2;
     }
     OK(hipStreamDestroy(stream));

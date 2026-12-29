@@ -11,6 +11,21 @@ enum Op {
     Mul,
     Div,
     Pow,
+    BitAnd,
+    BitOr,
+    LogicalAnd,
+    LogicalOr,
+    IsNan,
+    IsInf,
+    IsFinite,
+    Maximum,
+    Minimum,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Fmod,
+    Remainder,
     Neg,
     Abs,
     Exp,
@@ -49,6 +64,8 @@ enum Op {
     Uniform,
     Normal,
     Bernoulli,
+    All,
+    Any,
     Sum,
     Mean,
     Max,
@@ -72,6 +89,8 @@ struct Args {
 void point(hipStream_t, Args, void *, const void *, const void *, const void *);
 void strided(hipStream_t, Args, void *, const void *, View, View);
 void reduce(hipStream_t, Args, void *, const void *, const void *, void *);
+void scan(hipStream_t, Args, void *, const void *);
+void pairs(hipStream_t, Args, void *, const void *, const I *, const I *);
 void gather(hipStream_t, Args, void *, const void *, const void *, I, I, bool);
 void loss(hipStream_t, Args, void *, const void *, const void *, const void *, void *, const void *, I);
 #ifndef TORCH_AURORA_DECLARATIONS
@@ -91,6 +110,10 @@ __device__ inline float load(const void *p, int type, I i) {
         return ((const unsigned char *)p)[i];
     }
 }
+__device__ inline unsigned short bf16_bits(float v) {
+    unsigned u = __float_as_uint(v);
+    return (u & 0x7fffffff) > 0x7f800000 ? 0x7fc0 : (u + 32767 + ((u >> 16) & 1)) >> 16;
+}
 __device__ inline void store(void *p, int type, I i, float v) {
     switch (type) {
     case F32:
@@ -100,8 +123,7 @@ __device__ inline void store(void *p, int type, I i, float v) {
         ((_Float16 *)p)[i] = v;
         break;
     case BF16: {
-        unsigned u = __float_as_uint(v);
-        ((unsigned short *)p)[i] = (u + 32767 + ((u >> 16) & 1)) >> 16;
+        ((unsigned short *)p)[i] = bf16_bits(v);
         break;
     }
     case I32:
@@ -118,7 +140,9 @@ __device__ inline I index(const void *p, int type, I i) {
     return type == I64 ? ((const I *)p)[i] : ((const int *)p)[i];
 }
 __device__ inline void transfer(void *dst, int out, I i, const void *src, int in, I j) {
-    if ((in == I64 || in == I32) && out == I64)
+    if (out == in && (in == BF16 || in == F16))
+        ((unsigned short *)dst)[i] = ((const unsigned short *)src)[j];
+    else if ((in == I64 || in == I32) && out == I64)
         ((I *)dst)[i] = index(src, in, j);
     else if ((in == I64 || in == I32) && out == I32)
         ((int *)dst)[i] = (int)index(src, in, j);
@@ -164,6 +188,105 @@ __global__ void compact_kernel(void *dst, const void *src, unsigned n, Compact v
 __global__ void copy_kernel(Args t, void *dst, const void *src, View out, View in) {
     EACH(t.n) transfer(dst, t.out, address(out, i), src, t.a, address(in, i));
 }
+// Vector loads are legal only for aligned, dense operands. Keep offsets wide
+// even when the vector count fits in a 32-bit grid.
+// Native Clang vectors explicitly request a single aligned SPIR-V load/store.
+using Float4 = float __attribute__((ext_vector_type(4)));
+using Uint4 = unsigned __attribute__((ext_vector_type(4)));
+using Uint2 = unsigned __attribute__((ext_vector_type(2)));
+__device__ inline float unpack(unsigned short x, int type) {
+    return type == F16 ? float(__builtin_bit_cast(_Float16, x)) : __uint_as_float(unsigned(x) << 16);
+}
+__device__ inline unsigned short pack(float x, int type) {
+    return type == F16 ? __builtin_bit_cast(unsigned short, _Float16(x)) : bf16_bits(x);
+}
+__device__ inline Float4 read4(const void *p, int type, I i, float scalar = 0) {
+    if (type < 0)
+        return Float4{scalar, scalar, scalar, scalar};
+    if (type == F32)
+        return ((const Float4 *)p)[i];
+    Uint2 v = ((const Uint2 *)p)[i];
+    return Float4{unpack(v.x, type), unpack(v.x >> 16, type), unpack(v.y, type),
+                  unpack(v.y >> 16, type)};
+}
+__device__ inline void write4(void *p, int type, I i, Float4 v) {
+    if (type == F32)
+        ((Float4 *)p)[i] = v;
+    else
+        ((Uint2 *)p)[i] = Uint2{pack(v.x, type) | (unsigned(pack(v.y, type)) << 16),
+                                pack(v.z, type) | (unsigned(pack(v.w, type)) << 16)};
+}
+__global__ void copy16_kernel(Uint4 *dst, const Uint4 *src, I n) {
+    EACH(n) dst[i] = src[i];
+}
+__global__ void cast4_kernel(void *dst, const void *src, I n, int out, int in) {
+    EACH(n) write4(dst, out, i, read4(src, in, i));
+}
+__global__ void cast_kernel(void *dst, const void *src, I n, int out, int in, I start) {
+    EACH(n) transfer(dst, out, start + i, src, in, start + i);
+}
+__device__ inline float hot_op(const Args &t, float a, float b, float c) {
+    float v = a;
+    switch (t.op) {
+    case Fill:
+        v = t.x;
+        break;
+    case Add:
+        v = a + b * t.z;
+        break;
+    case Sub:
+        v = a - b * t.z;
+        break;
+    case Mul:
+        v = a * b;
+        break;
+    case Div:
+        v = a / b;
+        break;
+    case Neg:
+        v = -a;
+        break;
+    case Addcmul:
+        v = a + t.x * b * c;
+        break;
+    case Addcdiv:
+        v = a + t.x * b / c;
+        break;
+    case Lerp:
+        v = a + t.z * (b - a);
+        break;
+    case Silu:
+        v = a / (1 + expf(-a));
+        break;
+    case DSilu: {
+        float s = 1 / (1 + expf(-b));
+        v = a * s * (1 + b * (1 - s));
+        break;
+    }
+    case Gelu:
+    case DGelu: {
+        float u = t.op == Gelu ? a : b;
+        float h = t.z ? tanhf(0.79788456f * (u + 0.044715f * u * u * u)) : erff(0.70710678f * u);
+        float d = t.z ? 0.79788456f * (1 + 0.134145f * u * u) * (1 - h * h)
+                      : 0.79788456f * expf(-0.5f * u * u);
+        v = 0.5f * a * (1 + h + (t.op == DGelu ? u * d : 0));
+        break;
+    }
+    case Relu:
+        v = fmaxf(a, 0.f);
+        break;
+    }
+    return v;
+}
+__global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
+    EACH(t.n / 4) {
+        auto a = read4(pa, t.a, i, t.x);
+        auto b = read4(pb, t.b, i, t.y);
+        auto c = read4(pc, t.c, i, t.z);
+        write4(dst, t.out, i, Float4{hot_op(t, a.x, b.x, c.x), hot_op(t, a.y, b.y, c.y),
+                                     hot_op(t, a.z, b.z, c.z), hot_op(t, a.w, b.w, c.w)});
+    }
+}
 __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     EACH(t.n) {
         if ((t.op == Fill || t.op == Arange) && (t.out == I64 || t.out == I32)) {
@@ -174,34 +297,85 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
                 ((int *)dst)[i] = int(value);
             continue;
         }
+        if (t.out >= I32 && (t.op == BitAnd || t.op == BitOr || t.op == Maximum ||
+                            t.op == Minimum || t.op == Remainder || t.op == Fmod)) {
+            I x = t.a == I64 || t.a == I32 ? index(pa, t.a, i) : I(load(pa, t.a, i));
+            I j = t.width ? i % t.width : i;
+            I y = t.b < 0 ? I(t.seed) : t.b == I64 || t.b == I32 ? index(pb, t.b, j)
+                                                                  : I(load(pb, t.b, j));
+            I value;
+            if (t.op == BitAnd || t.op == BitOr)
+                value = t.op == BitAnd ? x & y : x | y;
+            else if (t.op == Maximum || t.op == Minimum)
+                value = (x > y) == (t.op == Maximum) ? x : y;
+            else {
+                value = y && y != -1 ? x % y : 0;
+                if (t.op == Remainder && value && (value < 0) != (y < 0))
+                    value += y;
+            }
+            if (t.out == I64)
+                ((I *)dst)[i] = value;
+            else if (t.out == I32)
+                ((int *)dst)[i] = int(value);
+            else
+                store(dst, t.out, i, value);
+            continue;
+        }
+        if (t.a >= I32 && t.op >= Floor && t.op <= Trunc) {
+            transfer(dst, t.out, i, pa, t.a, i);
+            continue;
+        }
         float a = t.a < 0 ? t.x : load(pa, t.a, i);
-        float b = t.b < 0 ? t.y : load(pb, t.b, t.width ? i % t.width : i);
+        float b = t.y;
+        if (t.b >= 0) {
+            I j = t.op == Mul && t.inner ? i / t.inner : t.width ? i % t.width : i;
+            b = load(pb, t.b, j);
+        }
         float c = t.c < 0 ? t.z : load(pc, t.c, i);
         float v = a;
         switch (t.op) {
-        case Fill:
-            v = t.x;
+        case IsNan:
+            v = isnan(a);
             break;
-        case Add:
-            v = a + b * t.z;
+        case IsInf:
+            v = isinf(a);
             break;
-        case Sub:
-            v = a - b * t.z;
+        case IsFinite:
+            v = isfinite(a);
             break;
-        case Mul:
-            v = a * b;
+        case Floor:
+            v = floorf(a);
             break;
-        case Div:
-            v = a / b;
+        case Ceil:
+            v = ceilf(a);
+            break;
+        case Trunc:
+            v = truncf(a);
+            break;
+        case Round:
+            v = nearbyintf(a);
+            break;
+        case Maximum:
+        case Minimum:
+            v = isnan(a) || isnan(b) ? a + b : (t.op == Maximum ? fmaxf(a,b) : fminf(a,b));
+            break;
+        case LogicalAnd:
+            v = a && b;
+            break;
+        case LogicalOr:
+            v = a || b;
+            break;
+        case Fmod:
+        case Remainder:
+            v = fmodf(a, b);
+            if (t.op == Remainder && v != 0 && (v < 0) != (b < 0))
+                v += b;
             break;
         case Pow:
             v = b == 2 ? a * a
                        : powf(fabsf(a), b) * (a < 0 ? (b != floorf(b) ? __uint_as_float(0x7fc00000u)
                                                                       : ((int)b & 1 ? -1.f : 1.f))
                                                     : 1.f);
-            break;
-        case Neg:
-            v = -a;
             break;
         case Abs:
             v = fabsf(a);
@@ -257,35 +431,6 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
         case LogicalNot:
             v = !a;
             break;
-        case Addcmul:
-            v = a + t.x * b * c;
-            break;
-        case Addcdiv:
-            v = a + t.x * b / c;
-            break;
-        case Lerp:
-            v = a + t.z * (b - a);
-            break;
-        case Silu:
-            v = a / (1 + expf(-a));
-            break;
-        case DSilu: {
-            float s = 1 / (1 + expf(-b));
-            v = a * s * (1 + b * (1 - s));
-            break;
-        }
-        case Gelu:
-        case DGelu: {
-            float u = t.op == Gelu ? a : b;
-            float h = t.z ? tanhf(0.79788456f * (u + 0.044715f * u * u * u)) : erff(0.70710678f * u);
-            float d = t.z ? 0.79788456f * (1 + 0.134145f * u * u) * (1 - h * h)
-                          : 0.79788456f * expf(-0.5f * u * u);
-            v = 0.5f * a * (1 + h + (t.op == DGelu ? u * d : 0));
-            break;
-        }
-        case Relu:
-            v = fmaxf(a, 0.f);
-            break;
         case Threshold:
             v = b <= t.y ? t.z : a;
             break;
@@ -321,6 +466,8 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
                 v = t.op == Bernoulli ? r < t.x : t.x + (t.y - t.x) * r;
             break;
         }
+        default:
+            v = hot_op(t, a, b, c);
         }
         store(dst, t.out, i, v);
     }
@@ -328,7 +475,7 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
 __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *grad, void *indices) {
     EACH(t.n) {
         I start = (i / t.inner) * t.width * t.inner + i % t.inner;
-        float s = 0;
+        float s = t.op == All ? 1.f : 0.f;
         I arg = 0;
         for (I j = 0; j < t.width; ++j) {
             I k = start + j * t.inner;
@@ -337,7 +484,12 @@ __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *gr
             float v = load(src, t.a, k);
             if (t.op == Sum && t.z)
                 v *= v;
-            if (t.op == Max || t.op == Min || t.op == Softmax || t.op == LogSoftmax) {
+            if (t.op == All || t.op == Any) {
+                if ((v != 0) == (t.op == Any)) {
+                    s = t.op == Any;
+                    break;
+                }
+            } else if (t.op == Max || t.op == Min || t.op == Softmax || t.op == LogSoftmax) {
                 if (!j || (t.op == Min ? v < s : v > s) || isnan(v)) {
                     arg = j;
                     s = v;
@@ -376,6 +528,42 @@ __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *gr
         }
     }
 }
+// Packed-sequence masks use an integer prefix sum along the sequence axis.
+__global__ void scan_kernel(Args t, void *dst, const void *src) {
+    EACH(t.n) {
+        I start = (i / t.inner) * t.width * t.inner + i % t.inner;
+        I total = 0;
+        float sum = 0;
+        for (I j = 0; j < t.width; ++j) {
+            I k = start + j * t.inner;
+            if (t.out >= I32) {
+                total += t.out == I64 || t.out == I32 ? index(src, t.out, k) : I(load(src, t.out, k));
+                if (t.out == I64)
+                    ((I *)dst)[k] = total;
+                else if (t.out == I32)
+                    ((int *)dst)[k] = int(total);
+                else
+                    ((unsigned char *)dst)[k] = (unsigned char)total;
+            } else {
+                sum += load(src, t.out, k);
+                store(dst, t.out, k, sum);
+            }
+        }
+    }
+}
+__global__ void pairs_kernel(Args t, void *dst, const void *src, const I *row, const I *col) {
+    EACH(t.n) {
+        I r = row[i], c = col[i];
+        if (r < 0)
+            r += t.width;
+        if (c < 0)
+            c += t.inner;
+        if (r >= 0 && r < t.width && c >= 0 && c < t.inner)
+            transfer(dst, t.a, i, src, t.a, r * t.inner + c);
+        else
+            store(dst, t.a, i, 0);
+    }
+}
 __global__ void index_kernel(Args t, void *dst, const void *src, const void *ids, I rows, I padding,
                              int scatter) {
     EACH(t.n) {
@@ -411,32 +599,66 @@ __global__ void nll_kernel(Args t, void *dst, const void *src, const void *ids, 
     }
 }
 static unsigned blocks(I n) { return n > 65535 * 128 ? 65535 : (unsigned)((n + 127) / 128); }
+static unsigned groups256(I n) { return n > 65535 * 256 ? 65535 : (unsigned)((n + 255) / 256); }
+static bool aligned(const void *p, int bytes) { return !(reinterpret_cast<uintptr_t>(p) % bytes); }
+static bool packed(const void *p, int dt) {
+    return dt <= BF16 && aligned(p, dt == F32 ? 16 : 8);
+}
 void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const void *c) {
+    bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
+    if (hot && t.n >= 4 && !t.width && !t.inner && packed(d, t.out) &&
+        (t.a < 0 || (t.a == t.out && packed(a, t.a))) &&
+        (t.b < 0 || (t.b == t.out && packed(b, t.b))) &&
+        (t.c < 0 || (t.c == t.out && packed(c, t.c)))) {
+        point4_kernel<<<groups256(t.n / 4), 256, 0, s>>>(t, d, a, b, c);
+        I done = t.n / 4 * 4;
+        if (done == t.n)
+            return;
+        t.n -= done;
+        I bytes = done * (t.out == F32 ? 4 : 2);
+        d = (char *)d + bytes;
+        if (t.a >= 0)
+            a = (const char *)a + bytes;
+        if (t.b >= 0)
+            b = (const char *)b + bytes;
+        if (t.c >= 0)
+            c = (const char *)c + bytes;
+    }
     if (t.n)
         point_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, c);
 }
 void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
     if (!t.n)
         return;
+    if (!out.rank && !in.rank) {
+        I done = 0;
+        if (t.a == t.out && aligned(d, 16) && aligned(a, 16)) {
+            constexpr int lanes[] = {4, 8, 8, 4, 2, 16, 16};
+            I groups = t.n / lanes[t.a];
+            if (groups)
+                copy16_kernel<<<groups256(groups), 256, 0, s>>>((Uint4 *)d, (const Uint4 *)a, groups);
+            done = groups * lanes[t.a];
+        } else if (t.a != t.out && t.n >= 4 && packed(d, t.out) && packed(a, t.a)) {
+            cast4_kernel<<<groups256(t.n / 4), 256, 0, s>>>(d, a, t.n / 4, t.out, t.a);
+            done = t.n / 4 * 4;
+        }
+        if (done < t.n)
+            cast_kernel<<<groups256(t.n - done), 256, 0, s>>>(d, a, t.n - done, t.out, t.a, done);
+        return;
+    }
     Compact v{};
     v.rank = out.rank ? out.rank : in.rank;
     if (t.n <= 0xffffffffLL) {
-        if (!v.rank) {
-            v.rank = 1;
-            v.size[0] = (unsigned)t.n;
-            v.dst[0] = v.src[0] = 1;
-        } else {
-            unsigned stride = 1;
-            for (int i = v.rank - 1; i >= 0; --i) {
-                if (out.stride[i] > 0xffffffffLL || in.stride[i] > 0xffffffffLL) {
-                    copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
-                    return;
-                }
-                v.size[i] = out.rank ? out.size[i] : in.size[i];
-                v.dst[i] = out.rank ? out.stride[i] : stride;
-                v.src[i] = in.rank ? in.stride[i] : stride;
-                stride *= v.size[i];
+        unsigned stride = 1;
+        for (int i = v.rank - 1; i >= 0; --i) {
+            if (out.stride[i] > 0xffffffffLL || in.stride[i] > 0xffffffffLL) {
+                copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
+                return;
             }
+            v.size[i] = out.rank ? out.size[i] : in.size[i];
+            v.dst[i] = out.rank ? out.stride[i] : stride;
+            v.src[i] = in.rank ? in.stride[i] : stride;
+            stride *= v.size[i];
         }
         v.in = t.a;
         v.out = t.out;
@@ -447,6 +669,14 @@ void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
 void reduce(hipStream_t s, Args t, void *d, const void *a, const void *b, void *idx) {
     if (t.n)
         reduce_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, idx);
+}
+void scan(hipStream_t s, Args t, void *dst, const void *src) {
+    if (t.n)
+        scan_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src);
+}
+void pairs(hipStream_t s, Args t, void *dst, const void *src, const I *r, const I *c) {
+    if (t.n)
+        pairs_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src, r, c);
 }
 void gather(hipStream_t s, Args t, void *d, const void *a, const void *ids, I rows, I pad,
             bool scatter) {

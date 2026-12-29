@@ -2,6 +2,8 @@
 
 import copy
 import os
+import statistics
+import time
 import unittest
 
 import torch
@@ -165,6 +167,275 @@ class AuroraTest(unittest.TestCase):
                 torch.testing.assert_close(a, p.grad.cpu(), atol=2e-6, rtol=1e-5)
             print("replayed loss", actual.item(), "eager", expected.item())
 
+    def test_dense_vectors(self):
+        dtypes = (torch.float32, torch.float16, torch.bfloat16)
+        for dtype in dtypes:
+            for offset, size in ((0, 1024), (0, 1031), (1, 1027), (0, 3)):
+                a = torch.randn(size + offset).to(dtype)
+                b = (torch.rand_like(a) + 1).to(dtype)
+                x, y = a.aurora()[offset:], b.aurora()[offset:]
+                a, b = a[offset:], b[offset:]
+                for out_type in dtypes:
+                    out = torch.full((size + 2 * offset,), -9, device="aurora", dtype=out_type)
+                    out.narrow(0, offset, size).copy_(x)
+                    expected = torch.full(out.shape, -9, dtype=out_type)
+                    expected.narrow(0, offset, size).copy_(a)
+                    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+                for fn in (lambda u, v: u + v, lambda u, v: u - v, lambda u, v: u * v,
+                           lambda u, v: u / v, lambda u, v: -u, lambda u, v: u * 0.125,
+                           lambda u, v: torch.lerp(u, v, 0.25),
+                           lambda u, v: torch.addcmul(u, v, u, value=0.5),
+                           lambda u, v: torch.addcdiv(u, u, v, value=0.5)):
+                    torch.testing.assert_close(fn(x, y).cpu(), fn(a, b))
+                for fn in (F.relu, F.silu, F.gelu, lambda v: F.gelu(v, approximate="tanh")):
+                    x.requires_grad_()
+                    a.requires_grad_()
+                    torch.testing.assert_close(fn(x).cpu(), fn(a))
+                    grad = torch.autograd.grad(fn(x), x, y)[0]
+                    ref = torch.autograd.grad(fn(a), a, b)[0]
+                    torch.testing.assert_close(grad.cpu(), ref)
+                x.detach().fill_(3)
+                torch.testing.assert_close(x.cpu(), torch.full_like(a, 3))
+        for dtype in (torch.int64, torch.int32, torch.uint8, torch.bool):
+            cpu = torch.arange(1031).to(dtype)
+            torch.testing.assert_close(cpu.aurora().clone().cpu(), cpu)
+
+    @unittest.skipUnless(os.getenv("AURORA_TEST_BANDWIDTH"), "optional bandwidth measurement")
+    def test_bandwidth(self):
+        x = torch.randn(4096, 4096, device="aurora")
+        y = torch.empty_like(x, dtype=torch.bfloat16)
+        z = torch.randn_like(x)
+        for name, op, width in (("cast", lambda: y.copy_(x), 6),
+                                ("add", lambda: z.add_(x), 12),
+                                ("copy", lambda: z.copy_(x), 8)):
+            for _ in range(10):
+                op()
+            au.synchronize()
+            samples = []
+            for _ in range(9):
+                start = time.perf_counter()
+                for _ in range(40):
+                    op()
+                au.synchronize()
+                elapsed = time.perf_counter() - start
+                samples.append(40 * x.numel() * width / elapsed / 1e9)
+            print(f"{name} effective GB/s {statistics.median(samples):.1f}", flush=True)
+        torch.testing.assert_close(y.cpu(), x.cpu().bfloat16(), rtol=0, atol=0)
+        torch.testing.assert_close(z.cpu(), x.cpu(), rtol=0, atol=0)
+
+    @unittest.skipUnless(hasattr(au, "fused_rope"), "requires libaurora_train")
+    def test_native_autocast(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            tol = 0.02 if dtype == torch.bfloat16 else 0.003
+            for enabled in (False, True):
+                for norm in ("rms", "layer", "unweighted"):
+                    x = torch.randn(7, 32).to(dtype).float().requires_grad_()
+                    w, b = [torch.randn(32, requires_grad=True) for _ in range(2)]
+                    a = x.detach().to("aurora", dtype).requires_grad_()
+                    u, v = [z.detach().aurora().requires_grad_() for z in (w, b)]
+
+                    def apply(t, weight, bias):
+                        if norm == "layer":
+                            return F.layer_norm(t, (32,), weight, bias)
+                        return F.rms_norm(t, (32,), weight if norm == "rms" else None, eps=1e-5)
+
+                    with torch.amp.autocast("aurora", dtype=dtype, enabled=enabled):
+                        actual = apply(a, u, v)
+                    self.assertEqual(actual.dtype, dtype)
+                    ref = apply(x, w.to(dtype).float(), b.to(dtype).float())
+                    dy = torch.randn_like(a)
+                    actual.backward(dy)
+                    ref.backward(dy.cpu().float())
+                    for got, expected in ((actual, ref), (a.grad, x.grad),
+                                          (u.grad, w.grad), (v.grad, b.grad)):
+                        if expected is not None:
+                            torch.testing.assert_close(got.cpu().float(), expected, atol=tol, rtol=tol)
+                    for param in (u, v):
+                        if param.grad is not None:
+                            self.assertEqual(param.grad.dtype, torch.float32)
+                for reduction in ("sum", "none", "mean"):
+                    ids = torch.tensor([3, 7, -100, 0, 1])
+                    x = torch.randn(5, 21).to(dtype).float().requires_grad_()
+                    a = x.detach().to("aurora", dtype).requires_grad_()
+                    ref = F.cross_entropy(x, ids, reduction=reduction, label_smoothing=0.1)
+                    with torch.amp.autocast("aurora", dtype=dtype, enabled=enabled):
+                        loss = F.cross_entropy(a, ids.aurora(), reduction=reduction,
+                                               label_smoothing=0.1)
+                    self.assertEqual(loss.dtype, torch.float32 if enabled else dtype)
+                    grad = torch.rand_like(loss)
+                    loss.backward(grad)
+                    ref.backward(grad.cpu().float())
+                    self.assertEqual(a.grad.dtype, dtype)
+                    torch.testing.assert_close(loss.cpu().float(), ref, atol=tol, rtol=tol)
+                    torch.testing.assert_close(a.grad.cpu().float(), x.grad, atol=tol, rtol=tol)
+
+    @unittest.skipUnless(hasattr(au, "fused_rope"), "requires libaurora_train")
+    def test_fused_rope_swiglu(self):
+        for bshd in (False, True):
+            for pairs in (False, True):
+                for full in (False, True):
+                    x = torch.randn(2, 3, 7, 12)
+                    if bshd:
+                        x = x.transpose(1, 2)
+                    phase = torch.randn((1, 1, 9, 12) if full else (7, 4))
+                    args = [a.requires_grad_() for a in (x, phase.cos(), phase.sin())]
+                    gpu = [a.detach().aurora().requires_grad_() for a in args]
+                    out = au.fused_rope(*gpu, interleaved=pairs, bshd=bshd)
+                    c, s = [t[0, 0, :7, :6] if full else t for t in args[1:]]
+                    if bshd:
+                        c, s = c[:, None], s[:, None]
+                    n = 2 * c.size(-1)
+                    if pairs:
+                        a, b = x[..., :n:2], x[..., 1:n:2]
+                        rot = torch.stack((a * c - b * s, b * c + a * s), -1).flatten(-2)
+                    else:
+                        rot = rotate(x[..., :n], c, s)
+                    ref = torch.cat((rot, x[..., n:]), -1)
+                    dy = torch.randn_like(ref)
+                    out.backward(dy.aurora())
+                    ref.backward(dy)
+                    torch.testing.assert_close(out.cpu(), ref)
+                    for actual, expected in zip(gpu, args):
+                        torch.testing.assert_close(actual.grad.cpu(), expected.grad)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            a = torch.randn(17, 34, dtype=dtype).requires_grad_()
+            x = a.detach().aurora().requires_grad_()
+            out = au.fused_swiglu(*x.chunk(2, -1))
+            gate, up = a.float().chunk(2, -1)
+            ref = (F.silu(gate) * up).to(dtype)
+            dy = torch.randn_like(ref)
+            out.backward(dy.aurora())
+            ref.backward(dy)
+            torch.testing.assert_close(out.cpu(), ref)
+            torch.testing.assert_close(x.grad.cpu(), a.grad)
+
+    @unittest.skipUnless(hasattr(au, "chunked_cross_entropy"), "requires libaurora_train")
+    def test_chunked_loss(self):
+        for train_weight in (False, True):
+            for smoothing in (0., 0.15):
+                for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                    x = torch.randn(19, 13).to(dtype).float().requires_grad_()
+                    w = torch.randn(37, 13).to(dtype).float().requires_grad_(train_weight)
+                    a = x.detach().to("aurora", dtype).requires_grad_()
+                    b = w.detach().to("aurora", dtype).requires_grad_(train_weight)
+                    ids = torch.randint(37, (19,))
+                    ids[::3] = -100
+                    out = au.chunked_cross_entropy(a, b, ids.aurora(), chunk_size=6,
+                                                   label_smoothing=smoothing)
+                    ref = F.cross_entropy((x @ w.T).to(dtype).float(), ids, label_smoothing=smoothing)
+                    (out * 0.7).backward()
+                    (ref * 0.7).backward()
+                    tol = {torch.float32: 1e-5, torch.float16: 0.001, torch.bfloat16: 0.01}[dtype]
+                    for got, want in ((out, ref), (a.grad, x.grad), (b.grad, w.grad)):
+                        if want is None:
+                            self.assertIsNone(got)
+                        else:
+                            torch.testing.assert_close(got.cpu().float(), want, rtol=tol, atol=tol)
+
+    @unittest.skipUnless(hasattr(au, "chunked_cross_entropy"), "requires libaurora_train")
+    def test_fused_graph(self):
+        x = torch.randn(1, 2, 7, 16, device="aurora", requires_grad=True)
+        w = torch.randn(32, 8, device="aurora", requires_grad=True)
+        ids = torch.arange(14, device="aurora")
+        cos, sin = (torch.randn(7, 4, device="aurora") for _ in range(2))
+
+        def step():
+            y = au.fused_rope(au.fused_swiglu(*x.chunk(2, -1)), cos, sin)
+            loss = au.chunked_cross_entropy(y.flatten(0, 2), w, ids, chunk_size=5)
+            return loss, *torch.autograd.grad(loss, (x, w))
+
+        step()
+        g = au.Graph()
+        with au.graph(g):
+            captured = step()
+        for ignored in (3, 14):
+            ids[:ignored].fill_(-100)
+            x.detach().copy_(torch.randn_like(x))
+            g.replay()
+            got = [z.cpu() for z in captured]
+            for actual, expected in zip(got, step()):
+                torch.testing.assert_close(actual, expected.cpu(), equal_nan=True)
+            if ignored == 14:
+                self.assertTrue(got[0].isnan())
+                for grad in got[1:]:
+                    self.assertEqual(grad.count_nonzero().item(), 0)
+
+    def test_foreach(self):
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            cpu = [torch.randn(n, dtype=dtype) for n in (0, 1, 17, 1001)]
+            gpu = [x.aurora() for x in cpu]
+            for a, b in zip(torch._foreach_norm(gpu), torch._foreach_norm(cpu)):
+                torch.testing.assert_close(a.cpu(), b)
+            for op, args in ((torch._foreach_mul_, [0.25]), (torch._foreach_mul_, [torch.tensor(2.)]),
+                             (torch._foreach_add_, [0.5]), (torch._foreach_sub_, [1.]),
+                             (torch._foreach_zero_, [])):
+                op(gpu, *(x.aurora() if torch.is_tensor(x) else x for x in args))
+                op(cpu, *args)
+                for a, b in zip(gpu, cpu):
+                    torch.testing.assert_close(a.cpu(), b)
+
+    def test_mask_and_position_ops(self):
+        x = torch.tensor([-float("inf"), -3.5, -2.5, -0.5, 0., 1.5, float("inf"), float("nan")])
+        y = torch.full_like(x, 2.0)
+        for fn in (torch.isnan, torch.isinf, torch.isfinite, torch.floor, torch.ceil,
+                   torch.round, torch.trunc):
+            torch.testing.assert_close(fn(x.aurora()).cpu(), fn(x), equal_nan=True)
+        for fn in (torch.maximum, torch.minimum, torch.fmod, torch.remainder,
+                   torch.logical_and, torch.logical_or):
+            torch.testing.assert_close(fn(x.aurora(), y.aurora()).cpu(), fn(x, y), equal_nan=True)
+        ids = torch.arange(2**35, 2**35 + 24).view(3, 8)
+        for op in (lambda a: a & 7, lambda a: a | 3, lambda a: a % 7,
+                   lambda a: a.cumsum(1), lambda a: a.cumsum(0),
+                   lambda a: (a % 2 == 0).cumsum(-1),
+                   lambda a: (a % 2 == 0).all(), lambda a: (a % 2 == 1).any(1)):
+            torch.testing.assert_close(op(ids.aurora()).cpu(), op(ids))
+        rows, cols = torch.tensor([[0], [-1]]), torch.tensor([2, 0, -1])
+        torch.testing.assert_close(ids.aurora()[rows.aurora(), cols.aurora()].cpu(), ids[rows, cols])
+        bias, a, b = torch.randn(5), torch.randn(3, 4, 6), torch.randn(3, 6, 5)
+        out = torch.baddbmm(bias.aurora(), a.aurora(), b.aurora(), alpha=0.5, beta=2)
+        torch.testing.assert_close(out.cpu(), torch.baddbmm(bias, a, b, alpha=0.5, beta=2))
+
+    @unittest.skipUnless(hasattr(au, "chunked_cross_entropy"), "requires libaurora_train")
+    def test_chunked_workspace(self):
+        rows, vocab, width, chunk = 257, 4096, 16, 32
+        x = torch.randn(rows, width, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(vocab, width, device="aurora", dtype=torch.bfloat16)
+        ids = torch.arange(rows, device="aurora")
+        au.reset_peak_memory_stats()
+        base = au.memory_allocated()
+        with torch.amp.autocast("aurora", dtype=torch.bfloat16):
+            loss = au.chunked_cross_entropy(x, w, ids, chunk_size=chunk)
+        loss.backward()
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss.cpu()))
+        # One [chunk,V] buffer, plus small losses, scalars and dx.
+        self.assertLess(au.max_memory_allocated() - base, 2 * chunk * vocab * x.element_size())
+
+    def test_huggingface_peft(self):
+        try:
+            from transformers import Qwen3Config, Qwen3ForCausalLM, LlamaConfig, LlamaForCausalLM
+            from peft import LoraConfig, get_peft_model
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        for config, model in ((Qwen3Config, Qwen3ForCausalLM), (LlamaConfig, LlamaForCausalLM)):
+            cfg = config(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+                         num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                         max_position_embeddings=64, use_cache=False)
+            adapter = LoraConfig(r=4, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
+            net = get_peft_model(model(cfg), adapter).to("aurora")
+            tokens = torch.randint(128, (2, 16)).aurora()
+            opt = torch.optim.AdamW(net.parameters(), lr=0.001)
+            losses = []
+            for _ in range(3):
+                opt.zero_grad()
+                loss = net(input_ids=tokens, labels=tokens).loss
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 1.)
+                opt.step()
+                losses.append(loss.item())
+            self.assertLess(losses[-1], losses[0])
+            self.assertEqual(au.cpu_fallback_count(), 0)
+
     def test_views_and_indexing(self):
         cpu = torch.randn(2, 3, 4)
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
@@ -209,9 +480,13 @@ class AuroraTest(unittest.TestCase):
         ids = torch.tensor([1, 3, 1, 0, 1], dtype=torch.int32)
         for dtype in (torch.float32, torch.bfloat16, torch.float16):
             table = nn.Embedding(5, 8, padding_idx=0, dtype=dtype, device="aurora")
-            table(ids.aurora()).sum().backward()
-            expected = torch.tensor([0, 3, 0, 1, 0], dtype=dtype)
-            torch.testing.assert_close(table.weight.grad.cpu(), expected[:, None].expand(5, 8))
+            for index_type in (torch.int32, torch.int64):
+                table.zero_grad(set_to_none=True)
+                out = table(ids.to("aurora", index_type))
+                torch.testing.assert_close(out.cpu(), table.weight.detach().cpu()[ids])
+                out.sum().backward()
+                expected = torch.tensor([0, 3, 0, 1, 0], dtype=dtype)
+                torch.testing.assert_close(table.weight.grad.cpu(), expected[:, None].expand(5, 8))
         logits = torch.randn(4, 7, requires_grad=True)
         gpu = logits.detach().aurora().requires_grad_()
         ids = torch.tensor([1, 0, -100, 3])
@@ -243,6 +518,7 @@ class AuroraTest(unittest.TestCase):
         actual.sum().backward()
         torch.testing.assert_close(y.grad.cpu(), x.grad)
 
+    @unittest.skipUnless(hasattr(au, "fused_swiglu"), "requires libaurora_train")
     def test_fused_adamw(self):
         ref = Transformer()
         gpu = copy.deepcopy(ref).to("aurora")

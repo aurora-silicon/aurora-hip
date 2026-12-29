@@ -10,9 +10,128 @@ namespace aurora::train {
 using I = int64_t;
 using BF = hip_bfloat16;
 using F16 = _Float16;
+using F4 = float __attribute__((vector_size(16), aligned(16), may_alias));
+using U4 = uint32_t __attribute__((vector_size(16), aligned(16), may_alias));
+using U2 = uint32_t __attribute__((vector_size(8), aligned(8), may_alias));
+using H8 = F16 __attribute__((vector_size(16), aligned(16), may_alias));
+using H4 = F16 __attribute__((vector_size(8), aligned(8), may_alias));
 
 __device__ inline I first() { return I(blockIdx.x) * block + threadIdx.x; }
 __device__ inline I step() { return I(gridDim.x) * block; }
+__device__ inline bool aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+__device__ inline bool aligned8(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 7u) == 0;
+}
+
+__device__ inline float unpackLoBF(uint32_t w) { return __builtin_bit_cast(float, w << 16); }
+__device__ inline float unpackHiBF(uint32_t w) { return __builtin_bit_cast(float, w & 0xffff0000u); }
+__device__ inline uint32_t pack2BF(float a, float b) {
+    return uint32_t(BF(a).data) | (uint32_t(BF(b).data) << 16);
+}
+
+// 128-bit vector loads/stores: 4xFP32 (F4), 8xFP16 (H8), 8xBF16 (U4).
+template <class T> struct Vec128;
+
+template <> struct Vec128<float> {
+    static constexpr I kWidth = 4;
+    __device__ static inline void load(const float* p, float (&v)[4]) {
+        F4 q = *reinterpret_cast<const F4*>(p);
+        v[0] = q[0];
+        v[1] = q[1];
+        v[2] = q[2];
+        v[3] = q[3];
+    }
+    __device__ static inline void store(float* p, const float (&v)[4]) {
+        *reinterpret_cast<F4*>(p) = F4{v[0], v[1], v[2], v[3]};
+    }
+    __device__ static inline void storeZero(float* p) {
+        *reinterpret_cast<F4*>(p) = F4{0.f, 0.f, 0.f, 0.f};
+    }
+};
+
+template <> struct Vec128<F16> {
+    static constexpr I kWidth = 8;
+    __device__ static inline void load(const F16* p, float (&v)[8]) {
+        H8 q = *reinterpret_cast<const H8*>(p);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            v[k] = float(q[k]);
+    }
+    __device__ static inline void store(F16* p, const float (&v)[8]) {
+        H8 q{F16(v[0]), F16(v[1]), F16(v[2]), F16(v[3]),
+             F16(v[4]), F16(v[5]), F16(v[6]), F16(v[7])};
+        *reinterpret_cast<H8*>(p) = q;
+    }
+    __device__ static inline void storeZero(F16* p) {
+        *reinterpret_cast<U4*>(p) = U4{0u, 0u, 0u, 0u};
+    }
+};
+
+template <> struct Vec128<BF> {
+    static constexpr I kWidth = 8;
+    __device__ static inline void load(const BF* p, float (&v)[8]) {
+        U4 q = *reinterpret_cast<const U4*>(p);
+        v[0] = unpackLoBF(q[0]);
+        v[1] = unpackHiBF(q[0]);
+        v[2] = unpackLoBF(q[1]);
+        v[3] = unpackHiBF(q[1]);
+        v[4] = unpackLoBF(q[2]);
+        v[5] = unpackHiBF(q[2]);
+        v[6] = unpackLoBF(q[3]);
+        v[7] = unpackHiBF(q[3]);
+    }
+    __device__ static inline void store(BF* p, const float (&v)[8]) {
+        U4 q{pack2BF(v[0], v[1]), pack2BF(v[2], v[3]), pack2BF(v[4], v[5]), pack2BF(v[6], v[7])};
+        *reinterpret_cast<U4*>(p) = q;
+    }
+    __device__ static inline void storeZero(BF* p) {
+        *reinterpret_cast<U4*>(p) = U4{0u, 0u, 0u, 0u};
+    }
+};
+
+// 4-element vector loads/stores: F4 (128-bit) for FP32, H4/U2 (64-bit) for FP16/BF16.
+template <class T> struct Vec4;
+
+template <> struct Vec4<float> {
+    static constexpr I kWidth = 4;
+    __device__ static inline bool aligned(const void* p) { return aligned16(p); }
+    __device__ static inline void load(const float* p, float (&v)[4]) { Vec128<float>::load(p, v); }
+    __device__ static inline void store(float* p, const float (&v)[4]) {
+        Vec128<float>::store(p, v);
+    }
+};
+
+template <> struct Vec4<F16> {
+    static constexpr I kWidth = 4;
+    __device__ static inline bool aligned(const void* p) { return aligned8(p); }
+    __device__ static inline void load(const F16* p, float (&v)[4]) {
+        H4 q = *reinterpret_cast<const H4*>(p);
+        v[0] = float(q[0]);
+        v[1] = float(q[1]);
+        v[2] = float(q[2]);
+        v[3] = float(q[3]);
+    }
+    __device__ static inline void store(F16* p, const float (&v)[4]) {
+        *reinterpret_cast<H4*>(p) = H4{F16(v[0]), F16(v[1]), F16(v[2]), F16(v[3])};
+    }
+};
+
+template <> struct Vec4<BF> {
+    static constexpr I kWidth = 4;
+    __device__ static inline bool aligned(const void* p) { return aligned8(p); }
+    __device__ static inline void load(const BF* p, float (&v)[4]) {
+        U2 q = *reinterpret_cast<const U2*>(p);
+        v[0] = unpackLoBF(q[0]);
+        v[1] = unpackHiBF(q[0]);
+        v[2] = unpackLoBF(q[1]);
+        v[3] = unpackHiBF(q[1]);
+    }
+    __device__ static inline void store(BF* p, const float (&v)[4]) {
+        *reinterpret_cast<U2*>(p) = U2{pack2BF(v[0], v[1]), pack2BF(v[2], v[3])};
+    }
+};
 
 // Use 32-lane partitions on both wave32 and wave64. Each partition
 // reduces the same eight partials so no second shared broadcast is needed.
@@ -41,11 +160,42 @@ __device__ inline void online(const T* x, I base, I n, I stride, float* scratch,
                               float& mass, float& meanGap, bool smooth) {
     // Use a common origin for the smoothing term. Summing raw logits
     // would lose the entire loss when a row has a large constant bias.
-    float origin = smooth ? float(x[base]) : 0.f;
+    float origin = (smooth && n) ? float(x[base]) : 0.f;
     if (!isfinite(origin))
         origin = 0.f;
     float m = -__builtin_inff(), s = 0, a = 0;
-    for (I j = threadIdx.x; j < n; j += block) {
+    constexpr I W = Vec128<T>::kWidth;
+    const T* xr = x + base;
+    I nVec = (stride == 1 && aligned16(xr)) ? (n / W) * W : 0;
+    I vecCount = nVec / W;
+    for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+        float xv[W];
+        Vec128<T>::load(xr + vj * W, xv);
+        float localMax = xv[0];
+#pragma unroll
+        for (int k = 1; k < W; ++k)
+            localMax = fmaxf(localMax, xv[k]);
+        if (smooth) {
+#pragma unroll
+            for (int k = 0; k < W; ++k)
+                a += xv[k] - origin;
+        }
+        if (localMax > m) {
+            s *= expf(m - localMax);
+            m = localMax;
+        }
+        if (m != -__builtin_inff()) {
+#pragma unroll
+            for (int k = 0; k < W; ++k)
+                s += expf(xv[k] - m);
+        } else {
+#pragma unroll
+            for (int k = 0; k < W; ++k)
+                if (xv[k] != -__builtin_inff())
+                    s += expf(xv[k] - m);
+        }
+    }
+    for (I j = nVec + threadIdx.x; j < n; j += block) {
         float z = float(x[base + j * stride]);
         if (smooth)
             a += z - origin;
@@ -64,29 +214,52 @@ template <class T>
 __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I rows, I n, I ignore,
                              float smooth, float scale) {
     __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
     for (I r = blockIdx.x; r < rows; r += gridDim.x) {
         I y = target[r], base = r * n;
+        const T* xr = x + base;
+        T* dxr = dx ? dx + base : nullptr;
         if (y == ignore || y < 0 || y >= n) {
             if (!threadIdx.x)
                 loss[r] = y == ignore ? 0.f : __builtin_nanf("");
-            if (dx)
-                for (I j = threadIdx.x; j < n; j += block)
-                    dx[base + j] = T(0.f);
+            if (dxr) {
+                I nVec = aligned16(dxr) ? (n / W) * W : 0;
+                I vecCount = nVec / W;
+                for (I vj = threadIdx.x; vj < vecCount; vj += block)
+                    Vec128<T>::storeZero(dxr + vj * W);
+                for (I j = nVec + threadIdx.x; j < n; j += block)
+                    dxr[j] = T(0.f);
+            }
             continue;
         }
+        // Read targetLogit before online() (which synchronizes the workgroup
+        // inside fold()) so in-place aliasing (dx == x) is always sound.
+        float targetLogit = !threadIdx.x ? float(xr[y]) : 0.f;
         float m, s, meanGap;
         online(x, base, n, 1, scratch, m, s, meanGap, smooth != 0);
-        // The same lane owns the target logit in both passes, including
-        // when the gradient replaces the input in place.
-        if (threadIdx.x == (y % block)) {
-            float gap = m - float(x[base + y]);
+        if (!threadIdx.x) {
+            float gap = m - targetLogit;
             loss[r] = logf(s) + (smooth == 0 ? gap : (1.f - smooth) * gap + smooth * meanGap);
         }
-        if (dx) {
+        if (dxr) {
             float inv = 1.f / s, uniform = smooth / float(n);
-            for (I j = threadIdx.x; j < n; j += block) {
-                float p = expf(float(x[base + j]) - m) * inv;
-                dx[base + j] = T(scale * (p - uniform - (j == y ? 1.f - smooth : 0.f)));
+            I nVec = (aligned16(xr) && aligned16(dxr)) ? (n / W) * W : 0;
+            I vecCount = nVec / W;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], ov[W];
+                Vec128<T>::load(xr + off, xv);
+                I diff = y - off;
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float p = expf(xv[k] - m) * inv;
+                    ov[k] = scale * (p - uniform - (diff == k ? 1.f - smooth : 0.f));
+                }
+                Vec128<T>::store(dxr + off, ov);
+            }
+            for (I j = nVec + threadIdx.x; j < n; j += block) {
+                float p = expf(float(xr[j]) - m) * inv;
+                dxr[j] = T(scale * (p - uniform - (j == y ? 1.f - smooth : 0.f)));
             }
         }
     }
@@ -96,18 +269,41 @@ template <class T>
 __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, float* rstd, I rows,
                      I n, float eps) {
     __shared__ float scratch[8];
+    constexpr I W = 4;
     for (I r = blockIdx.x; r < rows; r += gridDim.x) {
         I base = r * n;
+        const T* xr = x + base;
+        T* outr = out + base;
+        bool vecX = Vec4<T>::aligned(xr);
+        I nVecX = vecX ? (n & ~I(3)) : 0;
+        I vecCountX = nVecX >> 2;
+
         float mu = 0;
         if (mean) {
-            float origin = float(x[base]), s = 0;
-            for (I j = threadIdx.x; j < n; j += block)
-                s += float(x[base + j]) - origin;
+            float origin = n ? float(xr[0]) : 0.f, s = 0;
+            for (I vj = threadIdx.x; vj < vecCountX; vj += block) {
+                float xv[W];
+                Vec4<T>::load(xr + (vj << 2), xv);
+#pragma unroll
+                for (int k = 0; k < W; ++k)
+                    s += xv[k] - origin;
+            }
+            for (I j = nVecX + threadIdx.x; j < n; j += block)
+                s += float(xr[j]) - origin;
             mu = origin + fold(s, scratch) / float(n);
         }
         float ss = 0;
-        for (I j = threadIdx.x; j < n; j += block) {
-            float z = float(x[base + j]) - mu;
+        for (I vj = threadIdx.x; vj < vecCountX; vj += block) {
+            float xv[W];
+            Vec4<T>::load(xr + (vj << 2), xv);
+#pragma unroll
+            for (int k = 0; k < W; ++k) {
+                float z = xv[k] - mu;
+                ss += z * z;
+            }
+        }
+        for (I j = nVecX + threadIdx.x; j < n; j += block) {
+            float z = float(xr[j]) - mu;
             ss += z * z;
         }
         float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
@@ -116,17 +312,210 @@ __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, fl
             if (mean)
                 mean[r] = mu;
         }
-        for (I j = threadIdx.x; j < n; j += block) {
-            float z = (float(x[base + j]) - mu) * inv;
-            out[base + j] = T(z * (w ? float(w[j]) : 1.f) + (b ? float(b[j]) : 0.f));
+        bool vecOut = vecX && Vec4<T>::aligned(outr) && (!w || Vec4<T>::aligned(w)) &&
+                      (!b || Vec4<T>::aligned(b));
+        I nVecOut = vecOut ? (n & ~I(3)) : 0;
+        I vecCountOut = nVecOut >> 2;
+        for (I vj = threadIdx.x; vj < vecCountOut; vj += block) {
+            I off = vj << 2;
+            float xv[W], wv[W], bv[W];
+            Vec4<T>::load(xr + off, xv);
+            if (w)
+                Vec4<T>::load(w + off, wv);
+            if (b)
+                Vec4<T>::load(b + off, bv);
+#pragma unroll
+            for (int k = 0; k < W; ++k) {
+                float z = (xv[k] - mu) * inv;
+                xv[k] = z * (w ? wv[k] : 1.f) + (b ? bv[k] : 0.f);
+            }
+            Vec4<T>::store(outr + off, xv);
+        }
+        for (I j = nVecOut + threadIdx.x; j < n; j += block) {
+            float z = (float(xr[j]) - mu) * inv;
+            outr[j] = T(z * (w ? float(w[j]) : 1.f) + (b ? float(b[j]) : 0.f));
         }
     }
 }
 
-template <class T>
-__global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean, const float* rstd,
-                         T* dx, float* dw, float* db, I rows, I n) {
+template <class T, bool HasBias>
+__device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const float* mean,
+                                    const float* rstd, T* dx, float* dw, float* db, I rows, I n) {
     __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
+    constexpr int kMaxAcc = 16; // Covers cols <= 4096 with 16 floats/thread (64 B).
+    constexpr int kMaxVecIters = kMaxAcc / W;
+    bool allAligned = aligned16(x) && aligned16(dy) && aligned16(dx) && (!w || aligned16(w)) &&
+                      (n % W == 0);
+    bool accumParams = dw != nullptr || (HasBias && db != nullptr);
+
+    if (accumParams && n <= kMaxAcc * I(block)) {
+        float dwAcc[kMaxAcc] = {};
+        float dbAcc[HasBias ? kMaxAcc : 1] = {};
+        if (allAligned) {
+            I vecCount = n / W;
+            for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+                I base = r * n;
+                const T* xr = x + base;
+                const T* dyr = dy + base;
+                T* dxr = dx + base;
+                float mu = mean ? mean[r] : 0.f, inv = rstd[r], dot = 0, sum = 0;
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W];
+                        Vec128<T>::load(xr + off, xv);
+                        Vec128<T>::load(dyr + off, gv);
+                        if (w)
+                            Vec128<T>::load(w + off, wv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = (xv[k] - mu) * inv, g = gv[k];
+                            float v = g * (w ? wv[k] : 1.f);
+                            dot += v * z;
+                            sum += v;
+                            if (dw)
+                                dwAcc[iter * W + k] += g * z;
+                            if constexpr (HasBias)
+                                if (db)
+                                    dbAcc[iter * W + k] += g;
+                        }
+                    }
+                }
+                float a = fold(dot, scratch) / float(n);
+                float b = mean ? fold(sum, scratch) / float(n) : 0.f;
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W];
+                        Vec128<T>::load(xr + off, xv);
+                        Vec128<T>::load(dyr + off, gv);
+                        if (w)
+                            Vec128<T>::load(w + off, wv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = (xv[k] - mu) * inv;
+                            float v = gv[k] * (w ? wv[k] : 1.f);
+                            gv[k] = (v - b - z * a) * inv;
+                        }
+                        Vec128<T>::store(dxr + off, gv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+#pragma unroll
+                    for (int k = 0; k < W; ++k) {
+                        if (dw)
+                            atomicAdd(dw + off + k, dwAcc[iter * W + k]);
+                        if constexpr (HasBias)
+                            if (db)
+                                atomicAdd(db + off + k, dbAcc[iter * W + k]);
+                    }
+                }
+            }
+            return;
+        }
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            float mu = mean ? mean[r] : 0.f, inv = rstd[r], dot = 0, sum = 0;
+#pragma unroll
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = (float(x[base + j]) - mu) * inv, g = float(dy[base + j]);
+                    float v = g * (w ? float(w[j]) : 1.f);
+                    dot += v * z;
+                    sum += v;
+                    if (dw)
+                        dwAcc[iter] += g * z;
+                    if constexpr (HasBias)
+                        if (db)
+                            dbAcc[iter] += g;
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            float b = mean ? fold(sum, scratch) / float(n) : 0.f;
+#pragma unroll
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = (float(x[base + j]) - mu) * inv;
+                    float v = float(dy[base + j]) * (w ? float(w[j]) : 1.f);
+                    dx[base + j] = T((v - b - z * a) * inv);
+                }
+            }
+        }
+#pragma unroll
+        for (int iter = 0; iter < kMaxAcc; ++iter) {
+            I j = I(iter) * block + threadIdx.x;
+            if (j < n) {
+                if (dw)
+                    atomicAdd(dw + j, dwAcc[iter]);
+                if constexpr (HasBias)
+                    if (db)
+                        atomicAdd(db + j, dbAcc[iter]);
+            }
+        }
+        return;
+    }
+
+    if (allAligned) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const T* xr = x + base;
+            const T* dyr = dy + base;
+            T* dxr = dx + base;
+            float mu = mean ? mean[r] : 0.f, inv = rstd[r], dot = 0, sum = 0;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W];
+                Vec128<T>::load(xr + off, xv);
+                Vec128<T>::load(dyr + off, gv);
+                if (w)
+                    Vec128<T>::load(w + off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = (xv[k] - mu) * inv, g = gv[k];
+                    float v = g * (w ? wv[k] : 1.f);
+                    dot += v * z;
+                    sum += v;
+                    if (dw)
+                        atomicAdd(dw + off + k, g * z);
+                    if constexpr (HasBias)
+                        if (db)
+                            atomicAdd(db + off + k, g);
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            float b = mean ? fold(sum, scratch) / float(n) : 0.f;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W], dxv[W];
+                Vec128<T>::load(xr + off, xv);
+                Vec128<T>::load(dyr + off, gv);
+                if (w)
+                    Vec128<T>::load(w + off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = (xv[k] - mu) * inv;
+                    float v = gv[k] * (w ? wv[k] : 1.f);
+                    dxv[k] = (v - b - z * a) * inv;
+                }
+                Vec128<T>::store(dxr + off, dxv);
+            }
+        }
+        return;
+    }
+
     for (I r = blockIdx.x; r < rows; r += gridDim.x) {
         I base = r * n;
         float mu = mean ? mean[r] : 0.f, inv = rstd[r], dot = 0, sum = 0;
@@ -137,8 +526,9 @@ __global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean,
             sum += v;
             if (dw)
                 atomicAdd(dw + j, g * z);
-            if (db)
-                atomicAdd(db + j, g);
+            if constexpr (HasBias)
+                if (db)
+                    atomicAdd(db + j, g);
         }
         float a = fold(dot, scratch) / float(n);
         float b = mean ? fold(sum, scratch) / float(n) : 0.f;
@@ -150,39 +540,192 @@ __global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean,
     }
 }
 
+template <class T>
+__global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean, const float* rstd,
+                         T* dx, float* dw, float* db, I rows, I n) {
+    normGradImpl<T, false>(dy, x, w, mean, rstd, dx, dw, db, rows, n);
+}
+
+template <class T>
+__global__ void normGradBias(const T* dy, const T* x, const T* w, const float* mean,
+                             const float* rstd, T* dx, float* dw, float* db, I rows, I n) {
+    normGradImpl<T, true>(dy, x, w, mean, rstd, dx, dw, db, rows, n);
+}
+
 __device__ inline float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+
+__device__ inline float actFwdScalar(float z, int kind) {
+    if (kind == ReLU)
+        return z <= 0 ? 0.f : z;
+    if (kind == Gelu)
+        return z * (.5f * erfcf(-z * .7071067811865475f));
+    if (kind == GeluTanh) {
+        float t = tanhf(.7978845608028654f * z * (1.f + .044715f * z * z));
+        return .5f * z * (1.f + t);
+    }
+    return z * sigmoid(z);
+}
+
+__device__ inline void actBwdScalar(float z, int kind, float& y, float& d) {
+    if (kind == ReLU) {
+        y = z <= 0 ? 0.f : z;
+        d = z <= 0 ? 0.f : 1.f;
+    } else if (kind == Gelu) {
+        float cdf = .5f * erfcf(-z * .7071067811865475f);
+        y = z * cdf;
+        d = cdf + z * .3989422804014327f * expf(-.5f * z * z);
+    } else if (kind == GeluTanh) {
+        float t = tanhf(.7978845608028654f * z * (1.f + .044715f * z * z));
+        y = .5f * z * (1.f + t);
+        d = .5f * (1.f + t) + .3989422804014327f * z * (1.f - t * t) * (1.f + .134145f * z * z);
+    } else {
+        float s = sigmoid(z);
+        y = z * s;
+        d = s + y * (1.f - s);
+    }
+}
+
+template <class T, int Kind>
+__device__ inline void activationKind(const T* x, const T* up, const T* dy, T* out, T* dup, I n) {
+    constexpr I W = 4;
+    bool vec = Vec4<T>::aligned(x) && Vec4<T>::aligned(out) && (!up || Vec4<T>::aligned(up)) &&
+               (!dy || Vec4<T>::aligned(dy)) && (!dup || Vec4<T>::aligned(dup));
+    I nVec = vec ? (n & ~I(3)) : 0;
+    I vecCount = nVec >> 2;
+    if (!dy) {
+        for (I vi = first(); vi < vecCount; vi += step()) {
+            I off = vi << 2;
+            float xv[W], uv[W];
+            Vec4<T>::load(x + off, xv);
+            if (up)
+                Vec4<T>::load(up + off, uv);
+#pragma unroll
+            for (int k = 0; k < W; ++k)
+                xv[k] = actFwdScalar(xv[k], Kind) * (up ? uv[k] : 1.f);
+            Vec4<T>::store(out + off, xv);
+        }
+        for (I i = nVec + first(); i < n; i += step()) {
+            float y = actFwdScalar(float(x[i]), Kind);
+            out[i] = T(up ? float(up[i]) * y : y);
+        }
+        return;
+    }
+    for (I vi = first(); vi < vecCount; vi += step()) {
+        I off = vi << 2;
+        float xv[W], gv[W], uv[W];
+        Vec4<T>::load(x + off, xv);
+        Vec4<T>::load(dy + off, gv);
+        if (up)
+            Vec4<T>::load(up + off, uv);
+        float yv[W];
+#pragma unroll
+        for (int k = 0; k < W; ++k) {
+            float y, d;
+            actBwdScalar(xv[k], Kind, y, d);
+            yv[k] = gv[k] * y;
+            xv[k] = (up ? uv[k] : 1.f) * gv[k] * d;
+        }
+        if (dup)
+            Vec4<T>::store(dup + off, yv);
+        Vec4<T>::store(out + off, xv);
+    }
+    for (I i = nVec + first(); i < n; i += step()) {
+        float y, d;
+        actBwdScalar(float(x[i]), Kind, y, d);
+        float g = float(dy[i]);
+        if (dup)
+            dup[i] = T(g * y);
+        out[i] = T((up ? float(up[i]) : 1.f) * g * d);
+    }
+}
 
 template <class T>
 __global__ void activation(const T* x, const T* up, const T* dy, T* out, T* dup, I n, int kind) {
-    for (I i = first(); i < n; i += step()) {
-        float z = float(x[i]), g = dy ? float(dy[i]) : 1.f;
-        float y, d;
-        if (kind == ReLU) {
-            y = z <= 0 ? 0.f : z;
-            d = z <= 0 ? 0.f : 1.f;
-        } else if (kind == Gelu) {
-            float cdf = .5f * erfcf(-z * .7071067811865475f);
-            y = z * cdf;
-            d = cdf + z * .3989422804014327f * expf(-.5f * z * z);
-        } else if (kind == GeluTanh) {
-            float t = tanhf(.7978845608028654f * z * (1.f + .044715f * z * z));
-            y = .5f * z * (1.f + t);
-            d = .5f * (1.f + t) + .3989422804014327f * z * (1.f - t * t) * (1.f + .134145f * z * z);
+    if (kind == ReLU)
+        activationKind<T, ReLU>(x, up, dy, out, dup, n);
+    else if (kind == Gelu)
+        activationKind<T, Gelu>(x, up, dy, out, dup, n);
+    else if (kind == GeluTanh)
+        activationKind<T, GeluTanh>(x, up, dy, out, dup, n);
+    else
+        activationKind<T, SiLU>(x, up, dy, out, dup, n);
+}
+
+template <class Vec, class T>
+__device__ inline void ropeVec(const T* x, const T* cs, const T* sn, T* y, I n, I heads, I seq,
+                               I dim, I pairs, int interleaved, int bshd, float sign) {
+    constexpr I W = Vec::kWidth;
+    I spanW = (dim - pairs) / W;
+    I pairsW = pairs / W;
+    I nW = n / W;
+    for (I vi = first(); vi < nW; vi += step()) {
+        I row = vi / spanW, jw = vi % spanW, base = row * dim;
+        if (jw >= pairsW) {
+            I off = base + pairs + jw * W;
+            float xv[W];
+            Vec::load(x + off, xv);
+            Vec::store(y + off, xv);
         } else {
-            float s = sigmoid(z);
-            y = z * s;
-            d = s + y * (1.f - s);
+            I pos = (bshd ? row / heads : row) % seq;
+            I tabOff = pos * pairs + jw * W;
+            float c[W], s[W];
+            Vec::load(cs + tabOff, c);
+            Vec::load(sn + tabOff, s);
+            if (!interleaved) {
+                I a = base + jw * W, b = a + pairs;
+                float u[W], v[W];
+                Vec::load(x + a, u);
+                Vec::load(x + b, v);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float uk = u[k], vk = v[k], ck = c[k], sk = sign * s[k];
+                    u[k] = uk * ck - vk * sk;
+                    v[k] = vk * ck + uk * sk;
+                }
+                Vec::store(y + a, u);
+                Vec::store(y + b, v);
+            } else {
+                I a0 = base + jw * (2 * W), a1 = a0 + W;
+                float p0[W], p1[W];
+                Vec::load(x + a0, p0);
+                Vec::load(x + a1, p1);
+#pragma unroll
+                for (int k = 0; k < W / 2; ++k) {
+                    float uk = p0[2 * k], vk = p0[2 * k + 1];
+                    float ck = c[k], sk = sign * s[k];
+                    p0[2 * k] = uk * ck - vk * sk;
+                    p0[2 * k + 1] = vk * ck + uk * sk;
+                }
+#pragma unroll
+                for (int k = 0; k < W / 2; ++k) {
+                    float uk = p1[2 * k], vk = p1[2 * k + 1];
+                    float ck = c[W / 2 + k], sk = sign * s[W / 2 + k];
+                    p1[2 * k] = uk * ck - vk * sk;
+                    p1[2 * k + 1] = vk * ck + uk * sk;
+                }
+                Vec::store(y + a0, p0);
+                Vec::store(y + a1, p1);
+            }
         }
-        float u = up ? float(up[i]) : 1.f;
-        if (dup)
-            dup[i] = T(g * y);
-        out[i] = T(u * (dy ? g * d : y));
     }
 }
 
 template <class T>
 __global__ void rope(const T* x, const T* cs, const T* sn, T* y, I n, I heads, I seq, I dim,
                      I pairs, int interleaved, int bshd, float sign) {
+    constexpr I W = Vec128<T>::kWidth;
+    if ((pairs % W == 0) && (dim % W == 0) && aligned16(x) && aligned16(y) &&
+        (!pairs || (aligned16(cs) && aligned16(sn)))) {
+        ropeVec<Vec128<T>>(x, cs, sn, y, n, heads, seq, dim, pairs, interleaved, bshd, sign);
+        return;
+    }
+    if constexpr (W > 4) {
+        if ((pairs % 4 == 0) && (dim % 4 == 0) && Vec4<T>::aligned(x) && Vec4<T>::aligned(y) &&
+            (!pairs || (Vec4<T>::aligned(cs) && Vec4<T>::aligned(sn)))) {
+            ropeVec<Vec4<T>>(x, cs, sn, y, n, heads, seq, dim, pairs, interleaved, bshd, sign);
+            return;
+        }
+    }
     // One thread owns both members of a pair. The remaining threads
     // copy the unrotated suffix, including odd head dimensions.
     for (I i = first(); i < n; i += step()) {
@@ -222,15 +765,61 @@ __device__ inline float readFloat(const void* p, int type, I i) {
     return float(static_cast<const BF*>(p)[i]);
 }
 
+__device__ inline bool alignedGrad4(const void* p, int type) {
+    return type == HIP_R_32F ? aligned16(p) : aligned8(p);
+}
+
+__device__ inline void readFloat4(const void* p, int type, I off, float (&v)[4]) {
+    if (type == HIP_R_32F)
+        Vec4<float>::load(static_cast<const float*>(p) + off, v);
+    else if (type == HIP_R_16F)
+        Vec4<F16>::load(static_cast<const F16*>(p) + off, v);
+    else
+        Vec4<BF>::load(static_cast<const BF*>(p) + off, v);
+}
+
 template <class T>
 __global__ void adam(T* p, const void* g, float* m, float* v, float* master, int gt, I n, float lr,
                      float b1, float b2, float eps, float wd, float bc1, float bc2, float scale) {
-    for (I i = first(); i < n; i += step()) {
+    float oneMinusB1 = 1.f - b1, oneMinusB2 = 1.f - b2;
+    float decay = 1.f - lr * wd;
+    float stepSize = lr / bc1, invBc2 = 1.f / bc2;
+    bool vec = Vec4<T>::aligned(p) && alignedGrad4(g, gt) && aligned16(m) && aligned16(v) &&
+               (!master || aligned16(master));
+    I nVec = vec ? (n & ~I(3)) : 0;
+    I vecCount = nVec >> 2;
+    for (I vi = first(); vi < vecCount; vi += step()) {
+        I off = vi << 2;
+        float gv[4], mv[4], vv[4], wv[4];
+        readFloat4(g, gt, off, gv);
+        Vec4<float>::load(m + off, mv);
+        Vec4<float>::load(v + off, vv);
+        if (master)
+            Vec4<float>::load(master + off, wv);
+        else
+            Vec4<T>::load(p + off, wv);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float z = gv[k] * scale;
+            float a = b1 * mv[k] + oneMinusB1 * z;
+            float b = b2 * vv[k] + oneMinusB2 * z * z;
+            float w = wv[k] * decay - stepSize * a / (sqrtf(b * invBc2) + eps);
+            mv[k] = a;
+            vv[k] = b;
+            wv[k] = w;
+        }
+        Vec4<float>::store(m + off, mv);
+        Vec4<float>::store(v + off, vv);
+        if (master)
+            Vec4<float>::store(master + off, wv);
+        Vec4<T>::store(p + off, wv);
+    }
+    for (I i = nVec + first(); i < n; i += step()) {
         float z = readFloat(g, gt, i) * scale;
-        float a = b1 * m[i] + (1.f - b1) * z;
-        float b = b2 * v[i] + (1.f - b2) * z * z;
+        float a = b1 * m[i] + oneMinusB1 * z;
+        float b = b2 * v[i] + oneMinusB2 * z * z;
         float w = master ? master[i] : float(p[i]);
-        w = w * (1.f - lr * wd) - lr * (a / bc1) / (sqrtf(b / bc2) + eps);
+        w = w * decay - stepSize * a / (sqrtf(b * invBc2) + eps);
         m[i] = a;
         v[i] = b;
         if (master)
@@ -241,8 +830,18 @@ __global__ void adam(T* p, const void* g, float* m, float* v, float* master, int
 
 template <class T> __global__ void normSq(const T* x, I n, float* total) {
     __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
+    I nVec = aligned16(x) ? (n / W) * W : 0;
+    I vecCount = nVec / W;
     float ss = 0;
-    for (I i = first(); i < n; i += step()) {
+    for (I vi = first(); vi < vecCount; vi += step()) {
+        float xv[W];
+        Vec128<T>::load(x + vi * W, xv);
+#pragma unroll
+        for (int k = 0; k < W; ++k)
+            ss += xv[k] * xv[k];
+    }
+    for (I i = nVec + first(); i < n; i += step()) {
         float v = float(x[i]);
         ss += v * v;
     }
@@ -255,7 +854,19 @@ template <class T> __global__ void scaleInplace(T* x, I n, const float* total, f
     float factor = limit / (sqrtf(*total) + 1.e-6f);
     if (factor >= 1.f)
         return;
-    for (I i = first(); i < n; i += step())
+    constexpr I W = Vec128<T>::kWidth;
+    I nVec = aligned16(x) ? (n / W) * W : 0;
+    I vecCount = nVec / W;
+    for (I vi = first(); vi < vecCount; vi += step()) {
+        I off = vi * W;
+        float xv[W];
+        Vec128<T>::load(x + off, xv);
+#pragma unroll
+        for (int k = 0; k < W; ++k)
+            xv[k] *= factor;
+        Vec128<T>::store(x + off, xv);
+    }
+    for (I i = nVec + first(); i < n; i += step())
         x[i] = T(float(x[i]) * factor);
 }
 
@@ -524,6 +1135,8 @@ template <class T> static const void* floatKernel(Kernel k) {
         return (const void*)norm<T>;
     case NormGrad:
         return (const void*)normGrad<T>;
+    case NormGradBias:
+        return (const void*)normGradBias<T>;
     case Activation:
         return (const void*)activation<T>;
     case Rope:

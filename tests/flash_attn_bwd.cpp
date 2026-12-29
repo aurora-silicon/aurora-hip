@@ -194,11 +194,14 @@ Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0) {
                 ms = std::chrono::duration<double, std::milli>(Clock::now()-start).count();
             }
             std::sort(times.begin(), times.end());
+            // Count only the unmasked pairs, including the causal diagonal.
+            const double rows = std::min(nq, nk);
+            const double pairs = causal ? rows*(rows+1)*0.5 + (nq-rows)*nk : double(nq)*nk;
             std::printf(" %.3f ms [%.3f,%.3f] %.3f TFLOP/s", times[3], times[0], times[6],
-                        double(work)*batch*heads*nq*nk*d/(times[3]*1e9));
+                        double(work)*batch*heads*pairs*d/(times[3]*1e9));
         };
-        std::printf("%s B=%d H=%d KV=%d S=%d D=%d noncausal fwd", bf ? "BF16" : "FP16",
-                    batch, heads, kv, nq, d);
+        std::printf("%s B=%d H=%d KV=%d S=%d D=%d %s fwd", bf ? "BF16" : "FP16",
+                    batch, heads, kv, nq, d, causal ? "causal" : "noncausal");
         measure(forward, 4);
         std::printf(" bwd");
         measure(backward, 10); // Conventional logical backward FLOPs, including one QK recompute.
@@ -267,7 +270,10 @@ Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0) {
 
 template<class T> void test(hipStream_t stream, bool bench) {
     if (bench) {
-        for (int d : {128, 256}) run<T>({2,16,4,1024,1024,d,false,0}, stream, true);
+        for (int d : {128, 256})
+            for (bool causal : {false,true})
+                run<T>({2,16,4,1024,1024,d,causal,0}, stream, true);
+        run<T>({2,32,8,2048,2048,128,true,0}, stream, true);
         return;
     }
     Errors worst{};
@@ -279,6 +285,8 @@ template<class T> void test(hipStream_t stream, bool bench) {
                                          n == 137 ? 1.25f/std::sqrt(float(d)) : 0}, stream));
     for (bool causal : {false,true}) {
         merge(worst, run<T>({2,8,2,17,37,128,causal,0}, stream));
+        // Vector-aligned subviews, a partial final tile and unequal lengths.
+        merge(worst, run<T>({2,8,2,137,51,256,causal,0}, stream, false, 8));
         merge(worst, run<T>({2,4,4,33,9,256,causal,0}, stream, false, 1));
     }
     merge(worst, run<T>({1,1,1,1,1,64,true,0}, stream));

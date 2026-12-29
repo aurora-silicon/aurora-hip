@@ -42,6 +42,8 @@ bool shape(I outer, I n, I inner) { return fits(outer, inner) && fits(outer * in
 
 // A grid-stride loop also covers devices limited to 65535 groups per axis.
 I groups(I n) { return (n + block - 1) / block; }
+I vecWidth128(int d) { return d == HIP_R_32F ? 4 : 8; }
+I vecGroups(I n, I w) { return groups((n + w - 1) / w); }
 template <class... A> E launch(Kernel k, int d, I count, S stream, A... args) {
     if (!count)
         return hipSuccess;
@@ -91,7 +93,11 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
             if (auto e = auroraFill(p, HIP_R_32F, n, 0, s))
                 return e;
         }
-    return launch(NormGrad, d, rows, s, dy, x, w, mean, inv, dx, dw, db, rows, n);
+    // Cap active workgroups when accumulating parameter gradients so each block
+    // reduces multiple rows in registers before issuing one atomicAdd per col.
+    I grid = (dw || db) ? std::min<I>(256, rows) : rows;
+    return launch(db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx, dw, db, rows,
+                  n);
 }
 
 E act(int kind, const void* x, const void* up, const void* dy, void* out, void* dup, D d, I n,
@@ -99,7 +105,7 @@ E act(int kind, const void* x, const void* up, const void* dy, void* out, void* 
     if (!fp(d) || !fits(n) ||
         (n && (!x || !out || (backward && !dy) || (kind == SwiGLU && (!up || (backward && !dup))))))
         return invalid;
-    return launch(Activation, d, groups(n), s, x, up, dy, out, dup, n, kind);
+    return launch(Activation, d, vecGroups(n, 4), s, x, up, dy, out, dup, n, kind);
 }
 E rotate(const void* x, const void* c, const void* sn, void* y, D d, I batch, I heads, I seq, I dim,
          I rot, int pairs, int bshd, float sign, S s) {
@@ -107,9 +113,13 @@ E rotate(const void* x, const void* c, const void* sn, void* y, D d, I batch, I 
         rot > dim || rot % 2 || !flag(pairs) || !flag(bshd) ||
         (batch && (!x || !y || (rot && (!c || !sn)))))
         return invalid;
-    I n = batch * heads * seq * (dim - rot / 2);
-    return launch(Rope, d, groups(n), s, x, c, sn, y, n, heads, seq, dim, rot / 2, pairs, bshd,
-                  sign);
+    I halfRot = rot / 2;
+    I n = batch * heads * seq * (dim - halfRot);
+    I w = vecWidth128(d);
+    I grid = (halfRot % w == 0 && dim % w == 0)   ? vecGroups(n, w)
+             : (halfRot % 4 == 0 && dim % 4 == 0) ? vecGroups(n, 4)
+                                                  : groups(n);
+    return launch(Rope, d, grid, s, x, c, sn, y, n, heads, seq, dim, halfRot, pairs, bshd, sign);
 }
 
 E embedding(const void* x, const I* ids, void* out, D d, I rows, I dim, I count, I padding,
@@ -214,8 +224,8 @@ E auroraAdamWStep(void* p, const void* g, float* m, float* v, float* master, D d
         !(lr >= 0 && b1 >= 0 && b1 < 1 && b2 >= 0 && b2 < 1 && eps >= 0 && wd >= 0 && bc1 > 0 &&
           bc2 > 0))
         return invalid;
-    return launch(Adam, d, groups(n), s, p, g, m, v, master, int(gt), n, lr, b1, b2, eps, wd, bc1,
-                  bc2, scale);
+    return launch(Adam, d, vecGroups(n, 4), s, p, g, m, v, master, int(gt), n, lr, b1, b2, eps, wd,
+                  bc1, bc2, scale);
 }
 E auroraGradNormSq(const void* x, D d, I n, float* total, S s) {
     if (!fp(d) || !fits(n) || (n && (!x || !total)))
@@ -227,7 +237,7 @@ E auroraGradNormSq(const void* x, D d, I n, float* total, S s) {
 E auroraScaleInplace(void* x, D d, I n, const float* total, float limit, S s) {
     if (!fp(d) || !fits(n) || !(limit >= 0) || (n && (!x || !total)))
         return invalid;
-    return launch(Scale, d, groups(n), s, x, n, total, limit);
+    return launch(Scale, d, vecGroups(n, vecWidth128(d)), s, x, n, total, limit);
 }
 
 E auroraCast(const void* x, void* out, int from, int to, I n, S s) {

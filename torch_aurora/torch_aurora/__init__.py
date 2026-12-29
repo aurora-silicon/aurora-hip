@@ -1,4 +1,10 @@
-"""Aurora HIP as a PyTorch PrivateUse1 accelerator. Import before creating tensors."""
+"""Aurora HIP as a PyTorch PrivateUse1 accelerator. Import before creating tensors.
+
+With libaurora_train, fused_rope accepts BHSD or BSHD activations and [S, R/2]
+or [1, 1, S, D] tables. fused_swiglu computes silu(gate) * up. For an [N, D]
+hidden state, [V, D] output weight and [N] int64 targets, chunked_cross_entropy
+returns a mean FP32 loss and recomputes each chunk during backward.
+"""
 
 import contextlib
 import sys
@@ -17,6 +23,11 @@ cpu_fallback_count = _C.cpu_fallback_count
 Graph = _C.Graph
 empty_cache = _C.empty_cache
 initial_seed = _C.initial_seed
+
+if hasattr(_C, "fused_rope"):
+    fused_rope = _C.fused_rope
+    fused_swiglu = _C.fused_swiglu
+    chunked_cross_entropy = _C.chunked_cross_entropy
 
 
 def is_available():

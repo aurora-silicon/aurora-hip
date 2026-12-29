@@ -39,6 +39,7 @@ struct Context {
     size_t planeCapacity = 0;
     float* splitkScratch = nullptr;
     size_t splitkBytes = 0;
+    size_t maxStorageRange = 0;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
 };
 
@@ -1584,6 +1585,109 @@ hipblasStatus_t gemm(Kernel kernel, hipblasHandle_t handle, hipblasOperation_t t
                              v.b, ldb, strideB, scaleC, v.c, ldc, strideC, count, epilogue, biasView);
     };
     if (!arrays) {
+        // Large matrices (e.g. 7B lm_head [151936, 8192] BF16 = 2.49 GiB) can
+        // exceed Vulkan's maxStorageBufferRange. Tile cleanly along N/M/K in
+        // 64-element multiples so every sub-matrix fits inside one descriptor.
+        const uint64_t spanC = (last_element(m, n, ldc) + 1) * sizeof(Output);
+        const uint64_t spanA = k ? (last_element(ta ? k : m, ta ? m : k, lda) + 1) * sizeof(T) : 0;
+        const uint64_t spanB = k ? (last_element(tb ? n : k, tb ? k : n, ldb) + 1) * sizeof(T) : 0;
+        constexpr uint64_t kMinVulkanStorageRange = 128ull << 20;
+        if (batchCount == 1 &&
+            (spanC > kMinVulkanStorageRange || spanA > kMinVulkanStorageRange ||
+             spanB > kMinVulkanStorageRange)) {
+            auto ctx = static_cast<Context*>(handle);
+            if (!ctx->maxStorageRange) {
+                int dev = 0, maxPitch = 0;
+                size_t limit = size_t(INT32_MAX) & ~size_t(4095);
+                if (hipGetDevice(&dev) == hipSuccess &&
+                    hipDeviceGetAttribute(&maxPitch, hipDeviceAttributeMaxPitch, dev) == hipSuccess &&
+                    maxPitch > 8192) {
+                    limit = size_t(maxPitch) & ~size_t(4095);
+                }
+                ctx->maxStorageRange = limit > 4096 ? limit - 4096 : limit;
+            }
+            const uint64_t maxSpan = ctx->maxStorageRange;
+            if (spanC > maxSpan || spanA > maxSpan || spanB > maxSpan) {
+                auto fitsAlloc = [](const void* ptr, size_t elemSize, uint64_t last) {
+                    void* base = nullptr;
+                    size_t size = 0;
+                    if (!ptr || hipMemGetAddressRange(&base, &size, const_cast<void*>(ptr)) != hipSuccess)
+                        return false;
+                    size_t off = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base);
+                    return off % elemSize == 0 && last < (size - off) / elemSize;
+                };
+                if (!fitsAlloc(c, sizeof(Output), last_element(m, n, ldc)) ||
+                    (k && (!fitsAlloc(a, sizeof(T), last_element(ta ? k : m, ta ? m : k, lda)) ||
+                           !fitsAlloc(b, sizeof(T), last_element(tb ? n : k, tb ? k : n, ldb)))))
+                    return HIPBLAS_STATUS_INVALID_VALUE;
+
+                auto stepCols = [&](int rows, int cols, int ld, size_t elemBytes) -> int {
+                    if ((last_element(rows, cols, ld) + 1) * elemBytes <= maxSpan) return cols;
+                    const uint64_t maxElems = maxSpan / elemBytes;
+                    if (uint64_t(rows) > maxElems) return 0;
+                    uint64_t maxCols = 1 + (maxElems - uint64_t(rows)) / uint64_t(ld);
+                    if (maxCols >= 64) maxCols &= ~uint64_t(63);
+                    if (maxCols == 0) return 0;
+                    uint64_t chunks = (uint64_t(cols) + maxCols - 1) / maxCols;
+                    uint64_t balanced = (uint64_t(cols) + chunks - 1) / chunks;
+                    if (maxCols >= 64) {
+                        balanced = (balanced + 63) & ~uint64_t(63);
+                        if (balanced > maxCols) balanced = maxCols;
+                    }
+                    return int(balanced);
+                };
+                int nStep = stepCols(m, n, ldc, sizeof(Output));
+                if (k && !tb && nStep > 0) nStep = std::min(nStep, stepCols(k, n, ldb, sizeof(T)));
+                int mStep = (k && ta) ? stepCols(k, m, lda, sizeof(T)) : m;
+                int kStep = k;
+                if (k && epilogue == AURORA_EPILOGUE_NONE) {
+                    if (!ta) kStep = std::min(kStep, stepCols(m, k, lda, sizeof(T)));
+                    if (tb && kStep > 0) kStep = std::min(kStep, stepCols(n, k, ldb, sizeof(T)));
+                }
+                if (nStep <= 0 || mStep <= 0 || (k && kStep <= 0))
+                    return HIPBLAS_STATUS_INVALID_VALUE;
+                // Confirm chunked sub-spans actually fit inside maxSpan (e.g. a fused
+                // epilogue cannot split K across multiple launches).
+                const uint64_t subSpanC = (last_element(mStep, nStep, ldc) + 1) * sizeof(Output);
+                const uint64_t subSpanA = k ? (last_element(ta ? kStep : mStep, ta ? mStep : kStep, lda) + 1) * sizeof(T) : 0;
+                const uint64_t subSpanB = k ? (last_element(tb ? nStep : kStep, tb ? kStep : nStep, ldb) + 1) * sizeof(T) : 0;
+                if (subSpanC > maxSpan || subSpanA > maxSpan || subSpanB > maxSpan)
+                    return HIPBLAS_STATUS_INVALID_VALUE;
+
+                Coefficient one{};
+                if constexpr (complex) one = {1.f, 0.f};
+                else one = Coefficient(1);
+                for (int j0 = 0; j0 < n; j0 += nStep) {
+                    const int jn = std::min(nStep, n - j0);
+                    for (int i0 = 0; i0 < m; i0 += mStep) {
+                        const int im = std::min(mStep, m - i0);
+                        View chunkBias = biasView;
+                        if ((epilogue & AURORA_EPILOGUE_BIAS) && !view(bias + i0, im - 1, chunkBias))
+                            return HIPBLAS_STATUS_INVALID_VALUE;
+                        int p0 = 0;
+                        do {
+                            const int pk = k ? std::min(kStep, k - p0) : 0;
+                            const T* subA = pk ? a + (ta ? size_t(i0) * lda + p0 : size_t(p0) * lda + i0) : a;
+                            const T* subB = pk ? b + (tb ? size_t(p0) * ldb + j0 : size_t(j0) * ldb + p0) : b;
+                            Output* subC = c + size_t(j0) * ldc + i0;
+                            Matrices v;
+                            if (!matrix_view(subC, im, jn, ldc, 1, 0, true, v.c))
+                                return HIPBLAS_STATUS_INVALID_VALUE;
+                            v.a = v.b = {reinterpret_cast<T*>(v.c.base), 0};
+                            if (pk && (!matrix_view(subA, ta ? pk : im, ta ? im : pk, lda, 1, 0, false, v.a) ||
+                                       !matrix_view(subB, tb ? jn : pk, tb ? pk : jn, ldb, 1, 0, false, v.b)))
+                                return HIPBLAS_STATUS_INVALID_VALUE;
+                            auto rc = dispatch_gemm(kernel, handle, transA, transB, im, jn, pk, scaleA,
+                                                    v.a, lda, 0, v.b, ldb, 0, p0 == 0 ? scaleC : one,
+                                                    v.c, ldc, 0, 1, epilogue, chunkBias);
+                            if (rc != HIPBLAS_STATUS_SUCCESS) return rc;
+                            p0 += kStep;
+                        } while (p0 < k);
+                    }
+                }
+                return HIPBLAS_STATUS_SUCCESS;
+            }
+        }
         Matrices v;
         if (!validate(v, a, b, c, batchCount)) return HIPBLAS_STATUS_INVALID_VALUE;
         return dispatch(v, batchCount);

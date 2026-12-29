@@ -13,8 +13,9 @@ For the earlier Python `torch.compile` / `AuroraDeviceTensor` bridge, see
 
 ```
 +-----------------------------------------------------------------------------+
-|  Unmodified PyTorch User Code  (examples/train_llm_aurora.py)               |
-|  nn.Module · F.scaled_dot_product_attention · F.rms_norm · F.cross_entropy  |
+|  Unmodified PyTorch & HF Code (train_llm_aurora.py, train_hf_peft_aurora.py)|
+|  transformers (Qwen3/Llama) · peft (LoraConfig/get_peft_model) · nn.Module  |
+|  F.scaled_dot_product_attention · F.rms_norm · F.cross_entropy · Graph      |
 |  torch.amp.autocast("aurora", dtype=torch.bfloat16) · torch.optim.AdamW     |
 |  torch.utils.checkpoint.checkpoint(..., use_reentrant=False)                |
 +--------------------------------------+--------------------------------------+
@@ -141,7 +142,7 @@ print("OK:", y.device, y.shape, "fallbacks:", torch_aurora.cpu_fallback_count())
 `examples/train_llm_aurora.py` implements a modern Llama-3 / Qwen-3 decoder-only
 Transformer (`RMSNorm`, precomputed real-valued `RoPE`, Grouped-Query Attention
 via `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`,
-`SwiGLU` MLP, and `AdamW`) with four presets:
+`SwiGLU` MLP, and `AdamW`) with five presets:
 
 | Preset | Layers | `d_model` | Heads / KV | `d_ff` | Vocab | Seq Len | Total Params | Default Mode / Dtype | Target Use Case |
 | --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: | --- |
@@ -149,6 +150,7 @@ via `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`,
 | `125m` | 12 | 768 | 12 / 4 | 2,048 | 32,000 | 1,024 | 124.67 M | `pretrain` / `bf16` | Standard pretraining throughput benchmark |
 | `1b` | 22 | 2,048 | 16 / 4 | 5,632 | 32,000 | 2,048 | 1.06 B | `pretrain` / `bf16` | Full 1B pretraining on M5 Max / Ultra |
 | `7b-lora` | 32 | 4,096 | 32 / 8 | 11,264 | 151,936 | 2,048 | 7.05 B (37.22 M LoRA) | `lora` / `bf16` | 7B Qwen/Llama-scale LoRA on unified memory |
+| `32b-lora` | 64 | 5,120 | 40 / 8 | 25,600 | 151,936 | 2,048 | 30.88 B (127.93 M LoRA) | `lora` / `bf16` | 32B-class LoRA (128 GB M5 Max w/ ckpt+chunked-ce; 512 GB M5 Ultra uncheckpointed) |
 
 ### Common commands
 
@@ -199,30 +201,122 @@ python3 examples/train_llm_aurora.py \
   --peak-tflops 60.0 --strict
 ```
 
-#### 3. 7B LoRA fine-tuning on M5 Max (128 GB unified memory)
+#### 3. 7B and 32B LoRA fine-tuning on M5 Max (128 GB) & M5 Ultra (512 GB)
 
-Freezes the 7.02 B base weights directly in BF16 (~14 GiB) and injects rank-16
-FP32 master LoRA adapters (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
-`up_proj`, `down_proj` across all 32 layers — 37.22 M trainable parameters,
-0.53% of the 7.05 B total):
+Freezes the base weights directly in BF16 (~14 GiB for 7B, ~61.5 GiB for 32B)
+and injects rank-16 FP32 master LoRA adapters (`q_proj`, `k_proj`, `v_proj`,
+`o_proj`, `gate_proj`, `up_proj`, `down_proj` across all layers):
 
 ```sh
+# 7B LoRA fine-tuning on M5 Max (fits comfortably without activation checkpointing)
 python3 examples/train_llm_aurora.py \
   --device aurora --preset 7b-lora --mode lora --dtype bf16 \
   --lora-rank 16 --lora-alpha 32 \
-  --batch-size 1 --grad-accum 2 --seq-len 2048 \
-  --grad-checkpoint --warmup 2 --steps 5 \
-  --peak-tflops 60.0 --strict
+  --batch-size 2 --seq-len 2048 --chunked-ce \
+  --warmup 2 --steps 5 --peak-tflops 60.0 --strict
+
+# 32B-class LoRA on 128 GB M5 Max (activation checkpointing + chunked CE)
+python3 examples/train_llm_aurora.py \
+  --device aurora --preset 32b-lora --mode lora --dtype bf16 \
+  --lora-rank 16 --lora-alpha 32 \
+  --batch-size 1 --seq-len 2048 --grad-checkpoint --chunked-ce \
+  --warmup 2 --steps 5 --peak-tflops 60.0 --strict
+
+# 32B-class LoRA on 512 GB M5 Ultra (fits without activation checkpointing)
+python3 examples/train_llm_aurora.py \
+  --device aurora --preset 32b-lora --mode lora --dtype bf16 \
+  --batch-size 2 --seq-len 2048 --chunked-ce \
+  --warmup 2 --steps 5 --peak-tflops 120.0 --strict
 ```
 
-#### 4. Compatibility flags
+#### 4. Performance, memory, and graph options
 
+- `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
+  over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
+  when present, or a checkpointed Python fallback when absent. Eliminates the
+  full `[B * S, vocab_size]` logits buffer (2.5–5 GiB on 7B/32B LoRA with
+  151,936 vocab). The standard non-chunked path also passes BF16/FP16 logits
+  directly into `F.cross_entropy` without an intermediate `logits.float()` cast
+  while preserving FP32 loss under autocast.
+- `--fused-ops`: dispatches `torch_aurora.fused_rope` and
+  `torch_aurora.fused_swiglu` when exposed by `torch_aurora`, gracefully falling
+  back to standard PyTorch ops when absent or on CPU/CUDA.
+- `--graph`: captures the steady-state forward + backward pass into a
+  `torch.aurora.Graph` (`CompiledGraph` with wavefront barrier elision) using
+  static input, target, and gradient buffers, verifies exact loss & gradient
+  match against eager execution, and replays the compiled graph every step.
 - `--repeat-kv`: expands GQA KV heads with explicit `repeat_kv` instead of
   `F.scaled_dot_product_attention(..., enable_gqa=True)` (also selected
   automatically on PyTorch builds lacking `enable_gqa`).
 - `--json results.json` (or `--json -`): writes machine-readable telemetry
   (step latency, tokens/s, achieved TFLOP/s, MFU %, peak memory, fallback and
   `hipMalloc` counts) for automated benchmark sweeps.
+
+---
+
+## Real HuggingFace `transformers` + `peft` Fine-Tuning (`examples/train_hf_peft_aurora.py`)
+
+`examples/train_hf_peft_aurora.py` trains and LoRA-fine-tunes **unmodified
+upstream HuggingFace `transformers` and `peft` models** directly on
+`device="aurora"` — zero custom model definitions, zero tensor wrappers:
+
+- **Architectures:** `--arch qwen3` (`Qwen3ForCausalLM` with QK-norm + GQA +
+  RoPE + SwiGLU) and `--arch llama` (`LlamaForCausalLM`), constructed from
+  `--size tiny|125m|1b|7b` presets, or any real checkpoint via
+  `--model <hf-repo-or-local-dir>` (`AutoModelForCausalLM.from_pretrained`).
+- **PEFT LoRA:** `--mode lora` wraps the model with real `peft.LoraConfig`
+  (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`,
+  `task_type="CAUSAL_LM"`) and `peft.get_peft_model(...)`, paired with fused
+  `torch.optim.AdamW(..., fused=(device == "aurora"))`.
+- **Attention & checkpointing:** `--attn-impl sdpa|eager` (default `sdpa`),
+  `--grad-checkpoint` (`model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})`),
+  `--check-parity` (seeded CPU twin vs Aurora across loss, grads, and updated
+  weights), `--strict`, and `--json`.
+
+### Common commands
+
+```sh
+# Install upstream HuggingFace stack alongside PyTorch
+uv pip install transformers peft accelerate
+
+# CPU-vs-Aurora numerical parity on Qwen3 + PEFT LoRA (BF16)
+python3 examples/train_hf_peft_aurora.py \
+  --device aurora --arch qwen3 --size tiny --mode lora --dtype bf16 \
+  --attn-impl sdpa --steps 5 --check-parity --strict
+
+# CPU-vs-Aurora numerical parity on Llama-3 + PEFT LoRA (BF16)
+python3 examples/train_hf_peft_aurora.py \
+  --device aurora --arch llama --size tiny --mode lora --dtype bf16 \
+  --attn-impl sdpa --steps 5 --check-parity --strict
+
+# Fine-tune a real local or HuggingFace Hub checkpoint with PEFT LoRA
+python3 examples/train_hf_peft_aurora.py \
+  --device aurora --model /path/to/Qwen3-8B --mode lora --dtype bf16 \
+  --lora-rank 16 --lora-alpha 32 --batch-size 1 --seq-len 2048 \
+  --grad-checkpoint --warmup 2 --steps 10 --peak-tflops 60.0 --strict
+```
+
+---
+
+## Measured Apple M5 Max Results (`ewb-m5`, Borealis)
+
+All measurements below were captured on an Apple M5 Max (40-core G17C, 128 GB
+unified memory, Aurora Linux / Mesa Borealis, maxed fans, `strict_mode(True)`
+with **zero CPU fallbacks**, **zero steady-state `hipMalloc` calls**, and
+**zero GPU faults**):
+
+| Workload | Precision / Config | Throughput | Achieved TFLOP/s | MFU / Utilization | Peak Memory / Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| `4096³` GEMM (`aurora_hipblas`) | BF16 → BF16 (`NN`/`NT`/`TN`/`TT`) | — | **58.4 / 56.6 / 50.5 / 59.2** | **84–99%** (of 60 TF) | Barrier-free `bfb_coop_dir` |
+| `4096²` FP32 → BF16 cast (`torch_aurora`) | 8 rotating buffers | **490.1 GB/s** | — | **92%** (of 533 GB/s) | 128-bit vectorized `aten_kernels.cu` |
+| FA2 Fwd + $O(N)$ Bwd (`aurora_miopen`) | BF16 causal, `1×32/8×1024×128` | **3.00 ms / layer** | **8.60 causal-TF/s** | 95.9 ms / 32 layers | $\le 30,976\text{ B}$ SRAM, zero scratch |
+| `125M` pretrain (`--fused-ops --chunked-ce`) | BF16, `B=8, S=1024` | **21,987 tok/s** | **15.69 TFLOP/s** | **26.15%** | 4.65 GiB peak (up from 12,512 tok/s) |
+| `1B` pretrain (`--fused-ops --chunked-ce`) | BF16, `B=8, S=1024` | **4,049 tok/s** | **27.93 TFLOP/s** | **46.55%** | 28.45 GiB peak (up from 2,753 tok/s) |
+| `7B-LoRA` (151,936 vocab, no ckpt) | BF16, `B=2, S=2048` | **949.5 tok/s** | **27.51 TFLOP/s** | **45.84%** | 29.72 GiB peak (down from 42.93 GiB) |
+| `7B-LoRA` (151,936 vocab, no ckpt) | BF16, `B=4, S=2048` (8,192 tok/step) | **962.1 tok/s** | **27.87 TFLOP/s** | **46.45%** | 45.58 GiB peak (down from 72.27 GiB) |
+| `32B-LoRA` (30.88B, 151,936 vocab) | BF16, `B=1, S=2048`, `--grad-checkpoint` | **164.2 tok/s** | **21.12 TFLOP/s** | **35.20% MFU** (~53% HFU) | **60.72 GiB peak** on 128 GB M5 Max |
+| Real HF `Qwen3-1B` + `peft` LoRA | `transformers 5.27.1`, `peft 0.22.0`, `B=4, S=1024` | **1,910 tok/s** | **9.26 TFLOP/s** | **15.43%** | 12.33 GiB peak, **0 CPU fallbacks** |
+| `CompiledGraph` wavefront barrier elision | 232-node DAG (`VkCommandBuffer`) | — | — | **-68.8% barriers** | **-23.8%** wall time on M5 Max (**-38.9%** on RX 7900 XTX) |
 
 ---
 

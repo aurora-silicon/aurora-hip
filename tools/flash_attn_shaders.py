@@ -309,12 +309,17 @@ BACKWARD = r"""
 // Rows always index the owned gradient. For dKV the score tile is K*Q^T
 // and dP is V*dO^T. For dQ they are Q*K^T and dO*V^T. This way the
 // gradient products can use the same row-major layout in both passes.
-layout(binding=0) readonly buffer Queries { Storage q[]; };
-layout(binding=1) readonly buffer Keys { Storage k[]; };
-layout(binding=2) readonly buffer Values { Storage v[]; };
-layout(binding=3) readonly buffer Output { Storage o[]; };
+#if SG
+#define Input uvec4
+#else
+#define Input Storage
+#endif
+layout(binding=0) readonly buffer Queries { Input q[]; };
+layout(binding=1) readonly buffer Keys { Input k[]; };
+layout(binding=2) readonly buffer Values { Input v[]; };
+layout(binding=3) readonly buffer Output { Input o[]; };
 layout(binding=4) readonly buffer Norm { float lse[]; };
-layout(binding=5) readonly buffer DOutput { Storage dout[]; };
+layout(binding=5) readonly buffer DOutput { Input dout[]; };
 layout(binding=6) writeonly buffer Gradient { Storage grad[]; };
 #if KV
 layout(binding=7) writeonly buffer DValues { Storage dv[]; };
@@ -325,7 +330,9 @@ layout(binding=7) writeonly buffer DValues { Storage dv[]; };
 // identically for the two dot products to bound accumulator pressure.
 #define PARTS (D/64)
 #define NT (SG * PARTS)
-shared T x[BQ * D], y[BQ * D];
+// Offset adjacent rows by one vector to spread matrix loads across banks.
+#define PITCH (D/8 + 1)
+shared uvec4 x[BQ * PITCH], y[BQ * PITCH];
 shared float scores[PARTS * 256], dots[PARTS * 256];
 #define Weight T
 #else
@@ -353,6 +360,67 @@ shared Weight prob[BQ * BQ];
 #endif
 shared float partial[NT], delta[BQ], norm[BQ];
 
+#if SG
+// One lane owns the same two (SG64) or four (SG32) eight-half
+// vectors in every tile. Keep the next tile in registers while its
+// predecessor uses the padded shared arrays in both orientations.
+#define LANES (NT/BQ)
+#define NVECS (D/8/LANES)
+struct Tile {
+    uvec4 a[NVECS], b[NVECS];
+    float sum, logSumExp;
+};
+
+vec4 expand(uvec2 v) {
+#if BF
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u,
+                                  v.y << 16, v.y & 0xffff0000u));
+#else
+    return vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+#endif
+}
+
+Tile fetch(uint base, uint count, bool query) {
+    uint t = gl_LocalInvocationIndex;
+    uint row = base + min(t / LANES, count-1);
+    Tile data;
+    data.sum = 0;
+    data.logSumExp = query ? lse[l0 + row] : 0;
+    for (int h = 0; h < NVECS; ++h) {
+        uint i = row * (D/8) + t % LANES + h * LANES;
+        data.a[h] = query ? q[q0+i] : k[k0+i];
+        uvec4 b = query ? dout[do0+i] : v[v0+i];
+        data.b[h] = b;
+        if (query) {
+            uvec4 a = o[o0+i];
+            data.sum += dot(expand(a.xy), expand(b.xy)) + dot(expand(a.zw), expand(b.zw));
+        }
+    }
+    return data;
+}
+
+void stage(Tile data, bool query) {
+    uint t = gl_LocalInvocationIndex;
+    uint r = t / LANES, lane = t % LANES;
+    for (int h = 0; h < NVECS; ++h) {
+        uint i = r * PITCH + lane + h * LANES;
+        x[i] = data.a[h];
+        y[i] = data.b[h];
+    }
+    if (query) {
+        partial[t] = data.sum;
+        if (lane == 0) norm[r] = data.logSumExp;
+    }
+    barrier();
+    // Publish delta at the next existing barrier (after the fixed
+    // operands or the matrix products), before any weights read it.
+    if (query && t < BQ) {
+        float sum = 0;
+        for (int i = 0; i < LANES; ++i) sum += partial[t*LANES+i];
+        delta[t] = sum;
+    }
+}
+#else
 // Preprocess D_i alongside the Q/dO load. The query pass does this once,
 // the KV pass once per streamed tile. Nothing persists between dispatches.
 void stage(uint base, uint count, bool query) {
@@ -362,15 +430,6 @@ void stage(uint base, uint count, bool query) {
     uint lane = t % (NT/BQ);
     uint row = base + min(r, count-1);
     if (query && lane == 0) norm[r] = lse[l0 + row];
-#if SG
-    for (uint c = lane; c < D; c += NT/BQ) {
-        uint i = row * D + c;
-        T b = query ? dout[do0+i] : v[v0+i];
-        x[r*D+c] = query ? q[q0+i] : k[k0+i];
-        y[r*D+c] = b;
-        if (query) sum += float(b) * float(o[o0+i]);
-    }
-#else
     for (uint c = lane; c < WIDTH; c += NT/BQ) {
         uint i = row * D + c * 4;
         Pack b = query ? PACK4(dout, i+do0) : PACK4(v, i+v0);
@@ -378,7 +437,6 @@ void stage(uint base, uint count, bool query) {
         y[r*WIDTH+c] = b;
         if (query) sum += dot(expand(b), vec4(LOAD4(o, i+o0)));
     }
-#endif
     if (query) {
         partial[t] = sum;
         barrier();
@@ -390,6 +448,7 @@ void stage(uint base, uint count, bool query) {
     }
     barrier();
 }
+#endif
 
 void weights(uint i, uint first, uint j, float score, float dp) {
 #if KV
@@ -397,8 +456,11 @@ void weights(uint i, uint first, uint j, float score, float dp) {
 #else
     uint r = i / BQ, qi = first + r, ki = j + i % BQ;
 #endif
-    float p = qi < nq && ki < nk && (causal == 0 || ki <= qi)
-            ? exp(score * scale - norm[r]) : 0.0;
+    // Only a partial streamed tile or the causal diagonal needs masking.
+    // Out-of-range owned rows are discarded in the epilogue.
+    bool edge = j + BQ > (KV != 0 ? nq : nk) || (causal != 0 && j == first);
+    float p = exp(score * scale - norm[r]);
+    if (edge && (qi >= nq || ki >= nk || (causal != 0 && ki > qi))) p = 0;
     ds[i] = Weight(p * (dp - delta[r]));
 #if KV
     prob[i] = Weight(p);
@@ -419,19 +481,20 @@ void main() {
     uint begin = 0, end = causal != 0 ? min(nk, first + BQ) : nk;
     uint src = (head / groupSize) * nk, groups = 1;
 #endif
-    stage(base, count, KV == 0);
 #if SG
+    stage(fetch(base, count, KV == 0), KV == 0);
     uint col = gl_SubgroupID * 64;
     uint slot = gl_SubgroupID * 256;
     A fixedX[4], fixedY[4];
     C acc[4], val[4];
     for (int h = 0; h < 4; ++h) {
-        coopMatLoad(fixedX[h], x, col + h*16, D, ROW);
-        coopMatLoad(fixedY[h], y, col + h*16, D, ROW);
+        coopMatLoad(fixedX[h], x, col/8 + h*2, PITCH, ROW);
+        coopMatLoad(fixedY[h], y, col/8 + h*2, PITCH, ROW);
         acc[h] = C(0.0);
         val[h] = C(0.0);
     }
 #else
+    stage(base, count, KV == 0);
     for (uint i = t; i < BQ * WIDTH; i += NT) {
         fixedX[i] = x[i];
         fixedY[i] = y[i];
@@ -444,15 +507,22 @@ void main() {
     }
 #endif
     for (uint g = 0; g < groups; ++g) {
+#if SG
+        if (begin >= end) break;
+        uint start = src + g*nq;
+        Tile next = fetch(start + begin, end - begin, KV != 0);
+#endif
         for (uint j = begin; j < end; j += BQ) {
             barrier();
-            stage(src + g*nq + j, end - j, KV != 0);
 #if SG
+            stage(next, KV != 0);
+            if (j + BQ < end)
+                next = fetch(start + j + BQ, end - j - BQ, KV != 0);
             C s = C(0.0), dp = C(0.0);
             for (int h = 0; h < 4; ++h) {
                 B u, w;
-                coopMatLoad(u, x, col + h*16, D, COL);
-                coopMatLoad(w, y, col + h*16, D, COL);
+                coopMatLoad(u, x, col/8 + h*2, PITCH, COL);
+                coopMatLoad(w, y, col/8 + h*2, PITCH, COL);
                 s = coopMatMulAdd(fixedX[h], u, s);
                 dp = coopMatMulAdd(fixedY[h], w, dp);
             }
@@ -476,15 +546,16 @@ void main() {
 #endif
             for (int h = 0; h < 4; ++h) {
                 B u;
-                coopMatLoad(u, x, col + h*16, D, ROW);
+                coopMatLoad(u, x, col/8 + h*2, PITCH, ROW);
                 acc[h] = coopMatMulAdd(deriv, u, acc[h]);
 #if KV
                 B w;
-                coopMatLoad(w, y, col + h*16, D, ROW);
+                coopMatLoad(w, y, col/8 + h*2, PITCH, ROW);
                 val[h] = coopMatMulAdd(p, w, val[h]);
 #endif
             }
 #else
+            stage(src + g*nq + j, end - j, KV != 0);
             float s = 0, dp = 0;
             for (int h = 0; h < WIDTH; ++h) {
                 s += dot(expand(fixedX[row*WIDTH+h]), expand(x[lane*WIDTH+h]));
@@ -545,7 +616,7 @@ def shader(d, sg, bf, mode):
         threads = sg * (d // 64) if sg else 64
         # Two streaming tiles and two partial products per subgroup on
         # the matrix path. Portable keeps all four operands in shared.
-        shared = (2*bq*d*2 + 2*(d//64)*256*4 if sg else 4*bq*d*2)
+        shared = (2*bq*(d+8)*2 + 2*(d//64)*256*4 if sg else 4*bq*d*2)
         shared += (1 + kv)*bq*bq*(2 if sg else 4) + (threads + 2*bq)*4
         return BACKWARD, bq, bq, threads, shared
     if sg:

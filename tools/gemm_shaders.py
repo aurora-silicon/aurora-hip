@@ -1908,39 +1908,31 @@ def main() -> None:
     glslc, out_path = args[0], Path(args[1])
 
     specs = []
-    # FP16->FP16 and FP16->FP32 cooperative matrix:
-    # - Direct swizzled + register-prefetched 64x64 (4x2x2sg for Wave32 M5; 4x4x1sg for Wave64 RDNA3/3.5)
-    # - Direct swizzled 64x32, 64x16, and 32x64 (1sg) for non-64-aligned multiples of 16/32
-    # - Shared-memory 32x64 fallback when M % 64 != 0
+    # Direct cooperative-matrix tile suite (16x16x16 FP16/BF16 -> FP16/BF16/FP32):
+    # - 64x64: 2-subgroup (64 threads) for Wave32 (M5 Max), 1-subgroup for Wave64 (RDNA3/3.5)
+    # - 64x32, 64x16, 32x64, 16x64: 2-subgroup (Wave32) & 1-subgroup (Wave64/fallback), all with PREFETCH=1
+    coop_dir_tiles = [
+        ('4x2_2sg',   1, 2, 4, 2, 1),
+        ('4x4_1sg',   1, 1, 4, 4, 0),
+        ('2x2_2sg_m', 2, 1, 2, 2, 1),
+        ('2x1_2sg',   2, 1, 2, 1, 1),
+        ('2x2_2sg_n', 1, 2, 2, 2, 1),
+        ('1x2_2sg',   1, 2, 1, 2, 1),
+        ('4x2_1sg',   1, 1, 4, 2, 1),
+        ('4x1_1sg',   1, 1, 4, 1, 1),
+        ('2x4_1sg',   1, 1, 2, 4, 1),
+        ('1x4_1sg',   1, 1, 1, 4, 1),
+    ]
     for c_f32, ctag in [(0, 'h'), (1, 'hf')]:
         for ta in (0, 1):
             for tb in (0, 1):
                 mt = f"{'t' if ta else 'n'}{'t' if tb else 'n'}"
-                specs.append((f"{ctag}_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=2, RM=4, RN=2, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=1)))
-                specs.append((f"{ctag}_coop_dir_4x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=1, RM=4, RN=4, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
-                specs.append((f"{ctag}_coop_dir_4x2_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=1, RM=4, RN=2, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
-                specs.append((f"{ctag}_coop_dir_4x1_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=1, RM=4, RN=1, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
-                specs.append((f"{ctag}_coop_dir_2x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=1, RM=2, RN=4, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
-                specs.append((f"{ctag}_coop_dir_1x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                              dict(SG_M=1, SG_N=1, RM=1, RN=4, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=0)))
-                if c_f32 == 1:
-                    specs.append((f"hf_coop_dir_4x2_2sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=2, RM=4, RN=2, TA=ta, TB=tb, C_F32=1, PREFETCH=1, SPLITK=1)))
-                    specs.append((f"hf_coop_dir_4x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=1, RM=4, RN=4, TA=ta, TB=tb, C_F32=1, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"hf_coop_dir_4x2_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=1, RM=4, RN=2, TA=ta, TB=tb, C_F32=1, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"hf_coop_dir_4x1_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=1, RM=4, RN=1, TA=ta, TB=tb, C_F32=1, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"hf_coop_dir_2x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=1, RM=2, RN=4, TA=ta, TB=tb, C_F32=1, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"hf_coop_dir_1x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(SG_M=1, SG_N=1, RM=1, RN=4, TA=ta, TB=tb, C_F32=1, PREFETCH=0, SPLITK=1)))
+                for tname, sgm, sgn, rm, rn, pref in coop_dir_tiles:
+                    specs.append((f"{ctag}_coop_dir_{tname}_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                  dict(SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=ta, TB=tb, C_F32=c_f32, PREFETCH=pref)))
+                    if c_f32 == 1:
+                        specs.append((f"hf_coop_dir_{tname}_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                      dict(SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=ta, TB=tb, C_F32=1, PREFETCH=pref, SPLITK=1)))
                 specs.append((f"{ctag}_coop_sm_{mt}", H_COOP_SM, 'vulkan1.2',
                               dict(SG_M=2, SG_N=2, RM=1, RN=2, BK=32, PAD=8, TA=ta, TB=tb, C_F32=c_f32)))
 
@@ -2017,35 +2009,15 @@ def main() -> None:
                         specs.append((f"{tag}_tensor_64x16_splitk_{mt}", TENSOR, 'vulkan1.3',
                                       dict(mode, COOP=1, TENSOR=1, SPLITK=1, D=16, SG_M=2, SG_N=1, RM=2, RN=1, WG_SIZE=64)))
                 if tag == 'bfb':
-                    specs.append((f"bfb_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))
-                    specs.append((f"bfb_coop_dir_4x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, PREFETCH=0)))
+                    for tname, sgm, sgn, rm, rn, pref in coop_dir_tiles:
+                        specs.append((f"bfb_coop_dir_{tname}_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                      dict(mode, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, PREFETCH=pref)))
                 if tag == 'bf':
-                    specs.append((f"bf_coop_dir_4x2_2sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1)))
-                    specs.append((f"bf_coop_dir_4x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, PREFETCH=0)))
-                    specs.append((f"bf_coop_dir_4x2_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=2, PREFETCH=0)))
-                    specs.append((f"bf_coop_dir_4x1_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=1, PREFETCH=0)))
-                    specs.append((f"bf_coop_dir_2x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=2, RN=4, PREFETCH=0)))
-                    specs.append((f"bf_coop_dir_1x4_1sg_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=1, RN=4, PREFETCH=0)))
-                    specs.append((f"bf_coop_dir_4x2_2sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1, SPLITK=1)))
-                    specs.append((f"bf_coop_dir_4x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=4, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"bf_coop_dir_4x2_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=2, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"bf_coop_dir_4x1_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=4, RN=1, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"bf_coop_dir_2x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=2, RN=4, PREFETCH=0, SPLITK=1)))
-                    specs.append((f"bf_coop_dir_1x4_1sg_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
-                                  dict(mode, SG_M=1, SG_N=1, RM=1, RN=4, PREFETCH=0, SPLITK=1)))
+                    for tname, sgm, sgn, rm, rn, pref in coop_dir_tiles:
+                        specs.append((f"bf_coop_dir_{tname}_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                      dict(mode, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, PREFETCH=pref)))
+                        specs.append((f"bf_coop_dir_{tname}_splitk_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                      dict(mode, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, PREFETCH=pref, SPLITK=1)))
                 if tag == 's':
                     tail_tile = dict(D=8, BM=32, BN=32, BK=16, SG_M=2, RM=2, RN=4, PAD=4)
                     fused_tile = tail_tile
