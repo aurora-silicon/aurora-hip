@@ -129,7 +129,7 @@ void unsupported(hipblasHandle_t h) {
     check(HIP_R_16BF, HIP_R_16BF, HIP_R_16BF);
     check(HIP_R_16BF, HIP_R_16BF, HIP_R_16F);
     check(HIP_R_16BF, HIP_R_16F, HIP_R_32F);
-    check(HIP_R_16F, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F);
+    check(HIP_R_16F, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_64F);
     check(HIP_R_32F, HIP_R_32F, HIP_R_32F, compute, static_cast<hipblasGemmAlgo_t>(161));
 }
 } // namespace

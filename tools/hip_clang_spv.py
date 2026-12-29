@@ -14,6 +14,7 @@ import hashlib
 import math
 import ctypes as ct
 import os
+import platform
 import re
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
@@ -173,6 +174,15 @@ class Words(tuple):
 NULL = 'Null', '%null'
 PHYSICAL = 'PhysicalStorageBuffer', ''
 MAX_PUSH_BYTES = 128
+
+
+def wg_shared_limit():
+    raw = os.environ.get('AURORA_HIP_WG_SHARED_LIMIT')
+    if raw:
+        return max(0, int(raw, 0))
+    # Apple Silicon (aarch64 Borealis/Metal) has 32 KiB on-chip threadgroup SRAM;
+    # desktop AMD/NVIDIA GPUs have >= 48-64 KiB.
+    return 32768 if platform.machine().lower() in ('aarch64', 'arm64') else 65536
 
 
 # LLVMOpcode values from llvm-c/Core.h. Integer values below 32 bits are
@@ -387,6 +397,12 @@ class KernelInfo(hipvk.KernelInfo):
     symbol_offsets: tuple = ()
     needs_double: bool = False
     atomics64: bool = False
+    static_spill_bytes: int = 0
+    scratch_offset: int = 0
+    spill_words: tuple = ()
+    spill_arg_bytes: int = 0
+    spill_scratch_offset: int = 0
+    spill_indirect: bool = False
 
     @property
     def indirect(self):
@@ -466,8 +482,17 @@ def device_variable(cursor):
 
 
 class Shader:
-    def __init__(self, module, device_vars=None, *, bda=False):
+    def __init__(self, module, device_vars=None, *, bda=False, spill_dynamic=False, wg_limit=None):
         self.bda = bda
+        self.spill_dynamic = spill_dynamic
+        self.wg_limit = wg_shared_limit() if wg_limit is None else wg_limit
+        self.spilled_shared = {}
+        self.static_spill_bytes = 0
+        self.dynamic_spill_active = False
+        self.uses_scratch = False
+        self.scratch_offset = 0
+        self.wg_scratch_base = None
+        self.dynamic_scratch_addr = None
         self.arg_bytes = 0
         self.symbol_offsets = []
         self.physical_types = set()
@@ -1051,9 +1076,13 @@ class Shader:
         return Address(space, var, self.const(0))
 
     def shared(self, v):
+        if v in self.spilled_shared:
+            return self.values[v]
         size = llvm.ABISizeOfType(self.layout, llvm.GlobalGetValueType(v))
         wide = v in self.wide_globals
         if not size:
+            if self.dynamic_spill_active:
+                return self.dynamic_scratch_addr
             # All extern shared declarations alias the same allocation.
             if not self.dynamic:
                 self.dynamic = True
@@ -2749,6 +2778,64 @@ class Shader:
         ptr = self.op('AccessChain', '%pc', self.const(0), self.const(slot), ty='%PushConstantWord')
         return self.op('Load', ptr)
 
+    def plan_shared_spill(self):
+        # Collect all addrspace(3) globals referenced by this kernel. In BDA
+        # mode, pack smaller static arrays into hardware Workgroup SRAM up to
+        # the target limit (32 KiB on Apple Silicon) and spill overflow (and
+        # optionally dynamic extern __shared__) to a per-workgroup BDA slab.
+        if not self.bda:
+            return
+        found, seen = {}, set()
+
+        def visit(v):
+            if v in seen or llvm.IsAInstruction(v):
+                return
+            seen.add(v)
+            if llvm.IsAGlobalVariable(v):
+                if llvm.GetPointerAddressSpace(llvm.TypeOf(v)) == 3:
+                    found[v] = None
+            elif llvm.IsAConstantExpr(v) or llvm.IsAConstantVector(v):
+                for arg in operands(v):
+                    visit(arg)
+
+        for b in self.cfg.blocks:
+            for v in self.cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
+                for arg in operands(v):
+                    visit(arg)
+            for _, v in self.cfg.copies[b]:
+                visit(v)
+
+        static_vars = []
+        has_dynamic = False
+        for v in found:
+            ty = llvm.GlobalGetValueType(v)
+            size = llvm.ABISizeOfType(self.layout, ty)
+            if not size:
+                has_dynamic = True
+            else:
+                words = (size + 3) // 4
+                align = max(16, llvm.ABIAlignmentOfType(self.layout, ty))
+                static_vars.append((words * 4, align, v))
+
+        budget = max(0, self.wg_limit - 64)
+        total_static = sum(sz for sz, _, _ in static_vars)
+        if total_static > budget:
+            used = 0
+            spill_offset = 0
+            for sz, align, v in sorted(static_vars, key=lambda item: item[0]):
+                if used + sz <= budget:
+                    used += sz
+                else:
+                    spill_offset = (spill_offset + align - 1) & -align
+                    self.spilled_shared[v] = spill_offset
+                    spill_offset += sz
+            self.static_spill_bytes = (spill_offset + 15) & -16
+
+        if self.spill_dynamic and has_dynamic:
+            self.dynamic = True
+            self.dynamic_spill_active = True
+        self.uses_scratch = bool(self.static_spill_bytes or self.dynamic_spill_active)
+
     def bda_arguments(self, fn, args):
         symbols = self.find_symbols()
         end = args[-1].offset + args[-1].size if args else 0
@@ -2757,6 +2844,9 @@ class Shader:
             self.symbol_offsets.append(end)
             self.symbols.append(self.symbol(v))
             end += 8
+        if self.uses_scratch:
+            self.scratch_offset = (end + 7) & -8
+            end = self.scratch_offset + 12
         self.arg_bytes = (end + 3) & -4
         if not self.arg_bytes:
             return
@@ -2791,6 +2881,13 @@ class Shader:
                 value = self.op('Bitcast', bits, ty='%ulong')
             return Address(*PHYSICAL, value)
 
+        def word_at(offset):
+            if indirect:
+                bits = self.op('IAdd', base.offset, self.const64(offset), ty='%ulong')
+                ptr = self.physical_pointer(bits, '%u')
+                return self.op('Load', ptr, 'Aligned 4', ty='%u')
+            return self.push_word(offset // 4)
+
         byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
         for i, arg in enumerate(args):
             param = llvm.GetParam(fn, i)
@@ -2810,6 +2907,33 @@ class Shader:
                                                  align=arg.alignment)
         for v, offset in zip(symbols, self.symbol_offsets):
             self.values[v] = address_at(offset)
+        if self.uses_scratch:
+            scratch_base = address_at(self.scratch_offset).offset
+            scratch_stride = word_at(self.scratch_offset + 8)
+            gid = self.op('Load', '%groupId', ty='%xyz')
+            ng = self.op('Load', '%groups', ty='%xyz')
+            gx = self.op('UConvert', self.op('CompositeExtract', gid, '0', ty='%u'), ty='%ulong')
+            gy = self.op('UConvert', self.op('CompositeExtract', gid, '1', ty='%u'), ty='%ulong')
+            gz = self.op('UConvert', self.op('CompositeExtract', gid, '2', ty='%u'), ty='%ulong')
+            nx = self.op('UConvert', self.op('CompositeExtract', ng, '0', ty='%u'), ty='%ulong')
+            ny = self.op('UConvert', self.op('CompositeExtract', ng, '1', ty='%u'), ty='%ulong')
+            wg = self.op('IAdd',
+                         self.op('IMul',
+                                 self.op('IAdd', self.op('IMul', gz, ny, ty='%ulong'), gy, ty='%ulong'),
+                                 nx, ty='%ulong'),
+                         gx, ty='%ulong')
+            stride64 = self.op('UConvert', scratch_stride, ty='%ulong')
+            self.wg_scratch_base = self.op('IAdd', scratch_base,
+                                           self.op('IMul', wg, stride64, ty='%ulong'), ty='%ulong')
+            # Populate all spilled global addresses in the entry block so they dominate every use.
+            for v, off in self.spilled_shared.items():
+                ptr = (self.op('IAdd', self.wg_scratch_base, self.const64(off), ty='%ulong')
+                       if off else self.wg_scratch_base)
+                self.values[v] = Address(*PHYSICAL, ptr)
+            if self.dynamic_spill_active:
+                ptr = (self.op('IAdd', self.wg_scratch_base, self.const64(self.static_spill_bytes), ty='%ulong')
+                       if self.static_spill_bytes else self.wg_scratch_base)
+                self.dynamic_scratch_addr = Address(*PHYSICAL, ptr)
 
     def arguments(self, fn, args):
         if llvm.CountParams(fn) != len(args):
@@ -3118,6 +3242,7 @@ class Shader:
                     elif llvm.IsAInstruction(base) or llvm.IsAConstantExpr(base):
                         todo.extend(x for x in operands(base) if kind(x) == 'ptr')
         self.incoming = {}
+        self.plan_shared_spill()
         self.label(self.fresh())
         self.arguments(fn, args)
         if self.region(None) is not None:
@@ -3401,10 +3526,22 @@ def bda_tables(args, info, tag, array):
     spec = emit('specs', 'aurora::KernelArgSpec', specs)
     patch = emit('patches', 'aurora::KernelPtrPatch', patches)
     offsets = emit('offsets', 'uint32_t', list(map(str, info.symbol_offsets)))
+    spill_sym = 'nullptr'
+    spill_bytes = '0u'
+    if info.spill_words:
+        spill_sym = f'hip_spv_spill_{tag}'
+        spill_data = '\n'.join('    ' + ', '.join(f'0x{w:08x}' for w in info.spill_words[i:i+8]) + ','
+                               for i in range(0, len(info.spill_words), 8))
+        tables.append(f'{array} const uint32_t {spill_sym}[] = {{\n{spill_data}\n}};\n')
+        spill_bytes = f'sizeof({spill_sym})'
     fields = (f', 0u, true, {int(info.indirect)}, {info.arg_bytes}, '
               f'{spec}, {len(specs)}, {patch}, {len(patches)}, {offsets}, '
               f'{int(info.needs_double)}, {int(info.atomics64)}')
-    return ''.join(tables), fields
+    if info.static_spill_bytes or info.spill_words:
+        fields += (f', {info.static_spill_bytes}u, {info.scratch_offset}u, '
+                   f'{spill_sym}, {spill_bytes}, {info.spill_arg_bytes}u, '
+                   f'{info.spill_scratch_offset}u, {int(info.spill_indirect)}')
+    return ''.join(tables), fields, spill_sym, spill_bytes
 
 
 def launch_wrapper(cursor, name, args, words, info, header, specialization):
@@ -3449,10 +3586,15 @@ def launch_wrapper(cursor, name, args, words, info, header, specialization):
         events = f', nullptr, nullptr, {info.null_mask}u'
     if info.bda:
         packed = pack_bda(args, info, hidden, setup)
+        extra, fields, spill_sym, spill_bytes = bda_tables(args, info, tag, array)
+        spill_tail = ''
+        if info.static_spill_bytes or info.spill_words:
+            spill_tail = (f', nullptr, nullptr, {info.static_spill_bytes}u, {info.scratch_offset}u, '
+                          f'{spill_sym}, {spill_bytes}, {info.spill_arg_bytes}u, '
+                          f'{info.spill_scratch_offset}u, {int(info.spill_indirect)}')
         call = f"""    return aurora::launchBda(hipvk_grid, hipvk_block, {shared}, hipvk_stream,
         {code}, sizeof({code}), {packed}, {static_bytes}, {dynamic}, {int(info.indirect)},
-        {half}, {int(info.needs_double)}, {int(info.atomics64)}, {info.subgroup_ops}u, {info.min_warp_size}u);"""
-        extra, fields = bda_tables(args, info, tag, array)
+        {half}, {int(info.needs_double)}, {int(info.atomics64)}, {info.subgroup_ops}u, {info.min_warp_size}u{spill_tail});"""
         table += extra
         symbols = (symbols or ', nullptr, 0u') + fields
         layout = '-'
@@ -3603,13 +3745,28 @@ def wrapper(module, cursor, name, header=False, specialization=False, *, emit_ke
         length = U()
         limits = llvm.GetStringAttributeValue(bound, ct.byref(length))
         max_threads = int(ct.string_at(limits, length.value).split(b',')[1])
-    static_bytes = max(declared, shader.shared_bytes) + (4 if shader.reduction else 0)
+    hw_static = shader.shared_bytes + (4 if shader.reduction else 0)
+    static_bytes = hw_static if shader.static_spill_bytes else max(declared, shader.shared_bytes) + (4 if shader.reduction else 0)
+    spill_words = ()
+    spill_arg_bytes = spill_scratch_offset = 0
+    spill_indirect = False
+    if bda and shader.dynamic and wg_shared_limit() < 65536:
+        spill_shader = Shader(module, device_variables(tu), bda=True, spill_dynamic=True)
+        spill_shader.function(fn, args)
+        spill_words = tuple(spill_shader.compile())
+        spill_arg_bytes = spill_shader.arg_bytes
+        spill_scratch_offset = spill_shader.scratch_offset
+        spill_indirect = spill_shader.arg_bytes > MAX_PUSH_BYTES
     info = KernelInfo(static_bytes, shader.dynamic,
                       shader.half_mask, shader.needs_half,
                       shader.subgroup_ops, shader.min_warp, 0, 0, max_threads,
                       symbols=tuple(shader.symbols), null_mask=shader.null_mask,
                       bda=bda, arg_bytes=shader.arg_bytes, symbol_offsets=tuple(shader.symbol_offsets),
-                      needs_double=shader.needs_double, atomics64=shader.atomics64)
+                      needs_double=shader.needs_double, atomics64=shader.atomics64,
+                      static_spill_bytes=shader.static_spill_bytes,
+                      scratch_offset=shader.scratch_offset,
+                      spill_words=spill_words, spill_arg_bytes=spill_arg_bytes,
+                      spill_scratch_offset=spill_scratch_offset, spill_indirect=spill_indirect)
     return emit_kernel(cursor, name, args, shader.compile(), info, header, specialization)
 
 
@@ -3982,6 +4139,15 @@ def native_kernel(module, fn):
     if shader.symbols:
         raise ValueError('mutable device globals require typed host wrappers')
     words = shader.compile()
+    spill_words = []
+    spill_arg_bytes = spill_scratch_offset = spill_indirect = 0
+    if shader.dynamic and wg_shared_limit() < 65536:
+        spill_shader = Shader(module, bda=True, spill_dynamic=True)
+        spill_shader.function(fn, args)
+        spill_words = spill_shader.compile()
+        spill_arg_bytes = spill_shader.arg_bytes
+        spill_scratch_offset = spill_shader.scratch_offset
+        spill_indirect = int(spill_shader.arg_bytes > MAX_PUSH_BYTES)
     key = b'amdgpu-flat-work-group-size'
     bound = llvm.GetStringAttributeAtIndex(fn, -1, key, len(key))
     threads = 0
@@ -3996,11 +4162,14 @@ def native_kernel(module, fn):
     fields = [len(name), len(words), shader.shared_bytes + (4 if shader.reduction else 0),
               shader.dynamic, shader.needs_half, threads, shader.subgroup_ops, shader.min_warp,
               shader.arg_bytes > MAX_PUSH_BYTES, shader.arg_bytes, shader.needs_double,
-              shader.atomics64, len(args), len(patches)]
+              shader.atomics64, len(args), len(patches),
+              shader.static_spill_bytes, shader.scratch_offset, len(spill_words),
+              spill_arg_bytes, spill_scratch_offset, spill_indirect]
     for arg in args:
         fields.extend((arg.offset, arg.size, arg.pointer))
     fields.extend(patches)
-    return struct.pack(f'<{len(fields)}I', *fields) + name + struct.pack(f'<{len(words)}I', *words)
+    tail = struct.pack(f'<{len(spill_words)}I', *spill_words) if spill_words else b''
+    return struct.pack(f'<{len(fields)}I', *fields) + name + struct.pack(f'<{len(words)}I', *words) + tail
 
 
 def native_bundle(tu, path, module, header_dir):
@@ -4014,7 +4183,7 @@ def native_bundle(tu, path, module, header_dir):
             records.append(native_kernel(module, fn))
         except (ValueError, subprocess.CalledProcessError) as exc:
             raise ValueError(f'{llvm.GetValueName(fn).decode()}: {exc}') from exc
-    return b'AUR1' + struct.pack('<I', len(records)) + b''.join(records)
+    return b'AUR2' + struct.pack('<I', len(records)) + b''.join(records)
 
 
 def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no_bda=False):

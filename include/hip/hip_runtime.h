@@ -1739,7 +1739,11 @@ hipError_t launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                      const void* const* trackedPointers, size_t trackedCount,
                      size_t staticBytes, bool dynamic, bool indirectArgs, bool needsHalf,
                      bool needsDouble, bool needsAtomics64, uint32_t subgroupOps, uint32_t minWarpSize,
-                     hipEvent_t start = nullptr, hipEvent_t stop = nullptr);
+                     hipEvent_t start = nullptr, hipEvent_t stop = nullptr,
+                     uint32_t staticSpillBytes = 0, uint32_t scratchOffset = 0,
+                     const uint32_t* spillCode = nullptr, size_t spillBytes = 0,
+                     uint32_t spillArgBytes = 0, uint32_t spillScratchOffset = 0,
+                     bool spillIndirectArgs = false);
 
 // Generated wrappers publish their shader layout for HIP's untyped void**
 // interface. Constructing this metadata does not create a Vulkan device.
@@ -1769,6 +1773,14 @@ struct KernelInfo {
     const uint32_t* symbolOffsets = nullptr;
     bool needsDouble = false;
     bool needsAtomics64 = false;
+    // Shared-memory BDA spill metadata for devices with < 64 KiB workgroup SRAM.
+    uint32_t staticSpillBytes = 0;
+    uint32_t scratchOffset = 0;
+    const uint32_t* spillCode = nullptr;
+    size_t spillBytes = 0;
+    uint32_t spillArgBytes = 0;
+    uint32_t spillScratchOffset = 0;
+    bool spillIndirectArgs = false;
 };
 struct KernelRegistration {
     const void* address;

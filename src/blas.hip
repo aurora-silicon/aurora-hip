@@ -83,11 +83,16 @@ bool view(const T* ptr, uint64_t last, BufferView<T>& result) {
     if (!ptr || hipMemGetAddressRange(&base, &size, const_cast<T*>(ptr)) != hipSuccess)
         return false;
     size_t bytes = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base);
-    uint64_t offset = bytes / sizeof(T);
+    // Rebase to a 4 KiB-aligned sub-window so matrices inside multi-GB BDA
+    // allocations stay within Vulkan's 32-bit storage-buffer range and offset.
+    const size_t window = bytes & ~size_t(4095);
+    const size_t localBytes = bytes - window;
+    const uint64_t offset = localBytes / sizeof(T);
     if (bytes % sizeof(T) || offset + last > UINT32_MAX ||
-        offset + last >= size / sizeof(T))
+        offset + last >= (size - window) / sizeof(T))
         return false;
-    result = {static_cast<T*>(base), static_cast<unsigned>(offset)};
+    result = {reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(base) + window),
+              static_cast<unsigned>(offset)};
     return true;
 }
 
@@ -3012,7 +3017,30 @@ static hipblasStatus_t gemmEx(
                     static_cast<const int8_t*>(a), lda, strideA, static_cast<const int8_t*>(b),
                     ldb, strideB, static_cast<const int32_t*>(beta), static_cast<int32_t*>(c),
                     ldc, strideC, batchCount, epilogue, bias, arrays);
-    if (computeType != HIPBLAS_COMPUTE_32F)
+    const bool compute16 = computeType == HIPBLAS_COMPUTE_16F ||
+                           computeType == HIPBLAS_COMPUTE_16F_PEDANTIC;
+    const bool compute32 = computeType == HIPBLAS_COMPUTE_32F ||
+                           computeType == HIPBLAS_COMPUTE_32F_PEDANTIC ||
+                           computeType == HIPBLAS_COMPUTE_32F_FAST_16F ||
+                           computeType == HIPBLAS_COMPUTE_32F_FAST_16BF ||
+                           computeType == HIPBLAS_COMPUTE_32F_FAST_TF32;
+    if (compute16) {
+        if (aType != HIP_R_16F) return HIPBLAS_STATUS_NOT_SUPPORTED;
+        auto x = static_cast<const hipblasHalf*>(alpha);
+        auto y = static_cast<const hipblasHalf*>(beta);
+        auto ha = static_cast<const hipblasHalf*>(a);
+        auto hb = static_cast<const hipblasHalf*>(b);
+        if (cType == HIP_R_16F)
+            return gemm(hgemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                        hb, ldb, strideB, y, static_cast<hipblasHalf*>(c), ldc, strideC, batchCount,
+                        epilogue, bias, arrays);
+        if (cType == HIP_R_32F)
+            return gemm(mixed_gemm_kernel, handle, transA, transB, m, n, k, x, ha, lda, strideA,
+                        hb, ldb, strideB, y, static_cast<float*>(c), ldc, strideC, batchCount,
+                        epilogue, bias, arrays);
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    }
+    if (!compute32)
         return HIPBLAS_STATUS_NOT_SUPPORTED;
     auto x = static_cast<const float*>(alpha);
     auto y = static_cast<const float*>(beta);

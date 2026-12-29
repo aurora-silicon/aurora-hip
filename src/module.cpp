@@ -456,19 +456,22 @@ struct Occupancy {
     hipDeviceProp_t device{};
     hipFuncAttributes fn{};
     size_t shared{};
+    bool fits{true};
 
     hipError_t query(hipFunction_t function, size_t dynamic) {
         if (auto rc = attributes(function, fn)) return rc;
         if (auto rc = hipGetDeviceProperties(&device, 0)) return rc;
         if (dynamic > device.sharedMemPerBlock ||
-            fn.sharedSizeBytes > device.sharedMemPerBlock - dynamic)
-            return hipErrorInvalidValue;
+            fn.sharedSizeBytes > device.sharedMemPerBlock - dynamic) {
+            fits = false;
+            return hipSuccess;
+        }
         shared = fn.sharedSizeBytes + dynamic;
         return hipSuccess;
     }
 
     int active(int threads) const {
-        if (threads > fn.maxThreadsPerBlock) return 0;
+        if (!fits || threads > fn.maxThreadsPerBlock) return 0;
         int warp = std::max(1, device.warpSize);
         int rounded = ((threads + warp - 1) / warp) * warp;
         int blocks = device.maxThreadsPerMultiProcessor / rounded;

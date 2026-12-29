@@ -41,7 +41,7 @@ def check(build, validator):
                    ROOT / 'tests/packed.hip', ROOT / 'tests/block_vote.hip']
         if env.get('AURORA_HIP_USE_ROCM_HEADERS') != '1':
             sources.extend([CASES / 'clang_spv_ggml_patterns.hip', CASES / 'clang_spv_device_intrinsics.hip',
-                            CASES / 'clang_spv_bundle.cu'])
+                            CASES / 'clang_spv_bundle.cu', CASES / 'clang_spv_shared_spill.cu'])
         sources.extend(ROOT / 'examples' / name for name in
                        ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
                         'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))
@@ -54,14 +54,19 @@ def check(build, validator):
                 flags = ['-x', 'hip', '--offload-arch=gfx1151', '--amdgpu-target=gfx1151',
                          '-fgpu-rdc', '-fno-gpu-rdc', '-mprintf-kind=buffered', '-MMD']
             companion = []
+            extra = {}
             if source.suffix == '.cu':
-                flags = ['-x', 'c++', '-fPIC', '-MD', '-MT', 'bundle', '-MF', work / 'bundle.d']
+                flags = ['-x', 'c++', '-fPIC']
+                if source.stem == 'clang_spv_bundle':
+                    flags.extend(['-MD', '-MT', 'bundle', '-MF', work / 'bundle.d'])
+                if source.stem == 'clang_spv_shared_spill':
+                    extra['AURORA_HIP_WG_SHARED_LIMIT'] = '32768'
             if source == registration:
                 obj = work / 'companion.o'
                 run(DRIVER, '--clang-spv', '-O3', '-x', 'hip', '-c',
                     CASES / 'clang_spv_companion.cpp', '-o', obj)
                 companion.append(obj)
-            run(DRIVER, '--clang-spv', '-O3', *flags, source, *companion, '-o', work / source.stem)
+            run(DRIVER, '--clang-spv', '-O3', *flags, source, *companion, '-o', work / source.stem, **extra)
 
         # Overlap independent compiler invocations. Keep GPU runs serial.
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -107,6 +112,8 @@ extern "C" __global__ void past_limit(int* out, Large s) { *out = s.data[30]; }
             exe = work / source.stem
             if source == bda:
                 run(exe, module)
+            elif source.stem == 'clang_spv_shared_spill':
+                run(exe, AURORA_HIP_WG_SHARED_LIMIT='32768')
             else:
                 run(exe)
             if source == vote:

@@ -392,6 +392,31 @@ struct Runtime {
     std::map<const void*, void*> symbols;
     std::map<std::string, void*> managedSymbols;
     void* nullStorage{}; // Bound for permitted null kernel arguments.
+    aurora::ArgumentRing sharedScratch{}; // Per-workgroup BDA spill slab (>32 KiB shared).
+    size_t hwSharedLimit{};
+    size_t sharedLimit(bool kernelSpills = false) const {
+        constexpr size_t kMinBdaSharedMem = 65536;
+        return (hasBda && (nativeHip || kernelSpills))
+            ? std::max<size_t>(hwSharedLimit, kMinBdaSharedMem) : hwSharedLimit;
+    }
+    hipError_t ensureSharedScratch(size_t needed, VkDeviceAddress& out) {
+        if (sharedScratch.capacity >= needed) {
+            out = sharedScratch.address;
+            return hipSuccess;
+        }
+        const size_t prev = sharedScratch.capacity;
+        if (prev) {
+            if (auto rc = aurora::synchronize(device)) return rc;
+            sharedScratch = {};
+        }
+        size_t target = std::max<size_t>(needed, std::max<size_t>(1024 * 1024, prev * 2));
+        if (maxBufferSize && target > maxBufferSize) target = needed;
+        bool limited = false;
+        if (auto rc = createBuffer(nullptr, target, hipMemoryTypeDevice, 0, nullptr, limited, false, &sharedScratch))
+            return rc;
+        out = sharedScratch.address;
+        return hipSuccess;
+    }
     // Addresses invalidated by reset have lost their device context.
     std::set<uintptr_t> resetAddresses;
     uint64_t nextAllocation{};
@@ -602,6 +627,7 @@ struct Runtime {
         }
         if (device) {
             aurora::clearPipelines(device);
+            sharedScratch = {};
             events.clear();
             pending.clear();
             pools.clear();
@@ -949,6 +975,11 @@ struct Runtime {
                 maxBufferSize = maintenance3.maxMemoryAllocationSize;
                 if (maintenance4.maxBufferSize)
                     maxBufferSize = std::min(maxBufferSize, maintenance4.maxBufferSize);
+                hwSharedLimit = props.limits.maxComputeSharedMemorySize;
+                if (const char* env = std::getenv("AURORA_HIP_WG_SHARED_LIMIT")) {
+                    unsigned long limit = std::strtoul(env, nullptr, 0);
+                    if (limit && limit < hwSharedLimit) hwSharedLimit = limit;
+                }
                 if (hasPci) readTopology();
                 static_assert(sizeof(uuid.bytes) == VK_UUID_SIZE);
                 std::memcpy(uuid.bytes, ids.deviceUUID, VK_UUID_SIZE);
@@ -1225,7 +1256,8 @@ struct ProcessRuntime {
             !r->streams.empty() || !r->events.empty() || !r->graphs.empty() ||
             !r->executables.empty() || aurora::hasImages() ||
             !r->users.empty() || r->pools.size() != 1 || r->pools.begin()->second.reserved ||
-            aurora::submitted() || !r->contextFlags.empty() || r->primaryRefs) return;
+            aurora::submitted() || !r->contextFlags.empty() || r->primaryRefs ||
+            r->sharedScratch.capacity) return;
         aurora::clearPipelines(r->device);
         vkDestroyDevice(r->device, nullptr);
         vkDestroyInstance(r->instance, nullptr);
@@ -1484,6 +1516,7 @@ hipError_t hipDeviceReset() {
         for (auto& item : r.managedSymbols) retain(item.second);
         if (r.nullStorage) retain(r.nullStorage);
         r.allocations = std::move(retained);
+        r.sharedScratch = {};
         r.symbols.clear();
         r.pending.clear();
         r.pools.clear();
@@ -1575,7 +1608,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {
     p->hasHalf = auroraHasHalf();
     p->canMapHostMemory = p->managedMemory = p->unifiedAddressing = 1;
     p->maxThreadsPerBlock = props.limits.maxComputeWorkGroupInvocations;
-    p->sharedMemPerBlock = props.limits.maxComputeSharedMemorySize;
+    p->sharedMemPerBlock = runtime().sharedLimit();
     p->sharedMemPerBlockOptin = p->sharedMemPerMultiprocessor =
         p->maxSharedMemoryPerMultiProcessor = p->sharedMemPerBlock;
     p->coopMatMask = runtime().coopMatrixMask;
@@ -3007,7 +3040,8 @@ hipError_t querySymbol(hipFuncAttributes* out, const void* address, hipFunction_
         if (!entry) return address ? hipErrorInvalidDeviceFunction : hipErrorInvalidResourceHandle;
         info = entry->info;
     }
-    return aurora::fillAttributes(out, info.maxThreads, info.staticBytes, info.dynamic);
+    return aurora::fillAttributes(out, info.maxThreads, info.staticBytes + info.staticSpillBytes,
+                                  info.dynamic);
 }
 } // namespace
 
@@ -3107,7 +3141,7 @@ hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
         return record(hipErrorInvalidValue);
     // An otherwise valid runtime query can describe a kernel that cannot
     // reside even once. Report zero without setting a sticky launch error.
-    if (shared > runtime().props.limits.maxComputeSharedMemorySize) {
+    if (shared > runtime().sharedLimit()) {
         *blocks = 0;
         return hipSuccess;
     }
@@ -3155,7 +3189,7 @@ hipError_t hipFuncSetAttribute(const void* address, hipFuncAttribute attr, int v
     // increase a shader's declared dynamic range or repartition its cache.
     switch (attr) {
     case hipFuncAttributeMaxDynamicSharedMemorySize:
-        if (value < 0 || size_t(value) + fn.sharedSizeBytes > runtime().props.limits.maxComputeSharedMemorySize)
+        if (value < 0 || size_t(value) + fn.sharedSizeBytes > runtime().sharedLimit())
             return record(hipErrorInvalidValue);
         break;
     case hipFuncAttributePreferredSharedMemoryCarveout:
@@ -3208,7 +3242,8 @@ static hipError_t recordEvent(Runtime& r, hipStream_t stream, hipEvent_t event) 
 
 static hipError_t checkLaunch(Runtime& r, Graph* capture, size_t staticBytes, size_t shared,
                               bool dynamic, bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
-                              hipEvent_t start, hipEvent_t stop) {
+                              hipEvent_t start, hipEvent_t stop,
+                              size_t staticSpillBytes = 0, bool canSpillDynamic = false) {
     if ((start && !r.events.count(start)) || (stop && !r.events.count(stop)))
         return hipErrorInvalidResourceHandle;
     if (capture && (start || stop)) return hipErrorStreamCaptureUnsupported;
@@ -3218,9 +3253,13 @@ static hipError_t checkLaunch(Runtime& r, Graph* capture, size_t staticBytes, si
         return hipErrorNotSupported;
     if (shared && !dynamic)
         return hipErrorNotSupported;
-    const size_t limit = r.props.limits.maxComputeSharedMemorySize;
-    if ((dynamic && (!shared || shared % 4)) || staticBytes > limit ||
-        shared > limit - staticBytes)
+    const size_t hwLimit = r.hwSharedLimit;
+    const bool allowSpill = r.hasBda && (staticSpillBytes > 0 || canSpillDynamic);
+    const size_t limit = r.sharedLimit(allowSpill);
+    if ((dynamic && (!shared || shared % 4)) || staticBytes > hwLimit ||
+        staticSpillBytes > limit || staticBytes > limit - staticSpillBytes ||
+        shared > limit - (staticBytes + staticSpillBytes) ||
+        (!canSpillDynamic && shared > hwLimit - staticBytes))
         return hipErrorInvalidConfiguration;
     return hipSuccess;
 }
@@ -3302,7 +3341,7 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         // Descriptor alignment can exceed the element size. Bind the
         // closest aligned prefix and let the shader skip that prefix.
         const size_t prefix = s.offset % r.props.limits.minStorageBufferOffsetAlignment;
-        const size_t range = ((s.alloc->size + 3) & ~size_t(3)) - s.offset + prefix;
+        size_t range = ((s.alloc->size + 3) & ~size_t(3)) - s.offset + prefix;
         if (subviews) {
             const size_t binding = buffers.size();
             const uint32_t bit = binding < 32 ? 1u << binding : 0;
@@ -3314,8 +3353,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         } else if (prefix) {
             return hipErrorNotSupported;
         }
-        if (range > r.props.limits.maxStorageBufferRange)
-            return hipErrorNotSupported;
+        const size_t maxRange = r.props.limits.maxStorageBufferRange & ~size_t(3);
+        if (range > maxRange) range = maxRange;
         if (capture) refs.emplace_back(s.alloc->key, s.alloc->id);
         buffers.push_back({s.alloc->buffer, s.offset - prefix, range});
     }
@@ -3399,13 +3438,39 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                                   size_t count, size_t staticBytes, bool dynamic, bool indirect,
                                   bool needsHalf, bool needsDouble, bool needsAtomics64,
                                   uint32_t subgroupOps, uint32_t minWarpSize, hipEvent_t start,
-                                  hipEvent_t stop, const aurora::KernelRegistration* entry = nullptr) {
+                                  hipEvent_t stop, const aurora::KernelRegistration* entry = nullptr,
+                                  uint32_t staticSpillBytes = 0, uint32_t scratchOffset = 0,
+                                  const uint32_t* spillCode = nullptr, size_t spillBytes = 0,
+                                  uint32_t spillArgBytes = 0, uint32_t spillScratchOffset = 0,
+                                  bool spillIndirectArgs = false) {
     if (!r.hasBda || (needsDouble && !r.hasDouble) ||
         (needsAtomics64 && !(r.bufferAtomics64 && r.sharedAtomics64))) return hipErrorNotSupported;
     if ((argBytes && !argData) || (count && !tracked)) return hipErrorInvalidValue;
+    const bool canSpillDynamic = dynamic && spillCode != nullptr && spillBytes != 0;
     if (auto rc = checkLaunch(r, capture, staticBytes, shared, dynamic, needsHalf,
-                              subgroupOps, minWarpSize, start, stop)) return rc;
-    if (auto rc = aurora::validateBda(r.props.limits, grid, block, code, bytes, argBytes, indirect))
+                              subgroupOps, minWarpSize, start, stop,
+                              staticSpillBytes, canSpillDynamic)) return rc;
+    const bool useDynamicSpill = canSpillDynamic && (staticBytes + shared > r.hwSharedLimit);
+    const bool useScratch = useDynamicSpill || staticSpillBytes > 0;
+    const uint32_t* activeCode = useDynamicSpill ? spillCode : code;
+    const size_t activeBytes = useDynamicSpill ? spillBytes : bytes;
+    const bool activeIndirect = useDynamicSpill ? spillIndirectArgs : indirect;
+    const size_t activeArgBytes = useDynamicSpill ? spillArgBytes : argBytes;
+    const uint32_t activeScratchOffset = useDynamicSpill ? spillScratchOffset : scratchOffset;
+    const uint32_t activeDynamicWords = useDynamicSpill ? 0u : static_cast<uint32_t>(shared / 4);
+    size_t perWgScratch = 0, totalScratch = 0;
+    if (useScratch) {
+        if (activeArgBytes < 12 || activeScratchOffset > activeArgBytes - 12 || argBytes > activeArgBytes)
+            return hipErrorInvalidValue;
+        const size_t raw = size_t(staticSpillBytes) + (useDynamicSpill ? shared : 0);
+        perWgScratch = (raw + 15) & ~size_t(15);
+        const uint64_t blocks = uint64_t(grid.x) * grid.y * grid.z;
+        if (perWgScratch && (blocks > SIZE_MAX / perWgScratch || perWgScratch > UINT32_MAX))
+            return hipErrorOutOfMemory;
+        totalScratch = size_t(blocks * perWgScratch);
+    }
+    if (auto rc = aurora::validateBda(r.props.limits, grid, block, activeCode, activeBytes,
+                                      activeArgBytes, activeIndirect))
         return rc;
 
     std::vector<Allocation*> staged;
@@ -3458,18 +3523,30 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                                                        *entry, grid, block, shared, argData, tracked);
             }
         }
-        std::vector<uint32_t> words(code, code + bytes / 4);
-        std::vector<unsigned char> args(argBytes);
+        if (useScratch && totalScratch) {
+            VkDeviceAddress prealloc{};
+            if (auto rc = r.ensureSharedScratch(totalScratch, prealloc)) return rc;
+        }
+        std::vector<uint32_t> words(activeCode, activeCode + activeBytes / 4);
+        std::vector<unsigned char> args(activeArgBytes);
         if (argBytes) std::memcpy(args.data(), argData, argBytes);
         // Replay allocates its own batch slot. Neither a wrapper's stack nor
         // the original recording's ring is live at graph execution time.
         auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel,
-            [grid, block, shared, indirect, words = std::move(words), args = std::move(args),
-             staged = std::move(staged), textures = std::move(textures)](Runtime& ctx) {
+            [grid, block, activeDynamicWords, activeIndirect, useScratch, totalScratch,
+             perWgScratch, activeScratchOffset, words = std::move(words), args = std::move(args),
+             staged = std::move(staged), textures = std::move(textures)](Runtime& ctx) mutable {
+                if (useScratch && totalScratch) {
+                    VkDeviceAddress scratchAddr{};
+                    if (auto rc = ctx.ensureSharedScratch(totalScratch, scratchAddr)) return rc;
+                    const uint32_t stride = static_cast<uint32_t>(perWgScratch);
+                    std::memcpy(args.data() + activeScratchOffset, &scratchAddr, sizeof(scratchAddr));
+                    std::memcpy(args.data() + activeScratchOffset + 8, &stride, sizeof(stride));
+                }
                 if (auto rc = prepareLaunch(ctx, staged, textures)) return rc;
                 if (auto rc = aurora::dispatchBda(ctx.device, ctx.queue, ctx.family, ctx.props.limits,
                         grid, block, words.data(), words.size() * 4, args.data(), args.size(),
-                        indirect, shared / 4)) return rc;
+                        activeIndirect, activeDynamicWords)) return rc;
                 return finishLaunch(ctx, staged);
             });
         cmd.params = std::move(params);
@@ -3477,12 +3554,30 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
         cmd.refs = std::move(refs);
         return hipSuccess;
     }
+    unsigned char stackArgs[512];
+    std::vector<unsigned char> heapArgs;
+    const void* dispatchData = argData;
+    if (useScratch) {
+        VkDeviceAddress scratchAddr{};
+        if (totalScratch) {
+            if (auto rc = r.ensureSharedScratch(totalScratch, scratchAddr)) return rc;
+        }
+        unsigned char* dst = activeArgBytes <= sizeof(stackArgs) ? stackArgs
+                             : (heapArgs.resize(activeArgBytes), heapArgs.data());
+        std::memset(dst, 0, activeArgBytes);
+        if (argBytes) std::memcpy(dst, argData, argBytes);
+        const uint32_t stride = static_cast<uint32_t>(perWgScratch);
+        std::memcpy(dst + activeScratchOffset, &scratchAddr, sizeof(scratchAddr));
+        std::memcpy(dst + activeScratchOffset + 8, &stride, sizeof(stride));
+        dispatchData = dst;
+    }
     if (start) {
         if (auto rc = recordEvent(r, stream, start)) return rc;
     }
     if (auto rc = prepareLaunch(r, staged, textures)) return rc;
     if (auto rc = aurora::dispatchBda(r.device, r.queue, r.family, r.props.limits, grid, block,
-                                     code, bytes, argData, argBytes, indirect, shared / 4)) return rc;
+                                     activeCode, activeBytes, dispatchData, activeArgBytes,
+                                     activeIndirect, activeDynamicWords)) return rc;
     r.mark(stream);
     if (auto rc = finishLaunch(r, staged)) return rc;
     return stop ? recordEvent(r, stream, stop) : hipSuccess;
@@ -3492,14 +3587,20 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
                              const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
                              const void* const* tracked, size_t count, size_t staticBytes, bool dynamic,
                              bool indirect, bool needsHalf, bool needsDouble, bool needsAtomics64,
-                             uint32_t subgroupOps, uint32_t minWarpSize, hipEvent_t start, hipEvent_t stop) {
+                             uint32_t subgroupOps, uint32_t minWarpSize, hipEvent_t start, hipEvent_t stop,
+                             uint32_t staticSpillBytes, uint32_t scratchOffset,
+                             const uint32_t* spillCode, size_t spillBytes,
+                             uint32_t spillArgBytes, uint32_t spillScratchOffset,
+                             bool spillIndirectArgs) {
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
         return launchBdaLocked(r, r.capture ? r.capture->data.get() : nullptr, grid, block, shared,
                                stream, code, bytes, argData, argBytes, tracked, count, staticBytes,
                                dynamic, indirect, needsHalf, needsDouble, needsAtomics64,
-                               subgroupOps, minWarpSize, start, stop);
+                               subgroupOps, minWarpSize, start, stop, nullptr, staticSpillBytes,
+                               scratchOffset, spillCode, spillBytes, spillArgBytes,
+                               spillScratchOffset, spillIndirectArgs);
     });
 }
 
@@ -3557,7 +3658,9 @@ static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& 
     return launchBdaLocked(r, capture, grid, block, shared, stream, k.code, k.bytes,
                            data.data(), data.size(), tracked.data(), tracked.size(), k.staticBytes,
                            k.dynamic, k.indirectArgs, k.needsHalf, k.needsDouble, k.needsAtomics64,
-                           k.subgroupOps, k.minWarpSize, start, stop, entry);
+                           k.subgroupOps, k.minWarpSize, start, stop, entry, k.staticSpillBytes,
+                           k.scratchOffset, k.spillCode, k.spillBytes, k.spillArgBytes,
+                           k.spillScratchOffset, k.spillIndirectArgs);
 }
 
 hipError_t aurora::launchModuleBda(const KernelInfo& k, dim3 grid, dim3 block, size_t shared,
@@ -3581,8 +3684,8 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     while (entry && (handle ? entry->handle != handle : entry->address != key))
         entry = entry->next;
     if (!entry) return handle ? hipErrorInvalidResourceHandle : hipErrorInvalidDeviceFunction;
-    if (shared > r.props.limits.maxComputeSharedMemorySize) return hipErrorInvalidValue;
     const auto& k = entry->info;
+    if (shared > r.sharedLimit(k.bda && (k.spillCode || k.staticSpillBytes))) return hipErrorInvalidValue;
     if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads))
         return hipErrorInvalidConfiguration;
     if (k.bda)
