@@ -21,6 +21,9 @@ constexpr uint32_t coopMatFp8Mask =
 bool hasClangBundles();
 bool requireWave32();
 unsigned appleGpuCores(const char* name);
+unsigned appleTreeCores(const char* root = nullptr);
+unsigned resolveComputeUnits(uint32_t vendorId, unsigned amdCores, unsigned nvSMs,
+                             const char* deviceName, const char* dtRoot = nullptr);
 hipError_t recordError(hipError_t error);
 void* hostMapping(const void* devPtr);
 hipError_t allocateVmm(void** ptr, size_t bytes);

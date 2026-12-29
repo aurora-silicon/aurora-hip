@@ -4,6 +4,7 @@
 #include <immintrin.h>
 #endif
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -21,6 +22,7 @@
 #include <queue>
 #include <pthread.h>
 #include <set>
+#include <sys/stat.h>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -336,28 +338,107 @@ struct Executable {
 
 // Linux DT cells are big endian. A mask can span several cells on Ultra.
 // Probe once at device initialization, never on the property-query hot path.
-unsigned appleTreeCores() {
-    for (auto pattern : {"/sys/firmware/devicetree/base/soc*/gpu@*", "/proc/device-tree/soc*/gpu@*"}) {
+bool dtNodeEnabled(const std::string& path) {
+    const std::string statusPath = path + "/status";
+    struct stat st{};
+    if (::stat(statusPath.c_str(), &st) != 0) return errno == ENOENT;
+    std::ifstream file(statusPath, std::ios::binary);
+    if (!file) return false;
+    char buf[33];
+    file.read(buf, sizeof(buf));
+    auto n = file.gcount();
+    if (!file.eof() || file.bad()) return false;
+    while (n > 0 && buf[n - 1] == '\0') --n;
+    const std::string status(buf, static_cast<size_t>(n));
+    return status == "okay" || status == "ok";
+}
+
+bool validDtAliasPath(const std::string& alias) {
+    if (alias.size() < 2 || alias[0] != '/' || alias.back() == '/' ||
+        alias.find('\0') != std::string::npos)
+        return false;
+    size_t pos = 1;
+    while (pos < alias.size()) {
+        size_t slash = alias.find('/', pos);
+        size_t end = (slash == std::string::npos) ? alias.size() : slash;
+        size_t len = end - pos;
+        if (len == 0) return false;
+        if ((len == 1 && alias[pos] == '.') ||
+            (len == 2 && alias[pos] == '.' && alias[pos + 1] == '.'))
+            return false;
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+std::string escapeGlobPrefix(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' || c == '*' || c == '?' || c == '[' || c == ']') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::string dtAliasGpuPath(const std::string& prefix) {
+    std::ifstream file(prefix + "/aliases/gpu", std::ios::binary);
+    if (!file) return {};
+    char buf[257];
+    file.read(buf, sizeof(buf));
+    auto n = file.gcount();
+    if (!file.eof() || file.bad() || n <= 0) return {};
+    while (n > 0 && buf[n - 1] == '\0') --n;
+    std::string alias(buf, static_cast<size_t>(n));
+    if (!validDtAliasPath(alias)) return {};
+    return prefix + alias;
+}
+
+unsigned probeGpuNode(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    if (!dtNodeEnabled(path)) return 0;
+    // Prefer core-mask properties over num-cores so binned GPUs report active cores.
+    for (auto name : {"/apple,core-mask", "/core-mask", "/apple,num-cores", "/num-cores"}) {
+        std::ifstream file(path + name, std::ios::binary);
+        if (!file) continue;
+        unsigned char data[33];
+        file.read(reinterpret_cast<char*>(data), sizeof(data));
+        auto n = file.gcount();
+        if (!file.eof() || file.bad() || !n || n % 4) continue;
+        if (std::strstr(name, "mask")) {
+            unsigned value = 0;
+            for (std::streamsize j = 0; j < n; ++j) value += __builtin_popcount(data[j]);
+            if (value) return value;
+        } else if (n == 4) {
+            uint32_t value = 0;
+            for (std::streamsize j = 0; j < n; ++j) value = (value << 8) | data[j];
+            if (value && value <= INT32_MAX) return value;
+        }
+    }
+    return 0;
+}
+
+unsigned probeDtRoot(const char* root) {
+    if (!root || !root[0]) return 0;
+    std::string base(root);
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    const std::string prefix = (base == "/") ? "" : base;
+
+    if (auto alias = dtAliasGpuPath(prefix); !alias.empty()) {
+        if (unsigned count = probeGpuNode(alias)) return count;
+    }
+
+    // T6040/T6041 place gpu@* directly at DT root; other Apple SoCs use soc*/gpu@*.
+    const std::string globPrefix = escapeGlobPrefix(prefix);
+    for (auto suffix : {"/gpu@*", "/soc*/gpu@*"}) {
         glob_t nodes{};
         unsigned count = 0;
-        if (!glob(pattern, 0, nullptr, &nodes)) {
-            for (size_t i = 0; i < nodes.gl_pathc && !count; ++i) {
-                const std::string path = nodes.gl_pathv[i];
-                for (auto name : {"/num-cores", "/apple,num-cores", "/core-mask", "/apple,core-mask"}) {
-                    std::ifstream file(path + name, std::ios::binary);
-                    unsigned char data[33];
-                    file.read(reinterpret_cast<char*>(data), sizeof(data));
-                    auto n = file.gcount();
-                    if (!file.eof() || file.bad() || !n || n % 4) continue;
-                    if (std::strstr(name, "mask")) {
-                        for (auto j = 0; j < n; ++j) count += __builtin_popcount(data[j]);
-                    } else if (n == 4) {
-                        for (auto j = 0; j < n; ++j) count = (count << 8) | data[j];
-                        if (count > INT32_MAX) count = 0;
-                    }
-                    if (count) break;
-                }
-            }
+        const std::string pattern = globPrefix + suffix;
+        if (!glob(pattern.c_str(), 0, nullptr, &nodes)) {
+            for (size_t i = 0; i < nodes.gl_pathc && !count; ++i)
+                count = probeGpuNode(nodes.gl_pathv[i]);
         }
         globfree(&nodes);
         if (count) return count;
@@ -1091,12 +1172,9 @@ struct Runtime {
                     properties.pNext = &maintenance4;
                 }
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
-                detectedUnits = cores.activeComputeUnitCount;
-                if (!detectedUnits && props.vendorID == 0x106b) {
-                    detectedUnits = appleTreeCores();
-                    if (!detectedUnits) detectedUnits = aurora::appleGpuCores(props.deviceName);
-                }
-                if (!detectedUnits) detectedUnits = sms.shaderSMCount;
+                detectedUnits = aurora::resolveComputeUnits(
+                    props.vendorID, cores.activeComputeUnitCount, sms.shaderSMCount,
+                    props.deviceName);
                 maxBufferSize = maintenance3.maxMemoryAllocationSize;
                 if (maintenance4.maxBufferSize)
                     maxBufferSize = std::min(maxBufferSize, maintenance4.maxBufferSize);
@@ -1715,23 +1793,49 @@ hipError_t hipSetDevice(int device) {
 }
 bool aurora::requireWave32() { return runtime().wave32; }
 
-// Borealis reports the GPU family (e.g. "Apple G17C (B1)"). These are
-// full-die estimates when firmware does not expose the active core count.
+unsigned aurora::appleTreeCores(const char* root) {
+    if (root) return probeDtRoot(root);
+    for (auto base : {"/sys/firmware/devicetree/base", "/proc/device-tree"}) {
+        if (unsigned count = probeDtRoot(base)) return count;
+    }
+    return 0;
+}
+
+unsigned aurora::resolveComputeUnits(uint32_t vendorId, unsigned amdCores, unsigned nvSMs,
+                                     const char* deviceName, const char* dtRoot) {
+    if (amdCores) return amdCores;
+    if (nvSMs) return nvSMs;
+    if (vendorId == 0x106b) {
+        if (unsigned tree = appleTreeCores(dtRoot)) return tree;
+        return appleGpuCores(deviceName);
+    }
+    return 0;
+}
+
+// Borealis reports the GPU family (e.g. "Apple G17C (B1)", "Apple M4 Max (G16C B0)",
+// or "Apple A18 Pro (G17P B0)"). These are full-die fallback estimates used only
+// when Vulkan core/SM properties and Linux DT core masks are unavailable.
 unsigned aurora::appleGpuCores(const char* name) {
-    static constexpr unsigned cores[][4] = {
-        // G, S, C, D
-        {8, 16, 32, 64},  // G13
-        {10, 19, 38, 76}, // G14
-        {10, 18, 40, 0},  // G15
-        {10, 20, 40, 64}, // G16
-        {10, 20, 40, 80}, // G17
+    if (!name) return 0;
+    static constexpr unsigned cores[][5] = {
+        // P, G, S, C, D
+        {4, 8, 16, 32, 64},  // G13
+        {5, 10, 19, 38, 76}, // G14
+        {5, 10, 18, 40, 80}, // G15
+        {6, 10, 20, 40, 64}, // G16
+        {6, 10, 20, 40, 80}, // G17
+        {0, 12, 0, 0, 0},    // G18
     };
-    const char* family = std::strstr(name, "G1");
-    if (!family || family[2] < '3' || family[2] > '7' || !family[3]) return 0;
-    const char* variants = "GSCD";
-    const char* variant = std::strchr(variants, family[3]);
-    if (!variant || (family[4] && family[4] != ' ' && family[4] != '(')) return 0;
-    return cores[family[2] - '3'][variant - variants];
+    constexpr char variants[] = "PGSCD";
+    for (const char* family = name; (family = std::strstr(family, "G1")); ++family) {
+        if (family != name && family[-1] != ' ' && family[-1] != '(') continue;
+        if (family[2] < '3' || family[2] > '8' || !family[3]) continue;
+        const char* variant = std::strchr(variants, family[3]);
+        if (!variant) continue;
+        if (family[4] && family[4] != ' ' && family[4] != '(' && family[4] != ')') continue;
+        if (unsigned count = cores[family[2] - '3'][variant - variants]) return count;
+    }
+    return 0;
 }
 
 hipError_t hipGetDeviceProperties(hipDeviceProp_t* p, int device) {

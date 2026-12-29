@@ -89,6 +89,9 @@ static void add(hipStream_t stream, uint32_t* dst, unsigned grid, unsigned delta
 static void checkUnits() {
     CHECK(aurora::appleGpuCores("Apple G17D (B1)") == 80);
     CHECK(aurora::appleGpuCores("Apple G17C (B1)") == 40);
+    CHECK(aurora::appleGpuCores("Apple A18 Pro (G17P B0)") == 6);
+    CHECK(aurora::appleGpuCores("Apple M4 Max (G16C B0)") == 40);
+    CHECK(aurora::appleGpuCores("Apple M4 Pro (G16S B1)") == 20);
     CHECK(aurora::appleGpuCores("Apple G16G (A0)") == 10);
     CHECK(aurora::appleGpuCores("Apple G15S") == 18);
     CHECK(aurora::appleGpuCores("Apple G14D") == 76);

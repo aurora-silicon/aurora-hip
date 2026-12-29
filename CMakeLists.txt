@@ -437,6 +437,9 @@ if(BUILD_TESTING)
   add_executable(test_runtime tests/runtime.cpp)
   target_link_libraries(test_runtime PRIVATE aurora_hip Vulkan::Vulkan)
   add_test(NAME runtime COMMAND test_runtime)
+  add_executable(test_apple_cores tests/apple_cores.cpp)
+  target_link_libraries(test_apple_cores PRIVATE aurora_hip Vulkan::Vulkan)
+  add_test(NAME apple_cores COMMAND test_apple_cores)
   if(CMAKE_CROSSCOMPILING AND NOT BUILD_SHARED_LIBS)
     # Record actual CMake targets so leftover executables from older
     # configurations can never join a portable test run by accident.
