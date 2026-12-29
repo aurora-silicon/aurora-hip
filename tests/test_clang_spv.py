@@ -42,7 +42,8 @@ def check(build, validator):
         if env.get('AURORA_HIP_USE_ROCM_HEADERS') != '1':
             sources.extend([CASES / 'clang_spv_ggml_patterns.hip', CASES / 'clang_spv_device_intrinsics.hip',
                             CASES / 'clang_spv_vector_mem.hip', CASES / 'clang_spv_bundle.cu',
-                            CASES / 'clang_spv_shared_spill.cu', CASES / 'clang_spv_wmma.cu'])
+                            CASES / 'clang_spv_shared_spill.cu', CASES / 'clang_spv_wmma.cu',
+                            CASES / 'clang_spv_recursion.hip'])
         sources.extend(ROOT / 'examples' / name for name in
                        ('babelstream.hip', 'flash_attn2.hip', 'flash_attn2_fp16.hip',
                         'heat3d.hip', 'transport.hip', 'int4_search.hip', 'int8_conv.hip'))

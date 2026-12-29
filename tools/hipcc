@@ -310,7 +310,14 @@ def command(args, temp, dependency_flags=()):
         scan = iter(args)
         for option in scan:
             if (option in ('-fgpu-rdc', '-fno-gpu-rdc') or
-                    option.startswith(('--offload-arch=', '--amdgpu-target=', '-mprintf-kind='))):
+                    option.startswith(('--offload-arch=', '--amdgpu-target=', '-mprintf-kind=',
+                                       '--ptxas-options=', '-arch=sm_'))):
+                continue
+            if option == '-Xcompiler' or option.startswith('-Xcompiler='):
+                flags = next(scan, None) if option == '-Xcompiler' else option.split('=', 1)[1]
+                if not flags:
+                    raise ValueError('-Xcompiler requires a value')
+                filtered.extend(flags.split(','))
                 continue
             filtered.append(option)
             if option in WITH_VALUE or option == '-x':

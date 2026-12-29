@@ -94,6 +94,14 @@ AURORA_DEVICE int __syncthreads_or(int x) { return __ockl_wgred_or_i32(x != 0); 
 AURORA_DEVICE void __threadfence_block() { __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "workgroup"); }
 AURORA_DEVICE void __threadfence() { __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "agent"); }
 AURORA_DEVICE void __threadfence_system() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+AURORA_DEVICE __attribute__((convergent)) void __syncwarp(unsigned mask = 0xFFFFFFFFu) {
+    (void)mask;
+    __builtin_amdgcn_wave_barrier();
+}
+AURORA_DEVICE void __nanosleep(unsigned ns) {
+    (void)ns;
+    __threadfence();
+}
 AURORA_DEVICE unsigned long long clock64() { return __builtin_readcyclecounter(); }
 AURORA_DEVICE unsigned long long wall_clock64() { return __builtin_readsteadycounter(); }
 AURORA_DEVICE clock_t clock() { return clock64(); }
@@ -479,7 +487,24 @@ AURORA_COMPOUND(erf)
 AURORA_COMPOUND(erfc)
 #undef AURORA_COMPOUND
 AURORA_UNARY(normcdf, 0.5f * erfcf(-x * 0.707106781f), 0.5 * erfc(-x * 0.7071067811865475))
-AURORA_BINARY(pow, __ocml_pow_f32(x,y), powf(float(x),float(y)))
+AURORA_DEVICE double aurora_pow_f64(double x, double y) {
+    // Exact FP64 binary exponentiation for integer exponents (e.g. pow(10.0, exp10)),
+    // avoiding float32 truncation when OCML FP64 pow is not linked.
+    double t = __builtin_trunc(y);
+    if (y == t && t >= -1022.0 && t <= 1022.0) {
+        int n = (int)t;
+        unsigned k = n < 0 ? (unsigned)(-n) : (unsigned)n;
+        double acc = 1.0, base = x;
+        while (k) {
+            if (k & 1u) acc *= base;
+            k >>= 1;
+            if (k) base *= base;
+        }
+        return n < 0 ? (1.0 / acc) : acc;
+    }
+    return (double)__ocml_pow_f32(float(x), float(y));
+}
+AURORA_BINARY(pow, __ocml_pow_f32(x,y), aurora_pow_f64(x,y))
 // The generic libstdc++ forwarding template was defined before device
 // overloads were visible. Give common integer exponents a direct overload.
 AURORA_DEVICE double pow(float x, int n) { return powf(x, float(n)); }

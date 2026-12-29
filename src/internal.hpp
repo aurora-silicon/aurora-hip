@@ -99,10 +99,28 @@ struct ArgumentRing {
 hipError_t allocateArgumentRing(ArgumentRing& ring, size_t bytes);
 hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, size_t argBytes, bool indirect);
+// Bit 31 of the kernel requirements word selects an extended scratch tail.
+// Both the native and v9 bundle formats already preserve that word.
+constexpr uint32_t needsStack = 1u << 31;
+constexpr size_t stackSlabCap = 1536ull << 20;
+struct StackDispatch {
+    dim3 tile;
+    uint32_t stride{};
+    size_t count{1};
+};
+struct StackArguments {
+    VkDeviceAddress base;
+    uint32_t groupStride, stackStride;
+    dim3 grid, origin;
+};
+static_assert(sizeof(StackArguments) == 40);
+hipError_t planStack(dim3 grid, dim3 block, size_t limit, size_t cap,
+                     StackDispatch& plan, size_t& groupStride, size_t& bytes);
 hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                        const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
-                       bool indirect, uint32_t dynamicWords, CompiledGraph* graph = nullptr);
+                       bool indirect, uint32_t dynamicWords, CompiledGraph* graph = nullptr,
+                       const StackDispatch* stack = nullptr);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,

@@ -19,7 +19,26 @@ inline constexpr auto cudaDevAttrMaxGridDimY = hipDeviceAttributeMaxGridDimY;
 inline constexpr auto cudaDevAttrMaxGridDimZ = hipDeviceAttributeMaxGridDimZ;
 inline constexpr auto cudaDevAttrMaxSharedMemoryPerBlock =
     hipDeviceAttributeMaxSharedMemoryPerBlock;
+inline constexpr auto cudaDevAttrMaxSharedMemoryPerMultiprocessor =
+    hipDeviceAttributeMaxSharedMemoryPerMultiprocessor;
+inline constexpr auto cudaDevAttrMaxSharedMemoryPerBlockOptin =
+    hipDeviceAttributeSharedMemPerBlockOptin;
 inline constexpr auto cudaDevAttrWarpSize = hipDeviceAttributeWarpSize;
+inline constexpr auto cudaDevAttrMultiProcessorCount = hipDeviceAttributeMultiprocessorCount;
+inline constexpr auto cudaDevAttrMaxThreadsPerMultiProcessor =
+    hipDeviceAttributeMaxThreadsPerMultiProcessor;
+inline constexpr auto cudaDevAttrMaxBlocksPerMultiProcessor =
+    hipDeviceAttributeMaxBlocksPerMultiProcessor;
+inline constexpr auto cudaDevAttrComputeCapabilityMajor =
+    hipDeviceAttributeComputeCapabilityMajor;
+inline constexpr auto cudaDevAttrComputeCapabilityMinor =
+    hipDeviceAttributeComputeCapabilityMinor;
+inline constexpr auto cudaDevAttrL2CacheSize = hipDeviceAttributeL2CacheSize;
+inline constexpr auto cudaDevAttrClockRate = hipDeviceAttributeClockRate;
+inline constexpr auto cudaDevAttrMemoryClockRate = hipDeviceAttributeMemoryClockRate;
+inline constexpr auto cudaDevAttrMemoryBusWidth = hipDeviceAttributeMemoryBusWidth;
+inline constexpr auto cudaDevAttrHostRegisterSupported = hipDeviceAttributeHostRegisterSupported;
+inline constexpr auto cudaDevAttrCooperativeLaunch = hipDeviceAttributeCooperativeLaunch;
 inline constexpr auto cudaDevAttrIntegrated = hipDeviceAttributeIntegrated;
 inline constexpr auto cudaDevAttrCanMapHostMemory = hipDeviceAttributeCanMapHostMemory;
 inline constexpr auto cudaDevAttrManagedMemory = hipDeviceAttributeManagedMemory;
@@ -39,6 +58,11 @@ inline constexpr auto cudaErrorInvalidDevice = hipErrorInvalidDevice;
 inline constexpr auto cudaErrorInvalidResourceHandle = hipErrorInvalidResourceHandle;
 inline constexpr auto cudaErrorNotReady = hipErrorNotReady;
 inline constexpr auto cudaErrorLaunchFailure = hipErrorLaunchFailure;
+inline constexpr auto cudaErrorLaunchOutOfResources = hipErrorLaunchOutOfResources;
+inline constexpr auto cudaErrorInvalidDeviceFunction = hipErrorInvalidDeviceFunction;
+inline constexpr auto cudaErrorUnsupportedLimit = hipErrorUnsupportedLimit;
+inline constexpr auto cudaErrorHostMemoryAlreadyRegistered = hipErrorHostMemoryAlreadyRegistered;
+inline constexpr auto cudaErrorHostMemoryNotRegistered = hipErrorHostMemoryNotRegistered;
 inline constexpr auto cudaErrorNotSupported = hipErrorNotSupported;
 inline constexpr auto cudaErrorUnknown = hipErrorUnknown;
 
@@ -157,13 +181,98 @@ inline constexpr auto cudaMemoryTypeHost = hipMemoryTypeHost;
 inline constexpr auto cudaMemoryTypeDevice = hipMemoryTypeDevice;
 inline constexpr auto cudaMemoryTypeManaged = hipMemoryTypeManaged;
 inline constexpr auto cudaHostAllocDefault = hipHostMallocDefault;
+inline constexpr auto cudaHostAllocPortable = hipHostMallocPortable;
 inline constexpr auto cudaHostAllocMapped = hipHostMallocMapped;
+inline constexpr auto cudaHostAllocWriteCombined = hipHostMallocWriteCombined;
+inline constexpr auto cudaHostRegisterDefault = hipHostRegisterDefault;
+inline constexpr auto cudaHostRegisterPortable = hipHostRegisterPortable;
+inline constexpr auto cudaHostRegisterMapped = hipHostRegisterMapped;
+inline constexpr auto cudaHostRegisterIoMemory = hipHostRegisterIoMemory;
+inline constexpr auto cudaHostRegisterReadOnly = hipHostRegisterReadOnly;
 #define cudaMallocHost hipHostMalloc
 #define cudaHostAlloc hipHostMalloc
 #define cudaFreeHost hipHostFree
+#define cudaHostRegister hipHostRegister
+#define cudaHostUnregister hipHostUnregister
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaHostGetFlags hipHostGetFlags
 #define cudaPointerGetAttributes hipPointerGetAttributes
+
+using cudaLimit = hipLimit_t;
+inline constexpr auto cudaLimitStackSize = hipLimitStackSize;
+inline constexpr auto cudaLimitPrintfFifoSize = hipLimitPrintfFifoSize;
+inline constexpr auto cudaLimitMallocHeapSize = hipLimitMallocHeapSize;
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#define cudaDeviceGetLimit hipDeviceGetLimit
+
+inline constexpr auto cudaDeviceScheduleAuto = hipDeviceScheduleAuto;
+inline constexpr auto cudaDeviceScheduleSpin = hipDeviceScheduleSpin;
+inline constexpr auto cudaDeviceScheduleYield = hipDeviceScheduleYield;
+inline constexpr auto cudaDeviceScheduleBlockingSync = hipDeviceScheduleBlockingSync;
+inline constexpr auto cudaDeviceScheduleMask = hipDeviceScheduleMask;
+inline constexpr auto cudaDeviceMapHost = hipDeviceMapHost;
+inline constexpr auto cudaDeviceLmemResizeToMax = hipDeviceLmemResizeToMax;
+#define cudaDeviceReset hipDeviceReset
+#define cudaGetDeviceFlags hipGetDeviceFlags
+#define cudaSetDeviceFlags hipSetDeviceFlags
+
+using cudaFuncAttribute = hipFuncAttribute;
+using cudaFuncAttributes = hipFuncAttributes;
+inline constexpr auto cudaFuncAttributeMaxDynamicSharedMemorySize =
+    hipFuncAttributeMaxDynamicSharedMemorySize;
+inline constexpr auto cudaFuncAttributePreferredSharedMemoryCarveout =
+    hipFuncAttributePreferredSharedMemoryCarveout;
+inline constexpr auto cudaFuncAttributeClusterDimMustBeSet = hipFuncAttributeClusterDimMustBeSet;
+inline constexpr auto cudaFuncAttributeRequiredClusterWidth = hipFuncAttributeRequiredClusterWidth;
+inline constexpr auto cudaFuncAttributeRequiredClusterHeight = hipFuncAttributeRequiredClusterHeight;
+inline constexpr auto cudaFuncAttributeRequiredClusterDepth = hipFuncAttributeRequiredClusterDepth;
+inline constexpr auto cudaFuncAttributeNonPortableClusterSizeAllowed =
+    hipFuncAttributeNonPortableClusterSizeAllowed;
+inline constexpr auto cudaFuncAttributeClusterSchedulingPolicyPreference =
+    hipFuncAttributeClusterSchedulingPolicyPreference;
+inline constexpr auto cudaFuncAttributeMax = hipFuncAttributeMax;
+
+enum cudaSharedCarveout {
+    cudaSharedmemCarveoutDefault = -1,
+    cudaSharedmemCarveoutMaxShared = 100,
+    cudaSharedmemCarveoutMaxL1 = 0
+};
+#define cudaFuncSetAttribute hipFuncSetAttribute
+#define cudaFuncGetAttributes hipFuncGetAttributes
+
+using cudaFuncCache = hipFuncCache_t;
+inline constexpr auto cudaFuncCachePreferNone = hipFuncCachePreferNone;
+inline constexpr auto cudaFuncCachePreferShared = hipFuncCachePreferShared;
+inline constexpr auto cudaFuncCachePreferL1 = hipFuncCachePreferL1;
+inline constexpr auto cudaFuncCachePreferEqual = hipFuncCachePreferEqual;
+#define cudaFuncSetCacheConfig hipFuncSetCacheConfig
+#define cudaDeviceGetCacheConfig hipDeviceGetCacheConfig
+#define cudaDeviceSetCacheConfig hipDeviceSetCacheConfig
+
+using cudaSharedMemConfig = hipSharedMemConfig;
+inline constexpr auto cudaSharedMemBankSizeDefault = hipSharedMemBankSizeDefault;
+inline constexpr auto cudaSharedMemBankSizeFourByte = hipSharedMemBankSizeFourByte;
+inline constexpr auto cudaSharedMemBankSizeEightByte = hipSharedMemBankSizeEightByte;
+#define cudaFuncSetSharedMemConfig hipFuncSetSharedMemConfig
+#define cudaDeviceGetSharedMemConfig hipDeviceGetSharedMemConfig
+#define cudaDeviceSetSharedMemConfig hipDeviceSetSharedMemConfig
+
+inline constexpr auto cudaOccupancyDefault = hipOccupancyDefault;
+inline constexpr auto cudaOccupancyDisableCachingOverride = hipOccupancyDisableCachingOverride;
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags \
+    hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+#define cudaOccupancyMaxPotentialBlockSize hipOccupancyMaxPotentialBlockSize
+#define cudaOccupancyMaxPotentialBlockSizeWithFlags hipOccupancyMaxPotentialBlockSizeWithFlags
+#define cudaOccupancyAvailableDynamicSMemPerBlock hipOccupancyAvailableDynamicSMemPerBlock
+#define cudaLaunchCooperativeKernel hipLaunchCooperativeKernel
+
+#define cudaMemcpyToSymbol hipMemcpyToSymbol
+#define cudaMemcpyToSymbolAsync hipMemcpyToSymbolAsync
+#define cudaMemcpyFromSymbol hipMemcpyFromSymbol
+#define cudaMemcpyFromSymbolAsync hipMemcpyFromSymbolAsync
+#define cudaGetSymbolAddress hipGetSymbolAddress
+#define cudaGetSymbolSize hipGetSymbolSize
 
 using cudaUserObject_t = hipUserObject_t;
 using cudaHostFn_t = hipHostFn_t;

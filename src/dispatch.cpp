@@ -1043,11 +1043,59 @@ hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 blo
     return hipSuccess;
 }
 
+// Tile whole workgroups, so every lane always has a distinct stack and
+// progress never depends on a different wave releasing an atomic slot.
+hipError_t planStack(dim3 grid, dim3 block, size_t limit, size_t cap,
+                     StackDispatch& plan, size_t& groupStride, size_t& bytes) {
+    cap = std::min(cap, stackSlabCap);
+    groupStride = (groupStride + 255) & ~size_t(255);
+    if (!limit || groupStride > cap || limit > cap) return hipErrorOutOfMemory;
+    plan.stride = (limit + 255) & ~size_t(255);
+    const size_t threads = size_t(block.x) * block.y * block.z;
+    if (threads > (cap - groupStride) / plan.stride) return hipErrorOutOfMemory;
+    groupStride += threads * plan.stride;
+    size_t groups = cap / groupStride;
+    auto tile = [&](uint32_t n) {
+        const auto width = std::min<size_t>(n, groups);
+        groups /= width;
+        return static_cast<uint32_t>(width);
+    };
+    plan.tile.x = tile(grid.x);
+    plan.tile.y = tile(grid.y);
+    plan.tile.z = tile(grid.z);
+    bytes = groupStride * plan.tile.x * plan.tile.y * plan.tile.z;
+    for (auto n : {1 + (grid.x - 1) / plan.tile.x, 1 + (grid.y - 1) / plan.tile.y,
+                   1 + (grid.z - 1) / plan.tile.z}) {
+        if (plan.count > SIZE_MAX / n) return hipErrorOutOfMemory;
+        plan.count *= n;
+    }
+    return hipSuccess;
+}
+
 hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                        const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
-                       bool indirect, uint32_t dynamicWords, CompiledGraph* graph) {
+                       bool indirect, uint32_t dynamicWords, CompiledGraph* graph,
+                       const StackDispatch* stack) {
     if (auto rc = validateBda(limits, grid, block, code, bytes, argBytes, indirect)) return rc;
+    if (stack && stack->count > 1) {
+        auto data = static_cast<const unsigned char*>(argData);
+        std::vector<unsigned char> args(data, data + argBytes);
+        const auto tile = stack->tile;
+        for (uint64_t z = 0; z < grid.z; z += tile.z)
+            for (uint64_t y = 0; y < grid.y; y += tile.y)
+                for (uint64_t x = 0; x < grid.x; x += tile.x) {
+                    dim3 origin(x, y, z);
+                    dim3 extent(std::min(tile.x, grid.x - origin.x), std::min(tile.y, grid.y - origin.y),
+                                std::min(tile.z, grid.z - origin.z));
+                    std::memcpy(args.data() + argBytes - sizeof(StackArguments) +
+                                offsetof(StackArguments, origin), &origin, sizeof(origin));
+                    if (graph && (x || y || z)) graphBarrier(*graph);
+                    if (auto rc = recordDispatch(device, queue, family, extent, block, code, bytes, {},
+                                                 args.data(), argBytes, indirect, dynamicWords, graph)) return rc;
+                }
+        return hipSuccess;
+    }
     // Only a partial final word needs a padded copy. Never read past argData.
     std::vector<uint32_t> padded;
     if (!indirect && argBytes % 4) {

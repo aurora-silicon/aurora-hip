@@ -460,7 +460,7 @@ add_custom_command(
           "${PROJECT_SOURCE_DIR}/src/train_kernels.cu"
           -o "${train_obj}"
   DEPENDS src/train_kernels.cu include/aurora/train.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
           include/hip/aurora_device_runtime.h
           include/hip/hip_bfloat16.h
           include/hip/hip_runtime.h include/hip/library_types.h
@@ -481,7 +481,7 @@ add_custom_command(
           "${PROJECT_SOURCE_DIR}/src/qlora_kernels.cu"
           -o "${qlora_obj}"
   DEPENDS src/qlora_kernels.cu include/aurora/qlora.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
           include/hip/aurora_device_runtime.h
           include/hip/hip_bfloat16.h
           include/hip/hip_runtime.h include/hip/library_types.h
@@ -503,7 +503,7 @@ add_custom_command(
           -o "${moe_obj}"
   DEPENDS src/moe_kernels.cu include/aurora/moe.h
           include/aurora/train.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
           include/hip/aurora_device_runtime.h
           include/hip/hip_bfloat16.h
           include/hip/hip_runtime.h include/hip/library_types.h
@@ -531,7 +531,7 @@ add_custom_command(
           "${PROJECT_SOURCE_DIR}/src/fp8_kernels.cu"
           -o "${fp8_obj}"
   DEPENDS src/fp8_kernels.cu include/aurora/fp8.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py
+          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
           include/hip/aurora_device_runtime.h
           include/hip/hip_bfloat16.h
           include/hip/hip_runtime.h include/hip/library_types.h
@@ -601,7 +601,7 @@ install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hi
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)
 install(DIRECTORY include/ DESTINATION include)
-install(FILES tools/hip_spv_wmma.py DESTINATION bin)
+install(FILES tools/hip_spv_wmma.py tools/hip_spv_recursion.py DESTINATION bin)
 install(PROGRAMS tools/hipcc tools/hipvk.py tools/hip_clang_spv.py tools/hiprtc-compile DESTINATION bin)
 
 # Keep the core SDK independent of framework wheels. PyTorch and Triton

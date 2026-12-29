@@ -11,6 +11,7 @@ subgroup votes and shuffles, and integer and floating-point atomics. See docs/cl
 
 import argparse
 import hashlib
+import json
 import math
 import ctypes as ct
 import os
@@ -62,7 +63,8 @@ def bind(result, args, names):
 
 
 bind(U, [P], 'GetFunctionCallConv CountStructElementTypes GetArrayLength GetNumIndices')
-bind(P, [P], 'ConstNull GetUndef')
+bind(P, [P], '''ConstNull GetUndef GetNextUse GetUser IsACallInst GetBasicBlockParent
+    GetInstructionParent GetReturnType PrintModuleToString PrintTypeToString''')
 bind(U, [P, P], 'ABIAlignmentOfType')
 bind(P, [], 'ContextCreate')
 bind(None, [P], 'ContextDispose DisposeMemoryBuffer DisposeModule DisposeMessage')
@@ -284,7 +286,7 @@ DISCARDED = ('__assert_fail', '__assertfail')
 class ControlFlow:
     """Find natural loops and order the acyclic regions between backedges."""
 
-    def __init__(self, fn):
+    def __init__(self, fn, stack=False):
         self.blocks = list(walk(llvm.GetFirstBasicBlock(fn), llvm.GetNextBasicBlock))
         self.index = {b: i for i, b in enumerate(self.blocks, 1)}
         self.index[None] = 0  # A return can leave several nested loops at once.
@@ -315,6 +317,8 @@ class ControlFlow:
                 for i in range(llvm.CountIncoming(v)):
                     self.copies[llvm.GetIncomingBlock(v, i)].append((v, llvm.GetIncomingValue(v, i)))
 
+        if stack:
+            return
         # Edge copies use their operands in the predecessor, which may
         # differ from both the defining block and the phi's own block.
         self.uses = {}
@@ -325,23 +329,29 @@ class ControlFlow:
             for _, arg in self.copies[b]:
                 self.uses.setdefault(arg, set()).add(b)
 
-        dom = {b: set(self.blocks) for b in self.blocks}
-        dom[self.blocks[0]] = {self.blocks[0]}
+        # Dense bitsets avoid a Python object for every block pair.
+        dom = dict.fromkeys(self.blocks, (1 << len(self.blocks)) - 1)
+        dom[self.blocks[0]] = 1
         changed = True
         while changed:
             changed = False
             for b in self.blocks[1:]:
                 if not pred[b]:
                     raise ValueError('unreachable LLVM block')
-                new = {b} | set.intersection(*(dom[p] for p in pred[b]))
+                new = -1
+                for p in pred[b]:
+                    new &= dom[p]
+                new |= 1 << (self.index[b] - 1)
                 if dom[b] != new:
                     dom[b] = new
                     changed = True
 
+        self.dom = dom
         self.loops = {}
+        self.merged_headers = {}
         for latch in self.blocks:
             for header in self.succ[latch]:
-                if header in dom[latch]:
+                if dom[latch] & (1 << (self.index[header] - 1)):
                     members = self.loops.setdefault(header, {header})
                     todo = [latch]
                     while todo:
@@ -350,10 +360,50 @@ class ControlFlow:
                             members.add(b)
                             todo.extend(pred[b])
 
+        # Prevent warp deadlocks when LLVM jump-threads a divergent branch
+        # across a loop header directly into an inner convergent block
+        # (creating a nested loop that traps non-zero lanes while lane 0 exits
+        # to the outer loop header). Merge such inner convergent headers into
+        # their enclosing loop so all lanes reconverge on every iteration.
+        conv_prefixes = (b'aurora_shuffle', b'aurora_ballot', b'aurora_any', b'aurora_all',
+                         b'llvm.amdgcn.wave.barrier', b'llvm.amdgcn.s.barrier',
+                         b'__ockl_wgred_', b'__ockl_wfany_', b'__ockl_wfall_',
+                         b'llvm.amdgcn.ballot.')
+        conv_blocks = set()
+        for b in self.blocks:
+            for v in self.instructions[b]:
+                if llvm.GetInstructionOpcode(v) == 45:
+                    callee = llvm.GetCalledValue(v)
+                    if callee and llvm.GetValueName(callee).startswith(conv_prefixes):
+                        conv_blocks.add(b)
+                        break
+        merged_any = True
+        while merged_any:
+            merged_any = False
+            for h_in in list(self.loops):
+                if h_in not in self.loops:
+                    continue
+                body_in = self.loops[h_in]
+                if not (body_in & conv_blocks):
+                    continue
+                enclosing = [h for h, bset in self.loops.items()
+                             if h != h_in and h_in in bset]
+                if not enclosing:
+                    continue
+                h_out = min(enclosing, key=lambda h: len(self.loops[h]))
+                outer_only = self.loops[h_out] - body_in
+                if len(outer_only) <= 64 and not (outer_only & conv_blocks):
+                    self.merged_headers.setdefault(h_out, set()).add(h_in)
+                    self.merged_headers[h_out].update(self.merged_headers.pop(h_in, ()))
+                    del self.loops[h_in]
+                    merged_any = True
+                    break
+
     def region(self, header):
         # Contract immediate children. Edges to this region's header or
         # outside it become outcomes, not dependencies in the scheduling DAG.
         members = self.loops[header] if header else set(self.blocks)
+        merged = self.merged_headers.get(header, set())
         nodes = {b: {b} for b in self.blocks if b in members}
         for h, body in sorted(self.loops.items(), key=lambda pair: -len(pair[1])):
             if h != header and h in nodes:
@@ -369,6 +419,8 @@ class ControlFlow:
             edges[b] = targets
             for s in targets:
                 if s in members and s != header:
+                    if s in merged and (self.dom[b] & (1 << (self.index[s] - 1))):
+                        continue  # backedge to merged inner header
                     if s not in nodes:
                         raise ValueError('irreducible loop entry')
                     deps[s].add(b)
@@ -487,6 +539,10 @@ def device_variable(cursor):
                for a in cursor.get_children())
 
 
+class NeedsPhysicalStorage(Exception):
+    """A logical pointer escaped into memory or integer arithmetic."""
+
+
 class Shader:
     def __init__(self, module, device_vars=None, *, bda=False, spill_dynamic=False, wg_limit=None):
         self.bda = bda
@@ -497,6 +553,11 @@ class Shader:
         self.dynamic_spill_active = False
         self.uses_scratch = False
         self.scratch_offset = 0
+        self.stack = False
+        self.first_frame = 0
+        self.helper_body = []
+        self.stack_objects = {}
+        self.stack_tables = {}
         self.wg_scratch_base = None
         self.dynamic_scratch_addr = None
         self.arg_bytes = 0
@@ -1212,7 +1273,39 @@ class Shader:
             return self.gep(v)
         raise ValueError('unsupported operand ' + describe(v))
 
+    def constant_table(self, v):
+        # A C++ function-local static array of pointers to string literals
+        # may lack LLVM's constant flag. Only materialize it privately when
+        # the table itself provably cannot escape or be written.
+        ty = llvm.GlobalGetValueType(v)
+        if (llvm.GetTypeKind(ty) != 11 or type_kind(llvm.GetElementType(ty)) != 'ptr'
+                or symbol_name(v) in self.device_vars or not llvm.GetInitializer(v)):
+            return False
+        todo = [v]
+        while todo:
+            for use in walk(llvm.GetFirstUse(todo.pop()), llvm.GetNextUse):
+                user = llvm.GetUser(use)
+                if not llvm.IsAInstruction(user):
+                    return False
+                op = llvm.GetInstructionOpcode(user)
+                if op == 29:
+                    todo.append(user)
+                elif op != 27:
+                    return False
+        entries = operands(llvm.GetInitializer(v))
+        if not entries:
+            return False
+        for ptr in entries:
+            while llvm.IsAConstantExpr(ptr) and llvm.GetConstOpcode(ptr) in (29, 60):
+                ptr = llvm.GetOperand(ptr, 0)
+            if not llvm.IsAGlobalVariable(ptr) or not llvm.IsGlobalConstant(ptr):
+                return False
+        self.stack_tables[v] = entries
+        return True
+
     def mutable(self, v):
+        if v in self.stack_tables:
+            return False
         # An initialized __constant__ variable is constant in LLVM, but the
         # host can still replace it between launches.
         if not llvm.GetInitializer(v):
@@ -1265,16 +1358,17 @@ class Shader:
                 for arg in operands(v):
                     visit(arg)
 
-        for b in self.cfg.blocks:
-            for v in self.cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
-                managed = self.managed_storage(v)
-                if managed and self.texture(managed):
-                    symbols[managed] = None
-                    continue
-                for arg in [managed] if managed else operands(v):
-                    visit(arg)
-            for _, v in self.cfg.copies[b]:
-                visit(v)
+        for cfg in self.graphs:
+            for b in cfg.blocks:
+                for v in cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
+                    managed = self.managed_storage(v)
+                    if managed and self.texture(managed):
+                        symbols[managed] = None
+                        continue
+                    for arg in [managed] if managed else operands(v):
+                        visit(arg)
+                for _, v in cfg.copies[b]:
+                    visit(v)
         return list(symbols)
 
     def pointer_cast(self, v, opcode):
@@ -1282,7 +1376,7 @@ class Shader:
         value = self.value(src)
         if opcode == 39:  # ptrtoint
             if not isinstance(value, Address) or value.space != PHYSICAL[0]:
-                raise ValueError('expected a device address for ptrtoint')
+                raise NeedsPhysicalStorage('expected a device address for ptrtoint')
             bits = self.op('Bitcast', value.offset, ty='%wide')
             return bits if kind(v) == 'i64' else self.cast_int(30, 'i64', kind(v), bits)
         if llvm.GetPointerAddressSpace(llvm.TypeOf(v)) not in (0, 1, 4):
@@ -1686,7 +1780,7 @@ class Shader:
                 raise ValueError('unsupported stored logical pointer')
             if data is not None:
                 if not isinstance(data, Address) or data.space != PHYSICAL[0]:
-                    raise ValueError('cannot store a logical pointer as a device address')
+                    raise NeedsPhysicalStorage('cannot store a logical pointer as a device address')
                 data = self.op('Bitcast', data.offset, ty='%wide')
             bits = self.memory(inst, address, llvm.Int64TypeInContext(llvm.GetModuleContext(self.module)),
                                data, align)
@@ -2191,9 +2285,34 @@ class Shader:
             result = self.op('Select', below, category, result)
         return self.op('INotEqual', self.op('BitwiseAnd', result, mask), self.const(0), ty='%bool')
 
+    def group_id(self, axis):
+        result = self.extract(self.op('Load', '%groupId', ty='%xyz'), axis)
+        return self.op('IAdd', result, self.origin[axis]) if self.stack else result
+
     def inline_assembly(self, v, callee):
         length = ct.c_size_t()
         text = ct.string_at(llvm.GetInlineAsmAsmString(callee, ct.byref(length)), length.value)
+        ptx = b''.join(text.split())
+        if ptx == b'mov.u32$0,%smid;' and kind(v) == 'i32' and llvm.GetNumOperands(v) == 1:
+            # Vulkan does not expose an SM number. Use a stable workgroup bucket.
+            return self.op('BitwiseAnd', self.group_id(0), self.const(127))
+        load = ptx == b'ld.acquire.gpu.global.u32$0,[$1];'
+        store = ptx == b'st.release.gpu.global.u32[$0],$1;'
+        if (load or store) and self.bda:
+            args = operands(v)[:-1]
+            if ((load and len(args) == 1 and kind(v) == 'i32') or
+                    (store and len(args) == 2 and kind(v) == 'void' and kind(args[1]) == 'i32')):
+                addr = self.value(args[0])
+                if kind(args[0]) == 'i64':
+                    addr = Address(*PHYSICAL, self.op('Bitcast', addr, ty='%ulong'))
+                if isinstance(addr, Address) and addr.space == PHYSICAL[0]:
+                    ptr = self.atomic_pointer(addr, False)
+                    scope = self.const(self.device_scope)
+                    order = self.semantics(4 if load else 5, addr.space)
+                    if load:
+                        return self.op('AtomicLoad', ptr, scope, order)
+                    self.body.append(f'OpAtomicStore {ptr} {scope} {order} {self.value(args[1])}')
+                    return
         if text.strip() == b'v_dot2_f32_f16 $0, $1, $2, $0' and kind(v) == 'float':
             a, b, c, _ = operands(v)
             x, y = [self.op('ExtInst', '%glsl', 'UnpackHalf2x16', self.value(t), ty='%fpair')
@@ -2249,7 +2368,8 @@ class Shader:
             # including when the counter is in a nested delay loop.
             if not self.counter:
                 self.counter = True
-                self.declarations.extend(['%ticksPtr = OpTypePointer Function %wide',
+                storage = 'Private' if len(self.graphs) > 1 else 'Function'
+                self.declarations.extend([f'%ticksPtr = OpTypePointer {storage} %wide',
                                           '%zeroTicks = OpConstantNull %wide'])
             old = self.op('Load', '%ticks', 'Volatile', ty='%wide')
             step = self.pair(self.const(100), self.const(0))
@@ -2264,16 +2384,38 @@ class Shader:
             return self.const(0)
         if name == 'llvm.amdgcn.implicitarg.ptr':
             return 'implicit'
+        if name.startswith('__aurora_trampoline_'):
+            ok = self.op('FunctionCall', '%trampoline', self.value(args[0]), self.value(args[1]),
+                         *self.captures, ty='%bool')
+            valid, overflow = self.fresh(), self.fresh()
+            self.body.extend([f'OpSelectionMerge {valid} None', f'OpBranchConditional {ok} {valid} {overflow}'])
+            self.label(overflow)
+            self.body.append('OpReturn')
+            self.label(valid)
+            return
+        if name == '__aurora_stack_base':
+            return self.stack_base
+        if name == '__aurora_stack_size':
+            return self.stack_size
+        if name == 'llvm.amdgcn.wave.barrier':
+            self.subgroup_ops |= 1
+            self.body.append(f'OpControlBarrier {self.const(3)} {self.const(3)} {self.const(0x148)}')
+            return
         if name == 'llvm.amdgcn.s.barrier':
             # AcquireRelease | WorkgroupMemory | UniformMemory, Workgroup scope.
             self.body.append(f'OpControlBarrier {self.const(2)} {self.const(2)} {self.const(0x148)}')
             return
         for intrinsic, var in [('workitem', '%localId'), ('workgroup', '%groupId')]:
             if name in [f'llvm.amdgcn.{intrinsic}.id.{axis}' for axis in 'xyz']:
-                return self.extract(self.op('Load', var, ty='%xyz'), 'xyz'.index(name[-1]))
+                axis = 'xyz'.index(name[-1])
+                if intrinsic == 'workgroup':
+                    return self.group_id(axis)
+                return self.extract(self.op('Load', var, ty='%xyz'), axis)
         if name == '__ockl_get_num_groups':
             axis = llvm.GetOperand(v, 0)
             if llvm.IsAConstantInt(axis):
+                if self.stack:
+                    return self.pair(self.grid[llvm.ConstIntGetZExtValue(axis)], self.const(0))
                 groups = self.op('Load', '%groups', ty='%xyz')
                 return self.pair(self.extract(groups, llvm.ConstIntGetZExtValue(axis)), self.const(0))
         if name in ('llvm.amdgcn.sdot4', 'llvm.amdgcn.udot4'):
@@ -2792,6 +2934,8 @@ class Shader:
         self.needs_double |= ty == 'double' or any(kind(x) == 'double' for x in args)
         self.needs_half |= ty == 'half' or any(kind(x) == 'half' for x in args)
         if opcode == 26:
+            if v in self.stack_objects:
+                return self.values[v]
             if v not in self.cfg.instructions[self.cfg.blocks[0]]:
                 raise ValueError('private allocation outside the entry block')
             if not llvm.IsAConstantInt(args[0]) or llvm.ConstIntGetZExtValue(args[0]) != 1:
@@ -3001,18 +3145,28 @@ class Shader:
                 return
             seen.add(v)
             if llvm.IsAGlobalVariable(v):
-                if llvm.GetPointerAddressSpace(llvm.TypeOf(v)) == 3:
+                space = llvm.GetPointerAddressSpace(llvm.TypeOf(v))
+                if space == 3:
                     found[v] = None
+                elif self.stack and space in (1, 4):
+                    if self.constant_table(v):
+                        self.stack_objects[v] = (8 * len(self.stack_tables[v]), None)
+                        for ptr in self.stack_tables[v]:
+                            visit(ptr)
+                    elif not self.mutable(v):
+                        data = self.constant_bytes(llvm.GetInitializer(v))
+                        self.stack_objects[v] = (len(data), data)
             elif llvm.IsAConstantExpr(v) or llvm.IsAConstantVector(v):
                 for arg in operands(v):
                     visit(arg)
 
-        for b in self.cfg.blocks:
-            for v in self.cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
-                for arg in operands(v):
-                    visit(arg)
-            for _, v in self.cfg.copies[b]:
-                visit(v)
+        for cfg in self.graphs:
+            for b in cfg.blocks:
+                for v in cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
+                    for arg in operands(v):
+                        visit(arg)
+                for _, v in cfg.copies[b]:
+                    visit(v)
 
         static_vars = []
         has_dynamic = False
@@ -3038,6 +3192,9 @@ class Shader:
                 wmma_reserve = 8192
         budget = max(0, self.wg_limit - 64 - wmma_reserve)
         total_static = sum(sz for sz, _, _ in static_vars)
+        # Shared pointers crossing a call need a physical representation.
+        if self.stack:
+            budget = 0
         if total_static > budget:
             used = 0
             spill_offset = 0
@@ -3050,10 +3207,45 @@ class Shader:
                     spill_offset += sz
             self.static_spill_bytes = (spill_offset + 15) & -16
 
-        if self.spill_dynamic and has_dynamic:
+        if (self.stack or self.spill_dynamic) and has_dynamic:
             self.dynamic = True
             self.dynamic_spill_active = True
-        self.uses_scratch = bool(self.static_spill_bytes or self.dynamic_spill_active)
+        self.uses_scratch = bool(self.static_spill_bytes or self.dynamic_spill_active or self.stack)
+
+    def stack_prefix(self):
+        # Constant strings and escaped private objects need stable 64-bit
+        # addresses, including when selected by a PHI or passed by reference.
+        size = 0
+        offsets = {}
+        for v, (length, _) in self.stack_objects.items():
+            alignment = max(4, llvm.GetAlignment(v))
+            if alignment > 256:
+                raise ValueError('unsupported private object alignment')
+            size = (size + alignment - 1) & -alignment
+            offsets[v] = size
+            size += length
+        size = (size + 255) & -256
+        if size + self.first_frame >= 1 << 31:
+            raise ValueError('private storage exceeds device stack address range')
+        valid = self.op('UGreaterThanEqual', self.stack_size, self.const(size + self.first_frame), ty='%bool')
+        ok, overflow = self.fresh(), self.fresh()
+        self.body.extend([f'OpSelectionMerge {ok} None', f'OpBranchConditional {valid} {ok} {overflow}'])
+        self.label(overflow)
+        self.body.append('OpReturn')
+        self.label(ok)
+        for v, (_, data) in self.stack_objects.items():
+            base = self.advance(self.stack_base, offsets[v])
+            self.values[v] = base
+            if data:
+                for i, (word,) in enumerate(struct.iter_unpack('<I', data + bytes(-len(data) % 4))):
+                    ptr = self.physical_pointer(self.advance(base, 4 * i).offset, '%u')
+                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned 4')
+        for v, entries in self.stack_tables.items():
+            for i, item in enumerate(entries):
+                ptr = self.physical_pointer(self.advance(self.values[v], 8 * i).offset, '%ulong')
+                self.body.append(f'OpStore {ptr} {self.value(item).offset} Aligned 8')
+        self.stack_base = self.advance(self.stack_base, size)
+        self.stack_size = self.op('ISub', self.stack_size, self.const(size))
 
     def bda_arguments(self, fn, args):
         symbols = self.find_symbols()
@@ -3063,9 +3255,13 @@ class Shader:
             self.symbol_offsets.append(end)
             self.symbols.append(self.symbol(v))
             end += 8
+        byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
         if self.uses_scratch:
+            if self.stack and any(llvm.GetEnumAttributeAtIndex(fn, i + 1, byref) for i in range(len(args))):
+                # A byref kernel parameter can escape into a recursive frame.
+                end = max(end, MAX_PUSH_BYTES)
             self.scratch_offset = (end + 7) & -8
-            end = self.scratch_offset + 12
+            end = self.scratch_offset + (40 if self.stack else 12)
         self.arg_bytes = (end + 3) & -4
         if not self.arg_bytes:
             return
@@ -3107,7 +3303,6 @@ class Shader:
                 return self.op('Load', ptr, 'Aligned 4', ty='%u')
             return self.push_word(offset // 4)
 
-        byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
         for i, arg in enumerate(args):
             param = llvm.GetParam(fn, i)
             attr = llvm.GetEnumAttributeAtIndex(fn, i + 1, byref)
@@ -3144,6 +3339,22 @@ class Shader:
             stride64 = self.op('UConvert', scratch_stride, ty='%ulong')
             self.wg_scratch_base = self.op('IAdd', scratch_base,
                                            self.op('IMul', wg, stride64, ty='%ulong'), ty='%ulong')
+            if self.stack:
+                # StackArguments in internal.hpp. The shared spill is the
+                # prefix, followed by one contiguous stack per local index.
+                self.stack_size = word_at(self.scratch_offset + 12)
+                self.grid = [word_at(self.scratch_offset + 16 + 4 * i) for i in range(3)]
+                self.origin = [word_at(self.scratch_offset + 28 + 4 * i) for i in range(3)]
+                local = self.op('Load', '%localId', ty='%xyz')
+                x, y, z = (self.extract(local, i) for i in range(3))
+                yz = self.op('IAdd', y, self.op('IMul', '%sy', z))
+                index = self.op('IAdd', x, self.op('IMul', '%sx', yz))
+                count = self.op('IMul', self.op('IMul', '%sx', '%sy'), '%sz')
+                distance = self.op('IMul', self.op('ISub', count, index), self.stack_size)
+                start = self.op('UConvert', self.op('ISub', scratch_stride, distance), ty='%ulong')
+                self.stack_base = Address(*PHYSICAL, self.op('IAdd', self.wg_scratch_base, start, ty='%ulong'))
+                if self.stack_objects or self.first_frame:
+                    self.stack_prefix()
             # Populate all spilled global addresses in the entry block so they dominate every use.
             for v, off in self.spilled_shared.items():
                 ptr = (self.op('IAdd', self.wg_scratch_base, self.const64(off), ty='%ulong')
@@ -3361,21 +3572,31 @@ class Shader:
         before = self.current
         self.body.append(f'OpBranch {entry}')
         self.label(entry)
+        merged = sorted(self.cfg.merged_headers.get(header, ()), key=self.cfg.index.get)
+        t_pos = t_id = None
+        if merged:
+            t_pos = len(self.body)
+            t_id = self.fresh()
+            self.body.append(None)
         # Reserve the header phis until the backedge values are available.
         phis = {}
-        for v in self.cfg.phis[header]:
-            initial = self.incoming[v]
-            if kind(v) == 'ptr':
-                if not isinstance(initial, (Address, Choice)):
-                    raise ValueError('unsupported implicit pointer phi')
-            leaves = self.leaves(llvm.TypeOf(v), initial)
-            ids = [self.fresh() for _ in leaves]
-            phis[v] = (len(self.body), leaves, ids)
-            self.body.extend([None] * len(leaves))
-            self.incoming[v] = self.rebuild(initial, ids)
-        self.body.extend([f'OpLoopMerge {exit_block} {latch} None', f'OpBranch {body}'])
+        for h in [header, *merged]:
+            for v in self.cfg.phis[h]:
+                initial = self.incoming[v] if h == header else self.value(llvm.GetUndef(llvm.TypeOf(v)))
+                if kind(v) == 'ptr':
+                    if not isinstance(initial, (Address, Choice)):
+                        raise ValueError('unsupported implicit pointer phi')
+                leaves = self.leaves(llvm.TypeOf(v), initial)
+                ids = [self.fresh() for _ in leaves]
+                phis[v] = (len(self.body), leaves, ids)
+                self.body.extend([None] * len(leaves))
+                self.incoming[v] = self.rebuild(initial, ids)
+        loop_ctrl = 'DontUnroll' if self.stack else 'None'
+        self.body.extend([f'OpLoopMerge {exit_block} {latch} {loop_ctrl}', f'OpBranch {body}'])
         self.label(body)
-        target = self.region(header)
+        target = self.region(header, init_target=t_id)
+        if merged:
+            self.body[t_pos] = f'{t_id} = OpPhi %u {self.const(self.cfg.index[header])} {before} {target} {latch}'
         for v, (pos, leaves, ids) in phis.items():
             back = self.incoming.pop(v)
             if kind(v) == 'ptr' and not isinstance(back, (Address, Choice)):
@@ -3384,18 +3605,26 @@ class Shader:
                     zip(leaves, ids, self.leaves(llvm.TypeOf(v), back))):
                 self.body[pos + i] = f'{dst} = OpPhi {ty} {first} {before} {last} {latch}'
         again = self.op('IEqual', target, self.const(self.cfg.index[header]), ty='%bool')
+        for h in merged:
+            again = self.op('LogicalOr', again,
+                            self.op('IEqual', target, self.const(self.cfg.index[h]), ty='%bool'),
+                            ty='%bool')
         self.body.append(f'OpBranchConditional {again} {latch} {exit_block}')
         self.label(latch)
         self.body.append(f'OpBranch {entry}')
         self.label(exit_block)
         return target
 
-    def region(self, header):
+    def region(self, header, init_target=None):
         # At each point 'pending' contains all possible next blocks. Only
         # guard a node when some path can skip it. All lanes reconverge at
         # each guard merge, including before a postdominating barrier.
-        pending = {header or self.cfg.blocks[0]}
-        target = None
+        if init_target is not None:
+            pending = {header, *self.cfg.merged_headers.get(header, ())}
+            target = init_target
+        else:
+            pending = {header or self.cfg.blocks[0]}
+            target = None
         for b, members, exits in self.cfg.region(header):
             guarded = len(pending) > 1
             if guarded:
@@ -3437,7 +3666,61 @@ class Shader:
         return target
 
     def function(self, fn, args, *, native=False):
+        attr = llvm.GetStringAttributeAtIndex(fn, -1, b'aurora-stack', 12)
+        self.stack = bool(attr)
+        trampoline = None
+        if attr:
+            length = U()
+            value = llvm.GetStringAttributeValue(attr, ct.byref(length))
+            self.first_frame = int(ct.string_at(value, length.value))
+            trampoline = llvm.GetNamedFunction(self.module, b'__aurora_trampoline_' + llvm.GetValueName(fn))
+        if not self.stack and self.bda and platform.machine().lower() in ('aarch64', 'arm64'):
+            # Work around a Mesa Borealis (Apple G17C AGX3) backend optimizer
+            # miscompilation of scratch-backed Private/Function arrays (where
+            # word 0 of scratch reads back 0 under 32-bit bitfield RMW). Route
+            # kernels with large entry-block private allocations (>= 64 B) onto
+            # the BDA stack, which uses native byte-addressed device loads/stores.
+            entry_bb = llvm.GetFirstBasicBlock(fn)
+            if entry_bb:
+                alloc_bytes = 0
+                for v in walk(llvm.GetFirstInstruction(entry_bb), llvm.GetNextInstruction):
+                    if llvm.GetInstructionOpcode(v) == 26:
+                        count = llvm.GetOperand(v, 0)
+                        if llvm.IsAConstantInt(count):
+                            alloc_bytes += (llvm.ABISizeOfType(self.layout, llvm.GetAllocatedType(v))
+                                            * llvm.ConstIntGetZExtValue(count))
+                if alloc_bytes >= 64:
+                    self.stack = True
+        try:
+            self.emit_function(fn, args, native, trampoline)
+        except NeedsPhysicalStorage as exc:
+            if not self.bda or self.stack:
+                raise ValueError(str(exc)) from exc
+            # Keep existing kernels byte-identical. Only a failed translation
+            # can opt an otherwise call-free kernel into physical storage.
+            self.__init__(self.module, self.device_vars, bda=True, spill_dynamic=self.spill_dynamic,
+                          wg_limit=self.wg_limit)
+            self.stack = True
+            try:
+                self.emit_function(fn, args, native, False)
+            except NeedsPhysicalStorage as retry:
+                raise ValueError(str(retry)) from retry
+
+    def emit_function(self, fn, args, native, trampoline):
+        if self.stack and not self.bda:
+            raise ValueError('recursive device functions require buffer device addresses')
         self.cfg = ControlFlow(fn)
+        self.graphs = [self.cfg]
+        if trampoline:
+            self.graphs.append(ControlFlow(trampoline, True))
+        if self.stack:
+            for v in self.cfg.instructions[self.cfg.blocks[0]]:
+                if llvm.GetInstructionOpcode(v) == 26:
+                    count = llvm.GetOperand(v, 0)
+                    if not llvm.IsAConstantInt(count):
+                        raise ValueError('variable-sized private allocation')
+                    size = llvm.ABISizeOfType(self.layout, llvm.GetAllocatedType(v))
+                    self.stack_objects[v] = (size * llvm.ConstIntGetZExtValue(count), None)
         if native and os.environ.get('AURORA_HIP_WMMA') == '1' and any(
                 llvm.GetInstructionOpcode(v) == 45 and
                 llvm.GetValueName(llvm.GetCalledValue(v)).startswith(b'llvm.amdgcn.wmma.')
@@ -3485,11 +3768,64 @@ class Shader:
         self.plan_shared_spill(fn)
         self.label(self.fresh())
         self.arguments(fn, args)
+        if trampoline:
+            self.emit_trampoline(trampoline)
         if self.region(None) is not None:
             self.body.append('OpReturn')
 
+        if self.stack:
+            self.subgroup_ops |= 1 << 31  # StackArguments tail, also preserved by v9.
         if self.counter:
-            self.body.insert(1, '%ticks = OpVariable %ticksPtr Function %zeroTicks')
+            if trampoline:
+                # The logical clock is shared across calls by this invocation.
+                self.declarations.append('%ticks = OpVariable %ticksPtr Private %zeroTicks')
+            else:
+                self.body.insert(1, '%ticks = OpVariable %ticksPtr Function %zeroTicks')
+
+    def emit_trampoline(self, fn):
+        # Function-local SSA ids cannot cross an OpFunction boundary. Pass
+        # the stack and any referenced physical addresses as scalar values.
+        from hip_spv_recursion import dispatch_shader
+        entry, current, values = self.body, self.current, self.values
+        stack, limit, grid, origin = self.stack_base, self.stack_size, self.grid, self.origin
+        dynamic = self.dynamic_scratch_addr
+        self.cfg = self.graphs[1]
+        self.body, self.values = [], {}
+        self.captures = []
+        params = []
+        types = []
+
+        def parameter(ty, value=None):
+            if value is not None:
+                self.captures.append(value)
+            name = self.fresh()
+            types.append(ty)
+            params.append(f'{name} = OpFunctionParameter {ty}')
+            return name
+
+        def address(value):
+            return Address(*PHYSICAL, parameter('%ulong', value.offset))
+
+        self.values[llvm.GetParam(fn, 0)] = parameter('%u')
+        self.values[llvm.GetParam(fn, 1)] = parameter('%u')
+        self.stack_base = address(stack)
+        self.stack_size = parameter('%u', limit)
+        self.grid = [parameter('%u', v) for v in grid]
+        self.origin = [parameter('%u', v) for v in origin]
+        if dynamic:
+            self.dynamic_scratch_addr = address(dynamic)
+        for v, value in values.items():
+            if llvm.IsAGlobalVariable(v) and isinstance(value, Address):
+                self.values[v] = address(value)
+        self.label(self.fresh())
+        dispatch_shader(self, llvm)
+        self.declarations.append('%trampolineType = OpTypeFunction %bool ' + ' '.join(types))
+        self.helper_body = ['%trampoline = OpFunction %bool DontInline %trampolineType',
+                            *params, *self.body, 'OpFunctionEnd']
+        self.cfg = self.graphs[0]
+        self.body, self.current, self.values = entry, current, values
+        self.stack_base, self.stack_size, self.grid, self.origin = stack, limit, grid, origin
+        self.dynamic_scratch_addr = dynamic
 
     def assembly(self):
         subgroup = ''
@@ -3501,7 +3837,7 @@ class Shader:
             decorations.append('OpDecorate %localIndex BuiltIn LocalInvocationIndex')
             declarations.extend(['%indexPtr = OpTypePointer Input %u',
                                  '%localIndex = OpVariable %indexPtr Input'])
-        if self.subgroup_ops:
+        if self.subgroup_ops & 0xffff:
             subgroup = 'OpCapability GroupNonUniform\n'
             declarations.append('%sgPtr = OpTypePointer Input %u')
             if self.native_widths:
@@ -3631,24 +3967,36 @@ OpDecorate %sz SpecId 2
 %PrivateWord = OpTypePointer Private %u
 %PushConstantWord = OpTypePointer PushConstant %u
 {chr(10).join(declarations)}
+{chr(10).join(self.helper_body)}
 %main = OpFunction %void None %fn
 {chr(10).join(self.body)}
 OpFunctionEnd
 """
 
     @staticmethod
-    def compile_asm(data, bda):
+    def compile_asm(data, bda, *, binary=False, stack=False):
         target = 'vulkan1.2' if bda else 'vulkan1.1'
-        for cmd in (['spirv-as', '--target-env', target, '-o', '-'],
-                    ['spirv-opt', '--target-env=' + target, '-O', '-', '-o', '-']):
+        commands = [['spirv-as', '--target-env', target, '-o', '-']]
+        # Full SPIRV-Tools optimization is prohibitively expensive on
+        # multi-million-instruction state machines. LLVM already optimized
+        # each arm. Always validate the final binary on both paths.
+        if not stack or len(data) < 4 << 20:
+            commands.append(['spirv-opt', '--target-env=' + target, '-O', '-', '-o', '-'])
+        else:
+            # Lightweight CFG cleanup takes ~3s on large stack shaders and cuts
+            # downstream NIR/AGX compile time by >2x.
+            commands.append(['spirv-opt', '--target-env=' + target,
+                             '--eliminate-dead-code-aggressive', '--merge-blocks',
+                             '--eliminate-dead-branches', '-', '-o', '-'])
+        for cmd in commands:
             data = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, check=True).stdout
         validator = os.environ.get('AURORA_HIP_SPIRV_VAL', 'spirv-val')
         for env in (('vulkan1.2',) if bda else ('vulkan1.1', 'vulkan1.2')):
             subprocess.run([validator, '--target-env', env, '-'], input=data, check=True)
-        return [w for w, in struct.iter_unpack('<I', data)]
+        return data if binary else [w for w, in struct.iter_unpack('<I', data)]
 
     def compile(self):
-        return Shader.compile_asm(self.assembly().encode(), self.bda)
+        return Shader.compile_asm(self.assembly().encode(), self.bda, stack=self.stack)
 
 
 LAUNCH_TYPES = ['dim3', 'dim3', 'size_t', 'hipStream_t']
@@ -3886,7 +4234,7 @@ def launch_wrapper(cursor, name, args, words, info, header, specialization):
     host = f"""{declaration}{array} constexpr uint32_t {code}[] = {{
 {data}
 }};
-{prefix}{linkage}hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
+{table}{prefix}{linkage}hipError_t {name}(dim3 hipvk_grid, dim3 hipvk_block,
     size_t hipvk_shared, hipStream_t hipvk_stream{params}) {{
 {chr(10).join(setup)}
 {call}
@@ -3895,7 +4243,7 @@ def launch_wrapper(cursor, name, args, words, info, header, specialization):
         return host
     types = ', '.join(LAUNCH_TYPES + [a.type_name for a in args])
     return host + f"""
-{table}{array} aurora::KernelRegistration hip_spv_registration_{tag}{{
+{array} aurora::KernelRegistration hip_spv_registration_{tag}{{
     reinterpret_cast<const void*>(static_cast<hipError_t (*)({types})>(&{name})),
     {{{code}, sizeof({code}), "{layout}", {info.static_bytes}, {dynamic}, {half},
       {info.max_threads}u, {info.half_mask}u, {info.subgroup_ops}u, {info.min_warp_size}u,
@@ -4005,13 +4353,20 @@ def wrapper(module, cursor, name, header=False, specialization=False, *, emit_ke
     spill_words = ()
     spill_arg_bytes = spill_scratch_offset = 0
     spill_indirect = False
-    if bda and shader.dynamic and wg_shared_limit() < 65536:
+    if bda and shader.dynamic and not shader.stack and wg_shared_limit() < 65536:
         spill_shader = Shader(module, device_variables(tu), bda=True, spill_dynamic=True)
         spill_shader.function(fn, args)
         spill_words = tuple(spill_shader.compile())
         spill_arg_bytes = spill_shader.arg_bytes
         spill_scratch_offset = spill_shader.scratch_offset
         spill_indirect = spill_shader.arg_bytes > MAX_PUSH_BYTES
+    if shader.stack and shader.static_spill_bytes and emit_kernel is not launch_wrapper:
+        # The v9 text format lacks the native bundle's shared spill metadata.
+        # Reserve the prefix in units of 512 bytes, rounding up only for v9.
+        units = (shader.static_spill_bytes + 511) // 512
+        if units > 255:
+            raise ValueError('shared spill exceeds v9 stack encoding')
+        shader.subgroup_ops |= units << 8
     info = KernelInfo(static_bytes, shader.dynamic,
                       shader.half_mask, shader.needs_half,
                       shader.subgroup_ops, shader.min_warp, 0, 0, max_threads,
@@ -4304,10 +4659,78 @@ def native_library_call(name):
 
 
 def inline_options(text):
-    # Shaders have a single function, so noinline helpers must go too.
+    # Inline ordinary helpers before lowering the recursive call graph.
     names = re.findall(r'^define (?![^\n]*amdgpu_kernel)[^\n]*?@([\w.]+)\(', text, re.M)
-    return [option for name in names if name not in DISCARDED for option in
+    # Forcing the inliner through a mutually recursive graph can duplicate
+    # huge parsers at every call site. Leave cycles and their callers for
+    # the trampoline. Every helper reachable by a call-free kernel is still
+    # eligible for exactly the original forceattrs pipeline.
+    noinline_names = []
+    if names:
+        defined = set(names)
+        kernels = set(re.findall(r'^define [^\n]*amdgpu_kernel[^\n]*?@([-\w.]+)\(', text, re.M))
+        deps = TopologicalSorter()
+        callers = {}
+        callees = {}
+        call_counts = {}
+        fn_lines = {}
+        cooperative = set()
+        for match in re.finditer(r'^define [^\n]*?@([-\w.]+)\([^\n]*\{\n(.*?)^}', text, re.M | re.S):
+            fname, body = match[1], match[2]
+            calls = re.findall(r'\bcall [^\n]*?@([-\w.]+)\(', body)
+            helper_calls = [c for c in calls if c in defined]
+            callees[fname] = set(helper_calls)
+            for callee in helper_calls:
+                call_counts[callee] = call_counts.get(callee, 0) + 1
+                callers.setdefault(callee, set()).add(fname)
+            if fname in defined:
+                fn_lines[fname] = body.count('\n')
+                deps.add(fname, *callees[fname])
+                if (any(n.startswith(('aurora_shuffle', 'aurora_ballot', 'llvm.amdgcn.s.barrier',
+                                      'llvm.amdgcn.wave.barrier', '__ockl_wgred_')) for n in calls)
+                        or 'fence syncscope("wavefront")' in body):
+                    cooperative.add(fname)
+        try:
+            deps.prepare()
+        except CycleError:
+            acyclic = set()
+            while deps.is_active():
+                ready = deps.get_ready()
+                acyclic.update(ready)
+                deps.done(*ready)
+            # A nonrecursive wrapper can call a recursive parser between
+            # two collectives. Inline the whole path back to the kernel.
+            todo = list(cooperative)
+            while todo:
+                name = todo.pop()
+                for parent in callers.get(name, set()) - cooperative:
+                    if parent in defined:
+                        cooperative.add(parent)
+                        todo.append(parent)
+            # Helpers reachable from call-free (non-recursive) kernels must still
+            # be force-inlined so those kernels remain trampoline-free.
+            nonrec_needed = set()
+            for k in kernels:
+                reach = set()
+                todo = list(callees.get(k, ()))
+                while todo:
+                    u = todo.pop()
+                    if u not in reach:
+                        reach.add(u)
+                        todo.extend(callees.get(u, ()))
+                if reach <= acyclic:
+                    nonrec_needed.update(reach)
+            # In modules with recursive trampolines, keep large multi-caller
+            # non-cooperative acyclic helpers out-of-line so they live once in
+            # the trampoline instead of being duplicated 10x-60x by alwaysinline.
+            kept_out = {n for n in acyclic if n not in cooperative and n not in nonrec_needed
+                        and fn_lines.get(n, 0) > 60 and call_counts.get(n, 0) >= 2}
+            noinline_names = [n for n in names if n in kept_out and n not in DISCARDED]
+            names = [n for n in names if (n in acyclic or n in cooperative) and n not in kept_out]
+    opts = [option for name in names if name not in DISCARDED for option in
             (f'-force-remove-attribute={name}:noinline', f'-force-attribute={name}:alwaysinline')]
+    opts.extend(f'-force-attribute={name}:noinline' for name in noinline_names)
+    return opts
 
 
 def link_library(bitcode, flags, directory):
@@ -4396,7 +4819,7 @@ def prepare_native_kernel(module, fn):
     asm = shader.assembly().encode()
     spill_asm = None
     spill_arg_bytes = spill_scratch_offset = spill_indirect = 0
-    if shader.dynamic and (wg_shared_limit() < 65536 or shader.wmma):
+    if shader.dynamic and not shader.stack and (wg_shared_limit() < 65536 or shader.wmma):
         spill_shader = Shader(module, bda=True, spill_dynamic=True)
         spill_shader.function(fn, args, native=True)
         spill_asm = spill_shader.assembly().encode()
@@ -4430,20 +4853,20 @@ def assemble_native_kernel(meta):
      static_spill_bytes, scratch_offset, spill_arg_bytes, spill_scratch_offset,
      spill_indirect, asm, spill_asm) = meta
     try:
-        words = Shader.compile_asm(asm, True)
-        spill_words = Shader.compile_asm(spill_asm, True) if spill_asm is not None else []
+        stack = bool(subgroup_ops & (1 << 31))
+        code = Shader.compile_asm(asm, True, binary=True, stack=stack)
+        tail = Shader.compile_asm(spill_asm, True, binary=True, stack=stack) if spill_asm is not None else b''
     except (ValueError, subprocess.CalledProcessError) as exc:
         raise ValueError(f'{raw_name}: {exc}') from exc
-    fields = [len(name), len(words), shared_bytes,
+    fields = [len(name), len(code) // 4, shared_bytes,
               dynamic, needs_half, threads, subgroup_ops, min_warp,
               indirect, arg_bytes, needs_double, atomics64, len(args), len(patches),
-              static_spill_bytes, scratch_offset, len(spill_words),
+              static_spill_bytes, scratch_offset, len(tail) // 4,
               spill_arg_bytes, spill_scratch_offset, spill_indirect]
     for arg in args:
         fields.extend((arg.offset, arg.size, arg.pointer))
     fields.extend(patches)
-    tail = struct.pack(f'<{len(spill_words)}I', *spill_words) if spill_words else b''
-    return struct.pack(f'<{len(fields)}I', *fields) + name + struct.pack(f'<{len(words)}I', *words) + tail
+    return struct.pack(f'<{len(fields)}I', *fields) + name + code + tail
 
 
 def native_bundle(tu, path, module, header_dir):
@@ -4464,6 +4887,46 @@ def native_bundle(tu, path, module, header_dir):
     else:
         records = [assemble_native_kernel(m) for m in prepared]
     return b'AUR2' + struct.pack('<I', len(records)) + b''.join(records)
+
+
+def device_bitcode(path, flags, tmp):
+    # Let Clang identify real asm constraint tokens, including in headers.
+    # An overlay preserves include lookup, source positions and the host file.
+    def compile_device():
+        return subprocess.run(['clang++', *flags, '-fno-vectorize', '-fno-slp-vectorize',
+                               '-emit-llvm', '-c', path, '-o', '-'], capture_output=True)
+
+    result = compile_device()
+    if result.returncode and b"invalid input constraint 'l'" in result.stderr:
+        sources = {}
+        for name, line, column in re.findall(
+                rb"^(.+?):(\d+):(\d+): error: invalid input constraint 'l'", result.stderr, re.M):
+            source = Path(os.fsdecode(name)).absolute()
+            if not source.is_file():
+                continue
+            if source not in sources:
+                sources[source] = source.read_bytes().splitlines(keepends=True)
+            lines = sources[source]
+            row, col = int(line) - 1, int(column) - 1
+            if not 0 <= row < len(lines) or lines[row][col:col + 3] != b'"l"':
+                continue
+            prefix = b''.join(lines[row][:col].split())
+            if re.search(rb'asm(?:volatile)?\("(?:ld\.acquire\.gpu\.global\.u32%0,\[%1\];":"=r"\(\w+\):'
+                         rb'|st\.release\.gpu\.global\.u32\[%0\],%1;"::)$', prefix):
+                lines[row] = lines[row][:col] + b'"r"' + lines[row][col + 3:]
+        roots = []
+        for source, lines in sources.items():
+            replacement = tmp / f'ptx-{len(roots)}'
+            replacement.write_bytes(b''.join(lines))
+            roots.append({'type': 'file', 'name': str(source), 'external-contents': str(replacement)})
+        if roots:
+            overlay = tmp / 'ptx.json'
+            overlay.write_text(json.dumps({'version': 0, 'use-external-names': False, 'roots': roots}))
+            flags.extend(['-ivfsoverlay', str(overlay)])
+            result = compile_device()
+    sys.stderr.buffer.write(result.stderr)
+    result.check_returncode()
+    return result.stdout
 
 
 def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no_bda=False):
@@ -4522,8 +4985,7 @@ def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no
                     dest.symlink_to(SDK / name)
             flags.extend(['-I', str(overrides), '-I', str(headers), '-include', str(shim)])
         flags.extend(clang_args)
-        bc = subprocess.check_output(['clang++', *flags, '-fno-vectorize',
-                                      '-fno-slp-vectorize', '-emit-llvm', '-c', path, '-o', '-'])
+        bc = device_bitcode(path, flags, Path(tmp))
         bc, linked = link_library(bc, library_flags, Path(tmp))
         # Scalarize arithmetic left by SROA, but preserve vector memory
         # operations until we know the storage class and usable alignment.
@@ -4553,6 +5015,19 @@ def translate(path, clang_args=(), header_dir=None, *, emit_module=host_code, no
     try:
         if llvm.ParseBitcodeInContext2(context, buf, ct.byref(module)):
             raise ValueError('LLVM could not read device bitcode')
+        if any(not llvm.IsDeclaration(fn) and llvm.GetFunctionCallConv(fn) != 91 and
+               llvm.GetFirstUse(fn) for fn in walk(llvm.GetFirstFunction(module), llvm.GetNextFunction)):
+            from hip_spv_recursion import lower
+            updated = lower(llvm, module)
+            if updated:
+                llvm.DisposeModule(module)
+                llvm.DisposeMemoryBuffer(buf)
+                llvm.ContextDispose(context)
+                context = llvm.ContextCreate()
+                module = P()
+                buf = llvm.CreateMemoryBufferWithMemoryRangeCopy(updated, len(updated), b'stack')
+                if llvm.ParseBitcodeInContext2(context, buf, ct.byref(module)):
+                    raise ValueError('LLVM could not read lowered device bitcode')
         if tu:
             tu.aurora_bda = not no_bda and os.environ.get('AURORA_HIP_DISABLE_BDA') != '1'
         return emit_module(tu, path, module, header_dir)
