@@ -38,13 +38,19 @@ exact commands and full methodology.
 | `1B` LLM pretraining | BF16, `B=8, S=1024` | **4,049 tok/s** (`27.93 TF/s`) | **46.55% MFU** |
 | `7B` LoRA fine-tuning | BF16, `B=4, S=2048`, `151,936` vocab | **962.1 tok/s** (`27.87 TF/s`) | **46.45% MFU** (`45.58 GiB`) |
 | `32B` LoRA fine-tuning | BF16, `30.88B`, `B=1, S=2048`, ckpt | **164.2 tok/s** (`21.12 TF/s`) | **35.20% MFU / ~53% HFU** (`60.72 GiB`) |
+| `32B` QLoRA NF4 fine-tuning | BF16 + NF4 (`bs=64`), `B=1, S=2048`, `AdamW8bit` | **160.8 tok/s** (`20.70 TF/s`) | **34.50% MFU** (**20.82 GiB**, **2.92×** less VRAM!) |
+| **`70B` QLoRA NF4 (`Llama-3-70B`)** | BF16 + NF4 (`bs=64`), `70.55B`, `B=1, S=1024`, `AdamW8bit` | **78.9 tok/s** (`22.66 TF/s`) | **37.77% MFU / ~57% HFU** (**42.58 GiB** peak!) |
 | Real HF `Qwen3-7B` + `peft` LoRA | BF16, `patch_hf(model)`, `B=2, S=2048` | **853.0 tok/s** (`24.71 TF/s`) | **41.18% MFU** (`34.03 GiB`) |
 | Real HF `Qwen3-1B` + `peft` LoRA | 1-line `patch_hf(model)` speedup | **1,913 → 3,349 tok/s** (**1.75×**) | VRAM `12.33 → 9.25 GiB` (**-25%**) |
+| Unmodified `trl` + `diffusers` + `DDP` | `trl 1.20` (`SFT`/`GRPO`), `diffusers 0.44` (UNet/DiT), 2-rank Gloo `DDP` | **5 / 5 PASS** (`DDP` err `0.0`) | **0 CPU fallbacks** |
 | 70B-scale QLoRA NF4 (`28672×8192`) | BF16, `T=2048`, `126 MiB` vs `448 MiB` | **50.6–55.2 TFLOP/s** | Up to **222.7%** of dense down-proj |
 | `AdamW8bit` (`libaurora_moe`) | FP32, `16.8M` params, `bs=256` | **526.63 GB/s** (`0.512 ms`) | **98.8%** of triad (**3.94×** smaller state) |
-| Packed `varlen` FlashAttention-2 | BF16, `[64,128,256,1024]` vs `4×1024` | **3.21 ms** vs `8.87 ms` | **2.76× faster**, `≤32 KiB` SRAM |
-| `Qwen3-30B-A3B` Fused MoE | BF16, `T=2048, E=128, topK=8` | **66.61 ms** (Fwd + Bwd) | Deterministic grouped GEMM |
-| Real GRPO (RLVR) | `Qwen3` + `peft` + `patch_hf`, BF16 | **CPU parity PASS** (`cos 0.9934`) | **0 CPU fallbacks** |
+| `Qwen3-30B-A3B` GPU-Driven Grouped MoE | FP16 / BF16, `T=2048, E=128, topK=8` | **16.40 / 20.25 ms** (`28.28 / 22.91 TF/s`) | **4.18× FP16 / 3.27× BF16** vs host loop |
+| Long-Context & Packed `varlen` FA2 | BF16 causal, `D=128`, `S=1024..8192` | **1.14–1.26×** dense (`3,392 B` Fwd SRAM); **2.76×** packed `varlen` | `≤31 KiB` SRAM, zero scratch |
+
+See [docs/apple-silicon-comparison.md](docs/apple-silicon-comparison.md) for a
+strictly cited comparison against publicly published macOS MLX and PyTorch MPS
+benchmarks and architectural tracking issues.
 
 ---
 
@@ -74,45 +80,42 @@ cmake --install build-shared --prefix "$PWD/build-shared/prefix"
 
 ### 2. Native PyTorch Training (`device="aurora"`)
 
-Build and install the C++20 `PrivateUse1` backend against any standard PyTorch
-installation (2.5+ recommended):
+Build a self-contained `torch_aurora` Python wheel (with `torch.autoload` and
+bundled `libaurora_*.so`, zero `LD_LIBRARY_PATH` needed) against any standard
+PyTorch installation (2.5+ recommended), or install via the Arch/Omarchy
+[PKGBUILD](packaging/arch/PKGBUILD):
 
 ```sh
-TORCH_CMAKE_PREFIX="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')"
-
-cmake -S torch_aurora -B build-torch-aurora \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DAURORA_HIP_PREFIX="$PWD/build-shared/prefix" \
-  -DCMAKE_PREFIX_PATH="$TORCH_CMAKE_PREFIX" \
-  -DPython3_EXECUTABLE="$(which python3)"
-
-cmake --build build-torch-aurora --parallel "$(nproc)"
-
-# Install with torch.autoload support (automatically registers device="aurora" on `import torch`)
-cp build-torch-aurora/torch_aurora/_C*.so torch_aurora/torch_aurora/
-pip install --no-build-isolation --no-deps ./torch_aurora
-export LD_LIBRARY_PATH="$PWD/build-shared/prefix/lib:${LD_LIBRARY_PATH:-}"
+packaging/build-torch-aurora-wheel.sh \
+  --prefix "$PWD/build-shared/prefix" \
+  --bundle-libs
+pip install --no-deps --force-reinstall dist/torch_aurora-*.whl
 ```
 
-Run unmodified PyTorch or HuggingFace `transformers` + `peft` models directly:
+Run unmodified PyTorch, HuggingFace `transformers` + `peft`, `trl`, `diffusers`,
+or multi-process `torch.distributed` (`gloo` DDP) directly:
 
 ```python
-import torch
-import torch_aurora  # optional once installed via torch.autoload
+import torch  # torch_aurora autoloads via torch.backends entry point
+import torch_aurora
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.bfloat16).to("aurora")
-torch_aurora.patch_hf(model)  # 1-line fused RMSNorm, RoPE, SwiGLU & chunked CrossEntropy
-
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.bfloat16)
+torch_aurora.patch_hf(model, qlora=True)  # 1-line 4-bit NF4 QLoRA + fused RMSNorm/RoPE/SwiGLU/chunked-CE
 optimizer = torch_aurora.AdamW8bit(model.parameters(), lr=1e-4)
 ```
 
 Flagship training examples:
+- [examples/train_70b_qlora_aurora.py](examples/train_70b_qlora_aurora.py) — End-to-end 4-bit NF4 QLoRA fine-tuning (`tiny-qlora`, `7b-qlora`, `32b-qlora`, **`70b-qlora`** `Llama-3-70B` in `42.58 GiB` via streaming `meta` init).
+- [examples/train_ecosystem_trl_diffusers.py](examples/train_ecosystem_trl_diffusers.py) — Unmodified upstream `trl` (`SFTTrainer`, `GRPOTrainer`), `diffusers` (UNet & DiT LoRA), and 2-rank Gloo `DDP` (`--strict`, 0 fallbacks).
 - [examples/train_llm_aurora.py](examples/train_llm_aurora.py) — Pretraining & LoRA (`tiny`, `125m`, `1b`, `7b-lora`, `32b-lora`) with `--fused-ops`, `--chunked-ce`, `--graph`, `--strict`, and `--check-parity`.
 - [examples/train_hf_peft_aurora.py](examples/train_hf_peft_aurora.py) — Unmodified HuggingFace `transformers` (`Qwen3`/`Llama`) + `peft` LoRA with CPU parity and `safetensors` checkpoint round-trip.
 - [examples/train_trl_sft_grpo_aurora.py](examples/train_trl_sft_grpo_aurora.py) — Packed SFT and GRPO (RLVR) with `patch_hf` and `AdamW8bit`.
 
-Full build, API, and benchmark reference: [docs/training-stack.md](docs/training-stack.md).
+Full build, API, and benchmark references:
+[docs/training-stack.md](docs/training-stack.md) ·
+[docs/apple-silicon-comparison.md](docs/apple-silicon-comparison.md) ·
+[packaging/arch/PKGBUILD](packaging/arch/PKGBUILD).
 
 ### 3. Build Third-Party HIP C++ Projects (`hipcc` & `llama.cpp`)
 
@@ -164,6 +167,6 @@ Linux with `-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON` using
 
 ## Scope & Limitations
 
-- **Single-device Vulkan compute:** Multi-GPU / RCCL collectives are not yet implemented.
+- **Multi-process distributed training:** Single-device Vulkan compute per process; multi-process / multi-Mac `torch.distributed` DDP works over Gloo TCP/Thunderbolt via `torch_aurora.register_distributed_backend()`. Native RCCL GPU-direct collectives are not yet implemented.
 - **Source-level / PrivateUse1 compatibility:** Aurora HIP compiles HIP/CUDA source code to SPIR-V and integrates into PyTorch via `PrivateUse1`; it does not execute precompiled AMD HSACO / `.hip_fatbin` binaries or stock ROCm PyTorch wheels.
 - **Security model:** Device buffers and shaders are trusted inputs; keep accesses in bounds and verify new workloads against an independent reference.

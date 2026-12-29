@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // End-to-end FP64 reference on rounded inputs. Pass --bench for the full
-// 2,048-token workload, which also exercises the hipBLAS fast paths.
+// 2,048-token workload, with either the grouped or legacy GEMMs.
 #include <algorithm>
 #include <aurora/moe.h>
 #include <chrono>
@@ -185,6 +185,84 @@ void edges() {
                             stream));
     OK(hipStreamSynchronize(stream));
     error(a.get(0, 6), {4.5, 9, 1.5, 2, 86.5, 107}, "scaled dW");
+}
+
+// Capture each product once, then change the routing without recapturing.
+// The two partitions move both empty planes and partial output fragments.
+template <class T> void grouped(int k, int n, int pad) {
+    constexpr int experts = 8, rows = 294;
+    auto x = randomData<T>(rows * k, 32), dy = randomData<T>(rows * n, 33);
+    auto w = randomData<T>(experts * n * k, 34);
+    Buffer<T> X(x.size() + pad), DY(dy.size() + pad), W(w.size() + pad);
+    X.put(x, pad);
+    DY.put(dy, pad);
+    W.put(w, pad);
+    Buffer<int> offsets(experts + 2);
+    const char* toggle = std::getenv("AURORA_MOE_GROUPED_COOP");
+    const bool capture = !toggle || std::strcmp(toggle, "0");
+    for (int mode : {AURORA_MOE_FWD, AURORA_MOE_BWD_X, AURORA_MOE_BWD_W}) {
+        const bool fwd = mode == AURORA_MOE_FWD, dw = mode == AURORA_MOE_BWD_W;
+        const int size = dw ? experts * n * k : rows * (fwd ? n : k);
+        Buffer<T> out(size + pad + 1);
+        auto initial = randomData<T>(out.n, 35);
+        auto run = [&] {
+            OK(auroraMoeGroupedGemm((fwd ? X.p : DY.p) + pad, (dw ? X.p : W.p) + pad,
+                                     out.p + pad, offsets.p + 1, dtype<T>, experts, k, n, mode,
+                                     .75f, -.25f, stream));
+        };
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        if (capture) {
+            OK(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+            run();
+            OK(hipStreamEndCapture(stream, &graph));
+            size_t nodes = 0;
+            OK(hipGraphGetNodes(graph, nullptr, &nodes));
+            REQUIRE(nodes == 1);
+            OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        }
+        double worst = 0;
+        for (std::vector<int> off : {std::vector<int>{0, 1, 1, 8, 21, 38, 165, 294, 294},
+                                     std::vector<int>{0, 0, 129, 146, 159, 166, 167, 167, 294}}) {
+            offsets.put(off, 1);
+            V expected(initial.size());
+            for (int i = 0; i < int(initial.size()); ++i)
+                expected[i] = float(initial[i]) * (i >= pad && i < size + pad ? -.25 : 1.);
+            for (int e = 0; e < experts; ++e)
+                for (int m = off[e]; m < off[e + 1]; ++m)
+                    for (int j = 0; j < n; ++j)
+                        for (int i = 0; i < k; ++i) {
+                            int xi = m * k + i, yi = m * n + j, wi = (e * n + j) * k + i;
+                            double a = fwd ? float(x[xi]) : float(dy[yi]);
+                            double b = dw ? float(x[xi]) : float(w[wi]);
+                            expected[pad + (dw ? wi : fwd ? yi : xi)] += .75 * a * b;
+                        }
+            auto replay = [&] {
+                out.put(initial);
+                if (capture) {
+                    OK(hipGraphLaunch(exec, stream));
+                } else {
+                    run();
+                }
+                OK(hipStreamSynchronize(stream));
+                return out.get();
+            };
+            auto result = replay();
+            worst = std::max(worst, error(result, expected, "grouped"));
+            REQUIRE(result.back() == initial.back() && (!pad || result.front() == initial.front()));
+            REQUIRE(!std::memcmp(result.data(), replay().data(), out.n * sizeof(T)));
+            if (dw)
+                for (int e = 0; e < experts; ++e)
+                    if (off[e] == off[e + 1])
+                        for (int i = pad + e * n * k; i < pad + (e + 1) * n * k; ++i)
+                            REQUIRE(result[i] == T(-.25f * float(initial[i])));
+        }
+        if (capture) {
+            OK(hipGraphExecDestroy(exec));
+            OK(hipGraphDestroy(graph));
+        }
+        std::printf("%s grouped K=%d N=%d mode=%d rel L2 %.3g\n", name<T>(), k, n, mode, worst);
+    }
 }
 
 template <class F> double timeMs(F run, int repeats) {
@@ -393,7 +471,8 @@ template <class T, class G> void optimizer(bool mlp) {
     Buffer<int8_t> mq(n);
     Buffer<uint8_t> vq(n);
     F ref = randomData<float>(n, 42, .25f), m(n), v(n), g(n), gref(n);
-    std::vector<T> rounded(ref.begin(), ref.end());
+    std::vector<T> rounded(ref.size());
+    std::transform(ref.begin(), ref.end(), rounded.begin(), [](float v) { return T(v); });
     param.put(rounded);
     master.put(ref);
     mq.zero();
@@ -415,7 +494,8 @@ template <class T, class G> void optimizer(bool mlp) {
             ref[i] = ref[i] * (1 - lr * decay) - (lr / c1) * m[i] / (std::sqrt(v[i] / c2) + eps);
             g[i] *= 2.f;
         }
-        std::vector<G> stored(g.begin(), g.end());
+        std::vector<G> stored(g.size());
+        std::transform(g.begin(), g.end(), stored.begin(), [](float v) { return G(v); });
         grad.put(stored);
         g.assign(stored.begin(), stored.end());
         hipGraph_t graph;
@@ -488,6 +568,8 @@ void adamBench() {
 }
 
 template <class T> void checkAll() {
+    grouped<T>(128, 64, 0);
+    grouped<T>(19, 17, 1);
     for (int r : {0, 1}) {
         if (r)
             optimizer<T, T>(true);
@@ -512,6 +594,13 @@ int main(int argc, char** argv) {
         layer<Half>(2048, 128, 8, 2048, 768, 1, true);
         layer<BF>(2048, 128, 8, 2048, 768, 1, true);
         adamBench();
+    } else if (argc == 2 && !std::strcmp(argv[1], "--mixtral")) {
+        // Six full weight/gradient tensors require 10.5 GiB at FP32.
+        // Keep this opt-in on smaller devices. One token routes to two
+        // experts while the six empty dW planes must still be cleared.
+        layer<float>(1, 8, 2, 4096, 14336, 1);
+        layer<Half>(1, 8, 2, 4096, 14336, 1);
+        layer<BF>(1, 8, 2, 4096, 14336, 1);
     } else {
         edges();
         checkAll<float>();

@@ -511,6 +511,13 @@ add_custom_command(
 set_source_files_properties("${moe_obj}" PROPERTIES
   GENERATED TRUE EXTERNAL_OBJECT TRUE)
 add_library(aurora_moe src/moe.cpp "${moe_obj}")
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp"
+  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/moe_shaders.py"
+          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp"
+  DEPENDS tools/moe_shaders.py tools/gemm_shaders.py VERBATIM)
+target_sources(aurora_moe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp")
+target_include_directories(aurora_moe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(aurora_moe PUBLIC aurora_hip aurora_hipblas aurora_train)
 set_target_properties(aurora_moe PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME moe)

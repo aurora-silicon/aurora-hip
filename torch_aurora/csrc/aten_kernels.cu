@@ -25,11 +25,15 @@ enum Op {
     Ceil,
     Round,
     Trunc,
+    FloorDiv,
     Fmod,
     Remainder,
     Neg,
     Abs,
     Exp,
+    Expm1,
+    Softplus,
+    DSoftplus,
     Log,
     Sqrt,
     Rsqrt,
@@ -99,6 +103,12 @@ struct IndexPlan {
 struct Conv {
     I batch, channels, h, w, kh, kw, oh, ow, sh, sw, ph, pw, dh, dw;
 };
+struct Resize2d {
+    I n, h, w, oh, ow;
+    float sy, sx, offset;
+    int type, linear;
+};
+void interpolate(hipStream_t, Resize2d, void *, const void *, bool);
 struct Adam {
     I n;
     int param, grad, moment;
@@ -108,6 +118,7 @@ void indexed(hipStream_t, Args, IndexPlan, void *, const void *, const void *con
 void compact_mask(hipStream_t, Args, View, void *, const void *, const void *, const void *);
 void order(hipStream_t, Args, void *, const void *, void *, void *);
 void sample(hipStream_t, Args, void *, void *);
+void membership(hipStream_t, Args, void *, const void *, const void *);
 void columns(hipStream_t, Args, Conv, void *, const void *);
 void unscale(hipStream_t, Args, void *, void *, const void *);
 void update_scale(hipStream_t, Args, void *, void *, const void *);
@@ -310,18 +321,11 @@ __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb,
                                      hot_op(t, a.z, b.z, c.z), hot_op(t, a.w, b.w, c.w)});
     }
 }
-__global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
+// Keep integer division and the transcendental approximations separate
+// from the main pointwise switch to limit scalar register pressure on RADV.
+__global__ void math_kernel(Args t, void *dst, const void *pa, const void *pb) {
     EACH(t.n) {
-        if ((t.op == Fill || t.op == Arange) && (t.out == I64 || t.out == I32)) {
-            I value = (I)(t.seed + t.offset * i);
-            if (t.out == I64)
-                ((I *)dst)[i] = value;
-            else
-                ((int *)dst)[i] = int(value);
-            continue;
-        }
-        if (t.out >= I32 && (t.op == BitAnd || t.op == BitOr || t.op == Maximum ||
-                            t.op == Minimum || t.op == Remainder || t.op == Fmod)) {
+        if (t.out >= I32) {
             I x = t.a == I64 || t.a == I32 ? index(pa, t.a, i) : I(load(pa, t.a, i));
             I j = t.width ? i % t.width : i;
             I y = t.b < 0 ? I(t.seed) : t.b == I64 || t.b == I32 ? index(pb, t.b, j)
@@ -331,6 +335,9 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
                 value = t.op == BitAnd ? x & y : x | y;
             else if (t.op == Maximum || t.op == Minimum)
                 value = (x > y) == (t.op == Maximum) ? x : y;
+            else if (t.op == FloorDiv)
+                value = !y ? 0 : y == -1 ? I(0ull - (unsigned long long)x)
+                                           : x / y - ((x < 0) != (y < 0) && x % y != 0);
             else {
                 value = y && y != -1 ? x % y : 0;
                 if (t.op == Remainder && value && (value < 0) != (y < 0))
@@ -342,6 +349,62 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
                 ((int *)dst)[i] = int(value);
             else
                 store(dst, t.out, i, value);
+            continue;
+        }
+        float a = t.a < 0 ? t.x : load(pa, t.a, i);
+        float b = t.b < 0 ? t.y : load(pb, t.b, t.width ? i % t.width : i);
+        float v = a;
+        switch (t.op) {
+        case FloorDiv: {
+            // Derive floor(a / b) with an FMA residual check so rounded or
+            // fast-reciprocal quotients (e.g. 1.0f // 0.1f == 9.0f) stay exact.
+            float q = floorf(a / b);
+            if (isfinite(q) && fabsf(q) < 16777216.f && b != 0.f) {
+                float r = fmaf(q, b, -a);
+                if (b > 0.f ? r > 0.f : r < 0.f)
+                    q -= 1.f;
+                else {
+                    float rn = fmaf(q + 1.f, b, -a);
+                    if (b > 0.f ? rn <= 0.f : rn >= 0.f)
+                        q += 1.f;
+                }
+            }
+            v = q;
+            break;
+        }
+        case Maximum:
+        case Minimum:
+            v = isnan(a) || isnan(b) ? a + b : (t.op == Maximum ? fmaxf(a,b) : fminf(a,b));
+            break;
+        case Fmod:
+        case Remainder:
+            v = fmodf(a, b);
+            if (t.op == Remainder && v != 0 && (v < 0) != (b < 0))
+                v += b;
+            break;
+        case Expm1:
+            v = expm1f(a);
+            break;
+        case Softplus: {
+            float z = a * t.x;
+            v = z > t.z ? a : (fmaxf(z, 0.f) + log1pf(expf(-fabsf(z)))) / t.x;
+            break;
+        }
+        case DSoftplus:
+            v = b * t.x > t.z ? a : a / (1.f + expf(-b * t.x));
+            break;
+        }
+        store(dst, t.out, i, v);
+    }
+}
+__global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
+    EACH(t.n) {
+        if ((t.op == Fill || t.op == Arange) && (t.out == I64 || t.out == I32)) {
+            I value = (I)(t.seed + t.offset * i);
+            if (t.out == I64)
+                ((I *)dst)[i] = value;
+            else
+                ((int *)dst)[i] = int(value);
             continue;
         }
         if (t.a >= I32 && t.op >= Floor && t.op <= Trunc) {
@@ -381,21 +444,11 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
         case Round:
             v = nearbyintf(a);
             break;
-        case Maximum:
-        case Minimum:
-            v = isnan(a) || isnan(b) ? a + b : (t.op == Maximum ? fmaxf(a,b) : fminf(a,b));
-            break;
         case LogicalAnd:
             v = a && b;
             break;
         case LogicalOr:
             v = a || b;
-            break;
-        case Fmod:
-        case Remainder:
-            v = fmodf(a, b);
-            if (t.op == Remainder && v != 0 && (v < 0) != (b < 0))
-                v += b;
             break;
         case Pow:
             v = b == 2 ? a * a
@@ -847,13 +900,93 @@ __global__ void nll_kernel(Args t, void *dst, const void *src, const void *ids, 
         }
     }
 }
+__device__ inline float coord(I i, I size, float scale, float offset) {
+    return fminf(float(size - 1), fmaxf(0.f, (float(i) + offset) * scale - offset));
+}
+__global__ void resize_forward(Resize2d p, void *dst, const void *src) {
+    EACH(p.n) {
+        float x = coord(i % p.ow, p.w, p.sx, p.offset);
+        float y = coord(i / p.ow % p.oh, p.h, p.sy, p.offset);
+        I j = (i / (p.ow * p.oh) * p.h + I(y)) * p.w + I(x);
+        if (!p.linear) {
+            transfer(dst, p.type, i, src, p.type, j);
+            continue;
+        }
+        I dx = I(x) + 1 < p.w ? 1 : 0, dy = I(y) + 1 < p.h ? p.w : 0;
+        float a = x - I(x), b = y - I(y);
+        float top = (1 - a) * load(src, p.type, j) + a * load(src, p.type, j + dx);
+        float bottom = (1 - a) * load(src, p.type, j + dy) + a * load(src, p.type, j + dy + dx);
+        store(dst, p.type, i, (1 - b) * top + b * bottom);
+    }
+}
+// Gather the support of each input pixel. This avoids atomics and accumulates
+// half and bfloat gradients in float. Include one extra sample at each bound
+// to account for rounding when inverting the forward coordinate transform.
+__device__ inline I bound(I i, I size, float scale, float offset, int upper) {
+    if (!scale)
+        return upper ? size : 0;
+    float pos = (float(i) + offset) / scale - offset + (upper ? 2.f : -1.f);
+    return I(fminf(float(size), fmaxf(0.f, pos)));
+}
+__device__ inline float contribution(float src, I pixel, int linear) {
+    return linear ? fmaxf(0.f, 1.f - fabsf(src - pixel)) : float(I(src) == pixel);
+}
+__global__ void resize_backward(Resize2d p, void *dst, const void *src) {
+    EACH(p.n) {
+        I x = i % p.w, y = i / p.w % p.h, plane = i / (p.w * p.h);
+        I x0 = bound(x - p.linear, p.ow, p.sx, p.offset, 0);
+        I y0 = bound(y - p.linear, p.oh, p.sy, p.offset, 0);
+        I x1 = bound(x + 1, p.ow, p.sx, p.offset, 1);
+        I y1 = bound(y + 1, p.oh, p.sy, p.offset, 1);
+        float sum = 0;
+        for (I v = y0; v < y1; ++v) {
+            float wy = contribution(coord(v, p.h, p.sy, p.offset), y, p.linear);
+            for (I u = x0; u < x1; ++u) {
+                float wx = contribution(coord(u, p.w, p.sx, p.offset), x, p.linear);
+                if (wx * wy > 0)
+                    sum += wx * wy * load(src, p.type, (plane * p.oh + v) * p.ow + u);
+            }
+        }
+        store(dst, p.type, i, sum);
+    }
+}
+// Generation typically tests a short list of stop IDs. Avoid materializing
+// [batch, sequence, stop_ids] and preserve all bits of integer IDs.
+__global__ void membership_kernel(Args t, unsigned char *out, const void *x, const void *tests) {
+    EACH(t.n) {
+        bool found = false;
+        for (I j = 0; j < t.width && !found; ++j)
+            found = t.a == I64 || t.a == I32 ? index(x, t.a, i) == index(tests, t.a, j)
+                                              : load(x, t.a, i) == load(tests, t.a, j);
+        out[i] = found != (t.op != 0);
+    }
+}
 static unsigned blocks(I n) { return n > 65535 * 128 ? 65535 : (unsigned)((n + 127) / 128); }
+void interpolate(hipStream_t s, Resize2d p, void *dst, const void *src, bool back) {
+    if (!p.n)
+        return;
+    if (back)
+        resize_backward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
+    else
+        resize_forward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
+}
+void membership(hipStream_t s, Args t, void *dst, const void *x, const void *tests) {
+    if (t.n)
+        membership_kernel<<<blocks(t.n), 128, 0, s>>>(t, (unsigned char *)dst, x, tests);
+}
 static unsigned groups256(I n) { return n > 65535 * 256 ? 65535 : (unsigned)((n + 255) / 256); }
 static bool aligned(const void *p, int bytes) { return !(reinterpret_cast<uintptr_t>(p) % bytes); }
 static bool packed(const void *p, int dt) {
     return dt <= BF16 && aligned(p, dt == F32 ? 16 : 8);
 }
 void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const void *c) {
+    if (t.op == BitAnd || t.op == BitOr || t.op == Maximum || t.op == Minimum ||
+        t.op == Remainder || t.op == Fmod || t.op == FloorDiv || t.op == Expm1 ||
+        t.op == Softplus || t.op == DSoftplus) {
+        if (t.n)
+            math_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b);
+        return;
+    }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
     if (hot && t.n >= 4 && !t.width && !t.inner && packed(d, t.out) &&
         (t.a < 0 || (t.a == t.out && packed(a, t.a))) &&

@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Build a self-contained torch_aurora Python wheel against an installed
+# Aurora HIP SDK prefix without dirtying the source tree.
+#
+# The resulting wheel preserves [project.entry-points."torch.backends"] so
+# PyTorch autoloads device="aurora" on plain `import torch`, and sets clean
+# ELF RUNPATH entries so `import torch` resolves libaurora_*.so without
+# requiring LD_LIBRARY_PATH.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TORCH_AURORA_SRC="${REPO_ROOT}/torch_aurora"
+
+AURORA_HIP_PREFIX="${AURORA_HIP_PREFIX:-/usr}"
+PYTHON_BIN="${PYTHON:-python3}"
+OUT_DIR="${REPO_ROOT}/dist"
+BUILD_DIR=""
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+BUNDLE_LIBS=0
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Build a wheel for torch_aurora (PyTorch PrivateUse1 backend with torch.autoload).
+
+Options:
+  --prefix PATH       Installed Aurora HIP prefix (default: \$AURORA_HIP_PREFIX or /usr)
+  --python PATH       Python interpreter with PyTorch installed (default: \$PYTHON or python3)
+  --out-dir PATH      Directory to write dist/torch_aurora-*.whl (default: <repo>/dist)
+  --build-dir PATH    Persistent CMake build directory (default: temporary dir, auto-cleaned)
+  --jobs N            Parallel build jobs (default: nproc)
+  --bundle-libs       Copy libaurora_*.so into the wheel alongside _C*.so (uses \$ORIGIN RPATH)
+  -h, --help          Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix)
+      AURORA_HIP_PREFIX="$2"
+      shift 2
+      ;;
+    --python)
+      PYTHON_BIN="$2"
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --build-dir)
+      BUILD_DIR="$2"
+      shift 2
+      ;;
+    --jobs|-j)
+      JOBS="$2"
+      shift 2
+      ;;
+    --bundle-libs)
+      BUNDLE_LIBS=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+AURORA_HIP_PREFIX="$(cd "${AURORA_HIP_PREFIX}" && pwd)"
+PYTHON_BIN="$(command -v "${PYTHON_BIN}")"
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
+if [[ ! -f "${TORCH_AURORA_SRC}/CMakeLists.txt" || ! -f "${TORCH_AURORA_SRC}/pyproject.toml" ]]; then
+  echo "error: torch_aurora sources not found under ${TORCH_AURORA_SRC}" >&2
+  exit 1
+fi
+
+if [[ ! -f "${AURORA_HIP_PREFIX}/lib/cmake/AuroraHIP/AuroraHIPConfig.cmake" ]]; then
+  echo "error: AuroraHIP CMake package not found at ${AURORA_HIP_PREFIX}/lib/cmake/AuroraHIP/AuroraHIPConfig.cmake" >&2
+  echo "       Install aurora-hip first or pass --prefix PATH." >&2
+  exit 1
+fi
+
+if [[ ! -x "${AURORA_HIP_PREFIX}/bin/hipcc" ]]; then
+  echo "error: hipcc not found at ${AURORA_HIP_PREFIX}/bin/hipcc" >&2
+  exit 1
+fi
+
+TORCH_CMAKE_PREFIX="$("${PYTHON_BIN}" -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+if [[ -z "${TORCH_CMAKE_PREFIX}" ]]; then
+  echo "error: failed to locate PyTorch CMake prefix via ${PYTHON_BIN}" >&2
+  exit 1
+fi
+
+TORCH_CUDA_VER="$("${PYTHON_BIN}" -c 'import torch; print(torch.version.cuda or "")')"
+if [[ -n "${TORCH_CUDA_VER}" && -z "${CUDA_TOOLKIT_ROOT_DIR:-}" ]] && ! command -v nvcc >/dev/null 2>&1; then
+  echo "warning: ${PYTHON_BIN} has a CUDA-linked PyTorch wheel (CUDA ${TORCH_CUDA_VER}) without nvcc on PATH." >&2
+  echo "         PyTorch's CMake package may require either CUDA toolkit headers or a CPU PyTorch wheel" >&2
+  echo "         (e.g. 'pip install torch --index-url https://download.pytorch.org/whl/cpu')." >&2
+fi
+
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/torch-aurora-wheel.XXXXXX")"
+cleanup() {
+  rm -rf "${WORK_TMP}"
+}
+trap cleanup EXIT
+
+if [[ -z "${BUILD_DIR}" ]]; then
+  CMAKE_BUILD_DIR="${WORK_TMP}/build"
+else
+  mkdir -p "${BUILD_DIR}"
+  CMAKE_BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
+fi
+
+# Configure clean ELF RUNPATH on _C*.so:
+# - $ORIGIN finds co-located/bundled libs (and works with --bundle-libs)
+# - $ORIGIN/../torch/lib finds PyTorch shared libraries in the same site-packages
+# - When AURORA_HIP_PREFIX is non-system (not /usr) and not bundling libs, include
+#   ${AURORA_HIP_PREFIX}/lib so `import torch` works with zero LD_LIBRARY_PATH.
+if [[ "${BUNDLE_LIBS}" -eq 1 || "${AURORA_HIP_PREFIX}" == "/usr" ]]; then
+  CMAKE_RPATH='$ORIGIN;$ORIGIN/../torch/lib'
+else
+  CMAKE_RPATH="\$ORIGIN;\$ORIGIN/../torch/lib;${AURORA_HIP_PREFIX}/lib"
+fi
+
+CMAKE_GEN_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+  CMAKE_GEN_ARGS=(-G Ninja)
+fi
+
+echo "==> Configuring torch_aurora against ${AURORA_HIP_PREFIX}"
+cmake -S "${TORCH_AURORA_SRC}" -B "${CMAKE_BUILD_DIR}" \
+  "${CMAKE_GEN_ARGS[@]}" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DAURORA_HIP_PREFIX="${AURORA_HIP_PREFIX}" \
+  -DCMAKE_PREFIX_PATH="${TORCH_CMAKE_PREFIX}" \
+  -DPython3_EXECUTABLE="${PYTHON_BIN}" \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+  -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
+  -DCMAKE_INSTALL_RPATH="${CMAKE_RPATH}"
+
+echo "==> Building torch_aurora extension (_C)"
+cmake --build "${CMAKE_BUILD_DIR}" --parallel "${JOBS}"
+
+shopt -s nullglob
+EXT_SOS=("${CMAKE_BUILD_DIR}/torch_aurora"/_C*.so)
+shopt -u nullglob
+if [[ ${#EXT_SOS[@]} -eq 0 ]]; then
+  echo "error: built _C*.so extension not found under ${CMAKE_BUILD_DIR}/torch_aurora" >&2
+  exit 1
+fi
+
+STAGE_DIR="${WORK_TMP}/stage"
+mkdir -p "${STAGE_DIR}/torch_aurora"
+cp "${TORCH_AURORA_SRC}/pyproject.toml" "${STAGE_DIR}/"
+cp "${TORCH_AURORA_SRC}/torch_aurora/"*.py "${STAGE_DIR}/torch_aurora/"
+cp "${EXT_SOS[@]}" "${STAGE_DIR}/torch_aurora/"
+
+if [[ "${BUNDLE_LIBS}" -eq 1 ]]; then
+  echo "==> Bundling libaurora_*.so from ${AURORA_HIP_PREFIX}/lib into wheel"
+  shopt -s nullglob
+  AURORA_SOS=("${AURORA_HIP_PREFIX}/lib"/libaurora_*.so*)
+  shopt -u nullglob
+  if [[ ${#AURORA_SOS[@]} -eq 0 ]]; then
+    echo "error: no libaurora_*.so found in ${AURORA_HIP_PREFIX}/lib" >&2
+    exit 1
+  fi
+  cp -a "${AURORA_SOS[@]}" "${STAGE_DIR}/torch_aurora/"
+fi
+
+# Emit a staging-only setup.py so setuptools produces a platform/ABI-tagged
+# binary wheel (Root-Is-Purelib: false) while keeping pyproject.toml metadata
+# and [project.entry-points."torch.backends"] untouched.
+cat > "${STAGE_DIR}/setup.py" <<'PYEOF'
+import sysconfig
+from setuptools import Distribution, setup
+from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
+
+
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
+
+
+class PlatformWheel(_bdist_wheel):
+    def finalize_options(self):
+        super().finalize_options()
+        self.root_is_pure = False
+
+    def get_tag(self):
+        python, abi, plat = super().get_tag()
+        if python.startswith("py"):
+            ver = sysconfig.get_config_var("py_version_nodot") or ""
+            if ver:
+                python = f"cp{ver}"
+                abi = f"cp{ver}"
+        return python, abi, plat
+
+
+setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": PlatformWheel})
+PYEOF
+
+echo "==> Building Python wheel into ${OUT_DIR}"
+WHEEL_TMP_OUT="${WORK_TMP}/wheels"
+mkdir -p "${WHEEL_TMP_OUT}"
+
+if "${PYTHON_BIN}" -I -c 'import build.__main__' >/dev/null 2>&1; then
+  "${PYTHON_BIN}" -I -m build --wheel --no-isolation --outdir "${WHEEL_TMP_OUT}" "${STAGE_DIR}"
+elif "${PYTHON_BIN}" -I -m pip --version >/dev/null 2>&1; then
+  "${PYTHON_BIN}" -I -m pip wheel --no-build-isolation --no-deps --wheel-dir "${WHEEL_TMP_OUT}" "${STAGE_DIR}"
+elif command -v uv >/dev/null 2>&1; then
+  uv build --wheel --no-build-isolation --python "${PYTHON_BIN}" --out-dir "${WHEEL_TMP_OUT}" "${STAGE_DIR}"
+else
+  echo "error: need python-build, pip, or uv (plus setuptools/wheel) to assemble the wheel" >&2
+  exit 1
+fi
+
+shopt -s nullglob
+BUILT_WHEELS=("${WHEEL_TMP_OUT}"/torch_aurora-*.whl)
+shopt -u nullglob
+if [[ ${#BUILT_WHEELS[@]} -ne 1 ]]; then
+  echo "error: expected 1 built wheel, found ${#BUILT_WHEELS[@]}" >&2
+  exit 1
+fi
+
+WHEEL_PATH="${OUT_DIR}/$(basename "${BUILT_WHEELS[0]}")"
+cp -f "${BUILT_WHEELS[0]}" "${WHEEL_PATH}"
+
+echo "==> Verifying wheel metadata and entry points: ${WHEEL_PATH}"
+"${PYTHON_BIN}" - "${WHEEL_PATH}" <<'PYEOF'
+import sys
+import zipfile
+
+whl = sys.argv[1]
+with zipfile.ZipFile(whl) as zf:
+    names = zf.namelist()
+    has_ext = any(n.startswith("torch_aurora/_C") and n.endswith(".so") for n in names)
+    has_init = "torch_aurora/__init__.py" in names
+    ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+    if not has_ext:
+        raise SystemExit("error: wheel is missing torch_aurora/_C*.so")
+    if not has_init:
+        raise SystemExit("error: wheel is missing torch_aurora/__init__.py")
+    if not ep_files:
+        raise SystemExit("error: wheel is missing dist-info/entry_points.txt")
+    ep_text = zf.read(ep_files[0]).decode("utf-8")
+    if "[torch.backends]" not in ep_text or "torch_aurora:_autoload" not in ep_text:
+        raise SystemExit(f"error: torch.backends autoload entry point missing:\n{ep_text}")
+print("Wheel verification passed:")
+print("  path:", whl)
+print("  entry_points:\n" + "\n".join("    " + line for line in ep_text.strip().splitlines()))
+PYEOF
+
+if command -v readelf >/dev/null 2>&1; then
+  echo "==> ELF RUNPATH on built _C extension:"
+  readelf -d "${EXT_SOS[0]}" | grep -E 'RPATH|RUNPATH|NEEDED' || true
+fi
+
+echo "==> Done: ${WHEEL_PATH}"

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Host launch validation and row-major dispatch to Aurora's hipBLAS.
+// Host validation, device-routed grouped GEMMs and host-offset hipBLAS dispatch.
 #define AURORA_MOE_INTERNAL
 #include <algorithm>
 #include <aurora/moe.h>
 #include <hipblas/hipblas.h>
+#include <cstdlib>
+#include <cstring>
+#include "moe_shaders.hpp"
 
 namespace {
 using namespace aurora::moe;
@@ -34,6 +37,84 @@ template <class... Args> E launch(Kernel op, D d, I grid, S stream, Args... args
     I x = std::min<I>(65535, (grid + y - 1) / y);
     return hipLaunchKernel(kernel(op, d), dim3(unsigned(x), unsigned(y)), dim3(block), params, 0,
                            stream);
+}
+
+// Device offsets are dynamic graph inputs. Bound the row count by all
+// activation allocations without reading any routing data on the host.
+E grouped(const void* a, const void* b, void* c, const int* offsets, D d, int experts,
+          unsigned k, unsigned n, int mode, float alpha, float beta, S stream) {
+    const bool fwd = mode == AURORA_MOE_FWD, dw = mode == AURORA_MOE_BWD_W;
+    const unsigned bytes = d == HIP_R_32F ? 4 : 2;
+    const unsigned inner = fwd ? k : n, cols = fwd ? n : k;
+    hipDeviceProp_t props{};
+    if (auto rc = hipGetDeviceProperties(&props, 0))
+        return rc;
+    auto available = [](const void* ptr, unsigned alignment) -> size_t {
+        void* base{};
+        size_t size{};
+        if (!ptr || uintptr_t(ptr) % alignment ||
+            hipMemGetAddressRange(&base, &size, const_cast<void*>(ptr)) != hipSuccess)
+            return 0;
+        return size - (uintptr_t(ptr) - uintptr_t(base));
+    };
+    const size_t as = available(a, bytes), bs = available(b, bytes), cs = available(c, bytes);
+    if (available(offsets, 4) < (experts + 1) * sizeof(int) || (a && !as) || (b && !bs) ||
+        (c && !cs) || (dw && !c))
+        return hipErrorInvalidDevicePointer;
+    size_t capacity = std::min<size_t>(INT32_MAX, as / bytes / inner);
+    capacity = std::min(capacity, dw ? bs / bytes / k : cs / bytes / cols);
+    if ((dw ? cs : bs) / bytes < size_t(experts) * k * n) {
+        if (dw || b)
+            return hipErrorInvalidValue;
+        capacity = 0;
+    }
+
+    if (!dw && !capacity)
+        return hipSuccess;
+    // Limit the number of workers for tensor views into large allocations.
+    // Each worker strides until its expert is exhausted.
+    const unsigned workers = std::clamp(1024u / experts, 4u, 128u);
+    const auto addresses = uintptr_t(a) | uintptr_t(b) | uintptr_t(c);
+    // launch() may bind up to 255 extra bytes before an unaligned subview.
+    const size_t window = (props.memPitch - 255) / bytes;
+    if ((addresses & 3) || size_t(experts) * k * n > window ||
+        capacity * std::max(k, n) > window || cols > 65535 * 64 || (dw && n > 65535 * 32)) {
+        I K = k, N = n;
+        int limit = int(capacity);
+        if (!a) a = c;
+        if (!b) b = c;
+        void* args[] = {&a, &b, &c, &offsets, &K, &N, &mode, &alpha, &beta, &limit};
+        dim3 grid(std::min(65535u, (cols + 15) / 16),
+                  dw ? std::min(65535u, (n + 15) / 16) : workers, experts);
+        return hipLaunchKernel(kernel(WideGemm, d), grid, dim3(block), args, 0, stream);
+    }
+    const auto caps = aurora::coopMatrixCaps();
+    const auto feature = d == HIP_R_16BF ? aurora::CoopMatBF16_16x16x16_F32
+                                          : aurora::CoopMatFP16_16x16x16_F32;
+    const unsigned sg = caps.subgroupSize;
+    const bool aligned = !(addresses & 15);
+    const bool coop = d != HIP_R_32F && (caps.mask & feature) && (sg == 32 || sg == 64) &&
+                      aligned && cols % 64 == 0 && (dw ? n % 64 == 0 : inner % 16 == 0);
+    const unsigned type = d == HIP_R_32F ? 2 : d == HIP_R_16BF ? 1 : 0;
+    const auto* variants = aurora::moe_spv::shaders + 9 * type + mode;
+    const bool packed = !coop && d == HIP_R_16BF && aligned && !(k % 64 || n % 64);
+    const auto& shader = packed ? aurora::moe_spv::shaders[21 + mode]
+                                : variants[coop ? (sg == 32 ? 3 : 6) : 0];
+    if (shader.shared > props.sharedMemPerBlock || shader.threads > caps.maxInvocations)
+        return hipErrorNotSupported;
+    const unsigned tiles = (unsigned(capacity) + shader.rows - 1) / shader.rows;
+    dim3 grid((cols + 63) / 64, dw ? (n + shader.rows - 1) / shader.rows
+                                  : std::min(workers, tiles), experts);
+    // Adjacent forward tiles reuse the same transposed weight panel.
+    if (coop && fwd)
+        std::swap(grid.x, grid.y);
+    // With no input rows, dW still scales every plane. Bind the unused
+    // input descriptors to C so zero-sized tensors may have null pointers.
+    return aurora::launch(grid, dim3(shader.threads), 0, stream, shader.words, shader.bytes,
+                          {a ? a : c, b ? b : c, c, offsets},
+                          {k, n, unsigned(capacity), aurora::bits(alpha), aurora::bits(beta)},
+                          shader.shared, false, true, packed ? 4u : bytes == 2 ? 7u : 0u, bytes == 2,
+                          coop ? 1u : 0u, coop ? sg : 0u, packed ? 3u : 0u);
 }
 
 E status(hipblasStatus_t rc) {
@@ -105,6 +186,9 @@ E auroraMoeGroupedGemm(const void* A, const void* B, void* C, const int* offsets
         return rc;
     int host[257];
     if (attr.devicePointer) {
+        const char* toggle = std::getenv("AURORA_MOE_GROUPED_COOP");
+        if (!toggle || std::strcmp(toggle, "0"))
+            return grouped(A, B, C, offsets, d, experts, K, N, mode, alpha, beta, stream);
         hipStreamCaptureStatus capture;
         if (auto rc = hipStreamIsCapturing(stream, &capture))
             return rc;

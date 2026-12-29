@@ -1,5 +1,7 @@
 // Run once normally and once with AURORA_HIP_DISABLE_COOPMAT=1.
 // --bench reports median synchronized forward and backward latency.
+// --bench-ab alternates staged and default kernels for supported matrix types.
+// --bench-packed-ab compares packed kernels with and without a sliding window.
 // --bench-packed interleaves packed and padded forward + backward pairs.
 #include <aurora/flash_attn.h>
 #include <hip/hip_bfloat16.h>
@@ -174,7 +176,7 @@ Errors verify(Shape s, const Tensor<T>& q, const Tensor<T>& k, const Tensor<T>& 
 
 template<class T>
 Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0,
-           const Packing* pack = nullptr) {
+           const Packing* pack = nullptr, bool compare = false) {
     const int batch = s.batch, heads = s.heads, kv = s.kv, nq = s.nq, nk = s.nk, d = s.d;
     const bool causal = s.causal;
     const float scale = s.scale;
@@ -223,6 +225,45 @@ Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0,
                                            dq.ptr, dk.ptr, dv.ptr, dtype, batch, heads, kv,
                                            nq, nk, d, scale, causal, stream));
     };
+    if (compare) {
+        // Keep input data and allocations fixed. Both paths get independent
+        // warm-ups and use their own forward result for the backward pass.
+        using Clock = std::chrono::steady_clock;
+        constexpr int samples = 7;
+        std::array<double, samples> times[2][2]{};
+        for (int i = -2; i < samples; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                int path = (i+j+2) % 2;
+                if (setenv("AURORA_FA2_LEGACY_COOP", path ? "0" : "1", 1))
+                    std::exit(1);
+                auto start = Clock::now();
+                forward();
+                CHECK(hipStreamSynchronize(stream));
+                auto mid = Clock::now();
+                backward();
+                CHECK(hipStreamSynchronize(stream));
+                auto end = Clock::now();
+                if (i >= 0) {
+                    times[0][path][i] = std::chrono::duration<double, std::milli>(mid-start).count();
+                    times[1][path][i] = std::chrono::duration<double, std::milli>(end-mid).count();
+                }
+            }
+        }
+        std::printf("%s B=%d H=%d KV=%d S=%d D=%d causal", bf ? "BF16" : "FP16",
+                    batch, heads, kv, nq, d);
+        if (pack) std::printf(" packed window=%d", pack->window);
+        for (int op = 0; op < 2; ++op) {
+            auto& pair = times[op];
+            std::printf(" %s", op ? "bwd" : "fwd");
+            for (auto& t : pair) {
+                std::sort(t.begin(), t.end());
+                std::printf(" %.3f [%.3f,%.3f]", t[samples/2], t.front(), t.back());
+            }
+            std::printf(" ms %.3fx", pair[0][samples/2]/pair[1][samples/2]);
+        }
+        std::puts("");
+        return {};
+    }
     if (bench && pack) {
         // Same allocations and synchronization. Alternate order each pair
         // so warm-up and clock drift do not systematically favor either path.
@@ -341,6 +382,8 @@ template<class T> void test(hipStream_t stream, bool bench) {
             for (bool causal : {false,true})
                 run<T>({2,16,4,1024,1024,d,causal,0}, stream, true);
         run<T>({2,32,8,2048,2048,128,true,0}, stream, true);
+        for (int n : {4096,8192})
+            run<T>({1,32,8,n,n,128,true,0}, stream, true);
         return;
     }
     Errors worst{};
@@ -367,12 +410,19 @@ template<class T> void test(hipStream_t stream, bool bench) {
                                          n == 137 ? 1.25f/std::sqrt(float(d)) : 0}, stream));
     for (bool causal : {false,true}) {
         merge(worst, run<T>({2,8,2,17,37,128,causal,0}, stream));
+        // Exactly one 16-column fragment remains in the last forward tile.
+        merge(worst, run<T>({1,4,2,64,48,128,causal,0}, stream, false, 8));
         // Vector-aligned subviews, a partial final tile and unequal lengths.
         merge(worst, run<T>({2,8,2,137,51,256,causal,0}, stream, false, 8));
         merge(worst, run<T>({2,4,4,33,9,256,causal,0}, stream, false, 1));
     }
     merge(worst, run<T>({1,1,1,1,1,64,true,0}, stream));
-    merge(worst, run<T>({1,1,1,4096,4096,64,false,0}, stream));
+    for (int d : {64,128,256}) {
+        merge(worst, run<T>({1,1,1,4096,4096,d,d != 64,0}, stream));
+        // An unaligned left edge and last fragment with a GQA head pair.
+        const Packing pack{{0,4096}, {0,4095}, 127};
+        merge(worst, run<T>({1,2,1,4096,4095,d,true,0}, stream, false, 0, &pack));
+    }
     std::printf("%s max abs error", std::is_same_v<T, hip_bfloat16> ? "BF16" : "FP16");
     for (size_t i = 0; i < worst.size(); ++i) std::printf(" %s=%.6g", names[i], worst[i]);
     std::puts("");
@@ -444,7 +494,9 @@ void checkInvalid(hipStream_t stream) {
 int main(int argc, char** argv) {
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
     const bool packingBench = argc == 2 && !std::strcmp(argv[1], "--bench-packed");
-    if (argc > 1 && !bench && !packingBench) return 2;
+    const bool comparePacked = argc == 2 && !std::strcmp(argv[1], "--bench-packed-ab");
+    const bool compare = comparePacked || (argc == 2 && !std::strcmp(argv[1], "--bench-ab"));
+    if (argc > 1 && !bench && !packingBench && !compare) return 2;
     hipDeviceProp_t props{};
     CHECK(hipGetDeviceProperties(&props, 0));
     if (!props.hasHalf) return 77;
@@ -452,9 +504,31 @@ int main(int argc, char** argv) {
     std::printf("%s coopMask=0x%x subgroup=%u maxInvocations=%u\n", props.name,
                 caps.mask, caps.subgroupSize, caps.maxInvocations);
     if (std::getenv("AURORA_HIP_DISABLE_COOPMAT") && caps.mask) return 1;
+    if (compare && (!props.hasShuffle || (caps.subgroupSize != 32 && caps.subgroupSize != 64) ||
+        !(caps.mask & (aurora::CoopMatFP16_16x16x16_F32 | aurora::CoopMatBF16_16x16x16_F32))))
+        return 77;
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream));
-    if (packingBench) {
+    if (compare) {
+        std::puts("Legacy then default, median [min,max] of seven synchronized samples");
+        auto sweep = [&](int n, const Packing* pack) {
+            for (int d : {64,128,256}) {
+                const Shape shape{1,32,8,n,n,d,true,0};
+                if (caps.mask & aurora::CoopMatFP16_16x16x16_F32)
+                    run<__half>(shape, stream, true, 0, pack, true);
+                if (caps.mask & aurora::CoopMatBF16_16x16x16_F32)
+                    run<hip_bfloat16>(shape, stream, true, 0, pack, true);
+            }
+        };
+        if (comparePacked) {
+            for (int window : {-1,128}) {
+                const Packing pack{{0,4096}, {0,4096}, window};
+                sweep(4096, &pack);
+            }
+        } else {
+            for (int n : {1024,2048,4096,8192}) sweep(n, nullptr);
+        }
+    } else if (packingBench) {
         const std::vector<int32_t> offsets{0,64,192,448,1472};
         const Packing pack{offsets, offsets};
         const Shape shape{4,16,4,1024,1024,128,true,0};

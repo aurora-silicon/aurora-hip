@@ -3,7 +3,10 @@
 import copy
 import io
 import os
+from pathlib import Path
 import statistics
+import subprocess
+import sys
 import time
 import unittest
 from tempfile import TemporaryDirectory
@@ -521,6 +524,13 @@ class AuroraTest(unittest.TestCase):
         actual.sum().backward()
         torch.testing.assert_close(y.grad.cpu(), x.grad)
 
+    def test_cross_attention(self):
+        mask = torch.ones(2, 1, 1, 5, dtype=torch.bool)
+        mask[0, ..., -2:] = False
+        self.compare_grad(lambda q, k, v, m: F.scaled_dot_product_attention(q, k, v, m),
+                          torch.randn(2, 3, 9, 8), torch.randn(2, 3, 5, 8),
+                          torch.randn(2, 3, 5, 8), mask)
+
     @unittest.skipUnless(hasattr(au, "fused_swiglu"), "requires libaurora_train")
     def test_fused_adamw(self):
         ref = Transformer()
@@ -568,6 +578,45 @@ class AuroraTest(unittest.TestCase):
         del x
         accelerator.empty_cache()
         self.assertEqual(accelerator.memory_allocated(), baseline)
+
+    def test_event_and_peak_stats(self):
+        self.assertEqual(au.default_stream(), au.current_stream())
+        start, stop = au.Event(enable_timing=True), au.Event(enable_timing=True)
+        au.reset_peak_memory_stats()
+        before = au.memory_stats()
+        start.record()
+        x = torch.ones(1024, device="aurora")
+        stop.record(au.current_stream())
+        stop.synchronize()
+        self.assertTrue(start.query() and stop.query())
+        self.assertGreaterEqual(start.elapsed_time(stop), 0)
+        self.assertEqual(au.memory_allocated(), before["active_bytes"] + x.nbytes)
+        self.assertEqual(au.memory_reserved(), au.max_memory_reserved())
+        del x
+        after = au.memory_stats()
+        self.assertEqual(after["active_bytes"], before["active_bytes"])
+        self.assertEqual(after["peak_active_bytes"], au.max_memory_allocated())
+        self.assertGreater(after["num_allocs"], before["num_allocs"])
+        self.assertGreater(after["num_frees"], before["num_frees"])
+        au.empty_cache()
+        au.reset_peak_memory_stats()
+        self.assertEqual(au.max_memory_reserved(), au.memory_reserved())
+
+    def test_explicit_pinning(self):
+        x = torch.arange(16)
+        self.assertTrue(x.pin_memory("aurora").is_pinned("aurora"))
+        loader = torch.utils.data.DataLoader(x, batch_size=4, pin_memory=True,
+                                            pin_memory_device="aurora", num_workers=1,
+                                            multiprocessing_context="spawn")
+        for batch, expected in zip(loader, x.chunk(4), strict=True):
+            self.assertTrue(batch.is_pinned())
+            torch.testing.assert_close(batch.to("aurora", non_blocking=True).cpu(), expected)
+
+    @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires PyTorch with Gloo")
+    def test_gloo_ddp(self):
+        script = Path(__file__).resolve().parents[2] / "examples/train_ecosystem_trl_diffusers.py"
+        subprocess.run([sys.executable, str(script), "--suite", "ddp", "--strict", "--json"],
+                       check=True, timeout=120)
 
     def test_pinned_loader(self):
         x = torch.arange(64).view(8, 8)
@@ -801,6 +850,87 @@ class AuroraTest(unittest.TestCase):
         for dt in (torch.float32, torch.float16, torch.bfloat16):
             self.check_module(nn.GroupNorm(3, 6), (2, 6, 4, 5), dt)
         self.check_module(nn.GroupNorm(2, 4, affine=False), (2, 4, 11), torch.float32)
+
+    def test_interpolation(self):
+        for mode, align in [("nearest", None), ("bilinear", False), ("bilinear", True)]:
+            for shape, size in [((2, 3, 4, 5), (8, 10)), ((1, 2, 5, 3), (2, 7)),
+                                ((2, 1, 1, 8), (7, 1))]:
+                with self.subTest(mode=mode, align=align, size=size):
+                    self.compare_grad(lambda x: F.interpolate(x, size=size, mode=mode,
+                                                             align_corners=align),
+                                      torch.randn(shape).transpose(2, 3))
+            self.compare_grad(lambda x: F.interpolate(x, scale_factor=(1.7, 2.3), mode=mode,
+                                                      align_corners=align),
+                              torch.randn(2, 3, 4, 6))
+
+    def test_training_out_variants(self):
+        x = torch.randn(1, 2, 4, 5, requires_grad=True)
+        out = torch.empty(1, 2, 7, 8, device="aurora").transpose(2, 3)
+        for mode, align in [("nearest", None), ("bilinear", False)]:
+            fwd = getattr(torch.ops.aten, f"upsample_{mode}2d")
+            bwd = getattr(torch.ops.aten, f"upsample_{mode}2d_backward")
+            args = [] if align is None else [align]
+            expected = F.interpolate(x, size=(8, 7), mode=mode, align_corners=align)
+            fwd.out(x.detach().aurora(), [8, 7], *args, out=out)
+            torch.testing.assert_close(out.cpu(), expected.detach())
+            grad = torch.randn_like(expected)
+            dx = torch.empty_like(x, device="aurora")
+            bwd.grad_input(grad.aurora(), [8, 7], x.shape, *args, grad_input=dx)
+            torch.testing.assert_close(dx.cpu(), torch.autograd.grad(expected, x, grad)[0])
+        src = torch.randn(3, 4)
+        lo = torch.randn(4)
+        result = torch.empty_like(src, device="aurora")
+        torch.clamp_min(src.aurora(), lo.aurora(), out=result)
+        torch.testing.assert_close(result.cpu(), torch.clamp_min(src, lo))
+        torch.ops.aten.mse_loss.out(src.aurora(), src.aurora(), 0, out=result)
+        torch.testing.assert_close(result.cpu(), torch.zeros_like(src))
+        dx = torch.empty_like(result)
+        torch.ops.aten.mse_loss_backward.grad_input(src.aurora(), src.aurora(), result,
+                                                    0, grad_input=dx)
+        torch.testing.assert_close(dx.cpu(), 2 * src.square())
+
+    def test_diffusion_losses(self):
+        for reduction in ("none", "sum", "mean"):
+            self.compare_grad(lambda x, y: F.mse_loss(x, y, reduction=reduction),
+                              torch.randn(2, 4, 6, 6), torch.randn(2, 4, 6, 6))
+        self.compare_grad(lambda x: F.layer_norm(x, (16,)), torch.randn(2, 7, 16))
+
+    def test_trl_chunked_loss_ops(self):
+        x = torch.tensor([-60., -2., -1e-7, 0., 1e-6, 3., 7., 60.])
+        self.compare_grad(lambda t: F.softplus(t, beta=1.5, threshold=9), x)
+        self.compare_grad(torch.expm1, x[:-1])
+        a, b = torch.randn(4, 5), torch.randn(6, 5)
+        tile = torch.zeros(4, 9, device="aurora")[:, :6]
+        torch.mm(a.aurora(), b.aurora().t(), out=tile)
+        torch.testing.assert_close(tile.cpu(), a @ b.t())
+        tile.addmm_(a.aurora(), b.aurora().t(), alpha=2, beta=0.5)
+        torch.testing.assert_close(tile.cpu(), 2.5 * (a @ b.t()))
+        torch.mul(tile, torch.tensor(0.5), out=tile)
+        torch.testing.assert_close(tile.cpu(), 1.25 * (a @ b.t()))
+
+    def test_generation_and_reward_ops(self):
+        cache = torch.randn(2, 3, 4, 5)
+        joined = torch.cat((torch.empty(0, device="aurora"), cache.aurora()), dim=-2)
+        torch.testing.assert_close(joined.cpu(), cache)
+        tokens = torch.tensor([[1, 5, 2**40], [4, 2**40 + 1, 0]])
+        for stop in (torch.tensor([2**40 + 1, 1]), torch.empty(0, dtype=torch.long)):
+            for invert in (False, True):
+                actual = torch.isin(tokens.aurora(), stop.aurora(), invert=invert)
+                torch.testing.assert_close(actual.cpu(), torch.isin(tokens, stop, invert=invert))
+        x = torch.tensor([-7, 8, -2, 3, 2**40 + 1])
+        y = torch.tensor([3, -3, -3, 2, 5])
+        torch.testing.assert_close((x.aurora() // y.aurora()).cpu(), x // y)
+        torch.testing.assert_close((x.aurora() // -3).cpu(), x // -3)
+        values = torch.tensor([1., -1., 0., .4, -.4])
+        torch.testing.assert_close((values.aurora() // 0.1).cpu(), values // 0.1)
+        found = torch.empty_like(tokens, device="aurora", dtype=torch.bool)
+        torch.isin(tokens.aurora(), y.aurora(), out=found)
+        torch.testing.assert_close(found.cpu(), torch.isin(tokens, y))
+        rewards = torch.tensor([[1., 2.], [float("nan"), -5.]])
+        for fn in (torch.nansum, torch.nanmean):
+            torch.testing.assert_close(fn(rewards.aurora(), 1).cpu(), fn(rewards, 1))
+        for fn in (torch.min, torch.max):
+            torch.testing.assert_close(fn(y.aurora()).cpu(), fn(y))
 
     def test_grpo_step(self):
         net = nn.Linear(16, 64).aurora()

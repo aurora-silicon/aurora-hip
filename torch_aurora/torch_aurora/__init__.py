@@ -170,6 +170,10 @@ def memory_reserved(device: Any = None) -> int:
     return int(memory_stats(device)["reserved_bytes"])
 
 
+def max_memory_reserved(device: Any = None) -> int:
+    return int(memory_stats(device)["peak_reserved_bytes"])
+
+
 def reset_peak_memory_stats(device: Any = None) -> None:
     _check(device)
     _C.reset_peak()
@@ -375,3 +379,88 @@ for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen"):
 
 from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
 from .optim import AdamW8bit  # noqa: E402
+
+try:
+    from .qlora import (
+        QloraLinear,
+        load_lora_adapters,
+        load_lora_state_dict,
+        lora_state_dict,
+        quantize_model_qlora,
+        save_lora_adapters,
+    )
+except ImportError:
+    pass
+
+
+_distributed_library = None
+
+
+def register_distributed_backend() -> None:
+    """Enable pinned-host Gloo collectives for Aurora tensors.
+
+    Call once in each rank before using a CPU Gloo group. The c10d dispatch
+    point also covers collectives issued directly by the C++ DDP reducer.
+    """
+    global _distributed_library
+    if _distributed_library is not None:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch.distributed as dist
+    from torch.utils._pytree import tree_leaves, tree_map
+
+    if not dist.is_gloo_available():
+        raise RuntimeError("Aurora distributed training requires PyTorch with Gloo")
+
+    # Gloo reduce-scatter does not implement Work.get_future(). Keep the
+    # wait and device copy off the caller thread for async_op=True.
+    completions = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aurora-gloo")
+
+    def pinned(t):
+        return torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+
+    def stage(name, outputs, *args):
+        # Only all-reduce and broadcast have a single in/out tensor list.
+        inplace = name in ("allreduce_", "broadcast_")
+        inputs, options = (outputs, args) if inplace else (args[0], args[1:])
+        if name == "allreduce_" and len(options) > 2 and options[2] is not None:
+            raise NotImplementedError("Aurora Gloo supports dense all-reduce only")
+        owner = current_stream()
+        host_in = tree_map(pinned, inputs)
+        host_out = host_in if inplace else tree_map(pinned, outputs)
+        with torch.no_grad():
+            for host, tensor in zip(tree_leaves(host_in), tree_leaves(inputs), strict=True):
+                host.copy_(tensor, non_blocking=True)
+        # Gloo may read the host buffers immediately upon submission. Keep
+        # submissions in rank order and wait only for the producer stream.
+        ready = Event()
+        ready.record(owner)
+        ready.synchronize()
+        buffers = (host_out,) if inplace else (host_out, host_in)
+        _, boxed = getattr(torch.ops.c10d, name)(*buffers, *options)
+        work = dist.Work.unbox(boxed)
+        result = tree_leaves(outputs)
+        completion = torch.futures.Future()
+
+        def finish():
+            try:
+                work.wait()
+                with torch.no_grad(), stream(owner):
+                    for dst, src in zip(result, tree_leaves(host_out), strict=True):
+                        dst.copy_(src, non_blocking=True)
+                    done = Event()
+                    done.record(owner)
+                    done.synchronize()
+                completion.set_result(result)
+            except Exception as exc:
+                completion.set_exception(exc)
+
+        completions.submit(finish)
+        return outputs, torch._C._distributed_c10d._create_work_from_future(completion).boxed()
+
+    library = torch.library.Library("c10d", "IMPL", "PrivateUse1")
+    for name in ("allreduce_", "broadcast_", "allgather_", "reduce_scatter_",
+                 "_allgather_base_", "_reduce_scatter_base_"):
+        library.impl(name, lambda *args, op=name: stage(op, *args))
+    _distributed_library = library

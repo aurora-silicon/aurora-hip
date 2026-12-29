@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -111,11 +113,16 @@ struct Attention {
         }
         const auto bit = dtype == HIP_R_16BF ? aurora::CoopMatBF16_16x16x16_F32
                                              : aurora::CoopMatFP16_16x16x16_F32;
-        // Tables are indexed by dtype, head dimension and subgroup (0/32/64).
-        const auto* variants = table + (dtype == HIP_R_16BF ? 9 : 0) +
-                               (dim == 64 ? 0 : dim == 128 ? 3 : 6);
+        // Full dense fragments need no bounds checks. Packed lengths live on
+        // device and can change on replay, so their kernels handle tails.
+        // Each shape has portable, legacy SG32/64 and optimized SG32/64.
+        const int shape = (dtype == HIP_R_16BF ? 3 : 0) + (dim == 64 ? 0 : dim == 128 ? 1 : 2);
+        const auto* variants = table + 5 * shape;
         const auto sg = caps.subgroupSize;
-        const Shader& cm = variants[sg == 32 ? 1 : 2];
+        const char* legacy = std::getenv("AURORA_FA2_LEGACY_COOP");
+        const bool fast = props.hasShuffle && (!legacy || std::strcmp(legacy, "1")) &&
+                          (packed || (nq % 16 == 0 && nk % (forward ? 32 : 16) == 0));
+        const Shader& cm = variants[(sg == 32 ? 1 : 2) + (fast ? 2 : 0)];
         const bool coop = (caps.mask & bit) && (sg == 32 || sg == 64) &&
                           (!forward || props.hasShuffle) && cm.threads <= caps.maxInvocations &&
                           cm.shared <= props.sharedMemPerBlock;
@@ -147,7 +154,7 @@ struct Attention {
         return aurora::launch(grid, dim3(shader.threads), 0, stream, shader.words, shader.bytes,
                               buffers, std::move(params),
                               shader.shared, /*dynamic=*/false, /*subviews=*/true, halves,
-                              /*needsHalf=*/true, coop ? basic | (forward ? shuffle : 0u) : 0u,
+                              /*needsHalf=*/true, coop ? basic | (forward || fast ? shuffle : 0u) : 0u,
                               coop ? sg : 0u, /*vec2Mask=*/0, vectors);
     }
 };

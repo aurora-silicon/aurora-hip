@@ -43,8 +43,11 @@ hipError_t auroraMoeUnpermuteBackward(const void* dOut, const void* permutedOut,
 enum auroraMoeMode { AURORA_MOE_FWD, AURORA_MOE_BWD_X, AURORA_MOE_BWD_W };
 // Per expert C = alpha * product + beta * C. X and Y are sorted rows,
 // W is [experts,N,K]. Pass (A,B,C) as (X,W,Y), (dY,W,dX) or (dY,X,dW).
-// Offsets are read on the host. Device offsets require one copy and stream
-// synchronization. Use ordinary host offsets during graph capture.
+// Supply a nondecreasing prefix sum starting at zero, sized experts+1.
+// Device offsets are read by one grouped dispatch, including on graph
+// replay. Their contents must describe valid rows in all three tensors.
+// Host offsets use per-expert hipBLAS. AURORA_MOE_GROUPED_COOP=0 also
+// forces that path for device offsets (synchronizes, cannot be captured).
 hipError_t auroraMoeGroupedGemm(const void* A, const void* B, void* C, const int32_t* expertOffsets,
                                 hipDataType dtype, int numExperts, int K, int N, int mode,
                                 float alpha, float beta, hipStream_t stream);
@@ -66,7 +69,7 @@ hipError_t auroraAdamW8bitStep(void* param, const void* grad, int8_t* mQuant, fl
 #ifdef AURORA_MOE_INTERNAL
 namespace aurora::moe {
 constexpr int block = 256;
-enum Kernel { Router, RouterGrad, Count, Sort, Gather, Combine, CombineGrad, Adam };
+enum Kernel { Router, RouterGrad, Count, Sort, Gather, Combine, CombineGrad, Adam, WideGemm };
 const void* kernel(Kernel op, hipDataType dtype);
 } // namespace aurora::moe
 #endif

@@ -14,9 +14,12 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
 4. Causal LM loss -> ``torch_aurora.chunked_cross_entropy`` (computes shifted
    LM-head cross-entropy in token chunks without materializing ``[B*S, V]``
    logits when ``labels is not None``).
+5. Optional 4-bit QLoRA (``qlora=True``) -> replaces target ``nn.Linear``
+   projections with :class:`torch_aurora.qlora.QloraLinear` backed by
+   ``libaurora_qlora`` NF4/INT4 kernels and trainable LoRA adapters.
 
 Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
-module method and modeling-module function.
+module method, modeling-module function, and merged QLoRA linear layer.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import sys
 import types
-from typing import Any
+from typing import Any, Sequence
 import weakref
 
 import torch
@@ -76,6 +79,7 @@ class _ModelPatchRecord:
     swiglu_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     rope_modules: list[types.ModuleType] = field(default_factory=list)
     causal_lm_restore: tuple[nn.Module, bool, Any] | None = None
+    qlora_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
 
 
@@ -437,6 +441,28 @@ def _patch_causal_lm_forward(
     return (causal_lm, had_instance_fwd, orig_fwd)
 
 
+def _infer_qlora_device_and_dtype(
+    model: nn.Module,
+    compute_dtype: torch.dtype | None,
+) -> tuple[torch.device, torch.dtype]:
+    first_param: torch.Tensor | None = None
+    for p in model.parameters():
+        first_param = p
+        break
+    if first_param is None or first_param.is_meta:
+        dev = torch.device("aurora")
+        dt = compute_dtype if compute_dtype is not None else torch.bfloat16
+        return dev, dt
+    dev = first_param.device
+    if compute_dtype is not None:
+        dt = compute_dtype
+    elif first_param.dtype in _FP_DTYPES:
+        dt = first_param.dtype
+    else:
+        dt = torch.bfloat16
+    return dev, dt
+
+
 def patch_hf(
     model: nn.Module,
     rms_norm: bool = True,
@@ -444,14 +470,27 @@ def patch_hf(
     swiglu: bool = True,
     chunked_ce: bool = True,
     ce_chunk_size: int = 1024,
+    qlora: bool = False,
+    qlora_r: int = 16,
+    qlora_alpha: float = 32.0,
+    qlora_dropout: float = 0.0,
+    qlora_block_size: int = 64,
+    qlora_format: str | int = "nf4",
+    qlora_target_modules: Sequence[str] | None = None,
+    qlora_compute_dtype: torch.dtype | None = None,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
     Safe to call either before or after ``peft.get_peft_model(...)``. Idempotent
     on already-patched models (re-patching first unpatches cleanly).
 
+    When ``qlora=True``, matching ``nn.Linear`` projections are quantized in-place
+    to 4-bit :class:`torch_aurora.qlora.QloraLinear` layers with trainable LoRA
+    adapters and frozen base weights (including streaming materialization from
+    ``torch.device("meta")`` models).
+
     Returns:
-        Summary dict ``{"rms_norm": int, "swiglu": int, "rope": bool, "chunked_ce": bool}``.
+        Summary dict ``{"rms_norm": int, "swiglu": int, "rope": bool, "chunked_ce": bool, "qlora": int}``.
     """
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
@@ -463,6 +502,33 @@ def patch_hf(
         unpatch_hf(causal_lm)
 
     record = _ModelPatchRecord()
+
+    # 0. Optional 4-bit QLoRA quantization (runs before fused kernel hooks so
+    # SwiGLU / RMSNorm / RoPE / ChunkedCE operate seamlessly over QloraLinear).
+    if qlora:
+        from .qlora import (
+            DEFAULT_QLORA_TARGET_MODULES,
+            _quantize_model_qlora_impl,
+        )
+
+        q_device, q_dtype = _infer_qlora_device_and_dtype(causal_lm, qlora_compute_dtype)
+        targets = (
+            DEFAULT_QLORA_TARGET_MODULES
+            if qlora_target_modules is None
+            else tuple(qlora_target_modules)
+        )
+        _, replaced = _quantize_model_qlora_impl(
+            causal_lm,
+            target_modules=targets,
+            r=qlora_r,
+            lora_alpha=qlora_alpha,
+            lora_dropout=qlora_dropout,
+            block_size=qlora_block_size,
+            fmt=qlora_format,
+            compute_dtype=q_dtype,
+            device=q_device,
+        )
+        record.qlora_restores = replaced
 
     # 1. Fused RMSNorm
     if rms_norm and hasattr(F, "rms_norm"):
@@ -514,6 +580,7 @@ def patch_hf(
         "swiglu": len(record.swiglu_restores),
         "rope": len(record.rope_modules) > 0,
         "chunked_ce": record.causal_lm_restore is not None,
+        "qlora": len(record.qlora_restores),
     }
     record.summary = summary
     setattr(causal_lm, _PATCH_RECORD_ATTR, record)
@@ -528,11 +595,17 @@ def _restore_forward(mod: nn.Module, had_instance_fwd: bool, orig_fwd: Any) -> N
 
 
 def unpatch_hf(model: nn.Module) -> dict[str, Any]:
-    """Restore every method and function patched by :func:`patch_hf`."""
+    """Restore every method, function, and QLoRA module patched by :func:`patch_hf`."""
     causal_lm = _unwrap_causal_lm(model)
     record: _ModelPatchRecord | None = getattr(causal_lm, _PATCH_RECORD_ATTR, None)
     if record is None:
-        return {"rms_norm": 0, "swiglu": 0, "rope": False, "chunked_ce": False}
+        return {
+            "rms_norm": 0,
+            "swiglu": 0,
+            "rope": False,
+            "chunked_ce": False,
+            "qlora": 0,
+        }
 
     for mod, had_fwd, orig_fwd in record.rms_norm_restores:
         _restore_forward(mod, had_fwd, orig_fwd)
@@ -556,11 +629,18 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         mod, had_fwd, orig_fwd = record.causal_lm_restore
         _restore_forward(mod, had_fwd, orig_fwd)
 
+    qlora_restored = 0
+    for parent, child_name, qmod in record.qlora_restores:
+        if getattr(parent, child_name, None) is qmod and hasattr(qmod, "merge_to_linear"):
+            setattr(parent, child_name, qmod.merge_to_linear())
+            qlora_restored += 1
+
     restored_summary = {
         "rms_norm": len(record.rms_norm_restores),
         "swiglu": len(record.swiglu_restores),
         "rope": rope_restored,
         "chunked_ce": record.causal_lm_restore is not None,
+        "qlora": qlora_restored,
     }
     delattr(causal_lm, _PATCH_RECORD_ATTR)
     return restored_summary

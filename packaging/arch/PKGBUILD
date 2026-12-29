@@ -1,0 +1,88 @@
+# Maintainer: Aurora Silicon <dev@aurora-silicon.org>
+# Build and install the Aurora HIP Vulkan runtime, math/training libraries,
+# compiler drivers (hipcc / hiprtc-compile), and CMake packages.
+# Follows local Omarchy / Arch packaging conventions (see aurora-daily-repo).
+
+pkgname=aurora-hip-git
+pkgver=0.1.0.r0.gc68a08f
+pkgrel=1
+pkgdesc="HIP, ROCm-compatible GPU libraries, and PyTorch training stack over Vulkan"
+arch=('aarch64' 'x86_64')
+url="https://github.com/aurora-silicon/aurora-hip"
+license=('MIT')
+depends=(
+  'vulkan-icd-loader'
+  'python'
+)
+makedepends=(
+  'git'
+  'cmake'
+  'ninja'
+  'shaderc'
+  'vulkan-headers'
+  'clang'
+  'llvm'
+)
+optdepends=(
+  'clang: required for hipcc --clang-spv, hiprtc Clang backend, and compiling .cu/.hip kernels'
+  'llvm: libLLVM bitcode/SPIR-V lowering for hipcc --clang-spv'
+  'python-pytorch: PyTorch PrivateUse1 training backend (torch_aurora wheel)'
+  'spirv-tools: SPIR-V validation and disassembly (spirv-val / spirv-dis)'
+  'vulkan-aurora: Mesa Borealis Vulkan driver for Apple Silicon (Aurora Linux)'
+  'vulkan-radeon: Mesa RADV Vulkan driver for AMD GPUs'
+)
+provides=('aurora-hip')
+conflicts=('aurora-hip')
+# Mixed GCC host C++ and Clang-built device kernel objects (.cu via hipcc --clang-spv)
+# should not mix LTO IR formats when makepkg enables -flto globally.
+options=('!lto')
+source=("aurora-hip::git+https://github.com/aurora-silicon/aurora-hip.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/aurora-hip"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+build() {
+  cmake -S "$srcdir/aurora-hip" -B "$srcdir/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+    -DBUILD_SHARED_LIBS=ON \
+    -DBUILD_TESTING=OFF \
+    -DAURORA_HIP_INSTALL_COMPAT_PACKAGES=ON
+
+  cmake --build "$srcdir/build" --target \
+    aurora_hip \
+    aurora_hipblas \
+    aurora_hipsolver \
+    aurora_hipfft \
+    aurora_hiprand \
+    aurora_hipsparse \
+    aurora_rocprim \
+    aurora_miopen \
+    aurora_train \
+    aurora_qlora \
+    aurora_moe
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+
+  if [[ -f "$srcdir/aurora-hip/LICENSE" ]]; then
+    install -Dm644 "$srcdir/aurora-hip/LICENSE" \
+      "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+
+  install -Dm644 "$srcdir/aurora-hip/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+  if [[ -f "$srcdir/aurora-hip/docs/training-stack.md" ]]; then
+    install -Dm644 "$srcdir/aurora-hip/docs/training-stack.md" \
+      "$pkgdir/usr/share/doc/$pkgname/training-stack.md"
+  fi
+}

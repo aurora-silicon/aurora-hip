@@ -195,6 +195,7 @@ static void pointwise(const Handle &h, Stack *stack) {
                                                             {"maximum", Maximum},
                                                             {"minimum", Minimum},
                                                             {"floor", Floor},
+                                                            {"floor_divide", FloorDiv},
                                                             {"ceil", Ceil},
                                                             {"round", Round},
                                                             {"trunc", Trunc},
@@ -203,6 +204,9 @@ static void pointwise(const Handle &h, Stack *stack) {
                                                             {"neg", Neg},
                                                             {"abs", Abs},
                                                             {"exp", Exp},
+                                                            {"expm1", Expm1},
+                                                            {"softplus", Softplus},
+                                                            {"softplus_backward", DSoftplus},
                                                             {"log", Log},
                                                             {"sqrt", Sqrt},
                                                             {"rsqrt", Rsqrt},
@@ -299,13 +303,22 @@ static void pointwise(const Handle &h, Stack *stack) {
             s = {out};
             return;
         }
-        if (t.op == Clamp) {
+        if (t.op == Clamp && (overload == "Tensor" || overload == "Tensor_out")) {
+            t.op = Maximum;
+            b = input(1, t.y);
+        } else if (t.op == Clamp) {
             t.y = -INFINITY;
             t.z = INFINITY;
             if (name != "clamp_max" && !s[1].isNone())
                 t.y = s[1].toScalar().toFloat();
             if (name != "clamp_min" && !s.back().isNone())
                 t.z = s.back().toScalar().toFloat();
+        } else if (t.op == Softplus || t.op == DSoftplus) {
+            TORCH_CHECK(a.is_floating_point(), "Softplus requires a floating-point input");
+            if (t.op == DSoftplus)
+                b = input(1, t.y);
+            t.x = s[s.size() - 2].toScalar().toFloat();
+            t.z = s.back().toScalar().toFloat();
         } else if (t.op == Triu || t.op == Tril) {
             t.x = s[1].toInt();
             t.width = a.size(-1);
@@ -341,13 +354,17 @@ static void pointwise(const Handle &h, Stack *stack) {
             if (x.defined())
                 shape = at::infer_size(shape, x.sizes());
         ScalarType dt = (a.defined() ? a : b).scalar_type();
+        if (t.op == Expm1 && at::isIntegralType(dt, true)) {
+            TORCH_CHECK(!inplace, "Cannot write expm1 into an integer tensor");
+            dt = at::kFloat;
+        }
         if (t.op == Where)
             dt = at::result_type(s[1].toTensor(), s[2].toTensor());
         else if ((t.op >= Eq && t.op <= Ge) || t.op == LogicalNot ||
                  (t.op >= LogicalAnd && t.op <= IsFinite))
             dt = at::kBool;
         else if ((t.op >= Add && t.op <= BitOr && s.size() > 1) || t.op == Maximum || t.op == Minimum ||
-                 t.op == Remainder || t.op == Fmod) {
+                 t.op == Remainder || t.op == Fmod || t.op == FloorDiv) {
             dt = s[0].isTensor() ? (s[1].isTensor() ? at::result_type(s[0].toTensor(), s[1].toTensor())
                                                     : at::result_type(s[0].toTensor(), s[1].toScalar()))
                                  : at::result_type(s[0].toScalar(), s[1].toTensor());
@@ -356,18 +373,30 @@ static void pointwise(const Handle &h, Stack *stack) {
         }
         if (t.op == BitAnd || t.op == BitOr)
             TORCH_CHECK(at::isIntegralType(dt, true), "Bitwise operations require integer inputs");
+        bool divides = t.op == Remainder || t.op == Fmod || t.op == FloorDiv;
         if (at::isIntegralType(dt, true) && (t.op == BitAnd || t.op == BitOr || t.op == Minimum ||
-                                             t.op == Maximum || t.op == Remainder || t.op == Fmod)) {
+                                             t.op == Maximum || divides)) {
             if (!a.defined()) {
-                TORCH_CHECK(t.op != Remainder && t.op != Fmod, "Expected Aurora dividend");
+                TORCH_CHECK(!divides, "Expected Aurora dividend");
                 std::swap(a, b);
                 t.seed = s[0].toTensor().item<int64_t>();
             } else if (!b.defined()) {
                 t.seed = s[1].isTensor() ? s[1].toTensor().item<int64_t>() : s[1].toScalar().toLong();
-                TORCH_CHECK(t.seed || (t.op != Remainder && t.op != Fmod), "Zero divisor");
+                TORCH_CHECK(t.seed || !divides, "Zero divisor");
             }
         }
-        dst = inplace ? s[0].toTensor() : make(shape, dt);
+        if (overload == "out" || overload == "Tensor_out") {
+            dst = s.back().toTensor();
+            TORCH_CHECK(dst.device().type() == key && at::canCast(dt, dst.scalar_type()),
+                        "Invalid output device or dtype");
+            if (!dst.sizes().equals(shape))
+                dst.resize_(shape);
+            at::assert_no_internal_overlap(dst);
+            for (const auto &x : {a, b, c})
+                if (x.defined())
+                    at::assert_no_partial_overlap(dst, x);
+        } else
+            dst = inplace ? s[0].toTensor() : make(shape, dt);
         TORCH_CHECK(dst.sizes().equals(shape), "In-place broadcast would change shape");
         // Scalar tensors and trailing contiguous dimensions can be reused
         // directly, particularly AdamW's scale and the affine norm weights.
@@ -406,6 +435,7 @@ static void reduction(const Handle &h, Stack *stack) {
         {"all", All},
         {"any", Any},
         {"sum", Sum},
+        {"nansum", Sum},
         {"mean", Mean},
         {"amax", Max},
         {"amin", Min},
@@ -418,11 +448,13 @@ static void reduction(const Handle &h, Stack *stack) {
         {"_softmax_backward_data", DSoftmax},
         {"_log_softmax_backward_data", DLogSoftmax}};
     auto a = s[0].toTensor();
+    if (name == "nansum" && a.is_floating_point())
+        a = a.masked_fill(a.isnan(), 0.);
     Args t{};
     t.op = ops.at(name);
     t.a = type(a);
     bool soft = t.op >= Softmax, backward = t.op >= DSoftmax;
-    bool indices = name == "max" || name == "min" || name == "argmax";
+    bool indices = ((name == "max" || name == "min") && s.size() > 1) || name == "argmax";
     bool keep = false;
     Tensor b, idx;
     Shape dims;
@@ -626,38 +658,67 @@ static void gemm_into(const Tensor &a, const Tensor &b, Tensor out, float alpha 
 static void gemm(const Handle &h, Stack *stack) {
     auto &s = *stack;
     auto name = h.operator_name().name;
-    bool add = name == "aten::addmm" || name == "aten::baddbmm";
+    bool inplace = name == "aten::addmm_";
+    bool add = inplace || name == "aten::addmm" || name == "aten::baddbmm";
     bool batched = name == "aten::bmm" || name == "aten::baddbmm";
     auto a = s[add].toTensor(), b = s[1 + add].toTensor();
     TORCH_CHECK(a.dim() == (batched ? 3 : 2) && a.dim() == b.dim() && a.size(-1) == b.size(-2) &&
-                    (!batched || a.size(0) == b.size(0)) && a.dtype() == b.dtype(),
+                    (!batched || a.size(0) == b.size(0)) && a.dtype() == b.dtype() &&
+                    a.device().type() == key && b.device() == a.device(),
                 "Invalid GEMM shapes/dtypes");
     auto shape = a.sizes().vec();
     shape.back() = b.size(-1);
-    auto out = make(shape, a.scalar_type());
+    Tensor dst;
+    if (inplace || h.operator_name().overload_name == "out") {
+        dst = (inplace ? s[0] : s.back()).toTensor();
+        TORCH_CHECK(dst.device() == a.device() && dst.dtype() == a.dtype(),
+                    "Invalid GEMM destination device or dtype");
+        TORCH_CHECK(!inplace || dst.sizes().equals(shape), "Cannot resize in-place addmm");
+        TORCH_CHECK(dst.sizes().equals(shape) || (!dst.is_alias_of(a) && !dst.is_alias_of(b)),
+                    "Cannot resize a GEMM output aliasing an input");
+        if (!dst.sizes().equals(shape))
+            dst.resize_(shape);
+        at::assert_no_internal_overlap(dst);
+    }
+    auto out = dst.defined() && dst.is_contiguous() && !dst.is_alias_of(a) && !dst.is_alias_of(b)
+                   ? dst : make(shape, a.scalar_type());
     float alpha = add ? s[4].toScalar().toFloat() : 1, beta = add ? s[3].toScalar().toFloat() : 0;
     if (beta)
         copy_to(s[0].toTensor(), out);
     gemm_into(a, b, out, alpha, beta);
-    s = {out};
+    s = {dst.defined() ? copy_to(out, dst) : out};
 }
 static Tensor cat(const at::ITensorListRef &values, int64_t dim) {
     auto xs = values.materialize();
     TORCH_CHECK(!xs.empty(), "Empty tensor list");
     auto first = xs[0].get();
+    // Dynamic KV caches start with a one-dimensional empty placeholder.
+    for (auto &ref : xs)
+        if (ref.get().dim() != 1 || ref.get().numel()) {
+            first = ref.get();
+            break;
+        }
+    TORCH_CHECK(first.dim(), "Cannot concatenate scalar tensors");
     dim = at::maybe_wrap_dim(dim, first.dim());
     auto shape = first.sizes().vec();
     shape[dim] = 0;
     auto dtype = first.scalar_type();
     for (auto &ref : xs) {
         auto &x = ref.get();
-        shape[dim] += x.size(dim);
         dtype = at::promote_types(dtype, x.scalar_type());
+        if (x.dim() == 1 && !x.numel())
+            continue;
+        TORCH_CHECK(x.dim() == first.dim(), "Inconsistent ranks for cat");
+        for (int64_t i = 0; i < x.dim(); ++i)
+            TORCH_CHECK(i == dim || x.size(i) == shape[i], "Inconsistent sizes for cat");
+        shape[dim] += x.size(dim);
     }
     auto out = make(shape, dtype);
     int64_t offset = 0;
     for (auto &ref : xs) {
         auto &x = ref.get();
+        if (x.dim() == 1 && !x.numel())
+            continue;
         copy_to(x, out.narrow(dim, offset, x.size(dim)));
         offset += x.size(dim);
     }
@@ -1758,6 +1819,79 @@ static void fused_adamw(const Handle &, Stack *stack) {
     s.clear();
 }
 #endif
+static void return_result(const Handle &h, Stack &s, const Tensor &result) {
+    if (!h.schema().is_mutable()) {
+        s = {result};
+        return;
+    }
+    auto dst = s.back().toTensor();
+    TORCH_CHECK(dst.device() == result.device() && dst.dtype() == result.dtype(),
+                "Invalid output device or dtype");
+    if (!dst.sizes().equals(result.sizes()))
+        dst.resize_(result.sizes());
+    at::assert_no_internal_overlap(dst);
+    s = {copy_to(result, dst)};
+}
+static void interpolate_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    const auto &name = h.operator_name().name;
+    bool back = name.ends_with("_backward"), linear = name.find("bilinear") != std::string::npos;
+    auto x = s[0].toTensor().contiguous();
+    auto size = s[1].toIntVector();
+    auto input = back ? s[2].toIntVector() : x.sizes().vec();
+    TORCH_CHECK(input.size() == 4 && size.size() == 2 && input[1] > 0 && input[2] > 0 &&
+                    input[3] > 0 && size[0] > 0 && size[1] > 0 && type(x) <= BF16,
+                "Expected floating NCHW input and positive spatial sizes");
+    Shape output{input[0], input[1], size[0], size[1]};
+    TORCH_CHECK(!back || x.sizes().equals(output), "Invalid interpolation gradient shape");
+    bool align = linear && s[2 + back].toBool();
+    auto scale = [&](int axis) -> float {
+        auto factor = s[2 + back + linear + axis].toOptional<double>();
+        auto in = input[2 + axis], out = size[axis];
+        if (align)
+            return out == 1 ? 0.f : float(in - 1) / (out - 1);
+        if (in == out)
+            return 1.f;
+        return factor && *factor > 0 ? 1. / *factor : float(in) / out;
+    };
+    auto out = make(back ? input : output, x.scalar_type());
+    Resize2d p{out.numel(), input[2], input[3], size[0], size[1], scale(0), scale(1),
+               linear && !align ? .5f : 0.f, type(x), linear};
+    interpolate(stream(), p, out.data_ptr(), x.data_ptr(), back);
+    check(hipGetLastError());
+    return_result(h, s, out);
+}
+static void isin_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    auto x = s[0].toTensor(), tests = s[1].toTensor();
+    TORCH_CHECK(x.device().type() == key && tests.device() == x.device(), "Expected Aurora tensors");
+    auto dt = at::result_type(x, tests);
+    x = x.to(dt).contiguous();
+    tests = tests.to(dt).contiguous();
+    auto out = make(x.sizes(), at::kBool);
+    Args t{};
+    t.a = type(x);
+    t.n = x.numel();
+    t.width = tests.numel();
+    t.op = s[3].toBool();
+    membership(stream(), t, out.data_ptr(), x.data_ptr(), t.width ? tests.data_ptr() : out.data_ptr());
+    check(hipGetLastError());
+    return_result(h, s, out);
+}
+static void mse_op(const Handle &h, Stack *stack) {
+    auto &s = *stack;
+    bool back = h.operator_name().name == "aten::mse_loss_backward";
+    auto diff = s[back].toTensor() - s[1 + back].toTensor();
+    auto reduction = s[2 + back].toInt();
+    TORCH_CHECK(reduction >= 0 && reduction <= 2, "Invalid MSE reduction");
+    if (back) {
+        double factor = reduction == 1 && diff.numel() ? 2. / diff.numel() : 2.;
+        return_result(h, s, diff * s[0].toTensor() * factor);
+    } else {
+        auto loss = diff * diff;
+        return_result(h, s, reduction == 1 ? loss.mean() : reduction == 2 ? loss.sum() : loss);
+    }
+}
 static void convolution_op(const Handle &h, Stack *stack) {
     auto &s = *stack;
     bool back = h.operator_name().name == "aten::convolution_backward";
@@ -1919,6 +2053,8 @@ static void norm(const Handle &h, Stack *stack) {
                     in.sizes().slice(in.dim() - normalized.size()).equals(normalized),
                 "Invalid normalized shape");
     auto w = s[back ? 5 : 2].toOptional<Tensor>();
+    if (w && !w->defined())
+        w.reset();
     auto dt = in.scalar_type();
     auto affine = [&](const Opt &param) {
         if (param)
@@ -1948,6 +2084,8 @@ static void norm(const Handle &h, Stack *stack) {
         return;
     }
     auto b = s[back ? 6 : 3].toOptional<Tensor>();
+    if (b && !b->defined())
+        b.reset();
     affine(b);
 #ifdef AURORA_HAS_TRAIN_LIB
     if (normalized.size() == 1 && fp_dt && in.numel()) {
@@ -2181,6 +2319,20 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     for (auto name : {"topk", "sort", "sort.stable", "argsort", "argsort.stable"})
         BOX(name, sort_op);
     BOX("multinomial", multinomial_op);
+    BOX("mul.out", pointwise);
+    BOX("clamp_min.Tensor", pointwise);
+    BOX("clamp_min.Tensor_out", pointwise);
+    BOX("isin.Tensor_Tensor", isin_op);
+    BOX("isin.Tensor_Tensor_out", isin_op);
+    BOX("mse_loss", mse_op);
+    BOX("mse_loss.out", mse_op);
+    BOX("mse_loss_backward", mse_op);
+    BOX("mse_loss_backward.grad_input", mse_op);
+    for (auto name : {"upsample_nearest2d", "upsample_nearest2d_backward",
+                      "upsample_bilinear2d", "upsample_bilinear2d_backward",
+                      "upsample_nearest2d.out", "upsample_nearest2d_backward.grad_input",
+                      "upsample_bilinear2d.out", "upsample_bilinear2d_backward.grad_input"})
+        BOX(name, interpolate_op);
     BOX("bincount", bincount_op);
     BOX("flip", flip_op);
     BOX("convolution", convolution_op);
@@ -2191,7 +2343,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     BOX("nan_to_num_", replace_nonfinite);
     BOX("_amp_foreach_non_finite_check_and_unscale_", amp_op);
     BOX("_amp_update_scale_", amp_op);
-    for (auto name : {"mm", "bmm", "addmm", "baddbmm"})
+    for (auto name : {"mm", "mm.out", "bmm", "addmm", "addmm_", "baddbmm"})
         BOX(name, gemm);
     for (auto name : {"index_select", "embedding", "embedding_dense_backward"})
         BOX(name, indexing);
@@ -2206,7 +2358,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
         BOX(name, norm);
     m.impl("scaled_dot_product_attention", attention);
     for (auto name : {"all", "all.dim", "all.dims", "any", "any.dim", "any.dims",
-                      "sum", "sum.dim_IntList", "mean", "mean.dim", "amax", "amin", "max.dim",
+                      "sum", "sum.dim_IntList", "nansum", "mean", "mean.dim", "amax", "amin",
+                      "max", "min", "max.dim",
                       "min.dim", "argmax", "linalg_vector_norm", "_softmax", "_log_softmax",
                       "_softmax_backward_data", "_log_softmax_backward_data"})
         BOX(name, reduction);
@@ -2227,7 +2380,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
                       "gelu_backward",     "threshold_backward",
                       "sigmoid_backward",  "tanh_backward"})
         BOX(name, pointwise);
-    for (auto name : {"isnan", "isinf", "isfinite", "maximum", "minimum"})
+    for (auto name : {"isnan", "isinf", "isfinite", "maximum", "minimum", "softplus",
+                      "softplus_backward", "expm1", "expm1_", "floor_divide", "floor_divide.Scalar"})
         BOX(name, pointwise);
     for (auto name : {"floor", "ceil", "round", "trunc", "logical_and", "logical_or",
                       "neg",         "abs",         "exp",     "log",     "sqrt",      "rsqrt",
@@ -2255,6 +2409,7 @@ TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
     KERNEL_PRIVATEUSEONE(convolution, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(conv1d, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(conv2d, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(mse_loss, fp32)
     KERNEL_PRIVATEUSEONE(scaled_dot_product_attention, lower_precision_fp)
 #ifndef AURORA_HAS_TRAIN_LIB
     KERNEL_PRIVATEUSEONE(layer_norm, fp32)

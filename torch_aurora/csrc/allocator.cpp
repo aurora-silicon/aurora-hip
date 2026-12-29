@@ -228,9 +228,17 @@ void drop_pool(void *p) {
 }
 std::map<std::string, size_t> stats() {
     std::lock_guard lock(pool.mutex);
-    return {{"allocated_bytes", size_t(pool.counters.allocated_bytes[0].current)},
-            {"reserved_bytes", size_t(pool.counters.reserved_bytes[0].current)},
-            {"max_allocated_bytes", size_t(pool.counters.allocated_bytes[0].peak)},
+    const auto &active = pool.counters.allocated_bytes[0];
+    const auto &reserved = pool.counters.reserved_bytes[0];
+    const auto &allocations = pool.counters.allocation[0];
+    return {{"allocated_bytes", size_t(active.current)},
+            {"active_bytes", size_t(active.current)},
+            {"peak_active_bytes", size_t(active.peak)},
+            {"max_allocated_bytes", size_t(active.peak)},
+            {"reserved_bytes", size_t(reserved.current)},
+            {"peak_reserved_bytes", size_t(reserved.peak)},
+            {"num_allocs", size_t(allocations.allocated)},
+            {"num_frees", size_t(allocations.freed)},
             {"alloc_calls", pool.calls},
             {"hip_malloc_calls", pool.mallocs}};
 }

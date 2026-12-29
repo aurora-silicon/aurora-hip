@@ -80,10 +80,11 @@ struct AuroraGuardImpl final : impl::DeviceGuardImplInterface {
         check(hipStreamIsCapturing(native_stream(s), &status));
         return status == hipStreamCaptureStatusActive;
     }
-    void record(void **p, const Stream &s, DeviceIndex, EventFlag) const override {
+    void record(void **p, const Stream &s, DeviceIndex, EventFlag flags) const override {
         if (!*p) {
             hipEvent_t event;
-            check(hipEventCreate(&event));
+            unsigned options = flags & EventFlag::TIMING ? hipEventDefault : hipEventDisableTiming;
+            check(hipEventCreateWithFlags(&event, options));
             *p = event;
         }
         check(hipEventRecord(static_cast<hipEvent_t>(*p), native_stream(s)));

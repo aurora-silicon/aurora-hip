@@ -283,6 +283,46 @@ __global__ void adam(T* p, const void* grad, int8_t* mq, float* ms, uint8_t* vq,
     }
 }
 
+// The descriptor path cannot address an entire tensor beyond the device's
+// storage-buffer range. Keep those tensors and half-word subviews on the
+// GPU using the HIP compiler's 64-bit buffer addresses.
+template <class T>
+__global__ void wideGemm(const T* a, const T* b, T* c, const int* offsets, I k, I n,
+                         int mode, float alpha, float beta, int capacity) {
+    __shared__ float x[16][16], y[16][16];
+    int e = blockIdx.z, i = threadIdx.x / 16, j = threadIdx.x % 16;
+    I begin = offsets[e], end = offsets[e + 1];
+    if (offsets[0] || begin < 0 || end < begin || end > capacity)
+        return;
+    bool dw = mode == AURORA_MOE_BWD_W, fwd = mode == AURORA_MOE_FWD;
+    I rows = dw ? n : end - begin, cols = fwd ? n : k;
+    I depth = dw ? end - begin : fwd ? k : n;
+    for (I row = I(blockIdx.y) * 16; row < rows; row += I(gridDim.y) * 16) {
+        for (I col = I(blockIdx.x) * 16; col < cols; col += I(gridDim.x) * 16) {
+            I r = row + i, s = col + j;
+            float sum = 0;
+            for (I p = 0; p < depth; p += 16) {
+                I ai = dw ? (begin + p + j) * n + r : (begin + r) * depth + p + j;
+                I bi = dw ? (begin + p + i) * k + s
+                          : e * n * k + (fwd ? s * k + p + i : (p + i) * k + s);
+                x[i][j] = r < rows && p + j < depth ? float(a[ai]) : 0.f;
+                y[i][j] = s < cols && p + i < depth ? float(b[bi]) : 0.f;
+                __syncthreads();
+                for (int t = 0; t < 16; ++t)
+                    sum += x[i][t] * y[t][j];
+                __syncthreads();
+            }
+            if (r < rows && s < cols) {
+                I out = ((dw ? e * n : begin) + r) * cols + s;
+                float value = depth ? alpha * sum : 0.f;
+                if (beta != 0.f)
+                    value += beta * float(c[out]);
+                c[out] = T(value);
+            }
+        }
+    }
+}
+
 template <class T> static const void* typed(Kernel op) {
     switch (op) {
     case Router:
@@ -295,6 +335,8 @@ template <class T> static const void* typed(Kernel op) {
         return (const void*)combine<T>;
     case CombineGrad:
         return (const void*)combineGrad<T>;
+    case WideGemm:
+        return (const void*)wideGemm<T>;
     case Adam:
         return (const void*)adam<T>;
     default:
