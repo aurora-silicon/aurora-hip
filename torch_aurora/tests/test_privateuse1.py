@@ -846,6 +846,150 @@ class AuroraTest(unittest.TestCase):
                 self.check_module(nn.Conv1d(4, 6, 3), (2, 4, 13), dt, autocast=True)
                 self.check_module(nn.Conv2d(3, 8, 4, 4), (2, 3, 8, 8), dt, autocast=True)
 
+    @unittest.skipUnless(hasattr(torch.ops.aurora, "fp8_caps"), "requires libaurora_fp8")
+    def test_fp8_codec(self):
+        ops = torch.ops.aurora
+        caps = ops.fp8_caps()
+        self.assertEqual(len(caps), 4)
+        self.assertTrue(all(bit in (0, 1) for bit in caps[:3]))
+        self.assertGreaterEqual(caps[3], 0)
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            src = torch.randn(5, 259).to(dt)
+            src[0].zero_()
+            for block in (128, 0):
+                with self.subTest(dtype=dt, block=block):
+                    packed, scales = ops.fp8_quantize_e4m3(src.aurora(), block)
+                    self.assertEqual(packed.dtype, torch.uint8)
+                    self.assertEqual(packed.shape, src.shape)
+                    self.assertEqual(scales.dtype, torch.float32)
+                    self.assertEqual(scales.shape, (5, 3 if block else 1))
+                    groups = src.float().split(block or src.size(1), dim=1)
+                    ref = torch.stack([g.abs().amax(1) / 448 for g in groups], dim=1)
+                    ref[0].fill_(1)
+                    torch.testing.assert_close(scales.cpu(), ref, atol=1e-9, rtol=1e-6)
+                    scale = ref.repeat_interleave(block or src.size(1), 1)[:, :src.size(1)]
+                    # The codec rounds the exact ratio. Dividing in FP32 first
+                    # can move values just beside a midpoint onto the tie.
+                    lut = torch.arange(127, dtype=torch.uint8).view(torch.float8_e4m3fn).double()
+                    mid = (lut[1:] + lut[:-1]) * .5
+                    mag = src.double().abs() / scale.double()
+                    code = torch.bucketize(mag, mid)
+                    tie = mag == mid[code.clamp_max(125)]
+                    code += tie & (code % 2 == 1)
+                    expected = (code + src.signbit().long() * 128).byte()
+                    torch.testing.assert_close(packed.cpu(), expected)
+                    dense = ops.fp8_dequantize_e4m3(packed, scales, dt, block)
+                    decoded = expected.view(torch.float8_e4m3fn).float() * scale
+                    torch.testing.assert_close(dense.cpu(), decoded.to(dt))
+        with self.assertRaises(RuntimeError):
+            ops.fp8_quantize_e4m3(src.aurora(), 64)
+        with self.assertRaises(RuntimeError):
+            ops.fp8_dequantize_e4m3(packed, scales, torch.float32, 128)
+
+    @unittest.skipUnless(hasattr(torch.ops.aurora, "fp8_linear"), "requires libaurora_fp8")
+    def test_fp8_linear(self):
+        ops = torch.ops.aurora
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            for block, shape in [(0, (131,)), (128, (2, 6, 131))]:
+                x = torch.randn(shape).aurora().requires_grad_()
+                w = (torch.randn(17, 131) * .1).aurora().requires_grad_()
+                b = torch.randn(17).aurora().requires_grad_()
+                packed, scales = ops.fp8_quantize_e4m3(w.detach().to(dt), block)
+                dense = ops.fp8_dequantize_e4m3(packed, scales, dt, block).cpu().float()
+                for train in (False, True):
+                    with self.subTest(dtype=dt, train=train, shape=shape):
+                        with torch.amp.autocast("aurora", dtype=dt, enabled=dt != torch.float32):
+                            y = (ops.fp8_linear_train(x, w, b, block) if train else
+                                 ops.fp8_linear(x, packed, scales, b, block))
+                        self.assertEqual(y.dtype, dt)
+                        self.assertEqual(y.shape, (*shape[:-1], 17))
+                        dy = torch.randn_like(y.cpu())
+                        grads = torch.autograd.grad(y, (x, b, w) if train else (x, b), dy.aurora())
+                        xc = x.detach().cpu().to(dt).float()
+                        bc = b.detach().cpu().to(dt).float()
+                        expected = [F.linear(xc, dense, bc), dy.float() @ dense,
+                                    dy.float().reshape(-1, 17).sum(0)]
+                        if train:
+                            expected.append(dy.float().reshape(-1, 17).t() @ xc.reshape(-1, 131))
+                        tol = {torch.float32: 1e-5, torch.float16: .003, torch.bfloat16: .02}[dt]
+                        for actual, ref in zip((y, *grads), expected, strict=True):
+                            torch.testing.assert_close(actual.detach().cpu().float(), ref,
+                                                       atol=tol, rtol=tol)
+                        self.assertTrue(all(g.dtype == torch.float32 for g in grads))
+        with self.assertRaises(RuntimeError):
+            ops.fp8_linear(x, packed, scales, b[:-1], block)
+        # The gradient must use the packed weight from forward even if the
+        # master parameter changes before backward.
+        y = ops.fp8_linear_train(x, w, None, 128)
+        with torch.no_grad():
+            w.zero_()
+        dx, = torch.autograd.grad(y, (x,), torch.ones_like(y))
+        self.assertGreater(dx.cpu().abs().max().item(), 0.)
+
+    @unittest.skipUnless(hasattr(torch.ops.aurora, "fp8_linear_train"), "requires libaurora_fp8")
+    def test_fp8_graph(self):
+        x = torch.randn(16, 128).aurora().requires_grad_()
+        w = torch.randn(32, 128).aurora().requires_grad_()
+        dy = torch.randn(16, 32).aurora()
+
+        def step():
+            y = torch.ops.aurora.fp8_linear_train(x, w, None, 128)
+            return (y, *torch.autograd.grad(y, (x, w), dy))
+
+        step()
+        graph = au.Graph()
+        with au.graph(graph):
+            captured = step()
+        for _ in range(2):
+            with torch.no_grad():
+                w.copy_(torch.randn(w.shape))
+                x.copy_(torch.randn(x.shape))
+            graph.replay()
+            for actual, expected in zip(captured, step(), strict=True):
+                torch.testing.assert_close(actual.cpu(), expected.cpu())
+
+    def test_fp8_patch_hf(self):
+        model = nn.Module()
+        model.q_proj = nn.Linear(128, 16)
+        model.other = nn.Linear(16, 16)
+        model.q_proj.bias.requires_grad_(False)
+        model.aurora().eval()
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            au.patch_hf(model, fp8=True, qlora=True)
+        with patch.dict(sys.modules, {"torch_aurora.fp8": None}):
+            with self.assertRaisesRegex(ImportError, "torch_aurora.fp8"):
+                au.patch_hf(model, fp8=True)
+        try:
+            from torch_aurora.fp8 import FP8Linear
+        except ModuleNotFoundError:
+            return
+        for mode in ("lora", "pretrain"):
+            summary = au.patch_hf(model, fp8=True, fp8_mode=mode, fp8_r=4,
+                                  fp8_alpha=8., fp8_block_size=0)
+            self.assertEqual(summary["fp8"], 1)
+            self.assertIsInstance(model.q_proj, FP8Linear)
+            self.assertFalse(model.q_proj.training)
+            if mode == "lora":
+                with torch.no_grad():
+                    model.q_proj.lora_B.fill_(.125)
+            expected = model.q_proj.to_linear()
+            self.assertEqual(au.unpatch_hf(model)["fp8"], 1)
+            self.assertIs(type(model.q_proj), nn.Linear)
+            self.assertFalse(model.q_proj.training)
+            self.assertFalse(model.q_proj.bias.requires_grad)
+            self.assertTrue(model.other.weight.requires_grad)
+            torch.testing.assert_close(model.q_proj.weight.cpu(), expected.weight.cpu())
+
+    def test_conv3d(self):
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dt):
+                self.check_module(nn.Conv3d(4, 6, (2, 3, 2), stride=(2, 1, 2), padding=(1, 2, 1),
+                                            dilation=(2, 2, 1), groups=2), (2, 4, 5, 6, 7), dt)
+                self.check_module(nn.Conv3d(3, 8, (2, 4, 4), stride=(2, 4, 4), bias=False),
+                                  (2, 3, 2, 8, 8), dt, autocast=dt != torch.float32)
+        self.compare_grad(lambda x, w: F.conv3d(x, w, padding=1, groups=3),
+                          torch.randn(2, 3, 4, 5, 6).transpose(-2, -1), torch.randn(3, 1, 3, 3, 3))
+
     def test_group_norm(self):
         for dt in (torch.float32, torch.float16, torch.bfloat16):
             self.check_module(nn.GroupNorm(3, 6), (2, 6, 4, 5), dt)
@@ -862,6 +1006,50 @@ class AuroraTest(unittest.TestCase):
             self.compare_grad(lambda x: F.interpolate(x, scale_factor=(1.7, 2.3), mode=mode,
                                                       align_corners=align),
                               torch.randn(2, 3, 4, 6))
+
+    def test_video_and_bicubic_interpolation(self):
+        for mode, align in [("nearest", None), ("trilinear", False), ("trilinear", True),
+                            ("bicubic", False), ("bicubic", True)]:
+            dims = 2 if mode == "bicubic" else 3
+            for spatial, size in [((3, 4, 5), (6, 8, 10)), ((5, 7, 4), (2, 3, 9)),
+                                  ((1, 1, 3), (5, 7, 1)), ((3, 2, 1), (1, 4, 3))]:
+                with self.subTest(mode=mode, align=align, spatial=spatial):
+                    self.compare_grad(lambda x: F.interpolate(x, size=size[-dims:], mode=mode,
+                                                             align_corners=align),
+                                      torch.randn(2, 3, *spatial[-dims:]).transpose(-2, -1))
+            # Explicit scales may round to unchanged or doubled dimensions.
+            for factors in ((1.2, 1.1, 1.1), (2.1, 1.4, 2.1)):
+                self.compare_grad(lambda x: F.interpolate(x, scale_factor=factors[-dims:],
+                                                         mode=mode, align_corners=align),
+                                  torch.randn(1, 2, *(4, 5, 6)[-dims:]))
+            factors = (1.6, 1.7, 2.3)[-dims:]
+            for dt in (torch.float32, torch.float16, torch.bfloat16):
+                with self.subTest(mode=mode, align=align, dtype=dt):
+                    # CPU low-precision interpolation rounds the coefficients.
+                    # Aurora accumulates in FP32 and rounds only the result.
+                    def interpolate(x):
+                        src = x.float() if x.is_cpu else x
+                        return F.interpolate(src, scale_factor=factors, mode=mode,
+                                             align_corners=align).to(x.dtype)
+
+                    self.compare_grad(interpolate, torch.randn(1, 2, *(4, 5, 6)[-dims:], dtype=dt))
+
+    def test_video_and_bicubic_out(self):
+        for name, args in [("nearest3d", []), ("trilinear3d", [False]), ("bicubic2d", [True])]:
+            dims = int(name[-2])
+            x = torch.randn(1, 2, *(4, 3, 5)[-dims:], requires_grad=True)
+            size = (2, 5, 7)[-dims:]
+            fwd = getattr(torch.ops.aten, f"upsample_{name}")
+            bwd = getattr(torch.ops.aten, f"upsample_{name}_backward")
+            expected = fwd(x, size, *args)
+            out = torch.empty_like(expected.transpose(-2, -1), device="aurora",
+                                   memory_format=torch.contiguous_format).transpose(-2, -1)
+            fwd.out(x.detach().aurora(), size, *args, out=out)
+            torch.testing.assert_close(out.cpu(), expected.detach())
+            grad = torch.randn_like(expected)
+            dx = torch.empty(0, device="aurora")
+            bwd.grad_input(grad.aurora(), size, x.shape, *args, grad_input=dx)
+            torch.testing.assert_close(dx.cpu(), torch.autograd.grad(expected, x, grad)[0])
 
     def test_training_out_variants(self):
         x = torch.randn(1, 2, 4, 5, requires_grad=True)

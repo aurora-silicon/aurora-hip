@@ -539,6 +539,13 @@ add_custom_command(
 set_source_files_properties("${fp8_obj}" PROPERTIES
   GENERATED TRUE EXTERNAL_OBJECT TRUE)
 add_library(aurora_fp8 src/fp8.cpp "${fp8_obj}")
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp"
+  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/fp8_shaders.py"
+          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp"
+  DEPENDS tools/fp8_shaders.py VERBATIM)
+target_sources(aurora_fp8 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp")
+target_include_directories(aurora_fp8 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(aurora_fp8 PUBLIC aurora_hip aurora_hipblas Vulkan::Vulkan)
 set_target_properties(aurora_fp8 PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME fp8)

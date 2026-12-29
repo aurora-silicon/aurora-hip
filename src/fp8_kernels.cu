@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// OCP E4M3FN storage kernels. All tensor offsets, including grid strides,
-// are 64-bit. Only the dense operands and the FP32 accumulator enter GEMM.
+// OCP E4M3FN and E5M2 storage, reblocking and tiled GEMM fallback.
 #define AURORA_FP8_INTERNAL
 #include <aurora/fp8.h>
 #include <cmath>
@@ -14,8 +13,18 @@ using U4 = uint32_t __attribute__((vector_size(16), aligned(16), may_alias));
 using F4 = float __attribute__((vector_size(16), aligned(16), may_alias));
 using H8 = F16 __attribute__((vector_size(16), aligned(16), may_alias));
 
-__device__ inline float decode(unsigned byte) {
+template <bool E5 = false> __device__ inline float decode(unsigned byte) {
     unsigned mag = byte & 127;
+    if constexpr (E5) {
+        // Rebase directly to FP32 so FP16 denormal handling cannot flush
+        // the three smallest E5M2 magnitudes in the portable path.
+        unsigned bits = (mag + (112u << 2)) << 21;
+        if (mag < 4)
+            bits = __builtin_bit_cast(unsigned, float(mag) * 0x1p-16f);
+        if (mag >= 124)
+            bits = mag == 124 ? 0x7f800000u : 0x7fc00000u;
+        return __builtin_bit_cast(float, bits | ((byte & 128u) << 24));
+    }
     // Exponent zero has a fixed quantum of 2^-9. Exponent 15 is normal
     // except for the last mantissa, which denotes a signed quiet NaN.
     unsigned bits = (mag + (120u << 3)) << 20;
@@ -29,20 +38,24 @@ __device__ inline float decode(unsigned byte) {
 // Vulkan division can differ by a few ULPs. Even a one-bit error in
 // amax/448 can move a scaled FP16 value across an E4M3 rounding boundary.
 // Divide the FP32 significand by 7 and adjust the exponent for 448 = 7*64.
-__device__ inline float scaleFor(unsigned amax) {
+template <bool E5 = false> __device__ inline float scaleFor(unsigned amax) {
+    // 57344 = 448 * 128. Only the subnormal branch needs a wider numerator.
+    constexpr unsigned power = E5 ? 13 : 6;
     if (!amax)
         return 1.0f;
     unsigned e = amax >> 23;
     unsigned m = (amax & 0x7fffffu) | (e ? 0x800000u : 0u);
     unsigned shift = m >= 0xe00000u ? 2u : 3u;
     unsigned bits;
-    if (e > 6 + shift) {
+    if (e > power + shift) {
         // The divisor is odd, so there are no exact halfway cases here.
-        bits = ((e - 7 - shift) << 23) + ((m << shift) + 3) / 7;
+        bits = ((e - power - 1 - shift) << 23) + ((m << shift) + 3) / 7;
     } else {
         // Round in units of the least FP32 subnormal, keeping a nonzero scale.
-        unsigned n = m << (e ? e - 1 : 0);
-        bits = (n + 223 + ((n / 448) & 1)) / 448;
+        using UInt = std::conditional_t<E5, uint64_t, unsigned>;
+        UInt n = UInt(m) << (e ? e - 1 : 0);
+        constexpr unsigned divisor = 7u << power;
+        bits = (n + divisor / 2 - 1 + ((n / divisor) & 1)) / divisor;
         if (!bits)
             bits = 1;
     }
@@ -73,11 +86,13 @@ template <class T> __device__ inline unsigned inputBits(const T* p) {
     }
 }
 
-__device__ inline uint8_t encode(unsigned raw, float scale) {
+template <bool E5 = false> __device__ inline uint8_t encode(unsigned raw, float scale) {
+    constexpr int minExp = E5 ? -14 : -6, mant = E5 ? 2 : 3;
+    constexpr unsigned maxCode = E5 ? 123 : 126;
     unsigned sign = (raw >> 24) & 128u;
     unsigned mag = raw & 0x7fffffffu;
     if (mag >= 0x7f800000u)
-        return uint8_t(sign | (mag == 0x7f800000u ? 126u : 127u));
+        return uint8_t(sign | (mag == 0x7f800000u ? (E5 ? 124u : 126u) : 127u));
     if (!mag)
         return uint8_t(sign);
 
@@ -88,13 +103,13 @@ __device__ inline uint8_t encode(unsigned raw, float scale) {
     unsigned s = significand(__builtin_bit_cast(unsigned, scale), scaleExp);
     int diff = xExp - scaleExp;
     int exp = diff - int(x < s);
-    if (exp < -10)
+    if (exp < minExp - mant - 1)
         return uint8_t(sign);
-    if (exp > 8)
-        return uint8_t(sign | 126u);
-    if (exp < -6)
-        exp = -6; // Subnormal quantum = 2^-9.
-    int shift = diff - exp + 3;
+    if (exp > (E5 ? 15 : 8))
+        return uint8_t(sign | maxCode);
+    if (exp < minExp)
+        exp = minExp;
+    int shift = diff - exp + mant;
     if (shift < 0)
         s <<= 1;
     else
@@ -102,13 +117,13 @@ __device__ inline uint8_t encode(unsigned raw, float scale) {
     unsigned q = x / s;
     unsigned twice = 2 * (x - q * s);
     q += twice > s || (twice == s && (q & 1));
-    unsigned code = unsigned(exp + 6) * 8 + q;
-    return uint8_t(sign | (code > 126 ? 126 : code));
+    unsigned code = (unsigned(exp - minExp) << mant) + q;
+    return uint8_t(sign | (code > maxCode ? maxCode : code));
 }
 
 // Each wave owns a scale, with no shared reduction or cross-row padding.
 // A full 128-element group takes four coalesced reads per lane per pass.
-template <class T>
+template <class T, bool E5 = false>
 __global__ void quantizeKernel(const T* src, uint8_t* dst, float* scales, I rows, I cols, I groups,
                                int blockSize) {
     constexpr I waves = kBlock / 32;
@@ -133,11 +148,11 @@ __global__ void quantizeKernel(const T* src, uint8_t* dst, float* scales, I rows
             amax = amax > other ? amax : other;
         }
         if (row < rows) {
-            float scale = scaleFor(amax);
+            float scale = scaleFor<E5>(amax);
             if (!lane)
                 scales[g] = scale;
             for (I j = lane; j < length; j += 32)
-                dst[base + j] = encode(inputBits(src + base + j), scale);
+                dst[base + j] = encode<E5>(inputBits(src + base + j), scale);
         }
     }
 }
@@ -160,11 +175,11 @@ template <class T> __device__ inline void store8(T* dst, const float (&v)[8]) {
 
 // A 16-byte load always stays inside a scale group when the row width
 // is a multiple of 16. Irregular rows and unaligned views use scalar I/O.
-template <class T>
+template <class T, bool E5 = false>
 __global__ void dequantizeKernel(const uint8_t* src, const float* scales, T* dst, I count, I cols,
                                  I groups, int blockSize, int vectorized) {
     __shared__ float lut[256];
-    lut[threadIdx.x] = decode(threadIdx.x);
+    lut[threadIdx.x] = decode<E5>(threadIdx.x);
     __syncthreads();
     const I gid = I(blockIdx.x) * kBlock + threadIdx.x;
     const I stride = I(gridDim.x) * kBlock;
@@ -277,12 +292,105 @@ __global__ void gemvBackwardKernel(const T* dy, const uint8_t* w, const float* s
     }
 }
 
+// One workgroup dequantizes two 16x16 tiles at a time. Factor the scales
+// out of each partial dot just as in the hardware path, including K tails.
+template <class T>
+__global__ void blockKernel(const uint8_t* a, const float* sa, const uint8_t* b, const float* sb,
+                            const T* bias, T* c, int af, int bf, int ta, int tb, I m, I n, I k,
+                            int bs) {
+    __shared__ float x[16][16], y[16][16];
+    const int r = threadIdx.x / 16, t = threadIdx.x % 16;
+    const I tilesN = (n + 15) / 16;
+    const I groups = bs == 128 ? (k + 127) / 128 : 1;
+    for (I tile = blockIdx.x; tile < ((m + 15) / 16) * tilesN; tile += gridDim.x) {
+        I row = tile / tilesN * 16 + r, col = tile % tilesN * 16 + t;
+        float sum = 0;
+        for (I g = 0; g < groups; ++g) {
+            I end = bs == 128 && (g + 1) * 128 < k ? (g + 1) * 128 : k;
+            float part = 0;
+            for (I p = g * 128; p < end; p += 16) {
+                float av = 0, bv = 0;
+                if (row < m && p + t < end) {
+                    unsigned u = a[ta ? (p + t) * m + row : row * k + p + t];
+                    av = af ? decode<true>(u) : decode(u);
+                }
+                if (col < n && p + r < end) {
+                    unsigned u = b[tb ? col * k + p + r : (p + r) * n + col];
+                    bv = bf ? decode<true>(u) : decode(u);
+                }
+                x[r][t] = av;
+                y[r][t] = bv;
+                __syncthreads();
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    part = fmaf(x[r][j], y[j][t], part);
+                __syncthreads();
+            }
+            if (row < m && col < n)
+                sum +=
+                    part * (sa[bs < 0 ? 0 : row * groups + g] * sb[bs < 0 ? 0 : col * groups + g]);
+        }
+        if (row < m && col < n)
+            c[row * n + col] = T(sum + (bias ? float(bias[col]) : 0.0f));
+    }
+}
+
+// Backward uses W[K,N] without a transpose. Its existing scales are
+// [K,N/128], so a column has 128 different factors inside one dot block.
+// Requantize one column strip along K instead of applying a wrong scalar
+// to the whole dot. Eight waves share the maximum for each of 32 columns.
+__global__ void reblockKernel(const uint8_t* w, const float* scales, uint8_t* dst, float* out, I k,
+                              I n, I width) {
+    __shared__ unsigned maxima[8][32];
+    unsigned lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    I groups = (k + 127) / 128;
+    for (I tile = blockIdx.x; tile < groups * (width / 32); tile += gridDim.x) {
+        I col = (tile % (width / 32)) * 32 + lane, g = tile / (width / 32);
+        unsigned mag = 0;
+        unsigned values[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            I row = g * 128 + i * 8 + wave;
+            float v =
+                row < k ? decode(w[row * n + col]) * scales[row * (n / 128) + col / 128] : 0.0f;
+            values[i] = __builtin_bit_cast(unsigned, v);
+            unsigned u = values[i] & 0x7fffffffu;
+            if (u < 0x7f800000u && u > mag)
+                mag = u;
+        }
+        maxima[wave][lane] = mag;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (maxima[j][lane] > mag)
+                mag = maxima[j][lane];
+        __syncthreads();
+        float scale = scaleFor(mag);
+        if (!wave)
+            out[col * groups + g] = scale;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            I row = g * 128 + i * 8 + wave;
+            if (row < k)
+                dst[row * width + col] = encode(values[i], scale);
+        }
+    }
+}
+
 template <class T> static const void* typedKernel(Kernel k) {
     switch (k) {
     case Quantize:
         return (const void*)quantizeKernel<T>;
     case Dequantize:
         return (const void*)dequantizeKernel<T>;
+    case Quantize5:
+        return (const void*)quantizeKernel<T, true>;
+    case Dequantize5:
+        return (const void*)dequantizeKernel<T, true>;
+    case BlockGemm:
+        return (const void*)blockKernel<T>;
+    case Reblock:
+        return (const void*)reblockKernel;
     case AddBias:
         return (const void*)addBiasKernel<T>;
     case GemvForward:

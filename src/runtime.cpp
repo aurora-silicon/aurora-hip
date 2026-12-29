@@ -747,7 +747,8 @@ struct Runtime {
                 bool sizeControl = core13;
                 bool hasCoopExt = false;
                 bool hasCoop2Ext = false;
-                bool hasBfloatExt = false;
+                bool hasBfloatExt = false, hasFloat8Ext = false;
+                constexpr const char* float8Name = "VK_EXT_shader_float8";
                 bool hasVmmExt = core, hasAtomic64 = core;
                 uint32_t extensions = 0;
                 if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
@@ -767,12 +768,13 @@ struct Runtime {
                             hasBudget |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
                             hasCoopExt |= std::strcmp(ext.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
                             hasCoop2Ext |= std::strcmp(ext.extensionName, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) == 0;
+                            hasFloat8Ext |= !std::strcmp(ext.extensionName, float8Name);
                             hasBfloatExt |= std::strcmp(ext.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0;
                             hasAtomic64 |= std::strcmp(ext.extensionName, VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) == 0;
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[11]{};
+                const char* enabled[12]{};
                 dc.ppEnabledExtensionNames = enabled;
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
                 if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -889,6 +891,17 @@ struct Runtime {
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
                 VkPhysicalDeviceCooperativeMatrix2FeaturesNV tensor{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
+#ifdef VK_EXT_shader_float8
+                VkPhysicalDeviceShaderFloat8FeaturesEXT float8{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+#else
+                // Match the EXT ABI even on SDKs with only the NV component aliases.
+                struct {
+                    VkStructureType sType;
+                    void* pNext;
+                    VkBool32 shaderFloat8, shaderFloat8CooperativeMatrix;
+                } float8{static_cast<VkStructureType>(1000567000)};
+#endif
                 uint32_t detectedCoopMask = 0;
                 if (hasCoopExt && hasVmmExt && !std::getenv("AURORA_HIP_DISABLE_COOPMAT")) {
                     auto getCoopProps =
@@ -908,6 +921,10 @@ struct Runtime {
                     if (hasHalf && hasBfloatExt) {
                         bfloat.pNext = coopFeat.pNext;
                         coopFeat.pNext = &bfloat;
+                    }
+                    if (hasFloat8Ext && !std::getenv("AURORA_HIP_DISABLE_FP8_COOPMAT")) {
+                        float8.pNext = coopFeat.pNext;
+                        coopFeat.pNext = &float8;
                     }
                     vkGetPhysicalDeviceFeatures2(gpu, &features);
                     VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopProps{
@@ -938,6 +955,16 @@ struct Runtime {
                                             s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && s.AType == s.BType) {
                                             if (s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR) wmmaShapes |= 1u << 16;
                                             if (s.CType == VK_COMPONENT_TYPE_FLOAT16_KHR) wmmaShapes |= 1u << 17;
+                                        }
+                                        if (core && hasBda && base.shaderInt64 && float8.shaderFloat8 &&
+                                            float8.shaderFloat8CooperativeMatrix &&
+                                            storage8.storageBuffer8BitAccess && !s.saturatingAccumulation &&
+                                            s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                                            constexpr uint32_t e4m3 = 1000491002;
+                                            const uint32_t a = uint32_t(s.AType) - e4m3;
+                                            const uint32_t b = uint32_t(s.BType) - e4m3;
+                                            if (a < 2 && b < 2)
+                                                detectedCoopMask |= aurora::coopMatFp8[a][b];
                                         }
                                         auto byte = [](VkComponentTypeKHR t) {
                                             return t == VK_COMPONENT_TYPE_UINT8_KHR || t == VK_COMPONENT_TYPE_SINT8_KHR;
@@ -991,6 +1018,10 @@ struct Runtime {
                             enabled[dc.enabledExtensionCount++] = VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME;
                             detectedCoopMask |= aurora::CoopMat2;
                         }
+                        if (detectedCoopMask & aurora::coopMatFp8Mask) {
+                            appendFeature(&float8);
+                            enabled[dc.enabledExtensionCount++] = float8Name;
+                        }
                         if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) {
                             bfloat.shaderBFloat16DotProduct = VK_FALSE;
                             appendFeature(&bfloat);
@@ -1003,9 +1034,10 @@ struct Runtime {
                                 VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
                     }
                 }
-                // INT8 cooperative matrices also use this feature without BDA.
+                // Byte cooperative matrices also use this feature without BDA.
                 hasStorage8 = storage8.storageBuffer8BitAccess &&
-                              (enableBda || (detectedCoopMask & aurora::CoopMatINT8_16x16x16_I32));
+                              (enableBda || (detectedCoopMask & (aurora::CoopMatINT8_16x16x16_I32 |
+                                                                   aurora::coopMatFp8Mask)));
                 arithmetic.shaderFloat16 = hasHalf;
                 arithmetic.shaderInt8 = hasStorage8 && int8Arithmetic;
                 if (hasHalf || arithmetic.shaderInt8) {

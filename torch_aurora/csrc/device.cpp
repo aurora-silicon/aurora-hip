@@ -239,7 +239,7 @@ PYBIND11_MODULE(_C, m) {
     static Hooks hooks;
     register_allocator();
     at::RegisterPrivateUse1HooksInterface(&hooks);
-#if defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA) || defined(AURORA_HAS_MOE) || defined(AURORA_HAS_FLASH_ATTN)
+#if defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA) || defined(AURORA_HAS_MOE) || defined(AURORA_HAS_FLASH_ATTN) || defined(AURORA_HAS_FP8)
     // Use the dispatcher bindings so the extension needs no libtorch_python linkage.
     auto ops = py::module_::import("torch").attr("ops").attr("torch_aurora");
 #ifdef AURORA_HAS_TRAIN_LIB
@@ -253,6 +253,13 @@ PYBIND11_MODULE(_C, m) {
 #ifdef AURORA_HAS_MOE
     m.attr("adamw_8bit_step") = ops.attr("adamw_8bit_step");
     m.attr("moe_swiglu") = py::module_::import("torch").attr("ops").attr("aurora").attr("moe_swiglu");
+#endif
+#ifdef AURORA_HAS_FP8
+    {
+        auto aops = py::module_::import("torch").attr("ops").attr("aurora");
+        for (auto name : {"fp8_caps", "fp8_quantize_e4m3", "fp8_dequantize_e4m3", "fp8_linear", "fp8_linear_train"})
+            m.attr(name) = aops.attr(name);
+    }
 #endif
 #ifdef AURORA_HAS_FLASH_ATTN
     m.attr("flash_attn_varlen") = ops.attr("flash_attn_varlen");

@@ -19,9 +19,11 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
    ``libaurora_qlora`` NF4/INT4 kernels and trainable LoRA adapters.
 6. Qwen3MoE and Mixtral sparse blocks -> GPU routing and grouped expert GEMMs
    with the model's original parameters and optimizer state.
+7. Optional FP8 (``fp8=True``) -> E4M3 projections with frozen weights and LoRA
+   adapters or trainable master weights (``fp8_mode="pretrain"``).
 
 Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
-module method, modeling-module function, and merged QLoRA linear layer.
+module method, modeling-module function, and merged QLoRA or FP8 linear layer.
 """
 
 from __future__ import annotations
@@ -85,6 +87,8 @@ class _ModelPatchRecord:
     rope_modules: list[types.ModuleType] = field(default_factory=list)
     causal_lm_restore: tuple[nn.Module, bool, Any] | None = None
     qlora_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
+    fp8_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
+    fp8_grad_flags: dict[str, bool] = field(default_factory=dict)
     summary: dict[str, Any] = field(default_factory=dict)
 
 
@@ -565,6 +569,11 @@ def patch_hf(
     qlora_target_modules: Sequence[str] | None = None,
     qlora_compute_dtype: torch.dtype | None = None,
     moe: bool = True,
+    fp8: bool = False,
+    fp8_mode: str = "lora",
+    fp8_r: int = 16,
+    fp8_alpha: float = 32.0,
+    fp8_block_size: int = 128,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
@@ -576,9 +585,20 @@ def patch_hf(
     adapters and frozen base weights (including streaming materialization from
     ``torch.device("meta")`` models).
 
+    Use ``fp8=True`` for FP8 LoRA or ``fp8_mode="pretrain"`` for full training.
+    A block size of zero selects per-row scaling. Unpatching merges LoRA
+    into the dequantized weights, so quantization loss is irreversible.
+
     Returns:
         Summary of replacements. The optional ``moe`` count is present for fused sparse blocks.
     """
+    if qlora and fp8:
+        raise ValueError("qlora and fp8 are mutually exclusive")
+    if fp8:
+        try:
+            from .fp8 import FP8Linear, convert_model_fp8
+        except ImportError as exc:
+            raise ImportError("patch_hf(fp8=True) requires torch_aurora.fp8") from exc
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
 
@@ -616,6 +636,22 @@ def patch_hf(
             device=q_device,
         )
         record.qlora_restores = replaced
+
+    if fp8:
+        # The converter changes trainability across the model. Retaining the
+        # original dense parameters here would defeat FP8 memory savings.
+        record.fp8_grad_flags = {name: p.requires_grad for name, p in causal_lm.named_parameters()}
+        slots = [(parent, name, child.training)
+                 for parent in causal_lm.modules()
+                 for name, child in parent.named_children() if type(child) is nn.Linear]
+        _, dtype = _infer_qlora_device_and_dtype(causal_lm, None)
+        convert_model_fp8(causal_lm, mode=fp8_mode, r=fp8_r, lora_alpha=fp8_alpha,
+                          block_size=fp8_block_size, compute_dtype=dtype)
+        for parent, name, training in slots:
+            child = getattr(parent, name)
+            if isinstance(child, FP8Linear):
+                child.train(training)
+                record.fp8_restores.append((parent, name, child))
 
     # 1. Fused RMSNorm
     if rms_norm and hasattr(F, "rms_norm"):
@@ -675,6 +711,8 @@ def patch_hf(
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": len(record.qlora_restores),
     }
+    if fp8:
+        summary["fp8"] = len(record.fp8_restores)
     if record.moe_blocks:
         summary["moe"] = record.moe_blocks
     record.summary = summary
@@ -690,7 +728,7 @@ def _restore_forward(mod: nn.Module, had_instance_fwd: bool, orig_fwd: Any) -> N
 
 
 def unpatch_hf(model: nn.Module) -> dict[str, Any]:
-    """Restore every method, function, and QLoRA module patched by :func:`patch_hf`."""
+    """Restore every method, function, and QLoRA or FP8 module patched by :func:`patch_hf`."""
     causal_lm = _unwrap_causal_lm(model)
     record: _ModelPatchRecord | None = getattr(causal_lm, _PATCH_RECORD_ATTR, None)
     if record is None:
@@ -733,6 +771,16 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
             setattr(parent, child_name, qmod.merge_to_linear())
             qlora_restored += 1
 
+    fp8_restored = 0
+    for parent, name, projection in record.fp8_restores:
+        if getattr(parent, name, None) is projection:
+            setattr(parent, name, projection.to_linear().train(projection.training))
+            fp8_restored += 1
+    if record.fp8_grad_flags:
+        for name, param in causal_lm.named_parameters():
+            if name in record.fp8_grad_flags:
+                param.requires_grad_(record.fp8_grad_flags[name])
+
     restored_summary = {
         "rms_norm": len(record.rms_norm_restores),
         "swiglu": len(record.swiglu_restores),
@@ -740,6 +788,8 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": qlora_restored,
     }
+    if "fp8" in record.summary:
+        restored_summary["fp8"] = fp8_restored
     if record.moe_blocks:
         restored_summary["moe"] = record.moe_blocks
     delattr(causal_lm, _PATCH_RECORD_ATTR)

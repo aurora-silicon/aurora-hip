@@ -103,13 +103,14 @@ struct IndexPlan {
 };
 struct Conv {
     I batch, channels, h, w, kh, kw, oh, ow, sh, sw, ph, pw, dh, dw;
+    I d, kd, od, sd, pd, dd;
 };
-struct Resize2d {
-    I n, h, w, oh, ow;
-    float sy, sx, offset;
+struct Resize {
+    I n, h, w, oh, ow, d, od;
+    float sy, sx, sz, offset;
     int type, linear;
 };
-void interpolate(hipStream_t, Resize2d, void *, const void *, bool);
+void interpolate(hipStream_t, Resize, void *, const void *, bool, bool);
 struct Adam {
     I n;
     int param, grad, moment;
@@ -830,6 +831,50 @@ __global__ void columns_kernel(Args t, Conv p, void *dst, const void *src) {
         }
     }
 }
+// Rows are [C, kD, kH, kW], columns [N, outD, outH, outW]. Keep
+// consecutive lanes on consecutive output positions within the same group.
+__global__ void im2col_3d(I count, int type, Conv p, void *dst, const void *src) {
+    EACH(count) {
+        I cols = p.batch * p.od * p.oh * p.ow;
+        I row = i / cols, pos = i % cols;
+        I x = pos % p.ow * p.sw - p.pw + row % p.kw * p.dw;
+        I y = pos / p.ow % p.oh * p.sh - p.ph + row / p.kw % p.kh * p.dh;
+        I z = pos / (p.ow * p.oh) % p.od * p.sd - p.pd + row / (p.kw * p.kh) % p.kd * p.dd;
+        if (x >= 0 && x < p.w && y >= 0 && y < p.h && z >= 0 && z < p.d) {
+            I nc = pos / (p.od * p.oh * p.ow) * p.channels + row / (p.kd * p.kh * p.kw);
+            transfer(dst, type, i, src, type, ((nc * p.d + z) * p.h + y) * p.w + x);
+        } else
+            store(dst, type, i, 0);
+    }
+}
+
+// Gather all overlapping patches into one FP32 accumulator per voxel.
+__global__ void col2im_3d(I count, int type, Conv p, void *dst, const void *src) {
+    EACH(count) {
+        I nc = i / (p.d * p.h * p.w), n = nc / p.channels, c = nc % p.channels;
+        I cols = p.batch * p.od * p.oh * p.ow;
+        float sum = 0;
+        for (I t = 0; t < p.kd; ++t) {
+            I z = i / (p.w * p.h) % p.d + p.pd - t * p.dd;
+            if (z < 0 || z % p.sd || z / p.sd >= p.od)
+                continue;
+            for (I r = 0; r < p.kh; ++r) {
+                I y = i / p.w % p.h + p.ph - r * p.dh;
+                if (y < 0 || y % p.sh || y / p.sh >= p.oh)
+                    continue;
+                for (I s = 0; s < p.kw; ++s) {
+                    I x = i % p.w + p.pw - s * p.dw;
+                    if (x >= 0 && !(x % p.sw) && x / p.sw < p.ow) {
+                        I row = ((c * p.kd + t) * p.kh + r) * p.kw + s;
+                        I pos = ((n * p.od + z / p.sd) * p.oh + y / p.sh) * p.ow + x / p.sw;
+                        sum += load(src, type, row * cols + pos);
+                    }
+                }
+            }
+        }
+        store(dst, type, i, sum);
+    }
+}
 __global__ void unscale_kernel(Args t, void *grad, float *found, const float *inv) {
     EACH(t.n) {
         float x = load(grad, t.a, i);
@@ -915,20 +960,30 @@ __global__ void nll_kernel(Args t, void *dst, const void *src, const void *ids, 
 __device__ inline float coord(I i, I size, float scale, float offset) {
     return fminf(float(size - 1), fmaxf(0.f, (float(i) + offset) * scale - offset));
 }
-__global__ void resize_forward(Resize2d p, void *dst, const void *src) {
+__device__ inline float bilinear(Resize p, const void *src, I j, I dx, I dy, float a, float b) {
+    float top = (1 - a) * load(src, p.type, j) + a * load(src, p.type, j + dx);
+    float bottom = (1 - a) * load(src, p.type, j + dy) + a * load(src, p.type, j + dy + dx);
+    return (1 - b) * top + b * bottom;
+}
+__global__ void resize_forward(Resize p, void *dst, const void *src) {
     EACH(p.n) {
         float x = coord(i % p.ow, p.w, p.sx, p.offset);
         float y = coord(i / p.ow % p.oh, p.h, p.sy, p.offset);
-        I j = (i / (p.ow * p.oh) * p.h + I(y)) * p.w + I(x);
+        I plane = i / (p.ow * p.oh);
+        float z = coord(plane % p.od, p.d, p.sz, p.offset);
+        I j = ((plane / p.od * p.d + I(z)) * p.h + I(y)) * p.w + I(x);
         if (!p.linear) {
             transfer(dst, p.type, i, src, p.type, j);
             continue;
         }
         I dx = I(x) + 1 < p.w ? 1 : 0, dy = I(y) + 1 < p.h ? p.w : 0;
         float a = x - I(x), b = y - I(y);
-        float top = (1 - a) * load(src, p.type, j) + a * load(src, p.type, j + dx);
-        float bottom = (1 - a) * load(src, p.type, j + dy) + a * load(src, p.type, j + dy + dx);
-        store(dst, p.type, i, (1 - b) * top + b * bottom);
+        float value = bilinear(p, src, j, dx, dy, a, b);
+        if (I(z) + 1 < p.d) {
+            float c = z - I(z);
+            value = (1 - c) * value + c * bilinear(p, src, j + p.h * p.w, dx, dy, a, b);
+        }
+        store(dst, p.type, i, value);
     }
 }
 // Gather the support of each input pixel. This avoids atomics and accumulates
@@ -943,19 +998,87 @@ __device__ inline I bound(I i, I size, float scale, float offset, int upper) {
 __device__ inline float contribution(float src, I pixel, int linear) {
     return linear ? fmaxf(0.f, 1.f - fabsf(src - pixel)) : float(I(src) == pixel);
 }
-__global__ void resize_backward(Resize2d p, void *dst, const void *src) {
+__global__ void resize_backward(Resize p, void *dst, const void *src) {
     EACH(p.n) {
         I x = i % p.w, y = i / p.w % p.h, plane = i / (p.w * p.h);
         I x0 = bound(x - p.linear, p.ow, p.sx, p.offset, 0);
         I y0 = bound(y - p.linear, p.oh, p.sy, p.offset, 0);
         I x1 = bound(x + 1, p.ow, p.sx, p.offset, 1);
         I y1 = bound(y + 1, p.oh, p.sy, p.offset, 1);
+        I z = plane % p.d;
+        I z0 = bound(z - p.linear, p.od, p.sz, p.offset, 0);
+        I z1 = bound(z + 1, p.od, p.sz, p.offset, 1);
+        float sum = 0;
+        for (I t = z0; t < z1; ++t) {
+            float wz = contribution(coord(t, p.d, p.sz, p.offset), z, p.linear);
+            if (!wz)
+                continue;
+            for (I v = y0; v < y1; ++v) {
+                float wy = contribution(coord(v, p.h, p.sy, p.offset), y, p.linear);
+                if (!wy)
+                    continue;
+                I row = ((plane / p.d * p.od + t) * p.oh + v) * p.ow;
+                for (I u = x0; u < x1; ++u) {
+                    float wx = contribution(coord(u, p.w, p.sx, p.offset), x, p.linear);
+                    if (wx)
+                        sum += wx * wy * wz * load(src, p.type, row + u);
+                }
+            }
+        }
+        store(dst, p.type, i, sum);
+    }
+}
+// Keys cubic convolution (a = -0.75). Clamp each tap, never the
+// continuous coordinate: several taps can contribute to an edge pixel.
+__device__ inline float cubic_weight(float t, int tap) {
+    float x = tap <= 0 ? t : 1.f - t;
+    if (tap == 0 || tap == 1)
+        return ((1.25f * x - 2.25f) * x) * x + 1.f;
+    x += 1.f;
+    return ((-.75f * x + 3.75f) * x - 6.f) * x + 3.f;
+}
+__device__ inline I pixel(I i, I size) {
+    return i < 0 ? 0 : i >= size ? size - 1 : i;
+}
+__global__ void bicubic_forward(Resize p, void *dst, const void *src) {
+    EACH(p.n) {
+        float x = (float(i % p.ow) + p.offset) * p.sx - p.offset;
+        float y = (float(i / p.ow % p.oh) + p.offset) * p.sy - p.offset;
+        I x0 = I(floorf(x)), y0 = I(floorf(y)), plane = i / (p.oh * p.ow);
+        float sum = 0;
+        for (int v = -1; v <= 2; ++v) {
+            I row = (plane * p.h + pixel(y0 + v, p.h)) * p.w;
+            float line = 0;
+            for (int u = -1; u <= 2; ++u)
+                line += cubic_weight(x - x0, u) * load(src, p.type, row + pixel(x0 + u, p.w));
+            sum += cubic_weight(y - y0, v) * line;
+        }
+        store(dst, p.type, i, sum);
+    }
+}
+__device__ inline float cubic_contribution(float pos, I i, I size) {
+    I base = I(floorf(pos));
+    float weight = 0;
+    for (int tap = -1; tap <= 2; ++tap)
+        if (pixel(base + tap, size) == i)
+            weight += cubic_weight(pos - base, tap);
+    return weight;
+}
+__global__ void bicubic_backward(Resize p, void *dst, const void *src) {
+    EACH(p.n) {
+        I x = i % p.w, y = i / p.w % p.h, plane = i / (p.w * p.h);
+        I x0 = bound(x - 2, p.ow, p.sx, p.offset, 0);
+        I y0 = bound(y - 2, p.oh, p.sy, p.offset, 0);
+        I x1 = bound(x + 2, p.ow, p.sx, p.offset, 1);
+        I y1 = bound(y + 2, p.oh, p.sy, p.offset, 1);
         float sum = 0;
         for (I v = y0; v < y1; ++v) {
-            float wy = contribution(coord(v, p.h, p.sy, p.offset), y, p.linear);
+            float wy = cubic_contribution((float(v) + p.offset) * p.sy - p.offset, y, p.h);
+            if (!wy)
+                continue;
             for (I u = x0; u < x1; ++u) {
-                float wx = contribution(coord(u, p.w, p.sx, p.offset), x, p.linear);
-                if (wx * wy > 0)
+                float wx = cubic_contribution((float(u) + p.offset) * p.sx - p.offset, x, p.w);
+                if (wx)
                     sum += wx * wy * load(src, p.type, (plane * p.oh + v) * p.ow + u);
             }
         }
@@ -974,10 +1097,14 @@ __global__ void membership_kernel(Args t, unsigned char *out, const void *x, con
     }
 }
 static unsigned blocks(I n) { return n > 65535 * 128 ? 65535 : (unsigned)((n + 127) / 128); }
-void interpolate(hipStream_t s, Resize2d p, void *dst, const void *src, bool back) {
+void interpolate(hipStream_t s, Resize p, void *dst, const void *src, bool back, bool cubic) {
     if (!p.n)
         return;
-    if (back)
+    if (cubic && back)
+        bicubic_backward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
+    else if (cubic)
+        bicubic_forward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
+    else if (back)
         resize_backward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
     else
         resize_forward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
@@ -1103,8 +1230,14 @@ void sample(hipStream_t s, Args t, void *ids, void *weights) {
         sample_kernel<<<blocks(t.n), 128, 0, s>>>(t, (I *)ids, (float *)weights);
 }
 void columns(hipStream_t s, Args t, Conv p, void *dst, const void *src) {
-    if (t.n)
+    if (!t.n)
+        return;
+    if (p.d == 1 && p.kd == 1 && p.od == 1 && !p.pd)
         columns_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src);
+    else if (t.op)
+        col2im_3d<<<blocks(t.n), 128, 0, s>>>(t.n, t.a, p, dst, src);
+    else
+        im2col_3d<<<blocks(t.n), 128, 0, s>>>(t.n, t.a, p, dst, src);
 }
 void histc_int(hipStream_t s, I n, const int *src, int *dst, I bins, I lo, I hi) {
     if (n)

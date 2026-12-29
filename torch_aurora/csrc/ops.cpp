@@ -27,10 +27,14 @@
 #ifdef AURORA_HAS_QLORA
 #include <aurora/qlora.h>
 #endif
+#ifdef AURORA_HAS_FP8
+#include <aurora/fp8.h>
+#endif
 #ifdef AURORA_HAS_MOE
 #include <aurora/moe.h>
 #endif
-#if defined(AURORA_HAS_FLASH_ATTN) || defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA)
+#if defined(AURORA_HAS_FLASH_ATTN) || defined(AURORA_HAS_TRAIN_LIB) || defined(AURORA_HAS_QLORA) \
+    || defined(AURORA_HAS_FP8)
 #include <torch/csrc/autograd/custom_function.h>
 #endif
 
@@ -1306,6 +1310,163 @@ static void nll(const Handle &h, Stack *stack) {
         total.zero_();
     s = {out, total};
 }
+#ifdef AURORA_HAS_FP8
+static Shape fp8_scale_shape(const Tensor &w, int64_t block) {
+    TORCH_CHECK(w.dim() == 2 && (block == 0 || block == 128),
+                "FP8 expects a matrix and block_size 0 or 128");
+    return {w.size(0), block ? (w.size(1) + block - 1) / block : 1};
+}
+
+static void check_fp8(const Tensor &packed, const Tensor &scales, int64_t block) {
+    auto shape = fp8_scale_shape(packed, block);
+    // The Python FP8Linear buffer squeezes the singleton per-row axis.
+    TORCH_CHECK(type(packed) == BYTE && type(scales) == F32 &&
+                    (scales.sizes().equals(shape) ||
+                     (!block && scales.dim() == 1 && scales.size(0) == shape[0])),
+                "Expected uint8 FP8 matrix and matching float32 scales");
+}
+
+static std::tuple<Tensor, Tensor> fp8_quantize(Tensor src, int64_t block) {
+    auto dt = blas_type(src);
+    auto scales = make(fp8_scale_shape(src, block), at::kFloat);
+    auto packed = make(src.sizes(), at::kByte);
+    src = src.contiguous();
+    check(auroraFp8QuantizeE4M3(src.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+                               dt, src.size(0), src.size(1), block, stream()));
+    return {packed, scales};
+}
+
+static Tensor fp8_dequantize(Tensor packed, Tensor scales, ScalarType dtype, int64_t block) {
+    check_fp8(packed, scales, block);
+    auto out = make(packed.sizes(), dtype);
+    packed = packed.contiguous();
+    scales = scales.contiguous();
+    check(auroraFp8DequantizeE4M3(packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+                                 out.data_ptr(), blas_type(out), out.size(0), out.size(1),
+                                 block, stream()));
+    return out;
+}
+
+// Both directions consume the same packed matrix. Use the graph-pinned
+// allocator for temporary strips, with no workspace for the small-token GEMV.
+static Tensor fp8_product(const Tensor &x, const Tensor &packed, const Tensor &scales,
+                          const Tensor &bias, int64_t block, bool backward) {
+    int64_t rows = packed.size(0), cols = packed.size(1);
+    auto shape = x.sizes().vec();
+    int64_t tokens = c10::multiply_integers(x.sizes().slice(0, x.dim() - 1));
+    shape.back() = backward ? cols : rows;
+    auto out = make(shape, x.scalar_type());
+    auto dt = blas_type(x);
+    size_t bytes = tokens > 8 ? auroraFp8RecommendedScratchBytes(rows, cols, dt) : 0;
+    auto scratch = bytes ? make({int64_t(bytes)}, at::kByte) : Tensor();
+    void *ptr = bytes ? scratch.data_ptr() : nullptr;
+    static thread_local Blas blas;
+    blas_check(hipblasSetStream(blas.handle, stream()));
+    if (backward)
+        check(auroraFp8LinearBackwardInput(
+            blas.handle, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            out.data_ptr(), dt, tokens, rows, cols, block, ptr, bytes, stream()));
+    else
+        check(auroraFp8LinearForward(
+            blas.handle, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            bias.defined() ? bias.data_ptr() : nullptr, out.data_ptr(), dt, tokens, rows, cols,
+            block, ptr, bytes, stream()));
+    return out;
+}
+
+struct Fp8LinearFn : torch::autograd::Function<Fp8LinearFn> {
+    using Context = torch::autograd::AutogradContext;
+    using Tensors = torch::autograd::variable_list;
+    static Tensor forward(Context *ctx, Tensor x, Tensor weight, Opt bias, Opt scales, int64_t block) {
+        TORCH_CHECK(x.dim() >= 1 && weight.dim() == 2 && x.size(-1) == weight.size(1),
+                    "FP8 linear expects x[..., K] and weight[N, K]");
+        auto dt = x.scalar_type();
+        Tensor b, packed, scale;
+        if (bias) {
+            TORCH_CHECK(type(*bias) <= BF16 && bias->dim() == 1 && bias->size(0) == weight.size(0),
+                        "Expected FP8 linear bias of shape [N]");
+            b = bias->to(dt).contiguous();
+        }
+        if (scales) {
+            check_fp8(weight, *scales, block);
+            packed = weight.contiguous();
+            scale = scales->contiguous();
+        } else {
+            blas_type(weight);
+            std::tie(packed, scale) = fp8_quantize(weight.to(dt), block);
+        }
+        x = x.contiguous();
+        ctx->save_for_backward({packed, scale, !scales && weight.requires_grad() ? x : Tensor()});
+        ctx->saved_data["block"] = block;
+        ctx->saved_data["weight_dtype"] = weight.scalar_type();
+        ctx->saved_data["bias_dtype"] = bias ? bias->scalar_type() : dt;
+        ctx->saved_data["bias_grad"] = bias && bias->requires_grad();
+        return fp8_product(x, packed, scale, b, block, false);
+    }
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        auto packed = saved[0], scale = saved[1], x = saved[2];
+        auto dy = grads[0].contiguous();
+        auto tokens = c10::multiply_integers(dy.sizes().slice(0, dy.dim() - 1));
+        auto dy2 = dy.view({tokens, packed.size(0)});
+        Tensor dx, dw, db;
+        if (ctx->needs_input_grad(0))
+            dx = fp8_product(dy, packed, scale, {}, ctx->saved_data["block"].toInt(), true);
+        if (x.defined() && ctx->needs_input_grad(1)) {
+            dw = make(packed.sizes(), x.scalar_type());
+            gemm_into(dy2.t(), x.view({dy2.size(0), packed.size(1)}), dw);
+            dw = dw.to(ctx->saved_data["weight_dtype"].toScalarType());
+        }
+        if (ctx->saved_data["bias_grad"].toBool() && ctx->needs_input_grad(2))
+            db = dy2.sum(0).to(ctx->saved_data["bias_dtype"].toScalarType());
+        return {dx, dw, db, Tensor(), Tensor()};
+    }
+};
+
+static Tensor fp8_input(Tensor x) {
+    blas_type(x);
+    return at::autocast::is_autocast_enabled(key) ? x.to(at::autocast::get_autocast_dtype(key)) : x;
+}
+static Tensor fp8_linear(Tensor x, Tensor packed, Tensor scales, Opt bias, int64_t block) {
+    return Fp8LinearFn::apply(fp8_input(x), packed, bias, Opt(scales), block);
+}
+static Tensor fp8_linear_train(Tensor x, Tensor weight, Opt bias, int64_t block) {
+    return Fp8LinearFn::apply(fp8_input(x), weight, bias, Opt(), block);
+}
+
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("fp8_caps() -> int[]", []() -> Shape {
+        AuroraFp8Caps caps{};
+        check(auroraFp8QueryCaps(&caps));
+        return {caps.hasExtShaderFloat8, caps.hasCoopMatFp8E4M3,
+                caps.hasCoopMatFp8E5M2, caps.coopMatFp8Count};
+    });
+    m.def("fp8_quantize_e4m3(Tensor src, int block_size) -> (Tensor, Tensor)");
+    m.def("fp8_dequantize_e4m3(Tensor packed, Tensor scales, ScalarType out_dtype, "
+          "int block_size) -> Tensor");
+    m.def("fp8_linear(Tensor x, Tensor w_fp8, Tensor w_scales, Tensor? bias, int block_size) -> Tensor");
+    m.def("fp8_linear_train(Tensor x, Tensor weight, Tensor? bias, int block_size) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) {
+    m.impl("fp8_quantize_e4m3", fp8_quantize);
+    m.impl("fp8_dequantize_e4m3", fp8_dequantize);
+    m.impl("fp8_linear", fp8_linear);
+    m.impl("fp8_linear_train", fp8_linear_train);
+}
+TORCH_LIBRARY_IMPL(aurora, AutogradPrivateUse1, m) {
+    // Packing and unpacking are non-differentiable storage operations.
+    m.impl("fp8_quantize_e4m3", torch::CppFunction::makeFallthrough());
+    m.impl("fp8_dequantize_e4m3", torch::CppFunction::makeFallthrough());
+    m.impl("fp8_linear", fp8_linear);
+    m.impl("fp8_linear_train", fp8_linear_train);
+}
+TORCH_LIBRARY_IMPL(aurora, AutocastPrivateUse1, m) {
+    // Cast only activations at dispatch. Scales and master gradients stay FP32.
+    m.impl("fp8_linear", fp8_linear);
+    m.impl("fp8_linear_train", fp8_linear_train);
+}
+#endif
+
 #ifdef AURORA_HAS_TRAIN_LIB
 using Context = torch::autograd::AutogradContext;
 using Tensors = torch::autograd::variable_list;
@@ -2027,29 +2188,42 @@ static void return_result(const Handle &h, Stack &s, const Tensor &result) {
 static void interpolate_op(const Handle &h, Stack *stack) {
     auto &s = *stack;
     const auto &name = h.operator_name().name;
-    bool back = name.ends_with("_backward"), linear = name.find("bilinear") != std::string::npos;
+    bool back = name.ends_with("_backward");
+    bool cubic = name.find("bicubic") != std::string::npos;
+    bool smooth = name.find("nearest") == std::string::npos;
+    size_t rank = name.find("3d") != std::string::npos ? 3 : 2;
     auto x = s[0].toTensor().contiguous();
     auto size = s[1].toIntVector();
     auto input = back ? s[2].toIntVector() : x.sizes().vec();
-    TORCH_CHECK(input.size() == 4 && size.size() == 2 && input[1] > 0 && input[2] > 0 &&
-                    input[3] > 0 && size[0] > 0 && size[1] > 0 && type(x) <= BF16,
-                "Expected floating NCHW input and positive spatial sizes");
-    Shape output{input[0], input[1], size[0], size[1]};
+    auto positive = [](int64_t n) { return n > 0; };
+    TORCH_CHECK(input.size() == rank + 2 && size.size() == rank &&
+                    std::all_of(input.begin() + 1, input.end(), positive) &&
+                    std::all_of(size.begin(), size.end(), positive) && type(x) <= BF16,
+                "Expected floating NCHW or NCDHW input and positive spatial sizes");
+    Shape output{input[0], input[1]};
+    output.insert(output.end(), size.begin(), size.end());
     TORCH_CHECK(!back || x.sizes().equals(output), "Invalid interpolation gradient shape");
-    bool align = linear && s[2 + back].toBool();
-    auto scale = [&](int axis) -> float {
-        auto factor = s[2 + back + linear + axis].toOptional<double>();
+    bool align = smooth && s[2 + back].toBool();
+    auto scale = [&](size_t axis) -> float {
+        auto factor = s[2 + back + smooth + axis].toOptional<double>();
         auto in = input[2 + axis], out = size[axis];
         if (align)
             return out == 1 ? 0.f : float(in - 1) / (out - 1);
-        if (in == out)
+        // CPU nearest backward retains ATen's legacy identity/double
+        // shortcuts even when the explicit factor rounded to that size.
+        // Cubic backward only copies when every spatial size is unchanged.
+        if (!smooth && back && (in == out || out == 2 * in))
+            return in == out ? 1.f : .5f;
+        if ((smooth && !cubic && in == out) || (cubic && back && input == output))
             return 1.f;
         return factor && *factor > 0 ? 1. / *factor : float(in) / out;
     };
     auto out = make(back ? input : output, x.scalar_type());
-    Resize2d p{out.numel(), input[2], input[3], size[0], size[1], scale(0), scale(1),
-               linear && !align ? .5f : 0.f, type(x), linear};
-    interpolate(stream(), p, out.data_ptr(), x.data_ptr(), back);
+    Resize p{out.numel(), input[rank], input[rank + 1], size[rank - 2], size[rank - 1],
+             rank == 3 ? input[2] : 1, rank == 3 ? size[0] : 1,
+             scale(rank - 2), scale(rank - 1), rank == 3 ? scale(0) : 1.f,
+             smooth && !align ? .5f : 0.f, type(x), smooth};
+    interpolate(stream(), p, out.data_ptr(), x.data_ptr(), back, cubic);
     check(hipGetLastError());
     return_result(h, s, out);
 }
@@ -2091,35 +2265,27 @@ static void convolution_op(const Handle &h, Stack *stack) {
     auto stride = s[3 + back].toIntVector(), pad = s[4 + back].toIntVector();
     auto dilation = s[5 + back].toIntVector();
     int64_t groups = s[8 + back].toInt();
-    bool one = x.dim() == 3;
-    TORCH_CHECK((one || x.dim() == 4) && x.dim() == w.dim() && !s[6 + back].toBool(),
-                "Expected a non-transposed 1D or 2D convolution");
+    int rank = x.dim() - 2;
+    TORCH_CHECK(rank >= 1 && rank <= 3 && x.dim() == w.dim() && !s[6 + back].toBool(),
+                "Expected a non-transposed 1D, 2D or 3D convolution");
     TORCH_CHECK(groups > 0 && x.size(1) > 0 && w.size(0) > 0 && x.size(1) % groups == 0 &&
                     x.size(1) / groups == w.size(1) && w.size(0) % groups == 0 &&
                     x.device() == w.device() && x.dtype() == w.dtype() && type(x) <= BF16,
                 "Invalid convolution channels, groups or dtype");
-    auto pair = [one](Shape &v, int64_t def) {
-        TORCH_CHECK(v.size() == 1 || (!one && v.size() == 2), "Invalid convolution parameter rank");
-        if (v.size() == 1)
-            v.insert(v.begin(), one ? def : v[0]);
+    auto expand = [rank](Shape &v, int64_t def) {
+        TORCH_CHECK(v.size() == 1 || v.size() == size_t(rank), "Invalid convolution parameter rank");
+        v.resize(rank, v.front());
+        v.insert(v.begin(), 3 - rank, def);
     };
-    pair(stride, 1);
-    pair(pad, 0);
-    pair(dilation, 1);
-    Conv p{x.size(0),
-           x.size(1),
-           one ? 1 : x.size(-2),
-           x.size(-1),
-           one ? 1 : w.size(-2),
-           w.size(-1),
-           0,
-           0,
-           stride[0],
-           stride[1],
-           pad[0],
-           pad[1],
-           dilation[0],
-           dilation[1]};
+    expand(stride, 1);
+    expand(pad, 0);
+    expand(dilation, 1);
+    Conv p{x.size(0), x.size(1),
+           rank >= 2 ? x.size(-2) : 1, x.size(-1),
+           rank >= 2 ? w.size(-2) : 1, w.size(-1),
+           0, 0, stride[1], stride[2], pad[1], pad[2], dilation[1], dilation[2],
+           rank == 3 ? x.size(-3) : 1, rank == 3 ? w.size(-3) : 1,
+           0, stride[0], pad[0], dilation[0]};
     auto output_size = [](I in, I kernel, I stride, I padding, I dilation) {
         TORCH_CHECK(in > 0 && kernel > 0 && stride > 0 && padding >= 0 && dilation > 0,
                     "Invalid convolution geometry");
@@ -2127,13 +2293,17 @@ static void convolution_op(const Handle &h, Stack *stack) {
         TORCH_CHECK(extent >= 0, "Kernel exceeds padded input");
         return extent / stride + 1;
     };
+    p.od = output_size(p.d, p.kd, p.sd, p.pd, p.dd);
     p.oh = output_size(p.h, p.kh, p.sh, p.ph, p.dh);
     p.ow = output_size(p.w, p.kw, p.sw, p.pw, p.dw);
     int64_t channels = w.size(0), rows = channels / groups;
-    int64_t k = w.size(1) * p.kh * p.kw, cols = p.batch * p.oh * p.ow;
+    int64_t k = w.numel() / channels, spatial = p.od * p.oh * p.ow;
+    int64_t cols = p.batch * spatial;
     auto dt = x.scalar_type();
     Shape shape{p.batch, channels};
-    if (!one)
+    if (rank == 3)
+        shape.push_back(p.od);
+    if (rank >= 2)
         shape.push_back(p.oh);
     shape.push_back(p.ow);
     auto weight = w.view({groups, rows, k});
@@ -2156,7 +2326,7 @@ static void convolution_op(const Handle &h, Stack *stack) {
                         "Invalid convolution bias");
             y.view({channels, cols}).add_(bias.reshape({channels, 1}));
         }
-        s = {y.view({channels, p.batch, p.oh * p.ow}).transpose(0, 1).contiguous().view(shape)};
+        s = {y.view({channels, p.batch, spatial}).transpose(0, 1).contiguous().view(shape)};
         return;
     }
     auto grad = s[0].toTensor();
@@ -2557,7 +2727,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     for (auto name : {"upsample_nearest2d", "upsample_nearest2d_backward",
                       "upsample_bilinear2d", "upsample_bilinear2d_backward",
                       "upsample_nearest2d.out", "upsample_nearest2d_backward.grad_input",
-                      "upsample_bilinear2d.out", "upsample_bilinear2d_backward.grad_input"})
+                      "upsample_bilinear2d.out", "upsample_bilinear2d_backward.grad_input",
+                      "upsample_bicubic2d", "upsample_bicubic2d_backward",
+                      "upsample_bicubic2d.out", "upsample_bicubic2d_backward.grad_input",
+                      "upsample_nearest3d", "upsample_nearest3d_backward",
+                      "upsample_nearest3d.out", "upsample_nearest3d_backward.grad_input",
+                      "upsample_trilinear3d", "upsample_trilinear3d_backward",
+                      "upsample_trilinear3d.out", "upsample_trilinear3d_backward.grad_input"})
         BOX(name, interpolate_op);
     BOX("bincount", bincount_op);
     BOX("histc", histc_op);
@@ -2636,6 +2812,7 @@ TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
     KERNEL_PRIVATEUSEONE(convolution, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(conv1d, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(conv2d, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(conv3d, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(mse_loss, fp32)
     KERNEL_PRIVATEUSEONE(scaled_dot_product_attention, lower_precision_fp)
 #ifndef AURORA_HAS_TRAIN_LIB

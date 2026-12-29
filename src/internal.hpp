@@ -5,6 +5,18 @@
 #include <vulkan/vulkan.h>
 
 namespace aurora {
+// Additional bits in CoopMatrixCaps::mask. Index by the ordered pair of
+// format tags so mixed A/B support is never inferred from homogeneous modes.
+constexpr uint32_t CoopMatFP8_E4M3_16x16x16_F32 = 1u << 6;
+constexpr uint32_t CoopMatFP8_E5M2_16x16x16_F32 = 1u << 7;
+constexpr uint32_t CoopMatFP8_E4M3_E5M2_16x16x16_F32 = 1u << 8;
+constexpr uint32_t CoopMatFP8_E5M2_E4M3_16x16x16_F32 = 1u << 9;
+constexpr uint32_t coopMatFp8[2][2] = {
+    {CoopMatFP8_E4M3_16x16x16_F32, CoopMatFP8_E4M3_E5M2_16x16x16_F32},
+    {CoopMatFP8_E5M2_E4M3_16x16x16_F32, CoopMatFP8_E5M2_16x16x16_F32}};
+constexpr uint32_t coopMatFp8Mask =
+    coopMatFp8[0][0] | coopMatFp8[0][1] | coopMatFp8[1][0] | coopMatFp8[1][1];
+
 // Clang HIP bundles are compiled for a fixed wave32 ISA profile.
 bool hasClangBundles();
 bool requireWave32();

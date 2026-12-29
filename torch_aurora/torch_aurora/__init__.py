@@ -401,6 +401,19 @@ except ImportError:
     pass
 
 try:
+    from .fp8 import (
+        FP8Linear,
+        convert_model_fp8,
+        fp8_capabilities,
+        fp8_dequantize_e4m3,
+        fp8_linear,
+        fp8_linear_train,
+        fp8_quantize_e4m3,
+    )
+except ImportError:
+    pass
+
+try:
     from .compile import compile, compile_stats, register_compile_backend
     register_compile_backend()
 except ImportError:
