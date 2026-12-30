@@ -16,9 +16,11 @@ inline every OpFunctionCall in main):
 """
 
 from collections import defaultdict
+from copy import copy
 import ctypes as ct
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
+import os
 import re
 import subprocess
 
@@ -336,6 +338,53 @@ def _rewrite_terminator_targets(ll, term, inst_text, target_map, val_map, ty_fn)
     raise ValueError('unsupported terminator in SEME outlining: ' + inst_text[term])
 
 
+def _cheap_base(ll, v):
+    """Return the sole variable operand of a reproducible expression."""
+    # Freeze, loads and variable-index GEPs must retain their chosen value.
+    if ll.GetInstructionOpcode(v) not in (29, 30, 31, 32, 41, 60):
+        return None
+    if any(not ll.IsAConstantInt(ll.GetOperand(v, i)) for i in range(1, ll.GetNumOperands(v))):
+        return None
+    return ll.GetOperand(v, 0)
+
+
+def _id_call(ll, v):
+    return (ll.GetInstructionOpcode(v) == 45 and
+            ll.GetValueName(ll.GetCalledValue(v)).startswith(
+                (b'llvm.amdgcn.workitem.id.', b'llvm.amdgcn.workgroup.id.')))
+
+
+def _shared_root(ll, v):
+    while ll.IsAInstruction(v) or ll.IsAConstantExpr(v):
+        op = ll.GetInstructionOpcode(v) if ll.IsAInstruction(v) else ll.GetConstOpcode(v)
+        if op not in (29, 41, 60):
+            return False
+        v = ll.GetOperand(v, 0)
+    return ll.IsAGlobalVariable(v) and ll.GetPointerAddressSpace(ll.TypeOf(v)) == 3
+
+
+def _invocation_constant(ll, v, depth=0):
+    """Only expressions reproducible from literals, shared globals and invocation IDs."""
+    if depth > 8:
+        return False
+    if ll.IsAConstantInt(v):
+        return True
+    if ll.IsAGlobalVariable(v):
+        return ll.GetPointerAddressSpace(ll.TypeOf(v)) == 3
+    if ll.IsAInstruction(v):
+        if _id_call(ll, v):
+            return True
+        op = ll.GetInstructionOpcode(v)
+    elif ll.IsAConstantExpr(v):
+        op = ll.GetConstOpcode(v)
+    else:
+        return False
+    # No loads, freeze, PHIs, undef, or calls that depend on active lanes.
+    return (op in (8, 10, 12, 20, 21, 22, 23, 24, 25, 29, 30, 31, 32, 41, 60) and
+            all(_invocation_constant(ll, ll.GetOperand(v, i), depth + 1)
+                for i in range(ll.GetNumOperands(v))))
+
+
 def _outline_kernel(ll, dl, fn, fn_calls, fn_text=None):
     """Outline maximal barrier-free SEME regions with >= 2 calls from kernel fn.
 
@@ -542,7 +591,40 @@ def _outline_kernel(ll, dl, fn, fn_calls, fn_text=None):
         int_preds_E = info['int_preds_E']
         ext_preds_E = info['ext_preds_E']
         e_phis = info['e_phis']
-        live_in = info['live_in']
+        # A barrier-free region can reference dozens of fields of the same
+        # kernel object. Pass the base once and rebuild constant addresses
+        # in the helper. Frame can then sink them to their actual uses.
+        live_in = set()
+        rebuild = {}
+
+        def import_value(v):
+            if v in live_in or v in rebuild or v not in val_name:
+                return
+            # Another region exports only its original live-outs. Looking
+            # through one of them could import a private definition.
+            if v not in def_block or def_block[v] in claimed:
+                live_in.add(v)
+                return
+            base = _cheap_base(ll, v)
+            if base is not None:
+                inputs = [base]
+            elif (_invocation_constant(ll, v) or
+                  (ll.GetInstructionOpcode(v) == 29 and _shared_root(ll, v))):
+                # A dynamic shared GEP needs only its integer indices. Rebuild
+                # lane/warp indices too when their entire expression is pure.
+                inputs = [ll.GetOperand(v, i) for i in range(ll.GetNumOperands(v))]
+            else:
+                live_in.add(v)
+                return
+            if any(u in implicit for u in inputs):
+                live_in.add(v)
+                return
+            for u in inputs:
+                import_value(u)
+            rebuild[v] = inst_text[v].split(' = ', 1)[1]
+
+        for v in info['live_in']:
+            import_value(v)
         direct_out = info['direct_out']
         exit_phis = info['exit_phis']
 
@@ -588,12 +670,14 @@ def _outline_kernel(ll, dl, fn, fn_calls, fn_text=None):
                 e_phi_init_param[p] = pname
                 e_phi_init_vars[p] = init_v
 
-        for v in live_in:
+        for v in sorted(live_in, key=val_name.get):
             pname = f'%in.{len(fn_params)}'
             vty = ty_raw(ll.TypeOf(v))
             fn_params.append(f'{vty} {pname}')
             call_args.append(f'{vty} {val_name[v]}')
             fn_val_map[v] = pname
+        for v in rebuild:
+            fn_val_map[v] = f'%derived.{len(fn_val_map)}'
 
         out_param = None
         if out_size:
@@ -623,8 +707,11 @@ def _outline_kernel(ll, dl, fn, fn_calls, fn_text=None):
 
         ret_ty = 'i32' if need_tag else 'void'
         fn_lines = [f'define internal {ret_ty} @{out_fn_name}({", ".join(fn_params)}) {{']
-        if int_preds_E:
-            fn_lines.extend(['out.entry:', f'  br label %{r_bb_lbl[E]}'])
+        if int_preds_E or rebuild:
+            fn_lines.append('out.entry:')
+            for v, rhs in rebuild.items():
+                fn_lines.append(f'  {fn_val_map[v]} = {sub_tokens(rhs)}')
+            fn_lines.append(f'  br label %{r_bb_lbl[E]}')
 
         for b in r_blocks:
             fn_lines.append(f'{r_bb_lbl[b]}:')
@@ -1038,8 +1125,10 @@ class Frame:
         ll = ir.ll
         self.kernel = ll.GetFunctionCallConv(fn) == 91
         self.args = [ll.GetParam(fn, i) for i in range(ll.CountParams(fn))]
+        self.invariants = set(self.args) & ir.invariants.keys()
         self.locations, self.allocas, self.byval = {}, {}, {}
         self.names = {}
+        self.instructions = {}
         self.states = []
         self.size = 0 if self.kernel else 8  # return PC, saved relative FP
         self.alignment = 16
@@ -1058,7 +1147,7 @@ class Frame:
                 ty = ll.GetTypeAttributeValue(attr)
                 self.byval[arg] = ty
                 self.allocas[arg] = self.reserve(ty)
-            elif not self.kernel:
+            elif not self.kernel and arg not in self.invariants:
                 self.locations[arg] = self.reserve(ll.TypeOf(arg))
 
         if self.kernel:
@@ -1074,6 +1163,7 @@ class Frame:
                     i, line = next(lines)
                     if ll.GetTypeKind(ll.TypeOf(v)):
                         self.names[v] = line.split(' = ', 1)[0]
+                        self.instructions[v] = line
                     if v in calls:
                         self.sites[i] = v
             return
@@ -1094,6 +1184,7 @@ class Frame:
                 line = next(lines)
                 if ll.GetTypeKind(ll.TypeOf(v)) != 0:
                     self.names[v] = line.split(' = ', 1)[0]
+                    self.instructions[v] = line
                 if op == 26:
                     n = ll.GetOperand(v, 0)
                     if not ll.IsAConstantInt(n):
@@ -1271,6 +1362,27 @@ class Frame:
         cross_state = set(self.locations.keys()) | state_phis
         for s in self.states:
             cross_state.update(live_in[s])
+        # Rematerialize unary casts and constant-index addresses only when
+        # the source already survives every boundary crossed by the result.
+        # Extending the source's lifetime would invalidate slot coloring.
+        self.remat = {}
+        self.fixed = set()
+        for c in chunks:
+            for v, line in c.ops:
+                if v not in cross_state:
+                    continue
+                if _invocation_constant(ll, v):
+                    self.fixed.add(v)
+                    continue
+                base = _cheap_base(ll, v)
+                if base is None:
+                    continue
+                if base in def_chunk and any(v in live_in[s] and base not in live_in[s]
+                                             and base not in s.phis for s in self.states):
+                    continue
+                self.remat[v] = (base, line.split(' = ', 1)[1])
+        cross_state.difference_update(self.remat)
+        cross_state.difference_update(self.fixed, self.invariants)
         self.cross_state = cross_state
         self.state_phis = state_phis
 
@@ -1311,6 +1423,41 @@ class Frame:
         start = align(self.size, a)
         self.size = start + n * count
         return start
+
+    def tail_calls(self, frames):
+        """Recognize direct returns and forwarding PHIs on unconditional edges."""
+        # Even an integer argument can hide a pointer into a local object.
+        # Without escape analysis, reuse only frames with no addressable
+        # objects, and never overwrite a byval source during argument setup.
+        if self.allocas:
+            return
+        ll = self.ir.ll
+        for state in self.states:
+            for c in self.owned[state]:
+                if not c.is_call:
+                    continue
+                callee = frames[self.calls[c.term]]
+                if callee.size > self.size or callee.ret != self.ret or callee.byval:
+                    continue
+                cur = c.live_succ[0]
+                forwarded = {c.term}
+                seen = set()
+                while cur not in seen and not cur.ops and not cur.is_call:
+                    seen.add(cur)
+                    if ll.GetInstructionOpcode(cur.term) == 1:
+                        args = self.ir.operands(cur.term)
+                        if not args or args[0] in forwarded:
+                            yield c.term
+                        break
+                    if len(cur.succ) != 1:
+                        break
+                    dst = cur.succ[0]
+                    for p in dst.phis:
+                        for i in range(ll.CountIncoming(p)):
+                            if (ll.GetIncomingBlock(p, i) == cur.bb and
+                                    ll.GetIncomingValue(p, i) in forwarded):
+                                forwarded.add(p)
+                    cur = dst
 
 
 class Lower:
@@ -1370,10 +1517,70 @@ class Lower:
             ty = 'ptr'
         self.lines.append(f'  store {ty} {value}, ptr addrspace(1) {self.ptr(offset, fp)}')
 
+    def invariant_parameters(self, graph):
+        """Solve exact shared-address forwarding separately for each kernel.
+
+        Each formal is either unseen, a unique LLVM value, or conflicting.
+        Propagate conflicts too, including around recursive cycles. Distinct
+        GEP instructions conservatively disagree even if they look alike.
+        """
+        ll = self.ll
+        byval = ll.GetEnumAttributeKindForName(b'byval', 5)
+        params = {}
+        for fn in graph:
+            if ll.GetFunctionCallConv(fn) == 91:
+                continue
+            for i in range(ll.CountParams(fn)):
+                p = ll.GetParam(fn, i)
+                if ll.GetTypeKind(ll.TypeOf(p)) == 12 and not ll.GetEnumAttributeAtIndex(fn, i + 1, byval):
+                    params[fn, i] = p
+        formals = set(params.values())
+        forwarded = defaultdict(set)
+        pending = []
+        for fn in graph:
+            for call, target in self.calls[fn].items():
+                for i in range(ll.CountParams(target)):
+                    p = params.get((target, i))
+                    if p is None:
+                        continue
+                    arg = ll.GetOperand(call, i)
+                    if arg in formals:
+                        forwarded[arg].add(p)
+                    else:
+                        valid = _shared_root(ll, arg) and _invocation_constant(ll, arg)
+                        pending.append((p, arg if valid else None))
+        sources = {}
+        while pending:
+            p, source = pending.pop()
+            if p in sources:
+                if sources[p] is None or sources[p] == source:
+                    continue
+                source = None
+            sources[p] = source
+            pending.extend((dest, source) for dest in forwarded[p])
+        return {p: v for p, v in sources.items() if v is not None}
+
+    def rebuild(self, v, cache):
+        """Clone a proven invocation constant without referring to local SSA."""
+        ll = self.ll
+        if v in cache:
+            return cache[v]
+        if not ll.IsAInstruction(v):
+            return _format_const_or_val(ll, v, {}, self.raw_ty)
+        fn = ll.GetBasicBlockParent(ll.GetInstructionParent(v))
+        frame = self.frames[fn]
+        names = frame.names
+        inputs = {names[u]: self.rebuild(u, cache) for u in self.operands(v) if u in names}
+        rhs = frame.instructions[v].split(' = ', 1)[1]
+        cache[v] = self.emit(TOKEN.sub(lambda m: inputs.get(m[0], m[0]), rhs))
+        return cache[v]
+
     def value(self, v):
         if v in self.values:
             return self.values[v]
         f, ll = self.f, self.ll
+        if v in self.invariants:
+            return self.invariant_values[v]
         if v in f.allocas:
             value = self.ptr(f.allocas[v])
         elif v in f.locations:
@@ -1400,6 +1607,8 @@ class Lower:
     def arguments(self, callee, args, frame):
         ll = self.ll
         for param, arg in zip(callee.args, args, strict=True):
+            if param in callee.invariants:
+                continue
             value = self.value(arg)
             if self.f.kernel and self.printed(ll.TypeOf(arg), True) == 'ptr addrspace(5)':
                 generic = self.emit(f'addrspacecast ptr addrspace(5) {value} to ptr')
@@ -1410,6 +1619,30 @@ class Lower:
                 self.store(ty, copy, callee.allocas[param], frame)
             else:
                 self.store(self.ty(ll.TypeOf(param)), value, callee.locations[param], frame)
+
+    def pack_return(self, ty, value):
+        if ty == 'i64':
+            return value
+        if ty.startswith('ptr'):
+            return self.emit(f'ptrtoint {ty} {value} to i64')
+        if ty == 'double':
+            return self.emit(f'bitcast double {value} to i64')
+        if ty == 'float':
+            value = self.emit(f'bitcast float {value} to i32')
+            ty = 'i32'
+        return self.emit(f'zext {ty} {value} to i64')
+
+    def unpack_return(self, ty):
+        if ty == 'i64':
+            return '%ret_val'
+        if ty.startswith('ptr'):
+            return self.emit(f'inttoptr i64 %ret_val to {ty}')
+        if ty == 'double':
+            return self.emit('bitcast i64 %ret_val to double')
+        if ty == 'float':
+            bits = self.emit('trunc i64 %ret_val to i32')
+            return self.emit(f'bitcast i32 {bits} to float')
+        return self.emit(f'trunc i64 %ret_val to {ty}')
 
     def entry(self, root, helper):
         self.f = root
@@ -1423,8 +1656,7 @@ class Lower:
             self.lines = []
             callee = self.frames[root.calls[v]]
             frame = self.emit('call ptr addrspace(1) @__aurora_stack_base()')
-            self.store('i32', 0, 0, frame)
-            self.store('i32', 0, 4, frame)
+            self.store('i64', 0, 0, frame)
             self.arguments(callee, self.operands(v)[:-1], frame)
             self.lines.append(f'  call void @{helper}(i32 {callee.states[0].pc}, i32 0)')
             if v in root.names:
@@ -1459,15 +1691,30 @@ class Lower:
                 last_pin = idx
         pro_insts = entry_insts[:last_pin + 1]
         entry_rest = entry_insts[last_pin + 1:]
+        # Unlike the local lane ID, the logical workgroup ID includes the
+        # launch origin. Compute it once so the origin argument dies before
+        # the outer loop, even when only the first state needs the ID.
+        group_ids = [v for v in entry_rest if _id_call(ll, v) and
+                     ll.GetValueName(ll.GetCalledValue(v)).startswith(b'llvm.amdgcn.workgroup.id.')]
+        if group_ids:
+            pro_insts.extend(group_ids)
+            entry_rest = [v for v in entry_rest if v not in group_ids]
 
-        # Values defined before m.loop (params + entry prologue) dominate all
-        # main states natively and never need BDA frame slots.
+        # An entry alloca used only inside main states can be addressed
+        # directly from m.base. Keep objects used by the prologue pinned.
+        pinned = {u for v in pro_insts for u in self.operands(v)}
+        objects = {}
         pro_val_map = {}
         for arg in root.args:
             pro_val_map[arg] = val_name[arg]
         pro_lines = []
         pro_tok_map = {val_name[arg]: val_name[arg] for arg in root.args}
         for v in pro_insts:
+            if ll.GetInstructionOpcode(v) == 26 and v not in pinned:
+                count = ll.GetOperand(v, 0)
+                if ll.IsAConstantInt(count) and ll.GetAlignment(v) <= 256:
+                    objects[v] = ll.ConstIntGetZExtValue(count)
+                    continue
             line = inst_text[v]
             if v in val_name:
                 self.serial += 1
@@ -1785,6 +2032,21 @@ class Lower:
         if any(v in implicit for v in cross_state):
             return self.entry(root, helper)
 
+        # Leave shared addresses as Workgroup pointers. Saving even one
+        # per-lane GEP as a generic address forces its entire array to DRAM.
+        # Object bases and kernel arguments have permanent slots, so their
+        # constant-offset fields can also be rebuilt without extending liveness.
+        fixed = set()
+        derived = {}
+        for v in cross_state - state_phis:
+            if _invocation_constant(ll, v):
+                fixed.add(v)
+            else:
+                base = _cheap_base(ll, v)
+                if base in objects or base in pro_defs:
+                    derived[v] = base
+        cross_state.difference_update(fixed, derived)
+
         # Graph-color main's cross-state BDA frame at [0 .. main_frame_size).
         interference = defaultdict(set)
         for s in ordered_states:
@@ -1804,6 +2066,27 @@ class Lower:
                 m_size = off + n
                 slots[a, n].append(off)
             m_locations[v] = off
+        # Ordinary cross-state SSA already has colored slots. Also shorten
+        # entry live ranges: the inliner otherwise keeps all these arguments
+        # and object addresses across the entire nested dispatcher.
+        object_offsets = {}
+        for v, count in objects.items():
+            a, n = self.layout(ll.GetAllocatedType(v))
+            off = align(m_size, max(a, ll.GetAlignment(v)))
+            object_offsets[v] = off
+            m_size = off + n * count
+        self.lines = []
+        for v in list(pro_val_map):
+            if v in implicit or not ll.GetFirstUse(v):
+                continue
+            ty = ll.TypeOf(v)
+            if not _storable_type(ll, self.dl, ty):
+                continue
+            off = align(m_size, self.layout(ty)[0])
+            m_locations[v] = off
+            m_size = off + self.layout(ty)[1]
+            self.store(self.raw_ty(ty), pro_val_map.pop(v), off, '%m.base')
+            pro_defs.remove(v)
         main_frame_size = align(m_size, alignment) if m_size else 0
         required = main_frame_size + max(self.frames[c_fn].size for c_fn in fn_calls.values())
 
@@ -1817,6 +2100,7 @@ class Lower:
                      f' "aurora-stack"="{required}"', header, count=1)
         out_lines = [hdr + ' {', 'entry:', *pro_lines,
                      '  %m.base = call ptr addrspace(1) @__aurora_stack_base()',
+                     *self.lines,
                      '  br label %m.loop',
                      'm.loop:',
                      f'  %mpc = phi i32 [ {entry_chunk.mpc}, %entry ], [ %m.n_mpc, %m.latch ]']
@@ -1879,18 +2163,27 @@ class Lower:
                         self.serial += 1
                         self.values[v] = f'%r.{self.serial}'
                         local_defs.add(v)
-            if s.resume and ll.GetTypeKind(ll.TypeOf(s.resume)):
+            if s.resume and ll.GetFirstUse(s.resume):
                 self.serial += 1
                 self.values[s.resume] = f'%r.{self.serial}'
                 local_defs.add(s.resume)
 
             need_loads = set()
+            need_objects = set()
+            need_rebuild = set()
 
             def note_m_use(u):
                 if u in local_defs or u in pro_defs:
                     return
+                if u in fixed or u in derived:
+                    need_rebuild.add(u)
+                    if u in derived:
+                        note_m_use(derived[u])
+                    return
                 if u in m_locations:
                     need_loads.add(u)
+                if u in object_offsets:
+                    need_objects.add(u)
 
             for c in sub:
                 if c is not s:
@@ -1939,7 +2232,7 @@ class Lower:
                 self.lines.append('  br label %m.after')
 
             self.lines.append(f'm.case.{mpc}:')
-            if s.resume and ll.GetTypeKind(ll.TypeOf(s.resume)):
+            if s.resume and ll.GetFirstUse(s.resume):
                 callee = self.frames[fn_calls[s.resume]]
                 rty = self.raw_ty(callee.ret)
                 off = main_frame_size + callee.return_offset
@@ -1950,6 +2243,20 @@ class Lower:
                     self.lines.append(f'  {self.values[s.resume]} = load {rty}, ptr addrspace(1) {self.ptr(off, "%m.base")}')
             for v in sorted(need_loads, key=m_locations.get):
                 self.values[v] = self.load(self.raw_ty(ll.TypeOf(v)), m_locations[v], '%m.base')
+            for v in sorted(need_objects, key=object_offsets.get):
+                addr = self.ptr(object_offsets[v], '%m.base')
+                ty = self.raw_ty(ll.TypeOf(v))
+                if ty != 'ptr addrspace(1)':
+                    addr = self.emit(f'addrspacecast ptr addrspace(1) {addr} to {ty}')
+                self.values[v] = addr
+
+            rebuilt = {}
+            for v in sorted(need_rebuild, key=val_name.get):
+                if v in fixed:
+                    self.values[v] = self.rebuild(v, rebuilt)
+                else:
+                    rhs = inst_text[v].split(' = ', 1)[1]
+                    self.values[v] = self.emit(TOKEN.sub(m_replace, rhs))
 
             pending_stubs = []
             for c_idx, c in enumerate(sub):
@@ -1986,8 +2293,7 @@ class Lower:
                     for u in sorted(to_save, key=m_locations.get):
                         self.store(self.raw_ty(ll.TypeOf(u)), m_value(u), m_locations[u], '%m.base')
                     cframe = self.ptr(main_frame_size, '%m.base')
-                    self.store('i32', 0, 0, cframe)
-                    self.store('i32', 0, 4, cframe)
+                    self.store('i64', 0, 0, cframe)
                     self.arguments(callee, args, cframe)
                     m_exit(lbl, res_chunk.mpc, callee.states[0].pc)
                     continue
@@ -2080,23 +2386,22 @@ class Lower:
                     self.serial += 1
                     self.values[v] = f'%r.{self.serial}'
                     local_defs.add(v)
-        if s.resume and ll.GetTypeKind(ll.TypeOf(s.resume)):
-            self.serial += 1
-            self.values[s.resume] = f'%r.{self.serial}'
+        if s.resume and ll.GetFirstUse(s.resume):
             local_defs.add(s.resume)
 
-        # Collect every cross-state value & alloca referenced anywhere inside
-        # owned(s) (ops, terms, native PHIs, or outgoing state-edge PHI copies).
-        need_allocas = set()
-        need_loads = set()
+        # A PHI reads its input on the predecessor edge. In particular,
+        # all sources of a parallel copy must precede the first slot write.
+        demands = defaultdict(set)
 
-        def note_use(u):
-            if u in local_defs:
-                return
-            if u in f.allocas:
-                need_allocas.add(u)
-            elif u in f.locations:
-                need_loads.add(u)
+        def note_use(u, block):
+            while u not in local_defs:
+                if u in f.remat:
+                    demands[u].add(block)
+                    u = f.remat[u][0]
+                else:
+                    if u in f.locations or u in f.allocas or u in f.fixed:
+                        demands[u].add(block)
+                    break
 
         for c in owned:
             if c is not s:
@@ -2104,13 +2409,13 @@ class Lower:
                     for i in range(ll.CountIncoming(p)):
                         src_c = f.last_chunk.get(ll.GetIncomingBlock(p, i))
                         if src_c in owned_set:
-                            note_use(ll.GetIncomingValue(p, i))
+                            note_use(ll.GetIncomingValue(p, i), src_c)
             for v, _ in c.ops:
                 for u in self.operands(v):
-                    note_use(u)
+                    note_use(u, c)
             if c.term:
                 for u in self.operands(c.term):
-                    note_use(u)
+                    note_use(u, c)
                 if not c.is_call:
                     for dst in c.succ:
                         if dst in f.states_set:
@@ -2119,7 +2424,7 @@ class Lower:
                                     if ll.GetIncomingBlock(p, i) == c.bb:
                                         val = ll.GetIncomingValue(p, i)
                                         if val != p:
-                                            note_use(val)
+                                            note_use(val, c)
                                         break
 
         # Determine if this state can branch directly to %dispatch (single block,
@@ -2130,15 +2435,18 @@ class Lower:
         exit_lbl = f'exit.{pc}'
         exit_pc_in = []
         exit_fp_in = []
+        exit_ret_in = []
 
-        def emit_exit(cur_lbl, next_pc_val, next_fp_val='%fp'):
+        def emit_exit(cur_lbl, next_pc_val, next_fp_val='%fp', result=0):
             if direct_exit:
                 self.next_pc.append(f'[ {next_pc_val}, %{cur_lbl} ]')
                 self.next_fp.append(f'[ {next_fp_val}, %{cur_lbl} ]')
+                self.next_ret.append(f'[ {result}, %{cur_lbl} ]')
                 self.lines.append('  br label %dispatch')
             else:
                 exit_pc_in.append(f'[ {next_pc_val}, %{cur_lbl} ]')
                 exit_fp_in.append(f'[ {next_fp_val}, %{cur_lbl} ]')
+                exit_ret_in.append(f'[ {result}, %{cur_lbl} ]')
                 self.lines.append(f'  br label %{exit_lbl}')
 
         def emit_edge_saves(src_chunk, dst_state):
@@ -2149,7 +2457,7 @@ class Lower:
                        and v in f.locations]
             for v in sorted(to_save, key=f.locations.get):
                 self.store(self.ty(ll.TypeOf(v)), self.value(v), f.locations[v])
-            # Store parallel PHI copies for dst_state (all RHS already loaded in case.{pc}).
+            # All incoming frame reads dominate this edge.
             for p in dst_state.phis:
                 for i in range(ll.CountIncoming(p)):
                     if ll.GetIncomingBlock(p, i) == src_chunk.bb:
@@ -2161,22 +2469,50 @@ class Lower:
         def chunk_label(c):
             return f'case.{pc}' if c is s else f'blk.{pc}.{c.idx}'
 
-        # Emit state entry prologue: load resume value, cross-state inputs, and allocas
-        # ONCE at case.{pc} (dominating all internal blocks, loops, and native PHIs!).
+        # Prebuild each materialization in dependency order so even a
+        # backedge PHI can refer to a load in a later textual block.
+        prologues = defaultdict(list)
+        rebuilt = defaultdict(dict)
+        dom, _ = compute_dominators(owned, {c: c.live_pred for c in owned})
+        saved_lines = self.lines
+
+        def materialize(v):
+            if v in self.values or v not in demands:
+                return
+            common = -1
+            for block in demands[v]:
+                common &= dom[block]
+            # The common dominators form a chain, independent of block order.
+            candidates = []
+            while common:
+                bit = common & -common
+                candidates.append(owned[bit.bit_length() - 1])
+                common ^= bit
+            target = max(candidates, key=lambda b: dom[b].bit_count())
+            if v in f.fixed:
+                self.lines = prologues[target]
+                self.values[v] = self.rebuild(v, rebuilt[target])
+            elif v in f.remat:
+                base, rhs = f.remat[v]
+                materialize(base)
+                self.lines = prologues[target]
+                rhs = fix_addrspace5_in_op(TOKEN.sub(self.replace, rhs), self.extra_decls)
+                self.values[v] = self.emit(rhs)
+            else:
+                self.lines = prologues[target]
+                self.value(v)
+
+        for v in sorted(demands, key=f.names.get):
+            materialize(v)
+        self.lines = saved_lines
         self.lines.append(f'case.{pc}:')
-        if s.resume and ll.GetTypeKind(ll.TypeOf(s.resume)):
+        if s.resume and ll.GetFirstUse(s.resume):
             callee = self.frames[f.calls[s.resume]]
             rty = self.ty(callee.ret)
-            off = f.size + callee.return_offset
-            if rty == 'ptr addrspace(3)':
-                rawp = self.load('ptr', off)
-                self.lines.append(f'  {self.values[s.resume]} = addrspacecast ptr {rawp} to ptr addrspace(3)')
+            if callee in self.reg_returns:
+                self.values[s.resume] = self.unpack_return(rty)
             else:
-                self.lines.append(f'  {self.values[s.resume]} = load {rty}, ptr addrspace(1) {self.ptr(off)}')
-        for a in sorted(need_allocas, key=f.allocas.get):
-            self.values[a] = self.ptr(f.allocas[a])
-        for v in sorted(need_loads, key=f.locations.get):
-            self.values[v] = self.load(self.ty(ll.TypeOf(v)), f.locations[v])
+                self.values[s.resume] = self.load(rty, f.size + callee.return_offset)
 
         pending_stubs = []  # (stub_lbl, src_chunk, dst_state)
 
@@ -2196,6 +2532,7 @@ class Lower:
                         pairs.append(f'[ {val}, %{chunk_label(src_c)} ]')
                     self.lines.append(f'  {self.values[p]} = phi {pty} ' + ', '.join(pairs))
 
+            self.lines.extend(prologues[c])
             # Emit native instructions of chunk c.
             for v, line in c.ops:
                 rhs = line.split(' = ', 1)[1] if v in f.names else line
@@ -2214,22 +2551,35 @@ class Lower:
                 callee = self.frames[f.calls[v]]
                 res_chunk = c.live_succ[0]
                 args = self.operands(v)[:-1]
+                if v in self.tails:
+                    # All inputs have been materialized before the first
+                    # argument store. Leave the caller's header untouched.
+                    self.arguments(callee, args, '%frame')
+                    emit_exit(lbl, callee.states[0].pc)
+                    continue
                 # Save values defined in owned(s) that are live across the call.
                 to_save = [u for u in f.live_in[res_chunk]
                            if f.state_of.get(f.def_chunk.get(u)) is s and u not in f.state_phis
                            and u in f.locations]
                 for u in sorted(to_save, key=f.locations.get):
                     self.store(self.ty(ll.TypeOf(u)), self.value(u), f.locations[u])
+                # Check remaining capacity via subtraction (%fp <= %limit holds
+                # on entry) so large frames can never wrap unsigned i32 addition.
+                need = f.size + callee.size
+                if need >= (1 << 31):
+                    raise ValueError('recursive frame exceeds 2 GiB lane stack limit')
+                avail = self.emit('sub i32 %limit, %fp')
+                fits = self.emit(f'icmp uge i32 {avail}, {need}')
                 new_fp = self.emit(f'add i32 %fp, {f.size}')
-                end = self.emit(f'add i32 {new_fp}, {callee.size}')
-                fits = self.emit(f'icmp ule i32 {end}, %limit')
                 push_lbl = f'push.{pc}.{c.idx}'
                 ovf_lbl = f'ovf.{pc}.{c.idx}'
                 self.lines.append(f'  br i1 {fits}, label %{push_lbl}, label %{ovf_lbl}')
                 self.lines.append(f'{push_lbl}:')
                 frame = self.ptr(f.size)
-                self.store('i32', res_chunk.pc, 0, frame)
-                self.store('i32', '%fp', 4, frame)
+                saved = self.emit('zext i32 %fp to i64')
+                high = self.emit(f'shl i64 {saved}, 32')
+                header = self.emit(f'or i64 {high}, {res_chunk.pc}')
+                self.store('i64', header, 0, frame)
                 self.arguments(callee, args, frame)
                 emit_exit(push_lbl, callee.states[0].pc, new_fp)
                 self.lines.append(f'{ovf_lbl}:')
@@ -2238,10 +2588,25 @@ class Lower:
 
             op = ll.GetInstructionOpcode(v)
             if op == 1:  # ret
-                args = self.operands(v)
-                if args:
-                    self.store(self.ty(f.ret), self.value(args[0]), f.return_offset)
-                emit_exit(lbl, self.load('i32', 0), self.load('i32', 4))
+                header = self.load('i64', 0)
+                rpc = self.emit(f'trunc i64 {header} to i32')
+                high = self.emit(f'lshr i64 {header}, 32')
+                saved = self.emit(f'trunc i64 {high} to i32')
+                result = 0
+                if f in self.reg_returns:
+                    result = self.pack_return(self.ty(f.ret), self.value(ll.GetOperand(v, 0)))
+                if f in self.mem_returns:
+                    # The external helper ABI returns only its success flag.
+                    # A scalar needed by main crosses BDA once at depth zero.
+                    if f in self.reg_returns:
+                        outer = self.emit(f'icmp eq i32 {rpc}, 0')
+                        self.lines.append(f'  br i1 {outer}, label %save.{lbl}, label %pop.{lbl}')
+                        self.lines.append(f'save.{lbl}:')
+                    self.store(self.ty(f.ret), self.value(ll.GetOperand(v, 0)), f.return_offset)
+                    if f in self.reg_returns:
+                        self.lines.extend([f'  br label %pop.{lbl}', f'pop.{lbl}:'])
+                        lbl = f'pop.{lbl}'
+                emit_exit(lbl, rpc, saved, result)
             elif op == 7:  # unreachable
                 emit_exit(lbl, 0, 0)
             elif op == 70 or len(c.succ) == 1:
@@ -2296,6 +2661,9 @@ class Lower:
             nfp = f'%nfp.{pc}'
             self.lines.append(f'  {npc} = phi i32 ' + ', '.join(exit_pc_in))
             self.lines.append(f'  {nfp} = phi i32 ' + ', '.join(exit_fp_in))
+            if self.reg_returns:
+                self.lines.append(f'  %ret.{pc} = phi i64 ' + ', '.join(exit_ret_in))
+                self.next_ret.append(f'[ %ret.{pc}, %{exit_lbl} ]')
             self.lines.append('  br label %dispatch')
             self.next_pc.append(f'[ {npc}, %{exit_lbl} ]')
             self.next_fp.append(f'[ {nfp}, %{exit_lbl} ]')
@@ -2305,13 +2673,20 @@ class Lower:
         todo = [fn]
         while todo:
             cur = todo.pop()
-            if cur not in self.frames:
-                self.frames[cur] = Frame(self, cur, self.calls[cur])
-            graph[cur] = self.frames[cur]
             for callee in self.calls[cur].values():
                 if callee not in graph:
                     graph[callee] = None
                     todo.append(callee)
+        self.invariants = self.invariant_parameters(graph)
+        for cur in graph:
+            prev = self.frames.get(cur)
+            if prev is None or prev.invariants != self.invariants.keys() & set(prev.args):
+                self.frames[cur] = Frame(self, cur, self.calls[cur])
+            graph[cur] = self.frames[cur]
+        self.lines = []
+        cache = {}
+        self.invariant_values = {p: self.rebuild(v, cache) for p, v in self.invariants.items()}
+        invariant_lines = self.lines
         root = graph.pop(fn)
         alignment = max(f.alignment for f in graph.values())
         if alignment > 256:
@@ -2321,7 +2696,37 @@ class Lower:
             f.size = align(f.size, alignment)
             if f.size > 1 << 30:
                 raise ValueError('device frame too large in ' + f.name)
+        self.tails = {v for f in graph.values() for v in f.tail_calls(graph)}
+        self.reg_returns = set()
+        self.mem_returns = set()
+        use_ret_phi = os.environ.get('AURORA_HIP_DISPATCH_RET_PHI', '1')
+        if use_ret_phi not in ('0', '1'):
+            raise ValueError('AURORA_HIP_DISPATCH_RET_PHI must be 0 or 1')
+        for caller in [root, *graph.values()]:
+            for v, target in caller.calls.items():
+                if v in self.tails or not self.ll.GetFirstUse(v):
+                    continue
+                callee = graph[target]
+                ty = self.ty(callee.ret)
+                if use_ret_phi == '1' and not caller.kernel and ty in (
+                        'i1', 'i8', 'i16', 'i32', 'i64', 'float', 'double',
+                        'ptr', 'ptr addrspace(1)', 'ptr addrspace(4)'):
+                    self.reg_returns.add(callee)
+                else:
+                    self.mem_returns.add(callee)
+        # A tail callee inherits the original continuation, including its
+        # result convention. Propagate through mutually recursive chains.
+        for required in (self.reg_returns, self.mem_returns):
+            work = list(required)
+            while work:
+                for v, target in work.pop().calls.items():
+                    if v in self.tails and graph[target] not in required:
+                        required.add(graph[target])
+                        work.append(graph[target])
+        for f in graph.values():
             for state in f.states:
+                if state.resume in self.tails:
+                    continue
                 state.pc = len(cases) + 1
                 cases.append(f'    i32 {state.pc}, label %case.{state.pc}')
         helper = '__aurora_trampoline_' + root.name
@@ -2330,17 +2735,23 @@ class Lower:
         else:
             entry = self.entry(root, helper)
         self.next_pc, self.next_fp = ['[ %start, %entry ]'], ['[ %start_fp, %entry ]']
+        self.next_ret = ['[ 0, %entry ]']
         self.lines = []
         for f in graph.values():
             for state in f.states:
-                self.state(f, state)
+                if state.resume not in self.tails:
+                    self.state(f, state)
+        ret_phi = ['  %ret_val = phi i64 ' + ', '.join(self.next_ret)] if self.reg_returns else []
         return '\n'.join([entry, f'define internal void @{helper}(i32 %start, i32 %start_fp) {{', 'entry:',
                           '  %base = call ptr addrspace(1) @__aurora_stack_base()',
                           '  %limit = call i32 @__aurora_stack_size()',
+                          *invariant_lines,
                           '  br label %dispatch', 'dispatch:',
                           '  %pc = phi i32 ' + ', '.join(self.next_pc),
                           '  %fp = phi i32 ' + ', '.join(self.next_fp),
-                          '  %frame = getelementptr i8, ptr addrspace(1) %base, i32 %fp',
+                          *ret_phi,
+                          '  %fp64 = zext i32 %fp to i64',
+                          '  %frame = getelementptr i8, ptr addrspace(1) %base, i64 %fp64',
                           '  switch i32 %pc, label %done [', *cases, '  ]',
                           *self.lines, 'done:', '  ret void', '}'])
 
@@ -2499,11 +2910,207 @@ class SubControlFlow:
             yield b, nodes[b], edges[b]
 
 
+def _dispatch_mode():
+    if os.environ.get('AURORA_HIP_DISPATCH_LEGACY') == '1':
+        return 'legacy'
+    mode = os.environ.get('AURORA_HIP_DISPATCH_MODE', 'tree')
+    if mode not in ('flat2', 'bucket', 'tree', 'legacy'):
+        raise ValueError('AURORA_HIP_DISPATCH_MODE must be flat2, bucket, tree or legacy')
+    return mode
+
+
+def _dispatch(shader, selector, choices, arm, types, stop):
+    """Emit structured selections with an exact-match switch at each leaf."""
+    body = shader.body
+
+    def merge_values(incoming):
+        return [args[0] if all(x == args[0] for x in args[2::2])
+                else shader.op('Phi', *args, ty=ty)
+                for args, ty in zip(incoming, types, strict=True)]
+
+    def switch(key, group, emit):
+        if not group:
+            return list(stop)
+        if len(group) == 1:
+            # A single-case OpSwitch still makes Mesa spirv_to_nir allocate
+            # function-scoped switch state variables that promote into
+            # loop-carried PHIs; a direct equality branch emits zero OpSwitch
+            # state.
+            i, target = group[0]
+            before = shader.current
+            hit, merge = shader.fresh(), shader.fresh()
+            test = shader.op('IEqual', key, shader.const(i), ty='%bool')
+            body.extend([f'OpSelectionMerge {merge} None', f'OpBranchConditional {test} {hit} {merge}'])
+            shader.label(hit)
+            values = emit(target)
+            end = shader.current
+            body.append(f'OpBranch {merge}')
+            shader.label(merge)
+            return merge_values([[s, before, v, end] for s, v in zip(stop, values, strict=True)])
+        merge, default = shader.fresh(), shader.fresh()
+        cases = [(i, shader.fresh(), target) for i, target in group]
+        literals = ' '.join(f'{i} {label}' for i, label, _ in cases)
+        body.extend([f'OpSelectionMerge {merge} None', f'OpSwitch {key} {default} {literals}'])
+        shader.label(default)
+        body.append(f'OpBranch {merge}')
+        incoming = [[value, default] for value in stop]
+        for _, label, target in cases:
+            shader.label(label)
+            for args, value in zip(incoming, emit(target), strict=True):
+                args.extend([value, shader.current])
+            body.append(f'OpBranch {merge}')
+        shader.label(merge)
+        return merge_values(incoming)
+
+    mode = _dispatch_mode()
+    # Default tree leaf=1 emits pure ULessThan/IEqual selections (zero OpSwitch)
+    # so spirv_to_nir does not create 4 loop-carried switch-temp PHIs per leaf.
+    leaf = 512 if mode == 'legacy' else int(os.environ.get(
+        'AURORA_HIP_DISPATCH_LEAF', '1' if mode == 'tree' else '32'))
+    if not 1 <= leaf <= 0xffffffff:
+        raise ValueError('AURORA_HIP_DISPATCH_LEAF must be a positive uint32')
+    if len(choices) <= leaf:
+        return switch(selector, choices, arm)
+    if mode != 'tree':
+        # Keep at most two selection scopes live across a state body.
+        # Bucket on the original PC, never on a result from a preceding
+        # case. A missing PC (including a hole in a page) must still stop.
+        pages = defaultdict(list)
+        for i, b in choices:
+            pages[i // leaf].append((i, b))
+        if leaf & (leaf - 1):
+            page = shader.op('UDiv', selector, shader.const(leaf))
+        else:
+            page = shader.op('ShiftRightLogical', selector, shader.const(leaf.bit_length() - 1))
+        if mode != 'bucket':
+            return switch(page, pages.items(), lambda group: switch(selector, group, arm))
+
+        # Sequential guards trade a wide outer switch for pairwise merges.
+        result = stop
+        for i, group in pages.items():
+            before = shader.current
+            hit, merge = shader.fresh(), shader.fresh()
+            test = shader.op('IEqual', page, shader.const(i), ty='%bool')
+            body.extend([f'OpSelectionMerge {merge} None', f'OpBranchConditional {test} {hit} {merge}'])
+            shader.label(hit)
+            values = switch(selector, group, arm)
+            end = shader.current
+            body.append(f'OpBranch {merge}')
+            shader.label(merge)
+            result = merge_values([[old, before, new, end]
+                                   for old, new in zip(result, values, strict=True)])
+        return result
+
+    def tree(group):
+        if len(group) <= leaf:
+            return switch(selector, group, arm)
+        mid = len(group) // 2
+        left, right, merge = shader.fresh(), shader.fresh(), shader.fresh()
+        test = shader.op('ULessThan', selector, shader.const(group[mid][0]), ty='%bool')
+        body.extend([f'OpSelectionMerge {merge} None', f'OpBranchConditional {test} {left} {right}'])
+        incoming = [[] for _ in types]
+        for label, child in ((left, group[:mid]), (right, group[mid:])):
+            shader.label(label)
+            for args, value in zip(incoming, tree(child), strict=True):
+                args.extend([value, shader.current])
+            body.append(f'OpBranch {merge}')
+        shader.label(merge)
+        return merge_values(incoming)
+
+    return tree(sorted(choices))
+
+
+def _main_dispatch(shader, ll):
+    """Contract m.dispatch's disjoint arms in the main region scheduler.
+
+    Shader.switch normally selects a block number and the region scheduler
+    visits every case under a separate guard. Keep that scheduler for each
+    native arm, but emit the arms *inside* the tree, before reconvergence at
+    m.after. Preserve the original barrier vote and the single helper call.
+    """
+    if _dispatch_mode() == 'legacy':
+        return
+    cfg = shader.graphs[0]
+    dispatch = after = None
+    for b in cfg.blocks:
+        term = ll.GetBasicBlockTerminator(b)
+        if (len(cfg.succ[b]) > 5 and ll.GetInstructionOpcode(term) == 3 and
+                ll.GetValueName(ll.GetOperand(term, 0)) == b'mpc'):
+            dispatch = b
+        if any(ll.GetValueName(v) == b'm.n_mpc' for v in cfg.phis[b]):
+            after = b
+    if not dispatch or not after:
+        return
+    term = ll.GetBasicBlockTerminator(dispatch)
+    done, *entries = cfg.succ[dispatch]
+    choices = [(ll.ConstIntGetZExtValue(ll.GetSwitchCaseValue(term, i)), entry)
+               for i, entry in enumerate(entries, 1)]
+    arms = {}
+    hidden = set()
+    for entry in entries:
+        members = set()
+        todo = [entry]
+        while todo:
+            b = todo.pop()
+            if b == after or b in members:
+                continue
+            if b in hidden or b in (done, dispatch) or not cfg.succ[b]:
+                return
+            members.add(b)
+            todo.extend(cfg.succ[b])
+        arms[entry] = members
+        hidden.update(members)
+
+    def project(blocks):
+        view = copy(cfg)
+        view.blocks = blocks
+        members = set(blocks)
+        view.loops = {h: body & members for h, body in cfg.loops.items() if h in members}
+        view.merged_headers = {h: group & members for h, group in cfg.merged_headers.items()
+                               if h in members}
+        return view
+
+    main = project([b for b in cfg.blocks if b not in hidden])
+    main.succ = dict(cfg.succ)
+    main.succ[dispatch] = [done, after]
+    phis = cfg.phis[after]
+    types = ['%bool' if ll.GetIntTypeWidth(ll.TypeOf(v)) == 1 else '%u' for v in phis]
+
+    def arm(entry):
+        incoming, values = shader.incoming, shader.values
+        shader.incoming, shader.values = {}, values.copy()
+        shader.cfg = project([entry, *sorted(arms[entry] - {entry}, key=cfg.index.get)])
+        try:
+            shader.region(None)
+            return [shader.const(cfg.index[after]), *(shader.incoming[v] for v in phis)]
+        finally:
+            shader.cfg, shader.incoming, shader.values = main, incoming, values
+
+    # The backend emits main just after dispatch_shader. Specialize only
+    # this shader's generated switch and restore native switch lowering
+    # before emitting any user code, including nested switches in an arm.
+    native_switch = shader.switch
+
+    def main_switch(inst, targets):
+        if inst != term:
+            return native_switch(inst, targets)
+        del shader.switch
+        stop = [shader.const(cfg.index[done]), *('%false' if t == '%bool' else shader.const(0)
+                                                for t in types)]
+        selector = shader.value(ll.GetOperand(term, 0))
+        target, *results = _dispatch(shader, selector, choices, arm, ['%u', *types], stop)
+        shader.incoming.update(zip(phis, results, strict=True))
+        return target
+
+    shader.graphs[0] = main
+    shader.switch = main_switch
+
+
 def dispatch_shader(shader, ll):
     """Emit the structured trampoline loop with native multi-block state arms.
 
     Each switch case arm is a disjoint single-entry, single-exit reducible
-    sub-CFG that feeds only the header PHIs (next_pc, next_fp). Overflow is
+    sub-CFG that feeds the PC, FP and optional scalar return PHIs. Overflow is
     signaled via next_pc == 0xFFFFFFFF and returns %false after loop exit.
     """
     outer_cfg = shader.cfg
@@ -2519,7 +3126,10 @@ def dispatch_shader(shader, ll):
         raise ValueError('unexpected device stack exit')
     zero = shader.const(0)
     overflow_sentinel = shader.const(0xffffffff)
-    stop = [zero] * len(phis)
+    # InstCombine narrows the return PHI when all its users truncate it
+    # (including an i1-only trampoline). Use the resulting register type.
+    stop = [shader.value(ll.ConstNull(ll.TypeOf(v))) for v in phis]
+    types = [shader.leaves(ll.TypeOf(v), value)[0][0] for v, value in zip(phis, stop)]
     stop_blocks = {header, done}
     body = shader.body
 
@@ -2585,22 +3195,6 @@ def dispatch_shader(shader, ll):
             shader.incoming = saved_incoming
         return res
 
-    def switch(key, choices, emit):
-        merge, default = shader.fresh(), shader.fresh()
-        cases = [(i, shader.fresh(), target) for i, target in choices]
-        literals = ' '.join(f'{i} {label}' for i, label, _ in cases)
-        body.extend([f'OpSelectionMerge {merge} None', f'OpSwitch {key} {default} {literals}'])
-        shader.label(default)
-        body.append(f'OpBranch {merge}')
-        incoming = [[zero, default] for _ in phis]
-        for _, label, target in cases:
-            shader.label(label)
-            for args, value in zip(incoming, emit(target)):
-                args.extend([value, shader.current])
-            body.append(f'OpBranch {merge}')
-        shader.label(merge)
-        return [shader.op('Phi', *args) for args in incoming]
-
     instructions(entry)
     if outer_cfg.succ[entry] != [header]:
         raise ValueError('unexpected device stack entry')
@@ -2618,16 +3212,9 @@ def dispatch_shader(shader, ll):
     selector = shader.value(pc)
     choices = [(ll.ConstIntGetZExtValue(ll.GetSwitchCaseValue(term, i)), b)
                for i, b in enumerate(outer_cfg.succ[header][1:], 1)]
-    if len(choices) <= 512:
-        result = switch(selector, choices, arm)
-    else:
-        pages = defaultdict(list)
-        for i, b in choices:
-            pages[i >> 9].append((i, b))
-        page = shader.op('ShiftRightLogical', selector, shader.const(9))
-        result = switch(page, pages.items(), lambda group: switch(selector, group, arm))
+    result = _dispatch(shader, selector, choices, arm, types, stop)
     for i, v in enumerate(phis):
-        body[pos + i] = f'{shader.values[v]} = OpPhi %u {initial[i]} {before} {result[i]} {latch}'
+        body[pos + i] = f'{shader.values[v]} = OpPhi {types[i]} {initial[i]} {before} {result[i]} {latch}'
     res_pc = result[phis.index(pc)]
     nonzero = shader.op('INotEqual', res_pc, zero, ty='%bool')
     no_overflow = shader.op('INotEqual', res_pc, overflow_sentinel, ty='%bool')
@@ -2638,3 +3225,11 @@ def dispatch_shader(shader, ll):
     shader.label(exit_block)
     ok = shader.op('IEqual', res_pc, zero, ty='%bool')
     body.append(f'OpReturnValue {ok}')
+    # emit_trampoline captures the stack base and size, then grid and
+    # origin. Most recursive bodies use neither. Keep the function ABI
+    # intact but let DCE discard unused loads in main before inlining.
+    code = '\n'.join(body)
+    for i, param in enumerate((*shader.grid, *shader.origin), 2):
+        if f' {param} ' not in code and f' {param}\n' not in code:
+            shader.captures[i] = zero
+    _main_dispatch(shader, ll)

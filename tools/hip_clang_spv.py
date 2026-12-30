@@ -545,6 +545,7 @@ class NeedsPhysicalStorage(Exception):
 
 class Shader:
     def __init__(self, module, device_vars=None, *, bda=False, spill_dynamic=False, wg_limit=None):
+        self.__dict__.pop('switch', None)
         self.bda = bda
         self.spill_dynamic = spill_dynamic
         self.wg_limit = wg_shared_limit() if wg_limit is None else wg_limit
@@ -553,11 +554,20 @@ class Shader:
         self.dynamic_spill_active = False
         self.uses_scratch = False
         self.scratch_offset = 0
-        self.stack = False
+        self.has_trampoline = False
+        self.needs_private_stack = False
+        self.force_spill_shared = False
         self.first_frame = 0
         self.helper_body = []
         self.stack_objects = {}
         self.stack_tables = {}
+        self.sram_shared = []
+        self.tagged_wg_globals = {}
+        self.tagged_wg_vars = {}
+        self.tagged_wg_loads = {}
+        self.needs_single_thread = False
+        self.narrow_atomic_globals = set()
+        self.subword_written_globals = set()
         self.wg_scratch_base = None
         self.dynamic_scratch_addr = None
         self.arg_bytes = 0
@@ -598,6 +608,14 @@ class Shader:
         self.symbols = []
         self.bases = {}
         self.serial = 0
+
+    @property
+    def needs_stack(self):
+        return self.has_trampoline or self.needs_private_stack
+
+    @property
+    def stack(self):
+        return self.needs_stack
 
     def fresh(self):
         self.serial += 1
@@ -1010,6 +1028,9 @@ class Shader:
         # A loop backedge can load a new address after its header phi.
         if (self.bda and llvm.IsAInstruction(root) and
                 llvm.GetInstructionOpcode(root) in (27, 40)):
+            if root in self.tagged_wg_loads:
+                g = self.tagged_wg_loads[root]
+                return (PHYSICAL, ('Workgroup', self.values[g].base))
             return (PHYSICAL,)
         address = self.value(self.managed_storage(root) or root)
         if isinstance(address, Choice):
@@ -1067,9 +1088,14 @@ class Shader:
             return access(arms[0][1])
         merge = self.fresh()
         labels = [self.fresh() for _ in arms]
-        choices = ' '.join(f'{i} {label}' for (i, _), label in zip(arms[1:], labels[1:]))
-        self.body.extend([f'OpSelectionMerge {merge} None',
-                          f'OpSwitch {address.tag} {labels[0]} {choices}'])
+        if len(arms) == 2:
+            cond = self.op('IEqual', address.tag, self.const(arms[0][0]), ty='%bool')
+            self.body.extend([f'OpSelectionMerge {merge} None',
+                              f'OpBranchConditional {cond} {labels[0]} {labels[1]}'])
+        else:
+            choices = ' '.join(f'{i} {label}' for (i, _), label in zip(arms[1:], labels[1:]))
+            self.body.extend([f'OpSelectionMerge {merge} None',
+                              f'OpSwitch {address.tag} {labels[0]} {choices}'])
         results = []
         for (_, base), label in zip(arms, labels):
             self.label(label)
@@ -1779,12 +1805,40 @@ class Shader:
             if llvm.GetPointerAddressSpace(ty) not in (0, 1, 4):
                 raise ValueError('unsupported stored logical pointer')
             if data is not None:
-                if not isinstance(data, Address) or data.space != PHYSICAL[0]:
+                if isinstance(data, Address) and data.space == PHYSICAL[0]:
+                    data = self.op('Bitcast', data.offset, ty='%wide')
+                elif (isinstance(data, Address) and data.space == 'Workgroup' and
+                      data.base in self.tagged_wg_vars):
+                    data = self.pair(data.offset, self.const(self.tagged_wg_vars[data.base]))
+                elif (isinstance(data, Choice) and all(
+                        sp == PHYSICAL[0] or (sp, var) == NULL or
+                        (sp == 'Workgroup' and var in self.tagged_wg_vars)
+                        for sp, var in data.bases)):
+                    bits = self.op('Bitcast', data.offset, ty='%wide')
+                    lo = self.extract(bits, 0)
+                    for i, (sp, var) in enumerate(data.bases):
+                        if sp == 'Workgroup':
+                            is_arm = self.op('IEqual', data.tag, self.const(i), ty='%bool')
+                            tagged = self.pair(lo, self.const(self.tagged_wg_vars[var]))
+                            bits = self.wide_select(is_arm, tagged, bits)
+                    data = bits
+                else:
                     raise NeedsPhysicalStorage('cannot store a logical pointer as a device address')
-                data = self.op('Bitcast', data.offset, ty='%wide')
             bits = self.memory(inst, address, llvm.Int64TypeInContext(llvm.GetModuleContext(self.module)),
                                data, align)
-            return None if data is not None else Address(*PHYSICAL, self.op('Bitcast', bits, ty='%ulong'))
+            if data is not None:
+                return None
+            if inst in self.tagged_wg_loads:
+                g = self.tagged_wg_loads[inst]
+                wg_var = self.values[g].base
+                tag_hi = self.tagged_wg_vars[wg_var]
+                lo, hi = self.extract(bits, 0), self.extract(bits, 1)
+                is_wg = self.op('IEqual', hi, self.const(tag_hi), ty='%bool')
+                tag = self.op('Select', is_wg, self.const(1), self.const(0))
+                clean_hi = self.op('Select', is_wg, self.const(0), hi)
+                addr64 = self.op('Bitcast', self.pair(lo, clean_hi), ty='%ulong')
+                return Choice((PHYSICAL, ('Workgroup', wg_var)), tag, addr64)
+            return Address(*PHYSICAL, self.op('Bitcast', bits, ty='%ulong'))
         if not isinstance(address, Address):
             return self.access(inst, address, k, data, align)
         if address.space == 'Null':
@@ -2006,13 +2060,42 @@ class Shader:
             shared = address.space in ('StorageBuffer', 'Workgroup')
             scope = self.const(2 if address.space == 'Workgroup' else self.device_scope)
             if data is None:
-                word = (self.op('AtomicLoad', p, scope, narrow) if shared
-                        else self.op('Load', p))
+                if address.space == 'Workgroup' and not ordering and not volatile:
+                    self.needs_single_thread = True
+                    self.const(1)
+                    st_lbl, mt_lbl, merge = self.fresh(), self.fresh(), self.fresh()
+                    self.body.extend([f'OpSelectionMerge {merge} None',
+                                      f'OpBranchConditional %singleThread {st_lbl} {mt_lbl}'])
+                    self.label(st_lbl)
+                    w_st = self.op('Load', p)
+                    self.body.append(f'OpBranch {merge}')
+                    self.label(mt_lbl)
+                    w_mt = self.op('AtomicLoad', p, scope, narrow)
+                    self.body.append(f'OpBranch {merge}')
+                    self.label(merge)
+                    word = self.op('Phi', w_st, st_lbl, w_mt, mt_lbl)
+                else:
+                    word = (self.op('AtomicLoad', p, scope, narrow) if shared
+                            else self.op('Load', p))
                 bits = self.op('BitFieldUExtract', word, shift, width)
                 return self.to_half(bits) if ty == 'half' else bits
             bits = self.half_bits(data) if ty == 'half' else data
             if shared:
-                self.atomic_retry(p, scope, None, bits, (shift, width), semantics=narrow)
+                if not ordering and not volatile and address.space == 'Workgroup':
+                    self.needs_single_thread = True
+                    self.const(1)
+                    st_lbl, mt_lbl, merge = self.fresh(), self.fresh(), self.fresh()
+                    self.body.extend([f'OpSelectionMerge {merge} None',
+                                      f'OpBranchConditional %singleThread {st_lbl} {mt_lbl}'])
+                    self.label(st_lbl)
+                    word = self.op('BitFieldInsert', self.op('Load', p), bits, shift, width)
+                    self.body.extend([f'OpStore {p} {word}', f'OpBranch {merge}'])
+                    self.label(mt_lbl)
+                    self.atomic_retry(p, scope, None, bits, (shift, width), semantics=narrow)
+                    self.body.append(f'OpBranch {merge}')
+                    self.label(merge)
+                else:
+                    self.atomic_retry(p, scope, None, bits, (shift, width), semantics=narrow)
             elif address.space == 'Private':
                 word = self.op('BitFieldInsert', self.op('Load', p), bits, shift, width)
                 self.body.append(f'OpStore {p} {word}{suffix}')
@@ -2287,7 +2370,7 @@ class Shader:
 
     def group_id(self, axis):
         result = self.extract(self.op('Load', '%groupId', ty='%xyz'), axis)
-        return self.op('IAdd', result, self.origin[axis]) if self.stack else result
+        return self.op('IAdd', result, self.origin[axis]) if self.needs_stack else result
 
     def inline_assembly(self, v, callee):
         length = ct.c_size_t()
@@ -2309,8 +2392,15 @@ class Shader:
                     ptr = self.atomic_pointer(addr, False)
                     scope = self.const(self.device_scope)
                     order = self.semantics(4 if load else 5, addr.space)
+                    # GLSL450 SPIR-V ignores Acquire/Release semantics on OpAtomicLoad/
+                    # OpAtomicStore for non-atomic PhysicalStorageBuffer accesses; emit
+                    # an explicit Device memory barrier so weakly-ordered GPUs (AGX)
+                    # flush prior stores before release and invalidate L1 after acquire.
                     if load:
-                        return self.op('AtomicLoad', ptr, scope, order)
+                        res = self.op('AtomicLoad', ptr, scope, order)
+                        self.body.append(f'OpMemoryBarrier {scope} {self.const(0x42)}')
+                        return res
+                    self.body.append(f'OpMemoryBarrier {scope} {self.const(0x44)}')
                     self.body.append(f'OpAtomicStore {ptr} {scope} {order} {self.value(args[1])}')
                     return
         if text.strip() == b'v_dot2_f32_f16 $0, $1, $2, $0' and kind(v) == 'float':
@@ -2342,6 +2432,49 @@ class Shader:
         if isinstance(value, tuple):
             return self.narrow_half(value[0]), *value[1:]
         return self.narrow_half(value) if result == 'half' else value
+
+    def needs_clock_barrier(self, v):
+        # Only a pure delay loop (no stores, atomics, fences, barriers,
+        # collectives, volatile/ordered loads, or calls) needs an explicit
+        # OpMemoryBarrier to stop Mesa from optimizing away the spin loop.
+        b = llvm.GetInstructionParent(v)
+        enclosing = [body for body in self.cfg.loops.values() if b in body]
+        if not enclosing:
+            return False
+        loop_body = min(enclosing, key=len)
+        clock_and_noop = (
+            b'llvm.readsteadycounter', b'llvm.readcyclecounter',
+            b'llvm.amdgcn.s.memrealtime', b'llvm.amdgcn.s.memtime',
+            b'llvm.amdgcn.s.sleep', b'llvm.lifetime.start.p5',
+            b'llvm.lifetime.end.p5', b'llvm.assume',
+            b'llvm.experimental.noalias.scope.decl', b'llvm.donothing',
+            b'llvm.amdgcn.sched.group.barrier', b'llvm.amdgcn.sched.barrier',
+        )
+        for m in loop_body:
+            for inst in self.cfg.instructions[m]:
+                op = llvm.GetInstructionOpcode(inst)
+                if op in (28, 55, 56, 57):  # store, fence, cmpxchg, atomicrmw
+                    return False
+                if op == 27 and (llvm.GetVolatile(inst) or llvm.GetOrdering(inst)):
+                    return False
+                if op == 45:  # call
+                    callee = llvm.GetCalledValue(inst)
+                    if llvm.IsAInlineAsm(callee):
+                        return False
+                    cname = llvm.GetValueName(callee) if callee else b''
+                    if cname.startswith((b'__aurora_trampoline_', b'llvm.amdgcn.s.barrier',
+                                         b'llvm.amdgcn.wave.barrier', b'aurora_shuffle',
+                                         b'aurora_ballot', b'aurora_any', b'aurora_all',
+                                         b'__ockl_wgred_', b'__ockl_grid_sync',
+                                         b'__ockl_wfany_', b'__ockl_wfall_',
+                                         b'llvm.amdgcn.ballot.', b'llvm.amdgcn.wmma.')):
+                        return False
+                    if cname not in clock_and_noop and cname.decode() not in DISCARDED:
+                        # Any other call that is not a pure math intrinsic could have effects;
+                        # keep the check conservative only for unknown/side-effecting calls.
+                        if not (cname.startswith((b'llvm.', b'__ocml_', b'__ockl_'))):
+                            return False
+        return True
 
     def intrinsic(self, v, name, args, result):
         name = name.removeprefix(NATIVE_PREFIX)
@@ -2375,10 +2508,11 @@ class Shader:
             step = self.pair(self.const(100), self.const(0))
             ticks = self.wide('IAdd', old, step)
             self.body.append(f'OpStore %ticks {ticks} Volatile')
-            # Mesa removes a delay loop without side effects. A subgroup
-            # AcquireRelease | UniformMemory barrier keeps it. The step holds
-            # 5e9 ticks, the longest delay hip-tests asks for, to about 2 s.
-            self.body.append(f'OpMemoryBarrier {self.const(3)} {self.const(0x48)}')
+            if self.needs_clock_barrier(v):
+                # Mesa removes a delay loop without side effects. A subgroup
+                # AcquireRelease | UniformMemory barrier keeps it. The step holds
+                # 5e9 ticks, the longest delay hip-tests asks for, to about 2 s.
+                self.body.append(f'OpMemoryBarrier {self.const(3)} {self.const(0x48)}')
             return ticks
         if name == 'printf':
             return self.const(0)
@@ -2414,7 +2548,7 @@ class Shader:
         if name == '__ockl_get_num_groups':
             axis = llvm.GetOperand(v, 0)
             if llvm.IsAConstantInt(axis):
-                if self.stack:
+                if self.needs_stack:
                     return self.pair(self.grid[llvm.ConstIntGetZExtValue(axis)], self.const(0))
                 groups = self.op('Load', '%groups', ty='%xyz')
                 return self.pair(self.extract(groups, llvm.ConstIntGetZExtValue(axis)), self.const(0))
@@ -3131,42 +3265,412 @@ class Shader:
         ptr = self.op('AccessChain', '%pc', self.const(0), self.const(slot), ty='%PushConstantWord')
         return self.op('Load', ptr)
 
+    def _has_subword_type(self, ty):
+        tk = llvm.GetTypeKind(ty)
+        if tk == 8:
+            w = llvm.GetIntTypeWidth(ty)
+            return 1 < w < 32
+        if tk in (1, 18):  # half, bfloat
+            return True
+        if tk == 10:  # struct
+            return any(self._has_subword_type(llvm.StructGetTypeAtIndex(ty, i))
+                       for i in range(llvm.CountStructElementTypes(ty)))
+        if tk == 11:  # array
+            return self._has_subword_type(llvm.GetElementType(ty))
+        if tk == 13:  # vector
+            return self._has_subword_type(llvm.GetElementType(ty))
+        return False
+
+    def _needs_borealis_private_stack(self, fn, entry_bb):
+        # Work around a Mesa Borealis (Apple G17C AGX3) backend optimizer
+        # miscompilation of scratch-backed Private/Function arrays (where
+        # word 0 of scratch reads back 0 under 32-bit bitfield RMW). Only
+        # route non-recursive kernels onto the BDA stack when entry-block
+        # private arrays totaling >= 64 B have both dynamic indexing and
+        # subword (i8/i16/half/underaligned) stores.
+        subword_dyn_bytes = 0
+        for a in walk(llvm.GetFirstInstruction(entry_bb), llvm.GetNextInstruction):
+            if llvm.GetInstructionOpcode(a) != 26:
+                continue
+            count = llvm.GetOperand(a, 0)
+            if not llvm.IsAConstantInt(count):
+                continue
+            sz = (llvm.ABISizeOfType(self.layout, llvm.GetAllocatedType(a))
+                  * llvm.ConstIntGetZExtValue(count))
+            if sz < 4:
+                continue
+            has_dynamic_gep = False
+            has_subword_store = False
+            todo = [a]
+            seen = {a}
+            while todo:
+                cur = todo.pop()
+                for use in walk(llvm.GetFirstUse(cur), llvm.GetNextUse):
+                    user = llvm.GetUser(use)
+                    if not llvm.IsAInstruction(user):
+                        continue
+                    parent_bb = llvm.GetInstructionParent(user)
+                    if not parent_bb or llvm.GetBasicBlockParent(parent_bb) != fn:
+                        continue
+                    op = llvm.GetInstructionOpcode(user)
+                    if op == 29:  # GEP
+                        for idx_i in range(1, llvm.GetNumOperands(user)):
+                            if not llvm.IsAConstantInt(llvm.GetOperand(user, idx_i)):
+                                has_dynamic_gep = True
+                        if user not in seen:
+                            seen.add(user)
+                            todo.append(user)
+                    elif op in (41, 44, 46, 60, 68):  # bitcast, phi, select, addrspacecast, freeze
+                        if op != 41 or kind(user) == 'ptr':
+                            if user not in seen:
+                                seen.add(user)
+                                todo.append(user)
+                    elif op == 28:  # store val, ptr
+                        if llvm.GetOperand(user, 1) == cur:
+                            val = llvm.GetOperand(user, 0)
+                            if self._has_subword_type(llvm.TypeOf(val)) or llvm.GetAlignment(user) < 4:
+                                has_subword_store = True
+                    elif op == 45:  # call (e.g. unexpanded mem intrinsic)
+                        callee = llvm.GetCalledValue(user)
+                        cname = llvm.GetValueName(callee) if callee and not llvm.IsAInlineAsm(callee) else b''
+                        if cname.startswith((b'llvm.memcpy', b'llvm.memmove', b'llvm.memset')):
+                            has_dynamic_gep = True
+                            has_subword_store = True
+            if has_dynamic_gep and has_subword_store:
+                subword_dyn_bytes += sz
+        return subword_dyn_bytes >= 64
+
     def plan_shared_spill(self, fn):
-        # Collect all addrspace(3) globals referenced by this kernel. In BDA
-        # mode, pack smaller static arrays into hardware Workgroup SRAM up to
-        # the target limit (32 KiB on Apple Silicon) and spill overflow (and
-        # optionally dynamic extern __shared__) to a per-workgroup BDA slab.
+        # Collect all addrspace(3) globals referenced by this kernel (across
+        # both main and trampoline). In BDA mode, run per-variable escape
+        # analysis: only spill shared variables whose address escapes into
+        # memory, ptrtoint, or unknown calls (or mixed-width atomics), plus
+        # overflow past the target hardware SRAM limit (32 KiB on Apple Silicon).
         if not self.bda:
             return
         found, seen = {}, set()
+        users = {}
 
-        def visit(v):
-            if v in seen or llvm.IsAInstruction(v):
+        def record_const_uses(expr):
+            if expr in seen:
                 return
-            seen.add(v)
-            if llvm.IsAGlobalVariable(v):
-                space = llvm.GetPointerAddressSpace(llvm.TypeOf(v))
+            seen.add(expr)
+            if llvm.IsAGlobalVariable(expr):
+                space = llvm.GetPointerAddressSpace(llvm.TypeOf(expr))
                 if space == 3:
-                    found[v] = None
-                elif self.stack and space in (1, 4):
-                    if self.constant_table(v):
-                        self.stack_objects[v] = (8 * len(self.stack_tables[v]), None)
-                        for ptr in self.stack_tables[v]:
-                            visit(ptr)
-                    elif not self.mutable(v):
-                        data = self.constant_bytes(llvm.GetInitializer(v))
-                        self.stack_objects[v] = (len(data), data)
-            elif llvm.IsAConstantExpr(v) or llvm.IsAConstantVector(v):
-                for arg in operands(v):
-                    visit(arg)
+                    found[expr] = None
+                elif self.needs_stack and space in (1, 4):
+                    if self.constant_table(expr):
+                        self.stack_objects[expr] = (8 * len(self.stack_tables[expr]), None)
+                        for ptr in self.stack_tables[expr]:
+                            record_const_uses(ptr)
+                    elif not self.mutable(expr):
+                        data = self.constant_bytes(llvm.GetInitializer(expr))
+                        self.stack_objects[expr] = (len(data), data)
+            elif (llvm.IsAConstantExpr(expr) or llvm.IsAConstantVector(expr) or
+                  (not llvm.IsAInstruction(expr) and not llvm.IsAConstantInt(expr) and
+                   not llvm.IsAConstantFP(expr) and not llvm.IsAConstantDataSequential(expr) and
+                   not llvm.IsAConstantAggregateZero(expr) and not llvm.IsUndef(expr) and
+                   not llvm.IsAConstantPointerNull(expr) and
+                   llvm.GetTypeKind(llvm.TypeOf(expr)) in (10, 11, 13))):
+                for arg in operands(expr):
+                    users.setdefault(arg, []).append(expr)
+                    record_const_uses(arg)
 
         for cfg in self.graphs:
             for b in cfg.blocks:
+                for v in cfg.phis[b]:
+                    for i in range(llvm.CountIncoming(v)):
+                        arg = llvm.GetIncomingValue(v, i)
+                        users.setdefault(arg, []).append(v)
+                        if not llvm.IsAInstruction(arg):
+                            record_const_uses(arg)
                 for v in cfg.instructions[b] + [llvm.GetBasicBlockTerminator(b)]:
                     for arg in operands(v):
-                        visit(arg)
+                        users.setdefault(arg, []).append(v)
+                        if not llvm.IsAInstruction(arg):
+                            record_const_uses(arg)
                 for _, v in cfg.copies[b]:
-                    visit(v)
+                    if not llvm.IsAInstruction(v):
+                        record_const_uses(v)
+
+        def has_ptr_type(ty):
+            tk = llvm.GetTypeKind(ty)
+            if tk == 12:
+                return True
+            if tk == 10:
+                return any(has_ptr_type(llvm.StructGetTypeAtIndex(ty, i))
+                           for i in range(llvm.CountStructElementTypes(ty)))
+            if tk in (11, 13):
+                return has_ptr_type(llvm.GetElementType(ty))
+            return False
+
+        def is_non_escaping_call(user):
+            callee = llvm.GetCalledValue(user)
+            cname = (llvm.GetValueName(callee).decode()
+                     if callee and not llvm.IsAInlineAsm(callee) else '')
+            return (cname in ('llvm.assume', 'llvm.experimental.noalias.scope.decl',
+                              'llvm.donothing', 'printf', *DISCARDED) or
+                    cname.startswith(('llvm.lifetime.start.', 'llvm.lifetime.end.',
+                                      'llvm.invariant.', 'llvm.memcpy.',
+                                      'llvm.memmove.', 'llvm.memset.')))
+
+        def wg_field_offset(ptr, wg, stride):
+            if not stride:
+                return None
+            off, cur, seen_p = 0, ptr, set()
+            while cur and cur not in seen_p:
+                seen_p.add(cur)
+                if cur == wg:
+                    return off % stride
+                if llvm.IsAInstruction(cur):
+                    op = llvm.GetInstructionOpcode(cur)
+                    if op in (41, 60, 68):
+                        cur = llvm.GetOperand(cur, 0)
+                        continue
+                    if op == 29:
+                        ty = llvm.GetGEPSourceElementType(cur)
+                        for i in range(1, llvm.GetNumOperands(cur)):
+                            idx = llvm.GetOperand(cur, i)
+                            if i > 1 and llvm.GetTypeKind(ty) == 10:
+                                field = llvm.ConstIntGetZExtValue(idx)
+                                off += llvm.OffsetOfElement(self.layout, ty, field)
+                                ty = llvm.StructGetTypeAtIndex(ty, field)
+                            else:
+                                if i > 1:
+                                    ty = llvm.GetElementType(ty)
+                                step = llvm.ABISizeOfType(self.layout, ty)
+                                if llvm.IsAConstantInt(idx):
+                                    off += llvm.ConstIntGetSExtValue(idx) * step
+                                elif step % stride != 0:
+                                    return None
+                        cur = llvm.GetOperand(cur, 0)
+                        continue
+                elif llvm.IsAConstantExpr(cur):
+                    cop = llvm.GetConstOpcode(cur)
+                    if cop in (41, 60):
+                        cur = llvm.GetOperand(cur, 0)
+                        continue
+                    if cop == 29:
+                        ty = llvm.GetGEPSourceElementType(cur)
+                        for i in range(1, llvm.GetNumOperands(cur)):
+                            idx = llvm.GetOperand(cur, i)
+                            if i > 1 and llvm.GetTypeKind(ty) == 10:
+                                field = llvm.ConstIntGetZExtValue(idx)
+                                off += llvm.OffsetOfElement(self.layout, ty, field)
+                                ty = llvm.StructGetTypeAtIndex(ty, field)
+                            else:
+                                if i > 1:
+                                    ty = llvm.GetElementType(ty)
+                                step = llvm.ABISizeOfType(self.layout, ty)
+                                if llvm.IsAConstantInt(idx):
+                                    off += llvm.ConstIntGetSExtValue(idx) * step
+                                elif step % stride != 0:
+                                    return None
+                        cur = llvm.GetOperand(cur, 0)
+                        continue
+                return None
+            return None
+
+        def shared_escapes(g):
+            if self.force_spill_shared:
+                return True
+            if g in self.wide_globals and g in self.narrow_atomic_globals:
+                return True
+            todo = [g]
+            visited = {g}
+            while todo:
+                cur = todo.pop()
+                for user in users.get(cur, ()):
+                    if llvm.IsAInstruction(user):
+                        op = llvm.GetInstructionOpcode(user)
+                        if op == 27:  # load
+                            continue
+                        if op == 28:  # store val, ptr
+                            if llvm.GetOperand(user, 0) == cur:
+                                return True
+                            continue
+                        if op in (56, 57):  # cmpxchg / atomicrmw
+                            if any(llvm.GetOperand(user, i) == cur
+                                   for i in range(1, llvm.GetNumOperands(user))):
+                                return True
+                            continue
+                        if op in (29, 44, 46, 60, 68):  # gep, phi, select, addrspacecast, freeze
+                            if user not in visited:
+                                visited.add(user)
+                                todo.append(user)
+                            continue
+                        if op == 41:  # bitcast
+                            if kind(user) == 'ptr':
+                                if user not in visited:
+                                    visited.add(user)
+                                    todo.append(user)
+                                continue
+                            return True
+                        if op == 42:  # icmp
+                            if llvm.GetICmpPredicate(user) in (32, 33):
+                                continue
+                            other = (llvm.GetOperand(user, 1) if llvm.GetOperand(user, 0) == cur
+                                     else llvm.GetOperand(user, 0))
+                            if set(pointer_roots(other)) <= {g}:
+                                continue
+                            return True
+                        if op == 45:  # call
+                            if is_non_escaping_call(user):
+                                continue
+                            return True
+                        return True
+                    elif llvm.IsAConstantExpr(user):
+                        cop = llvm.GetConstOpcode(user)
+                        if cop in (29, 60) or (cop == 41 and kind(user) == 'ptr'):
+                            if user not in visited:
+                                visited.add(user)
+                                todo.append(user)
+                            continue
+                        return True
+                    else:
+                        return True
+            return False
+
+        def try_self_tagged_sram(g):
+            # A Workgroup array whose address is only stored into pointer fields
+            # of itself (e.g. an explicit stack frame pointing at an inline field
+            # of the same frame) can stay in hardware SRAM by tagging stored
+            # pointers with a reserved high-word sentinel and decoding only loads
+            # from the tainted field offsets.
+            if self.force_spill_shared or (g in self.wide_globals and g in self.narrow_atomic_globals):
+                return None
+            if g in self.wide_globals:
+                return None
+            gty = llvm.GlobalGetValueType(g)
+            stride = (llvm.ABISizeOfType(self.layout, llvm.GetElementType(gty))
+                      if llvm.GetTypeKind(gty) == 11 else llvm.ABISizeOfType(self.layout, gty))
+            if not stride:
+                return None
+            # Reject if any aggregate load from g contains a pointer field, or
+            # if a pointer load merges g with another Workgroup global.
+            all_g_ptr_loads = []
+            all_g_nonptr_loads = []
+            for cfg in self.graphs:
+                for b in cfg.blocks:
+                    for v in cfg.instructions[b]:
+                        if llvm.GetInstructionOpcode(v) != 27:
+                            continue
+                        roots = set(pointer_roots(llvm.GetOperand(v, 0)))
+                        if g not in roots:
+                            continue
+                        if kind(v) == 'ptr':
+                            if roots != {g}:
+                                return None
+                            all_g_ptr_loads.append(v)
+                        elif has_ptr_type(llvm.TypeOf(v)):
+                            return None
+                        else:
+                            all_g_nonptr_loads.append(v)
+            all_g_ptr_loads_set = set(all_g_ptr_loads)
+            tainted_offs = set()
+            tainted_vals = {g}
+            tainted_loads = set()
+            todo = [g]
+            while True:
+                while todo:
+                    cur = todo.pop()
+                    for user in users.get(cur, ()):
+                        if llvm.IsAInstruction(user):
+                            op = llvm.GetInstructionOpcode(user)
+                            if op == 27:  # load
+                                # An indirect pointer load through a tainted
+                                # pointer (e.g. node->next->next) is not rooted
+                                # directly in g and would miss tag decoding.
+                                if ((kind(user) == 'ptr' or has_ptr_type(llvm.TypeOf(user)))
+                                        and user not in all_g_ptr_loads_set):
+                                    return None
+                                continue
+                            if op == 28:  # store val, ptr
+                                if llvm.GetOperand(user, 0) == cur:
+                                    dst = llvm.GetOperand(user, 1)
+                                    if set(pointer_roots(dst)) != {g}:
+                                        return None
+                                    off = wg_field_offset(dst, g, stride)
+                                    if off is None:
+                                        return None
+                                    tainted_offs.add(off)
+                                continue
+                            if op in (56, 57):
+                                if any(llvm.GetOperand(user, i) == cur
+                                       for i in range(1, llvm.GetNumOperands(user))):
+                                    return None
+                                continue
+                            if op in (29, 44, 46, 60, 68) or (op == 41 and kind(user) == 'ptr'):
+                                if user not in tainted_vals:
+                                    tainted_vals.add(user)
+                                    todo.append(user)
+                                continue
+                            if op == 42:  # icmp
+                                if llvm.GetICmpPredicate(user) in (32, 33):
+                                    continue
+                                if set(pointer_roots(cur)) <= {g}:
+                                    other = (llvm.GetOperand(user, 1) if llvm.GetOperand(user, 0) == cur
+                                             else llvm.GetOperand(user, 0))
+                                    if set(pointer_roots(other)) <= {g}:
+                                        continue
+                                return None
+                            if op == 45 and is_non_escaping_call(user):
+                                callee = llvm.GetCalledValue(user)
+                                cname = ((llvm.GetValueName(callee) or b'')
+                                         if callee and not llvm.IsAInlineAsm(callee) else b'')
+                                if (cname.startswith((b'llvm.memcpy.', b'llvm.memmove.'))
+                                        and llvm.GetOperand(user, 1) == cur):
+                                    return None
+                                continue
+                            return None
+                        elif llvm.IsAConstantExpr(user):
+                            cop = llvm.GetConstOpcode(user)
+                            if cop in (29, 60) or (cop == 41 and kind(user) == 'ptr'):
+                                if user not in tainted_vals:
+                                    tainted_vals.add(user)
+                                    todo.append(user)
+                                continue
+                            return None
+                        else:
+                            return None
+                added = False
+                for ld in all_g_ptr_loads:
+                    if ld in tainted_vals:
+                        continue
+                    off = wg_field_offset(llvm.GetOperand(ld, 0), g, stride)
+                    if off is None or off in tainted_offs:
+                        tainted_vals.add(ld)
+                        tainted_loads.add(ld)
+                        todo.append(ld)
+                        added = True
+                if not added:
+                    break
+            if not tainted_offs:
+                return None
+
+            # Reject if any non-pointer scalar/vector/aggregate load directly
+            # rooted in g can read bytes overlapping a tainted pointer field
+            # (e.g. an SROA/MemCpyOpt-lowered i64 copy leaking sentinel bits).
+            def spans(off, sz):
+                if sz >= stride:
+                    return [(0, stride)]
+                end = off + sz
+                return [(off, end)] if end <= stride else [(off, stride), (0, end - stride)]
+
+            tainted_spans = [seg for t in tainted_offs for seg in spans(t, 8)]
+            for ld in all_g_nonptr_loads:
+                off = wg_field_offset(llvm.GetOperand(ld, 0), g, stride)
+                if off is None:
+                    return None
+                sz = llvm.ABISizeOfType(self.layout, llvm.TypeOf(ld))
+                if not sz:
+                    return None
+                for a0, a1 in spans(off, sz):
+                    for b0, b1 in tainted_spans:
+                        if a0 < b1 and b0 < a1:
+                            return None
+            return tainted_loads
 
         static_vars = []
         has_dynamic = False
@@ -3191,26 +3695,61 @@ class Shader:
             else:
                 wmma_reserve = 8192
         budget = max(0, self.wg_limit - 64 - wmma_reserve)
-        total_static = sum(sz for sz, _, _ in static_vars)
-        # Shared pointers crossing a call need a physical representation.
-        if self.stack:
-            budget = 0
-        if total_static > budget:
-            used = 0
-            spill_offset = 0
-            for sz, align, v in sorted(static_vars, key=lambda item: item[0]):
-                if used + sz <= budget:
-                    used += sz
+        escaped = set()
+        tagged_candidates = {}
+        for _, _, v in static_vars:
+            if shared_escapes(v):
+                tloads = try_self_tagged_sram(v)
+                if tloads is not None:
+                    tagged_candidates[v] = tloads
                 else:
-                    spill_offset = (spill_offset + align - 1) & -align
-                    self.spilled_shared[v] = spill_offset
-                    spill_offset += sz
-            self.static_spill_bytes = (spill_offset + 15) & -16
+                    escaped.add(v)
+        forced_spill = [item for item in static_vars if item[2] in escaped]
+        sram_candidates = [item for item in static_vars if item[2] not in escaped]
 
-        if (self.stack or self.spill_dynamic) and has_dynamic:
+        spill_offset = 0
+        for sz, align, v in forced_spill:
+            spill_offset = (spill_offset + align - 1) & -align
+            self.spilled_shared[v] = spill_offset
+            spill_offset += sz
+
+        total_candidates = sum(sz for sz, _, _ in sram_candidates)
+        if total_candidates > budget:
+            # Pack smaller non-escaping arrays into hardware SRAM first. Among
+            # large arrays (>= 4 KiB), prefer word-accessed arrays over
+            # subword-written ones (which use atomic RMW in Workgroup SRAM vs
+            # native 8/16-bit BDA stores).
+            sram_candidates = sorted(
+                sram_candidates,
+                key=lambda item: (item[0] >= 4096 and item[2] in self.subword_written_globals, item[0]))
+        used = 0
+        tag_seq = 0
+        for sz, align, v in sram_candidates:
+            if used + sz <= budget:
+                used += sz
+                self.sram_shared.append(v)
+                if v in tagged_candidates:
+                    if any(ld in self.tagged_wg_loads for ld in tagged_candidates[v]):
+                        used -= sz
+                        self.sram_shared.pop()
+                        spill_offset = (spill_offset + align - 1) & -align
+                        self.spilled_shared[v] = spill_offset
+                        spill_offset += sz
+                        continue
+                    tag_seq += 1
+                    self.tagged_wg_globals[v] = 0xff000000 | tag_seq
+                    for ld in tagged_candidates[v]:
+                        self.tagged_wg_loads[ld] = v
+            else:
+                spill_offset = (spill_offset + align - 1) & -align
+                self.spilled_shared[v] = spill_offset
+                spill_offset += sz
+        self.static_spill_bytes = (spill_offset + 15) & -16
+
+        if (self.needs_stack or self.spill_dynamic) and has_dynamic:
             self.dynamic = True
             self.dynamic_spill_active = True
-        self.uses_scratch = bool(self.static_spill_bytes or self.dynamic_spill_active or self.stack)
+        self.uses_scratch = bool(self.static_spill_bytes or self.dynamic_spill_active or self.needs_stack)
 
     def stack_prefix(self):
         # Constant strings and escaped private objects need stable 64-bit
@@ -3257,11 +3796,11 @@ class Shader:
             end += 8
         byref = llvm.GetEnumAttributeKindForName(b'byref', 5)
         if self.uses_scratch:
-            if self.stack and any(llvm.GetEnumAttributeAtIndex(fn, i + 1, byref) for i in range(len(args))):
+            if self.needs_stack and any(llvm.GetEnumAttributeAtIndex(fn, i + 1, byref) for i in range(len(args))):
                 # A byref kernel parameter can escape into a recursive frame.
                 end = max(end, MAX_PUSH_BYTES)
             self.scratch_offset = (end + 7) & -8
-            end = self.scratch_offset + (40 if self.stack else 12)
+            end = self.scratch_offset + (40 if self.needs_stack else 12)
         self.arg_bytes = (end + 3) & -4
         if not self.arg_bytes:
             return
@@ -3339,7 +3878,7 @@ class Shader:
             stride64 = self.op('UConvert', scratch_stride, ty='%ulong')
             self.wg_scratch_base = self.op('IAdd', scratch_base,
                                            self.op('IMul', wg, stride64, ty='%ulong'), ty='%ulong')
-            if self.stack:
+            if self.needs_stack:
                 # StackArguments in internal.hpp. The shared spill is the
                 # prefix, followed by one contiguous stack per local index.
                 self.stack_size = word_at(self.scratch_offset + 12)
@@ -3484,29 +4023,52 @@ class Shader:
         self.current = name
         self.body.append(f'{name} = OpLabel')
 
-    def merge_value(self, v, taken, previous, before, after):
-        # Vulkan logical pointers cannot be ordinary SSA values. Keep the
-        # allocation constant, or merge its index along with the offset.
+    def merge_values(self, v, entries):
+        # Multi-predecessor version of merge_value for structured branches and
+        # switches. Each entry is (value_or_None, predecessor_label).
+        present = [(val, lbl) for val, lbl in entries if val is not None]
+        if not present:
+            return None
+        first_val = present[0][0]
+        if len(present) == len(entries) and all(val == first_val for val, _ in present):
+            return first_val
         ty = llvm.TypeOf(v)
         if kind(v) == 'ptr':
-            # The implicit argument base and workgroup-size selectors are
-            # compile-time markers, with no SSA definition to merge.
-            if previous is None and (taken == 'implicit' or
-                                     isinstance(taken, tuple) and taken[0] == 'local_size'):
-                return taken
-            if not isinstance(taken, (Address, Choice)):
+            if (len(present) == 1 and
+                    (first_val == 'implicit' or
+                     isinstance(first_val, tuple) and first_val[0] == 'local_size')):
+                return first_val
+            if any(not isinstance(val, (Address, Choice)) for val, _ in present):
                 raise ValueError('unsupported implicit pointer phi')
-            if previous is not None:
-                taken, previous = self.unify_pointers(v, taken, previous)
-        leaves = self.leaves(ty, taken)
-        others = ([x for _, x in self.leaves(ty, previous)] if previous is not None else
-                  ['%undef_' + t[1:] for t, _ in leaves])
-        return self.rebuild(taken, [self.op('Phi', x, after, y, before, ty=t)
-                                    for (t, x), y in zip(leaves, others)])
+            if len(present) > 1:
+                unified = iter(self.unify_pointers(v, *(val for val, _ in present)))
+                entries = [(next(unified) if val is not None else None, lbl) for val, lbl in entries]
+                sample = next(val for val, _ in entries if val is not None)
+            else:
+                sample = first_val
+        else:
+            sample = first_val
+        sample_leaves = self.leaves(ty, sample)
+        per_pred = [
+            ([x for _, x in self.leaves(ty, val)] if val is not None else
+             ['%undef_' + t[1:] for t, _ in sample_leaves], lbl)
+            for val, lbl in entries
+        ]
+        phis = []
+        for idx, (t, _) in enumerate(sample_leaves):
+            pairs = [item for vals, lbl in per_pred for item in (vals[idx], lbl)]
+            phis.append(self.op('Phi', *pairs, ty=t))
+        return self.rebuild(sample, phis)
+
+    def merge_value(self, v, taken, previous, before, after):
+        return self.merge_values(v, [(taken, after), (previous, before)])
 
     def switch(self, term, targets):
         # Keep the region scheduler's single next-block value. Repeated
         # labels, fallthrough and loop exits all use the same edge copies.
+        # Coalesce contiguous case ranges and lower large switches as a
+        # balanced binary search tree (depth O(log N)) with branchless leaves
+        # instead of a flat OpSwitch (which Mesa lowers as N sequential ifs).
         key = llvm.GetOperand(term, 0)
         cases = [llvm.GetSwitchCaseValue(term, i) for i in range(1, len(targets))]
         selector = self.value(key)
@@ -3524,18 +4086,49 @@ class Shader:
             selector = index
         elif kind(key) == 'i1':
             selector = self.op('Select', selector, self.const(1), self.const(0))
-        merge = self.fresh()
-        labels = {target: self.fresh() for target in dict.fromkeys(targets)}
-        choices = ' '.join(f'{n} {labels[t]}' for n, t in zip(literals, targets[1:]))
-        self.body.extend([f'OpSelectionMerge {merge} None',
-                          f'OpSwitch {selector} {labels[targets[0]]} {choices}'])
-        for label in labels.values():
-            self.label(label)
-            self.body.append(f'OpBranch {merge}')
-        self.label(merge)
-        return self.op('Phi', *(x for pair in labels.items() for x in pair))
+        default_target = targets[0]
+        pairs = sorted((n, t) for n, t in zip(literals, targets[1:]) if t != default_target)
+        intervals = []
+        for n, t in pairs:
+            if intervals and intervals[-1][2] == t and n == intervals[-1][1] + 1:
+                intervals[-1] = (intervals[-1][0], n, t)
+            else:
+                intervals.append((n, n, t))
 
-    def block(self, b):
+        def emit_bst(items):
+            if not items:
+                return default_target
+            if len(items) <= 4:
+                res = default_target
+                for lo, hi, tgt in items:
+                    if lo == hi:
+                        hit = self.op('IEqual', selector, self.const(lo), ty='%bool')
+                    else:
+                        delta = self.op('ISub', selector, self.const(lo)) if lo else selector
+                        hit = self.op('ULessThanEqual', delta, self.const(hi - lo), ty='%bool')
+                    res = self.op('Select', hit, tgt, res)
+                return res
+            mid = len(items) // 2
+            left, right = items[:mid], items[mid:]
+            pivot = right[0][0]
+            go_left = self.op('ULessThan', selector, self.const(pivot), ty='%bool')
+            lbl_l, lbl_r, merge = self.fresh(), self.fresh(), self.fresh()
+            self.body.extend([f'OpSelectionMerge {merge} None',
+                              f'OpBranchConditional {go_left} {lbl_l} {lbl_r}'])
+            self.label(lbl_l)
+            val_l = emit_bst(left)
+            end_l = self.current
+            self.body.append(f'OpBranch {merge}')
+            self.label(lbl_r)
+            val_r = emit_bst(right)
+            end_r = self.current
+            self.body.append(f'OpBranch {merge}')
+            self.label(merge)
+            return self.op('Phi', val_l, end_l, val_r, end_r)
+
+        return emit_bst(intervals)
+
+    def block_body(self, b):
         cfg = self.cfg
         for v in cfg.phis[b]:
             self.values[v] = self.incoming.pop(v)
@@ -3558,6 +4151,10 @@ class Shader:
                 elif (value.space, value.base) == NULL and bases:
                     value = Address(*bases[0], value.offset)
             self.incoming[dest] = value
+
+    def block(self, b):
+        self.block_body(b)
+        cfg = self.cfg
         targets = [self.const(cfg.index[s]) for s in cfg.succ[b] or [None]]
         if len(targets) == 1:
             return targets[0]
@@ -3591,7 +4188,7 @@ class Shader:
                 phis[v] = (len(self.body), leaves, ids)
                 self.body.extend([None] * len(leaves))
                 self.incoming[v] = self.rebuild(initial, ids)
-        loop_ctrl = 'DontUnroll' if self.stack else 'None'
+        loop_ctrl = 'DontUnroll' if self.has_trampoline else 'None'
         self.body.extend([f'OpLoopMerge {exit_block} {latch} {loop_ctrl}', f'OpBranch {body}'])
         self.label(body)
         target = self.region(header, init_target=t_id)
@@ -3616,104 +4213,300 @@ class Shader:
         return target
 
     def region(self, header, init_target=None):
-        # At each point 'pending' contains all possible next blocks. Only
-        # guard a node when some path can skip it. All lanes reconverge at
-        # each guard merge, including before a postdominating barrier.
+        # Emit dominator-scoped structured control flow:
+        # 1. Whenever a block is guarded by 'target == b', wrap the entire
+        #    subgraph D(b) dominated by b in a single selection so everything
+        #    inside D(b) runs unguarded with native control flow.
+        # 2. For 2-way branches, wrap each successor's dominated subgraph D(s)
+        #    directly inside OpSelectionMerge arms (handling pure diamonds,
+        #    early loop break/continue/return, and if/else-if chains without
+        #    synthetic target guards).
+        # 3. Switches stay on Shader.switch()'s O(log N) balanced BST (avoiding
+        #    Mesa's linear OpSwitch lowering), while (1) wraps each case arm's
+        #    dominated body in a single guard.
+        order = list(self.cfg.region(header))
+        pos = {b: i for i, (b, _, _) in enumerate(order)}
+        node_info = {b: (members, exits) for b, members, exits in order}
+        merged_set = self.cfg.merged_headers.get(header, set())
+        loop_header_phis = {p for h in (({header} if header else set()) | merged_set)
+                            for p in self.cfg.phis[h]}
+        # SubControlFlow's exit block feeds trampoline header PHIs after
+        # region(None) returns, so values it uses remain live out of any arm.
+        sub_exit_blocks = ({b for b in self.cfg.blocks if not self.cfg.succ[b]}
+                           if header is None and type(self.cfg).__name__ == 'SubControlFlow'
+                           else set())
+        dag_pred = {b: set() for b, _, _ in order}
+        for i, (u, _, exits) in enumerate(order):
+            for s in exits:
+                if s in pos and pos[s] > i:
+                    dag_pred[s].add(u)
+
+        def is_live_out(v, members):
+            uses = self.cfg.uses.get(v, set())
+            return bool((uses - members) or (sub_exit_blocks and (uses & sub_exit_blocks)))
+
+        def dom_subgraph(entry, sub_order, rem, blocked):
+            if entry not in rem or entry in blocked:
+                return set()
+            dom = {entry}
+            start = pos[entry]
+            for u, _, _ in sub_order:
+                if pos[u] <= start or u not in rem or u in blocked or u in merged_set:
+                    continue
+                preds = dag_pred[u] & rem
+                if preds and preds <= dom:
+                    dom.add(u)
+            return dom
+
+        def members_of(nodes):
+            return set().union(*(node_info[u][0] for u in nodes)) if nodes else set()
+
+        def merge_arm_live_outs(live_arms, arm_phis):
+            # live_arms: list of (target_id, exits, end_lbl, incoming_dict, arm_members)
+            all_incoming_keys = set().union(*(inc.keys() for _, _, _, inc, _ in live_arms)) - arm_phis
+            new_incoming = {}
+            for v in sorted(all_incoming_keys, key=lambda x: self.cfg.index.get(llvm.GetInstructionParent(x), 0)):
+                entries = [(inc.get(v), end_lbl) for _, _, end_lbl, inc, _ in live_arms]
+                new_incoming[v] = self.merge_values(v, entries)
+            self.incoming = new_incoming
+            for arm_idx, (_, _, _, _, arm_members) in enumerate(live_arms):
+                if not arm_members:
+                    continue
+                for m in sorted(arm_members, key=self.cfg.index.get):
+                    for v in self.cfg.phis[m] + self.cfg.instructions[m]:
+                        if v in self.values and is_live_out(v, arm_members):
+                            entries = [(self.values[v] if i == arm_idx else None, end_lbl)
+                                       for i, (_, _, end_lbl, _, _) in enumerate(live_arms)]
+                            self.values[v] = self.merge_values(v, entries)
+
+        def emit_seq(sub_order, active_nodes, pending, target, depth=0):
+            emitted = set()
+            for b, members, exits in sub_order:
+                if b in emitted or b not in pending:
+                    continue
+                rem = active_nodes - emitted
+                emitted.add(b)
+                guarded = len(pending) > 1
+                if guarded:
+                    before, taken, merge = self.current, self.fresh(), self.fresh()
+                    skipped, incoming = target, self.incoming.copy()
+                    test = self.op('IEqual', target, self.const(self.cfg.index[b]), ty='%bool')
+                    self.body.extend([f'OpSelectionMerge {merge} None',
+                                      f'OpBranchConditional {test} {taken} {merge}'])
+                    self.label(taken)
+                    dom_b = dom_subgraph(b, sub_order, rem, pending - {b}) if depth < 64 else {b}
+                    if len(dom_b) > 1:
+                        sub_b = [item for item in sub_order if item[0] in dom_b]
+                        sub_target, sub_exits = emit_seq(sub_b, dom_b, {b}, None, depth + 1)
+                        if sub_target is None:
+                            self.label(merge)
+                            target, self.incoming = skipped, incoming
+                            emitted.update(dom_b)
+                            pending.remove(b)
+                            continue
+                        after = self.current
+                        self.body.append(f'OpBranch {merge}')
+                        self.label(merge)
+                        target = self.op('Phi', sub_target, after, skipped, before)
+                        unit_members = members_of(dom_b)
+                        dom_phis = {p for m in unit_members for p in self.cfg.phis[m]} - loop_header_phis
+                        for v in list(self.incoming):
+                            if v in dom_phis:
+                                del self.incoming[v]
+                            elif self.incoming[v] != incoming.get(v):
+                                self.incoming[v] = self.merge_value(
+                                    v, self.incoming[v], incoming.get(v), before, after)
+                        for m in sorted(unit_members, key=self.cfg.index.get):
+                            for v in self.cfg.phis[m] + self.cfg.instructions[m]:
+                                if v in self.values and is_live_out(v, unit_members):
+                                    self.values[v] = self.merge_value(
+                                        v, self.values[v], None, before, after)
+                        emitted.update(dom_b)
+                        pending.remove(b)
+                        pending.update(sub_exits)
+                        continue
+
+                # Try direct structured 2-way branch or multi-way switch on b.
+                handled = False
+                rem_after = rem - {b}
+                blocked = pending - {b}
+                if depth < 64 and not (b != header and b in self.cfg.loops):
+                    term = llvm.GetBasicBlockTerminator(b)
+                    top = llvm.GetInstructionOpcode(term)
+                    if top not in (1, 3, 7):
+                        succs = self.cfg.succ[b]
+                        if len(succs) == 2 and succs[0] != succs[1]:
+                            t_blk, f_blk = succs
+                            arm_t = (dom_subgraph(t_blk, sub_order, rem, blocked)
+                                     if (t_blk in rem_after and t_blk not in blocked and
+                                         t_blk not in merged_set and (dag_pred[t_blk] & rem) <= {b})
+                                     else set())
+                            arm_f = (dom_subgraph(f_blk, sub_order, rem, blocked)
+                                     if (f_blk in rem_after and f_blk not in blocked and
+                                         f_blk not in merged_set and (dag_pred[f_blk] & rem) <= {b})
+                                     else set())
+                            if arm_t or arm_f:
+                                handled = True
+                                self.block_body(b)
+                                cond = self.value(llvm.GetCondition(term))
+                                d_merge = self.fresh()
+                                members_t = members_of(arm_t)
+                                members_f = members_of(arm_f)
+                                arm_phis = {p for m in (members_t | members_f) for p in self.cfg.phis[m]} - loop_header_phis
+                                live_arms = []
+                                if arm_t and arm_f:
+                                    lbl_t, lbl_f = self.fresh(), self.fresh()
+                                    incoming_at_b = self.incoming.copy()
+                                    self.body.extend([f'OpSelectionMerge {d_merge} None',
+                                                      f'OpBranchConditional {cond} {lbl_t} {lbl_f}'])
+                                    self.label(lbl_t)
+                                    sub_t = [item for item in sub_order if item[0] in arm_t]
+                                    t_res, t_exits = emit_seq(sub_t, arm_t, {t_blk}, None, depth + 1)
+                                    if t_res is not None:
+                                        live_arms.append((t_res, t_exits, self.current, self.incoming, members_t))
+                                        self.body.append(f'OpBranch {d_merge}')
+                                    self.incoming = incoming_at_b.copy()
+                                    self.label(lbl_f)
+                                    sub_f = [item for item in sub_order if item[0] in arm_f]
+                                    f_res, f_exits = emit_seq(sub_f, arm_f, {f_blk}, None, depth + 1)
+                                    if f_res is not None:
+                                        live_arms.append((f_res, f_exits, self.current, self.incoming, members_f))
+                                        self.body.append(f'OpBranch {d_merge}')
+                                else:
+                                    arm_only = arm_t or arm_f
+                                    arm_entry = t_blk if arm_t else f_blk
+                                    skip_blk = f_blk if arm_t else t_blk
+                                    arm_members = members_t if arm_t else members_f
+                                    before_d = self.current
+                                    incoming_before = self.incoming.copy()
+                                    lbl_arm = self.fresh()
+                                    t_lbl, f_lbl = (lbl_arm, d_merge) if arm_t else (d_merge, lbl_arm)
+                                    self.body.extend([f'OpSelectionMerge {d_merge} None',
+                                                      f'OpBranchConditional {cond} {t_lbl} {f_lbl}'])
+                                    self.label(lbl_arm)
+                                    sub_arm = [item for item in sub_order if item[0] in arm_only]
+                                    arm_res, arm_exits = emit_seq(sub_arm, arm_only, {arm_entry}, None, depth + 1)
+                                    if arm_res is not None:
+                                        live_arms.append((arm_res, arm_exits, self.current, self.incoming, arm_members))
+                                        self.body.append(f'OpBranch {d_merge}')
+                                    live_arms.append((self.const(self.cfg.index[skip_blk]), {skip_blk},
+                                                      before_d, incoming_before, set()))
+                                self.label(d_merge)
+                                emitted.update(arm_t | arm_f)
+                                if not live_arms:
+                                    self.body.append('OpUnreachable')
+                                    if not guarded:
+                                        return None, set()
+                                    self.label(merge)
+                                    target, self.incoming = skipped, incoming
+                                    pending.remove(b)
+                                    continue
+                                if len(live_arms) == 1:
+                                    target, unit_exits, _, inc_only, _ = live_arms[0]
+                                    self.incoming = {k: v for k, v in inc_only.items() if k not in arm_phis}
+                                else:
+                                    unit_exits = set().union(*(ex for _, ex, _, _, _ in live_arms))
+                                    if len(unit_exits) == 1:
+                                        target = self.const(self.cfg.index[next(iter(unit_exits))])
+                                    else:
+                                        pairs = [x for t_id, _, end_l, _, _ in live_arms for x in (t_id, end_l)]
+                                        target = self.op('Phi', *pairs)
+                                    merge_arm_live_outs(live_arms, arm_phis)
+                                unit_members = members | members_t | members_f
+
+                if not handled:
+                    if b != header and b in self.cfg.loops:
+                        target = self.loop(b)
+                        unit_members, unit_exits = members, exits
+                    else:
+                        target = self.block(b)
+                        if llvm.GetInstructionOpcode(llvm.GetBasicBlockTerminator(b)) == 7:
+                            self.body.append('OpUnreachable')
+                            if not guarded:
+                                return None, set()
+                            self.label(merge)
+                            target, self.incoming = skipped, incoming
+                            pending.remove(b)
+                            continue
+                        unit_members, unit_exits = members, exits
+
+                if guarded:
+                    after = self.current
+                    self.body.append(f'OpBranch {merge}')
+                    self.label(merge)
+                    target = self.op('Phi', target, after, skipped, before)
+                    unit_phis = {p for m in unit_members for p in self.cfg.phis[m]} - loop_header_phis
+                    for v in list(self.incoming):
+                        if v in unit_phis:
+                            del self.incoming[v]
+                        elif self.incoming[v] != incoming.get(v):
+                            self.incoming[v] = self.merge_value(
+                                v, self.incoming[v], incoming.get(v), before, after)
+                    # A guarded definition no longer dominates subsequent uses.
+                    # Phi edge operands were already captured by the copies above.
+                    for m in sorted(unit_members, key=self.cfg.index.get):
+                        for v in self.cfg.phis[m] + self.cfg.instructions[m]:
+                            if v in self.values and is_live_out(v, unit_members):
+                                self.values[v] = self.merge_value(v, self.values[v], None, before, after)
+                pending.remove(b)
+                pending.update(unit_exits)
+            if not pending:
+                self.body.append('OpUnreachable')
+                return None, set()
+            return target, pending
+
         if init_target is not None:
-            pending = {header, *self.cfg.merged_headers.get(header, ())}
+            pending = {header, *merged_set}
             target = init_target
         else:
             pending = {header or self.cfg.blocks[0]}
             target = None
-        for b, members, exits in self.cfg.region(header):
-            guarded = len(pending) > 1
-            if guarded:
-                before, taken, merge = self.current, self.fresh(), self.fresh()
-                skipped, incoming = target, self.incoming.copy()
-                test = self.op('IEqual', target, self.const(self.cfg.index[b]), ty='%bool')
-                self.body.extend([f'OpSelectionMerge {merge} None',
-                                  f'OpBranchConditional {test} {taken} {merge}'])
-                self.label(taken)
-            if b != header and b in self.cfg.loops:
-                target = self.loop(b)
-            else:
-                target = self.block(b)
-                if llvm.GetInstructionOpcode(llvm.GetBasicBlockTerminator(b)) == 7:
-                    self.body.append('OpUnreachable')
-                    if not guarded:
-                        return None
-                    self.label(merge)
-                    target, self.incoming = skipped, incoming
-                    pending.remove(b)
-                    continue
-            if guarded:
-                after = self.current
-                self.body.append(f'OpBranch {merge}')
-                self.label(merge)
-                target = self.op('Phi', target, after, skipped, before)
-                for v, value in self.incoming.items():
-                    if value != incoming.get(v):
-                        self.incoming[v] = self.merge_value(v, value, incoming.get(v), before, after)
-                # A guarded definition no longer dominates subsequent uses.
-                # Phi edge operands were already captured by the copies above.
-                for m in sorted(members, key=self.cfg.index.get):
-                    for v in self.cfg.phis[m] + self.cfg.instructions[m]:
-                        if not self.cfg.uses.get(v, set()) - members:
-                            continue
-                        self.values[v] = self.merge_value(v, self.values[v], None, before, after)
-            pending.remove(b)
-            pending.update(exits)
-        return target
+        result, _ = emit_seq(order, set(pos), pending, target)
+        return result
 
     def function(self, fn, args, *, native=False):
         attr = llvm.GetStringAttributeAtIndex(fn, -1, b'aurora-stack', 12)
-        self.stack = bool(attr)
         trampoline = None
         if attr:
             length = U()
             value = llvm.GetStringAttributeValue(attr, ct.byref(length))
             self.first_frame = int(ct.string_at(value, length.value))
             trampoline = llvm.GetNamedFunction(self.module, b'__aurora_trampoline_' + llvm.GetValueName(fn))
-        if not self.stack and self.bda and platform.machine().lower() in ('aarch64', 'arm64'):
-            # Work around a Mesa Borealis (Apple G17C AGX3) backend optimizer
-            # miscompilation of scratch-backed Private/Function arrays (where
-            # word 0 of scratch reads back 0 under 32-bit bitfield RMW). Route
-            # kernels with large entry-block private allocations (>= 64 B) onto
-            # the BDA stack, which uses native byte-addressed device loads/stores.
+            self.has_trampoline = True
+        if not self.has_trampoline and self.bda and platform.machine().lower() in ('aarch64', 'arm64'):
             entry_bb = llvm.GetFirstBasicBlock(fn)
-            if entry_bb:
-                alloc_bytes = 0
-                for v in walk(llvm.GetFirstInstruction(entry_bb), llvm.GetNextInstruction):
-                    if llvm.GetInstructionOpcode(v) == 26:
-                        count = llvm.GetOperand(v, 0)
-                        if llvm.IsAConstantInt(count):
-                            alloc_bytes += (llvm.ABISizeOfType(self.layout, llvm.GetAllocatedType(v))
-                                            * llvm.ConstIntGetZExtValue(count))
-                if alloc_bytes >= 64:
-                    self.stack = True
-        try:
-            self.emit_function(fn, args, native, trampoline)
-        except NeedsPhysicalStorage as exc:
-            if not self.bda or self.stack:
-                raise ValueError(str(exc)) from exc
-            # Keep existing kernels byte-identical. Only a failed translation
-            # can opt an otherwise call-free kernel into physical storage.
-            self.__init__(self.module, self.device_vars, bda=True, spill_dynamic=self.spill_dynamic,
-                          wg_limit=self.wg_limit)
-            self.stack = True
+            if entry_bb and self._needs_borealis_private_stack(fn, entry_bb):
+                self.needs_private_stack = True
+        for _ in range(3):
             try:
-                self.emit_function(fn, args, native, False)
-            except NeedsPhysicalStorage as retry:
-                raise ValueError(str(retry)) from retry
+                self.emit_function(fn, args, native, trampoline)
+                return
+            except NeedsPhysicalStorage as exc:
+                if not self.bda or (self.needs_stack and self.force_spill_shared):
+                    raise ValueError(str(exc)) from exc
+                # Keep existing kernels byte-identical. Only a failed
+                # translation escalates first to a private physical stack, and
+                # only if still needed to spilling all shared globals.
+                prev_tramp = self.has_trampoline
+                prev_frame = self.first_frame
+                prev_needs_stack = self.needs_stack
+                self.__init__(self.module, self.device_vars, bda=True, spill_dynamic=self.spill_dynamic,
+                              wg_limit=self.wg_limit)
+                self.has_trampoline = prev_tramp
+                self.first_frame = prev_frame
+                self.needs_private_stack = not prev_tramp
+                self.force_spill_shared = prev_needs_stack
+                if not prev_tramp:
+                    trampoline = False
 
     def emit_function(self, fn, args, native, trampoline):
-        if self.stack and not self.bda:
+        if self.needs_stack and not self.bda:
             raise ValueError('recursive device functions require buffer device addresses')
         self.cfg = ControlFlow(fn)
         self.graphs = [self.cfg]
         if trampoline:
             self.graphs.append(ControlFlow(trampoline, True))
-        if self.stack:
+        if self.needs_stack:
             for v in self.cfg.instructions[self.cfg.blocks[0]]:
                 if llvm.GetInstructionOpcode(v) == 26:
                     count = llvm.GetOperand(v, 0)
@@ -3731,49 +4524,66 @@ class Shader:
             self.device_scope = 5  # QueueFamily
         # Workgroup variables must have one storage type for their entire
         # lifetime, including initialization before the first atomic access.
-        for block in self.cfg.instructions.values():
-            for v in block:
-                opcode = llvm.GetInstructionOpcode(v)
-                if opcode not in (27, 28, 56, 57):
-                    continue
-                access = operands(v)
-                item = v if opcode == 27 else access[0 if opcode == 28 else 1]
-                pointer = access[1 if opcode == 28 else 0]
-                if opcode in (27, 28) and not llvm.GetOrdering(v):
-                    # HIP int4 arrays can be declared as records but moved
-                    # as <4 x i32>. Choose the widest aligned access used.
-                    if kind(item) == 'vector' and llvm.GetPointerAddressSpace(llvm.TypeOf(pointer)) == 3:
-                        ty = llvm.TypeOf(item)
-                        lanes = llvm.GetVectorSize(ty)
-                        if (lanes in (2, 4) and llvm.GetAlignment(v) >= lanes * 4 and
-                                type_kind(llvm.GetElementType(ty)) in ('i32', 'float')):
+        # Scan both main and trampoline graphs so shared storage layouts agree.
+        for cfg in self.graphs:
+            for block in cfg.instructions.values():
+                for v in block:
+                    opcode = llvm.GetInstructionOpcode(v)
+                    if opcode not in (27, 28, 56, 57):
+                        continue
+                    access = operands(v)
+                    item = v if opcode == 27 else access[0 if opcode == 28 else 1]
+                    pointer = access[1 if opcode == 28 else 0]
+                    if opcode in (27, 28) and not llvm.GetOrdering(v):
+                        # HIP int4 arrays can be declared as records but moved
+                        # as <4 x i32>. Choose the widest aligned access used.
+                        if kind(item) == 'vector' and llvm.GetPointerAddressSpace(llvm.TypeOf(pointer)) == 3:
+                            ty = llvm.TypeOf(item)
+                            lanes = llvm.GetVectorSize(ty)
+                            if (lanes in (2, 4) and llvm.GetAlignment(v) >= lanes * 4 and
+                                    type_kind(llvm.GetElementType(ty)) in ('i32', 'float')):
+                                for root in pointer_roots(pointer):
+                                    if llvm.IsAGlobalVariable(root):
+                                        self.vector_globals[root] = max(lanes, self.vector_globals.get(root, 0))
+                        if opcode == 28 and (self._has_subword_type(llvm.TypeOf(item)) or llvm.GetAlignment(v) < 4):
                             for root in pointer_roots(pointer):
                                 if llvm.IsAGlobalVariable(root):
-                                    self.vector_globals[root] = max(lanes, self.vector_globals.get(root, 0))
-                    continue
-                if kind(item) not in ('i64', 'double'):
-                    continue
-                todo = [pointer]
-                seen = set()
-                while todo:
-                    base = todo.pop()
-                    if base in seen:
+                                    self.subword_written_globals.add(root)
                         continue
-                    seen.add(base)
-                    if llvm.IsAGlobalVariable(base):
-                        self.wide_globals.add(base)
-                    elif llvm.IsAInstruction(base) or llvm.IsAConstantExpr(base):
-                        todo.extend(x for x in operands(base) if kind(x) == 'ptr')
+                    if opcode in (28, 56, 57) and kind(item) in ('i8', 'i16', 'half', 'bfloat'):
+                        for root in pointer_roots(pointer):
+                            if llvm.IsAGlobalVariable(root):
+                                self.subword_written_globals.add(root)
+                    is_wide = kind(item) in ('i64', 'double')
+                    todo = [pointer]
+                    seen = set()
+                    while todo:
+                        base = todo.pop()
+                        if base in seen:
+                            continue
+                        seen.add(base)
+                        if llvm.IsAGlobalVariable(base):
+                            if is_wide:
+                                self.wide_globals.add(base)
+                            else:
+                                self.narrow_atomic_globals.add(base)
+                        elif llvm.IsAInstruction(base) or llvm.IsAConstantExpr(base):
+                            todo.extend(x for x in operands(base) if kind(x) == 'ptr')
         self.incoming = {}
         self.plan_shared_spill(fn)
         self.label(self.fresh())
         self.arguments(fn, args)
+        for v in self.sram_shared:
+            if v not in self.values:
+                self.values[v] = self.shared(v)
+            if v in self.tagged_wg_globals:
+                self.tagged_wg_vars[self.values[v].base] = self.tagged_wg_globals[v]
         if trampoline:
             self.emit_trampoline(trampoline)
         if self.region(None) is not None:
             self.body.append('OpReturn')
 
-        if self.stack:
+        if self.needs_stack:
             self.subgroup_ops |= 1 << 31  # StackArguments tail, also preserved by v9.
         if self.counter:
             if trampoline:
@@ -3816,7 +4626,7 @@ class Shader:
             self.dynamic_scratch_addr = address(dynamic)
         for v, value in values.items():
             if llvm.IsAGlobalVariable(v) and isinstance(value, Address):
-                self.values[v] = address(value)
+                self.values[v] = address(value) if value.space == PHYSICAL[0] else value
         self.label(self.fresh())
         dispatch_shader(self, llvm)
         self.declarations.append('%trampolineType = OpTypeFunction %bool ' + ' '.join(types))
@@ -3925,6 +4735,14 @@ class Shader:
         for lanes in sorted(set(self.vector_shared.values())):
             element = '%wide' if lanes == 2 else '%mask'
             declarations.append(f'%wg_v{lanes} = OpTypePointer Workgroup {element}')
+        if self.needs_single_thread:
+            declarations.extend([
+                f'%st_x = OpSpecConstantOp %bool IEqual %sx {self.const(1)}',
+                f'%st_y = OpSpecConstantOp %bool IEqual %sy {self.const(1)}',
+                f'%st_z = OpSpecConstantOp %bool IEqual %sz {self.const(1)}',
+                '%st_xy = OpSpecConstantOp %bool LogicalAnd %st_x %st_y',
+                '%singleThread = OpSpecConstantOp %bool LogicalAnd %st_xy %st_z',
+            ])
         return f"""OpCapability Shader
 {subgroup}{half}%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel {model} {'Vulkan' if self.wmma else 'GLSL450'}
@@ -3996,7 +4814,7 @@ OpFunctionEnd
         return data if binary else [w for w, in struct.iter_unpack('<I', data)]
 
     def compile(self):
-        return Shader.compile_asm(self.assembly().encode(), self.bda, stack=self.stack)
+        return Shader.compile_asm(self.assembly().encode(), self.bda, stack=self.has_trampoline)
 
 
 LAUNCH_TYPES = ['dim3', 'dim3', 'size_t', 'hipStream_t']
@@ -4333,6 +5151,12 @@ def wrapper(module, cursor, name, header=False, specialization=False, *, emit_ke
     tu = cursor.translation_unit
     shader = Shader(module, device_variables(tu), bda=bda)
     shader.function(fn, args)
+    if emit_kernel is not launch_wrapper and shader.static_spill_bytes and not shader.stack:
+        # The v9 text format lacks native shared-spill metadata and carries the
+        # workgroup spill prefix through the stack ABI's subgroup_ops bits.
+        shader = Shader(module, device_variables(tu), bda=bda)
+        shader.needs_private_stack = True
+        shader.function(fn, args)
     if shader.symbols and emit_kernel is not launch_wrapper and not getattr(emit_kernel, 'symbols', False):
         raise ValueError('unsupported device global ' + shader.symbols[0].name + ' in a runtime module')
     tu.aurora_used = {**getattr(tu, 'aurora_used', {}), **{x.tag: x for x in shader.symbols}}

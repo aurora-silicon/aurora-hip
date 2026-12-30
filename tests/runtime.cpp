@@ -1,4 +1,7 @@
+#include "../src/internal.hpp"
 #include <atomic>
+#include <cstdlib>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <hip/hip_runtime.h>
@@ -69,6 +72,110 @@ static int checkSymbols() {
     REQUIRE(!hipMemcpyFromSymbol(row, zeroShadow, sizeof(row)) && !row[1]);
     return 0;
 }
+static int checkPlacement() {
+    constexpr auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr auto cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkPhysicalDeviceMemoryProperties memory{};
+    memory.memoryTypeCount = 3;
+    memory.memoryTypes[0] = {local, 0};
+    memory.memoryTypes[1] = {local | coherent, 0};
+    memory.memoryTypes[2] = {local | coherent | cached, 0};
+    auto choose = [&](hipMemoryType type, unsigned flags = 0) {
+        return aurora::bufferMemoryType(memory, 7, type, flags);
+    };
+    constexpr auto env = "AURORA_HIP_UMA_UNCACHED";
+    const char* previous = std::getenv(env);
+    const bool hadOverride = previous != nullptr;
+    const std::string saved = previous ? previous : "";
+    REQUIRE(!unsetenv(env));
+    REQUIRE(choose(hipMemoryTypeDevice) == 2 && choose(hipMemoryTypeHost) == 2);
+    REQUIRE(aurora::bufferMemoryType(memory, 3, hipMemoryTypeDevice, 0) == 1);
+    REQUIRE(aurora::bufferMemoryType(memory, 1, hipMemoryTypeDevice, 0) == UINT32_MAX);
+    REQUIRE(!setenv(env, "1", 1));
+    REQUIRE(choose(hipMemoryTypeDevice) == 1 && choose(hipMemoryTypeHost) == 2);
+    REQUIRE(!setenv(env, "0", 1));
+    REQUIRE(choose(hipMemoryTypeDevice) == 2);
+    // A separate cached heap precedes the cached UMA type. Explicit host
+    // flags must preserve the original host preference, bypassing tier zero.
+    memory.memoryTypes[0] = {coherent | cached, 1};
+    REQUIRE(choose(hipMemoryTypeHost) == 2);
+    REQUIRE(choose(hipMemoryTypeHost, hipHostMallocWriteCombined) == 0);
+    REQUIRE(choose(hipMemoryTypeHost, hipHostMallocUncached) == 0);
+    memory.memoryTypeCount = 2;
+    REQUIRE(choose(hipMemoryTypeDevice) == 1 && choose(hipMemoryTypeHost) == 0);
+    REQUIRE(!(hadOverride ? setenv(env, saved.c_str(), 1) : unsetenv(env)));
+    return 0;
+}
+
+static int checkStackTiles() {
+    constexpr auto small = aurora::defaultStackSlab(24ull << 30);
+    constexpr auto large = aurora::defaultStackSlab(128ull << 30);
+    static_assert(small == 1536ull << 20 && large == 4ull << 30);
+    for (auto cap : {small, large}) {
+        aurora::StackDispatch plan;
+        size_t stride = 0, bytes = 0;
+        REQUIRE(!aurora::planStack(1024, 64, 65536, cap, plan, stride, bytes));
+        REQUIRE(stride == 4u << 20 && bytes == cap && plan.count == (cap == small ? 3 : 1));
+    }
+    aurora::StackDispatch plan;
+    size_t stride = 0, bytes = 0;
+    REQUIRE(aurora::planStack(1, 256, 1u << 24, large, plan, stride, bytes) == hipErrorOutOfMemory);
+    REQUIRE(aurora::planStack(1, 1, large, large, plan, stride, bytes) == hipErrorOutOfMemory);
+    // Per-lane stack stays under 2 GiB (matching signed i32 frame offsets),
+    // while the aggregate slab can span 4 GiB across multiple workgroups.
+    REQUIRE(aurora::planStack(1, 1, size_t(3) << 30, large, plan, stride, bytes) == hipErrorOutOfMemory);
+    stride = 0;
+    bytes = 0;
+    plan = {};
+    REQUIRE(aurora::planStack(4, 1, size_t(1) << 30, large, plan, stride, bytes) == hipSuccess);
+    REQUIRE(bytes == large && plan.count == 1);
+    return 0;
+}
+
+static int checkConcurrentPinning() {
+    // Minimal SPIR-V for layout(local_size_x=1) in; void main() {}.
+    // Exercise the real dispatch path without depending on either frontend.
+    static constexpr uint32_t code[] = {
+        0x07230203, 0x00010000, 0, 6, 0, 0x00020011, 1, 0x0003000e, 0, 1,
+        0x0005000f, 5, 4, 0x6e69616d, 0, 0x00060010, 4, 17, 1, 1, 1,
+        0x00020013, 2, 0x00030021, 3, 2, 0x00050036, 2, 4, 0, 3,
+        0x000200f8, 5, 0x000100fd, 0x00010038
+    };
+    hipEvent_t start{}, stop{};
+    REQUIRE(!hipEventCreate(&start) && !hipEventCreate(&stop));
+    auto dispatch = [&]() -> int {
+        REQUIRE(!hipEventRecord(start));
+        REQUIRE(!aurora::launch(1, 1, 0, nullptr, code, sizeof(code), {}, {}));
+        REQUIRE(!hipEventRecord(stop));
+        return 0;
+    };
+    REQUIRE(!dispatch() && !hipStreamSynchronize(nullptr));
+    std::atomic<bool> ready{};
+    hipError_t status{};
+    std::thread worker([&] {
+        ready = true;
+        for (int i = 0; i < 32; ++i) {
+            unsigned char* host{};
+            status = hipHostMalloc(&host, 4u << 20);
+            if (status) break;
+            host[0] = host[(4u << 20) - 1] = i;
+            status = hipHostFree(host);
+            if (status) break;
+        }
+    });
+    while (!ready) std::this_thread::yield();
+    int failed = 0;
+    for (int i = 0; !failed && i < 256; ++i) failed = dispatch();
+    worker.join();
+    REQUIRE(!failed && !status && !hipStreamSynchronize(nullptr));
+    float ms{};
+    const auto elapsed = hipEventElapsedTime(&ms, start, stop);
+    REQUIRE(elapsed == hipErrorNotSupported || (!elapsed && ms >= 0));
+    REQUIRE(!hipEventDestroy(start) && !hipEventDestroy(stop));
+    return 0;
+}
+
 // Compare against a second Vulkan instance. Comparing two Aurora queries
 // alone would also accept an uninitialized UUID or a double-counted heap.
 static int checkPhysicalDevice(const hipDeviceProp_t& device) {
@@ -106,6 +213,13 @@ static int checkPhysicalDevice(const hipDeviceProp_t& device) {
                 }
             }
         }
+        // In particular, RADV exposes both ReBAR VRAM and cached GTT.
+        const auto index = aurora::bufferMemoryType(memory, UINT32_MAX, hipMemoryTypeDevice, 0);
+        REQUIRE(index < memory.memoryTypeCount);
+        constexpr auto local = flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if ((memory.memoryTypes[i].propertyFlags & local) == local)
+                REQUIRE((memory.memoryTypes[index].propertyFlags & local) == local);
         matched |= bytes == device.totalGlobalMem;
     }
     vkDestroyInstance(instance, nullptr);
@@ -184,6 +298,8 @@ static int checkPending() {
 }
 
 int main() {
+    REQUIRE(!checkPlacement());
+    REQUIRE(!checkStackTiles());
     int count = 0;
     REQUIRE(hipGetDeviceCount(&count) == hipSuccess && count == 1);
     hipDevice_t device = -1;
@@ -262,6 +378,7 @@ int main() {
     REQUIRE(!hipFree(result));
     REQUIRE(hipStreamSynchronize(stream) == hipErrorInvalidResourceHandle);
     REQUIRE(!hipStreamDestroy(nextStream));
+    REQUIRE(!checkConcurrentPinning());
     REQUIRE(!checkGraphCopies());
     REQUIRE(!checkPending());
     // Last, because it resets the device.
