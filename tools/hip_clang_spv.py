@@ -392,7 +392,33 @@ class ControlFlow:
                     continue
                 h_out = min(enclosing, key=lambda h: len(self.loops[h]))
                 outer_only = self.loops[h_out] - body_in
-                if len(outer_only) <= 64 and not (outer_only & conv_blocks):
+                # Also check the acyclic header prefix (blocks in h_out
+                # reachable from h_out without entering h_in): an early-continue
+                # jump-thread into a convergent inner header leaves the rest of
+                # h_out in outer_only, making outer_only large even though the
+                # skipped pre-header (`if (lane == 0) atomicAdd`) is tiny.
+                # Require `prefix` to be acyclic and have no SSA definitions
+                # used outside `prefix` (other than edge copies feeding h_in's
+                # PHIs, whose uses live in `prefix`), because `Shader.region`
+                # guards `prefix` under `target == h_out` and does not preserve
+                # prefix-defined SSA values across `h_in` backedges.
+                prefix = set()
+                todo = [h_out]
+                while todo:
+                    u = todo.pop()
+                    if u == h_in or u in prefix or u not in self.loops[h_out]:
+                        continue
+                    prefix.add(u)
+                    todo.extend(self.succ[u])
+                prefix_acyclic = not any(
+                    self.dom[u] & (1 << (self.index[s] - 1))
+                    for u in prefix for s in self.succ[u] if s in prefix)
+                prefix_self_contained = not any(
+                    self.uses.get(v, set()) - prefix
+                    for u in prefix for v in self.phis[u] + self.instructions[u])
+                if (prefix_acyclic and prefix_self_contained and
+                        ((len(outer_only) <= 64 and not (outer_only & conv_blocks)) or
+                         (1 < len(prefix) <= 64 and not (prefix & conv_blocks)))):
                     self.merged_headers.setdefault(h_out, set()).add(h_in)
                     self.merged_headers[h_out].update(self.merged_headers.pop(h_in, ()))
                     del self.loops[h_in]
@@ -1052,15 +1078,32 @@ class Shader:
             tag = bases.index(base) if base in bases else 0
             offset = value.offset
             if self.bda and base != PHYSICAL:
-                offset = self.op('UConvert', offset, ty='%ulong')
+                offset = '%undef_ulong' if offset == '%undef_u' else self.op('UConvert', offset, ty='%ulong')
             return Choice(bases, self.const(tag), offset)
         if value.bases == bases:
             return value
         tag = self.const(0)
         for i, base in enumerate(value.bases):
-            match = self.op('IEqual', value.tag, self.const(i), ty='%bool')
-            tag = self.op('Select', match, self.const(bases.index(base)), tag)
+            if base in bases:
+                match = self.op('IEqual', value.tag, self.const(i), ty='%bool')
+                tag = self.op('Select', match, self.const(bases.index(base)), tag)
         return Choice(bases, tag, value.offset)
+
+    def canonicalize_pointer(self, value, bases):
+        if len(bases) > 1:
+            return self.widen_pointer(value, bases)
+        target = bases[0] if bases else (PHYSICAL if self.bda else NULL)
+        if isinstance(value, Address) and (value.space, value.base) == target:
+            return value
+        offset = value.offset
+        if self.bda:
+            want_wide = target == PHYSICAL
+            have_wide = isinstance(value, Choice) or value.space == PHYSICAL[0]
+            if want_wide and not have_wide:
+                offset = '%undef_ulong' if offset == '%undef_u' else self.op('UConvert', offset, ty='%ulong')
+            elif have_wide and not want_wide:
+                offset = '%undef_u' if offset == '%undef_ulong' else self.op('UConvert', offset, ty='%u')
+        return Address(*target, offset)
 
     def unify_pointers(self, v, *values):
         if any(not isinstance(x, (Address, Choice)) for x in values):
@@ -1069,7 +1112,7 @@ class Shader:
                 len({(x.space, x.base) for x in values}) == 1):
             return values
         bases = self.pointer_bases(v)
-        return [self.widen_pointer(x, bases) for x in values]
+        return [self.canonicalize_pointer(x, bases) for x in values]
 
     def branch_pointer(self, ty, address, action):
         # Access exactly the selected allocation. Null has no storage, so
@@ -3237,7 +3280,9 @@ class Shader:
         if opcode == 38 and ty == 'float' and kind(args[0]) == 'half':
             return self.op('FConvert', values[0], ty='%f')
         if opcode in (37, 38) and 'double' in (kind(args[0]), ty):
-            return self.op('FConvert', values[0], ty=TYPES[ty])
+            res = self.op('FConvert', values[0], ty=TYPES[ty])
+            self.decorations.append(f'OpDecorate {res} NoContraction')
+            return res
         if opcode in (35, 36) and kind(args[0]) == 'i64':
             self.needs_int64 = True
             bits = self.op('Bitcast', values[0], ty='%ulong' if opcode == 35 else '%long')
@@ -4041,11 +4086,16 @@ class Shader:
             if any(not isinstance(val, (Address, Choice)) for val, _ in present):
                 raise ValueError('unsupported implicit pointer phi')
             if len(present) > 1:
-                unified = iter(self.unify_pointers(v, *(val for val, _ in present)))
-                entries = [(next(unified) if val is not None else None, lbl) for val, lbl in entries]
-                sample = next(val for val, _ in entries if val is not None)
-            else:
-                sample = first_val
+                same_addr = (isinstance(first_val, Address) and
+                             all(isinstance(val, Address) and
+                                 (val.space, val.base) == (first_val.space, first_val.base)
+                                 for val, _ in present))
+                same_choice = (isinstance(first_val, Choice) and
+                               all(isinstance(val, Choice) and val.bases == first_val.bases
+                                   for val, _ in present))
+                if not (same_addr or same_choice):
+                    raise ValueError('non-canonical pointer at merge block: ' + describe(v))
+            sample = first_val
         else:
             sample = first_val
         sample_leaves = self.leaves(ty, sample)
@@ -4145,11 +4195,7 @@ class Shader:
                 # Agree on the possible allocations before leaving the
                 # predecessor. A merge block has no room before its phis,
                 # and a loop can switch allocations after its first entry.
-                bases = self.pointer_bases(dest)
-                if len(bases) > 1 or isinstance(value, Choice):
-                    value = self.widen_pointer(value, bases)
-                elif (value.space, value.base) == NULL and bases:
-                    value = Address(*bases[0], value.offset)
+                value = self.canonicalize_pointer(value, self.pointer_bases(dest))
             self.incoming[dest] = value
 
     def block(self, b):
@@ -4179,7 +4225,18 @@ class Shader:
         phis = {}
         for h in [header, *merged]:
             for v in self.cfg.phis[h]:
-                initial = self.incoming[v] if h == header else self.value(llvm.GetUndef(llvm.TypeOf(v)))
+                if h == header:
+                    initial = self.incoming[v]
+                elif kind(v) == 'ptr':
+                    bases = self.pointer_bases(v)
+                    if len(bases) > 1:
+                        initial = Choice(bases, '%undef_u', '%undef_ulong' if self.bda else '%undef_u')
+                    elif len(bases) == 1:
+                        initial = Address(*bases[0], '%undef_ulong' if (self.bda and bases[0] == PHYSICAL) else '%undef_u')
+                    else:
+                        initial = self.value(llvm.GetUndef(llvm.TypeOf(v)))
+                else:
+                    initial = self.value(llvm.GetUndef(llvm.TypeOf(v)))
                 if kind(v) == 'ptr':
                     if not isinstance(initial, (Address, Choice)):
                         raise ValueError('unsupported implicit pointer phi')

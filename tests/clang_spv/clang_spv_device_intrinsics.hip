@@ -29,6 +29,18 @@ __global__ void counters(half* halves, unsigned* bits, double* sum) {
     unsafeAtomicAdd(sum, 0.25);
 }
 
+__global__ void simd_cmpeq4(const unsigned* a, const unsigned* b, unsigned* out) {
+    unsigned i = threadIdx.x;
+    out[i] = __vcmpeq4(a[i], b[i]);
+}
+
+// Regression: Mesa NIR's (~f2f64 (f2f32 a)) rule must not fold away explicit
+// double -> float -> double narrowing.
+__global__ void double_narrow_roundtrip(const double* in, double* out) {
+    float narrowed = float(in[0]);
+    out[0] = double(narrowed);
+}
+
 #define OK(call) do { if (auto rc = (call)) { std::fprintf(stderr, "%d: %d\n", __LINE__, int(rc)); return 1; } } while (0)
 int main() {
     float *input, *out;
@@ -59,6 +71,49 @@ int main() {
         }
     }
     if (halves[0] != 9 || halves[1] != 10 || *bits != 0xffffffffu || *sum != 9) return 2;
+    unsigned *va, *vb, *vc;
+    OK(hipMallocManaged(&va, 8 * sizeof(unsigned)));
+    OK(hipMallocManaged(&vb, 8 * sizeof(unsigned)));
+    OK(hipMallocManaged(&vc, 8 * sizeof(unsigned)));
+    const unsigned ta[8] = {
+        0x00000000u, 0xffffffffu, 0x01020304u, 0x807f00ffu,
+        0x1e201e41u, 0x7f80fe01u, 0x12345678u, 0x80808080u,
+    };
+    const unsigned tb[8] = {
+        0x00000000u, 0x00000000u, 0x01ff0300u, 0x007f80ffu,
+        0x1e1e1e1eu, 0x7f7ffe02u, 0x92345678u, 0x00800080u,
+    };
+    const unsigned expected[8] = {
+        0xffffffffu, 0x00000000u, 0xff00ff00u, 0x00ff00ffu,
+        0xff00ff00u, 0xff00ff00u, 0x00ffffffu, 0x00ff00ffu,
+    };
+    for (int i = 0; i < 8; ++i) { va[i] = ta[i]; vb[i] = tb[i]; }
+    simd_cmpeq4<<<1, 8>>>(va, vb, vc);
+    OK(hipGetLastError());
+    OK(hipDeviceSynchronize());
+    for (int i = 0; i < 8; ++i) {
+        if (vc[i] != expected[i]) {
+            std::fprintf(stderr, "__vcmpeq4 mismatch at %d: got 0x%08x want 0x%08x\n", i, vc[i], expected[i]);
+            return 3;
+        }
+    }
+    OK(hipFree(vc));
+    OK(hipFree(vb));
+    OK(hipFree(va));
+    double *din, *dout;
+    OK(hipMallocManaged(&din, sizeof(double)));
+    OK(hipMallocManaged(&dout, sizeof(double)));
+    *din = 0x1.0020000000001p0;
+    *dout = 0.0;
+    double_narrow_roundtrip<<<1, 1>>>(din, dout);
+    OK(hipGetLastError());
+    OK(hipDeviceSynchronize());
+    if (*dout != 0x1.002p0) {
+        std::fprintf(stderr, "double->float->double folded: got %.17g want %.17g\n", *dout, 0x1.002p0);
+        return 4;
+    }
+    OK(hipFree(dout));
+    OK(hipFree(din));
     OK(hipFree(sum));
     OK(hipFree(bits));
     OK(hipFree(halves));

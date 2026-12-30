@@ -92,6 +92,66 @@ __global__ void reduce(Counters* results, unsigned* lanes) {
     lanes[5 * i + 4] = __shfl_down(i, 1, 8);
 }
 
+// Regression: LLVM jump-threads non-zero lanes from an early-continue path
+// (`if (!lane) work(); continue;`) past `if (lane == 0) atomicAdd(...)` straight
+// into `__shfl_sync(..., 0)` even when the rest of the loop body is large and
+// contains additional subgroup operations. Merging the jump-threaded inner
+// convergent header into the outer loop keeps all 32 lanes reconverged.
+__global__ void warp_early_continue(const unsigned* flags, unsigned* next_job, unsigned* out,
+                                    unsigned num_jobs) {
+    unsigned lane = threadIdx.x & 31u;
+    while (true) {
+        unsigned slot = 0u;
+        if (lane == 0u) slot = atomicAdd(next_job, 1u);
+        slot = __shfl_sync(0xffffffffu, slot, 0);
+        if (slot >= num_jobs) break;
+        unsigned f = flags[slot];
+        unsigned my_bits = (lane == (slot & 31u)) ? (f >> 1) : 0u;
+        if (__any_sync(0xffffffffu, (f & 1u) != 0u)) {
+            if (__any_sync(0xffffffffu, my_bits != 0u)) {
+                unsigned acc = my_bits;
+                for (int d = 16; d > 0; d >>= 1)
+                    acc |= __shfl_down_sync(0xffffffffu, acc, d);
+                if (lane == 0u) {
+                    unsigned v = acc;
+                    for (unsigned k = 0; k < 4; ++k) v = v * 3u + k;
+                    out[slot] = v;
+                }
+            }
+            continue;
+        }
+        unsigned sum = lane + slot;
+        for (unsigned k = 0; k < (f >> 1); ++k) sum ^= (sum << 1) + k;
+        for (int off = 16; off > 0; off >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        if (lane == 0u) out[slot] = sum;
+    }
+}
+
+// Regression: an ordinary nested loop whose outer header prefix defines live
+// induction/accumulator values used after an inner convergent do-while loop
+// must NOT be flattened into the outer loop (which would undef outer values on
+// subsequent inner iterations).
+__global__ void nested_conv_live_outer(const int* in, int* log, int* out, int n, int inner_iters) {
+    int lane = threadIdx.x & 31;
+    int acc = 0;
+#pragma nounroll
+    for (int i = 0; i < n; ++i) {
+        int x = in[i * 32 + lane];
+        if (x > 0) log[i * 32 + lane] = x * 3;
+        int inner = x;
+        int iters = 0;
+#pragma nounroll
+        do {
+            inner = (__shfl_xor_sync(0xffffffffu, inner, 1) & 15) + 1;
+            ++iters;
+        } while (iters < inner_iters);
+        __syncthreads();
+        acc += inner + i;
+        if (lane == 0) out[i] = acc;
+    }
+}
+
 static uint64_t reference(Sample sample, unsigned i, unsigned rounds) {
     uint64_t hash = 0x100000003ull + i;
     for (unsigned r = 0; r < rounds; ++r) {
@@ -166,5 +226,70 @@ int main() {
     CHECK(hipFree(hashes) == hipSuccess);
     CHECK(hipFree(results) == hipSuccess);
     CHECK(hipFree(lanes) == hipSuccess);
+
+    unsigned *wflags, *wnext, *wout;
+    constexpr unsigned njobs = 16;
+    CHECK(hipMallocManaged(&wflags, njobs * sizeof(unsigned)) == hipSuccess);
+    CHECK(hipMallocManaged(&wnext, sizeof(unsigned)) == hipSuccess);
+    CHECK(hipMallocManaged(&wout, njobs * sizeof(unsigned)) == hipSuccess);
+    *wnext = 0;
+    for (unsigned j = 0; j < njobs; ++j) {
+        wflags[j] = (j & 1u) ? (((j + 1u) << 1) | 1u) : ((3u << 1) | 0u);
+        wout[j] = 0xdeadbeefu;
+    }
+    warp_early_continue<<<1, 64>>>(wflags, wnext, wout, njobs);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    for (unsigned j = 0; j < njobs; ++j) {
+        if (j & 1u) {
+            unsigned v = j + 1u;
+            for (unsigned k = 0; k < 4; ++k) v = v * 3u + k;
+            CHECK(wout[j] == v);
+        } else {
+            unsigned expected = 0;
+            for (unsigned l = 0; l < 32; ++l) {
+                unsigned s = l + j;
+                for (unsigned k = 0; k < 3; ++k) s ^= (s << 1) + k;
+                expected += s;
+            }
+            CHECK(wout[j] == expected);
+        }
+    }
+    CHECK(hipFree(wout) == hipSuccess);
+    CHECK(hipFree(wnext) == hipSuccess);
+    CHECK(hipFree(wflags) == hipSuccess);
+
+    int *nin, *nlog, *nout;
+    constexpr int nouter = 6;
+    CHECK(hipMallocManaged(&nin, nouter * 32 * sizeof(int)) == hipSuccess);
+    CHECK(hipMallocManaged(&nlog, nouter * 32 * sizeof(int)) == hipSuccess);
+    CHECK(hipMallocManaged(&nout, nouter * sizeof(int)) == hipSuccess);
+    for (int i = 0; i < nouter * 32; ++i) {
+        nin[i] = (i % 7) - 2;
+        nlog[i] = -999;
+    }
+    for (int i = 0; i < nouter; ++i) nout[i] = -1;
+    nested_conv_live_outer<<<1, 32>>>(nin, nlog, nout, nouter, 4);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    int expect_acc = 0;
+    for (int i = 0; i < nouter; ++i) {
+        int cur[32];
+        for (int l = 0; l < 32; ++l) {
+            int x = nin[i * 32 + l];
+            CHECK(nlog[i * 32 + l] == (x > 0 ? x * 3 : -999));
+            cur[l] = x;
+        }
+        for (int it = 0; it < 4; ++it) {
+            int nxt[32];
+            for (int l = 0; l < 32; ++l) nxt[l] = (cur[l ^ 1] & 15) + 1;
+            for (int l = 0; l < 32; ++l) cur[l] = nxt[l];
+        }
+        expect_acc += cur[0] + i;
+        CHECK(nout[i] == expect_acc);
+    }
+    CHECK(hipFree(nout) == hipSuccess);
+    CHECK(hipFree(nlog) == hipSuccess);
+    CHECK(hipFree(nin) == hipSuccess);
     std::printf("Loops, shuffles, reductions and atomics passed on %s\n", device.name);
 }

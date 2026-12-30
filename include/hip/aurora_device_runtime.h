@@ -19,11 +19,18 @@
 #define __align__(n) __attribute__((aligned(n)))
 #define __forceinline__ inline __attribute__((always_inline))
 
+// Include <cstdlib> and declare device malloc/free before <algorithm>, which
+// may pull Clang's <cuda_wrappers/new> under newer libstdc++ (GCC 15/16).
+#include <cstddef>
+#include <cstdlib>
+#if defined(__HIP_DEVICE_COMPILE__)
+extern "C" __device__ void* malloc(__SIZE_TYPE__) noexcept;
+extern "C" __device__ void free(void*) noexcept;
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -618,6 +625,11 @@ AURORA_DEVICE unsigned __byte_perm(unsigned x, unsigned y, unsigned select) {
         result |= ((word >> (8 * (select & 3))) & 255) << (8 * i);
     }
     return result;
+}
+AURORA_DEVICE unsigned __vcmpeq4(unsigned a, unsigned b) {
+    unsigned x = a ^ b;
+    unsigned z = ((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x;
+    return ((~z & 0x80808080u) >> 7) * 0xffu;
 }
 AURORA_DEVICE int __hadd(int x, int y) { return (x & y) + ((x ^ y) >> 1); }
 AURORA_DEVICE int __rhadd(int x, int y) { return (x | y) - ((x ^ y) >> 1); }
