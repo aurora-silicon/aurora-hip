@@ -105,7 +105,13 @@ hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 blo
 // Bit 31 of the kernel requirements word selects an extended scratch tail.
 // Both the native and v9 bundle formats already preserve that word.
 constexpr uint32_t needsStack = 1u << 31;
-constexpr size_t stackSlabCap = 1536ull << 20;
+// The slab is addressed in 64 bits, but each workgroup stride is 32 bits.
+constexpr size_t maxStackSlab = 4ull << 30;
+constexpr size_t defaultStackSlab(VkDeviceSize localBytes) {
+    return localBytes >= (32ull << 30) ? maxStackSlab : 1536ull << 20;
+}
+uint32_t bufferMemoryType(const VkPhysicalDeviceMemoryProperties& memory, uint32_t allowed,
+                          hipMemoryType type, unsigned allocationFlags);
 struct StackDispatch {
     dim3 tile;
     uint32_t stride{};

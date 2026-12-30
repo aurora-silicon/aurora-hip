@@ -30,6 +30,28 @@
 #include <variant>
 #include <unistd.h>
 
+// Prefer a CPU-cached local mapping when the same heap serves both processors.
+// On discrete GPUs preserve the VRAM (device) and cached GTT (host) preferences.
+uint32_t aurora::bufferMemoryType(const VkPhysicalDeviceMemoryProperties& memory, uint32_t allowed,
+                                  hipMemoryType type, unsigned allocationFlags) {
+    constexpr VkMemoryPropertyFlags coherent =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const auto preferred = type == hipMemoryTypeDevice ? local : cached;
+    const char* legacy = std::getenv("AURORA_HIP_UMA_UNCACHED");
+    const bool preferBoth = !(allocationFlags & (hipHostMallocWriteCombined | hipHostMallocUncached)) &&
+                            !(legacy && !std::strcmp(legacy, "1"));
+    for (auto extra : {local | cached, preferred, 0u}) {
+        if (!preferBoth && extra == (local | cached)) continue;
+        const auto wanted = coherent | extra;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if ((allowed & (1u << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted)
+                return i;
+    }
+    return UINT32_MAX;
+}
+
 struct ihipCtx_t {};
 static ihipCtx_t primaryContext;
 struct ihipStream_t {
@@ -112,9 +134,10 @@ struct Allocation {
 
 struct MemoryPool {
     uint64_t threshold{}, reserved{}, reservedHigh{}, used{}, usedHigh{};
-    size_t limit{};
+    size_t limit{}, inFlight{};
     hipMemAllocationType kind = hipMemAllocationTypePinned;
-    std::multimap<uintptr_t, std::unique_ptr<Allocation>> idle;
+    using Blocks = std::multimap<uintptr_t, std::unique_ptr<Allocation>>;
+    Blocks idle;
 
     // Explicit trim takes a floor. In contrast, synchronization and
     // allocation pressure can drop whole blocks below a target.
@@ -125,11 +148,12 @@ struct MemoryPool {
             it = idle.erase(it);
         }
     }
-    void releaseTo(uint64_t target) {
+    void releaseTo(uint64_t target, Blocks* discard = nullptr) {
         while (!idle.empty() && reserved > target) {
             auto it = std::prev(idle.end());
             reserved -= it->second->reserved;
-            idle.erase(it);
+            if (discard) discard->insert(idle.extract(it));
+            else idle.erase(it);
         }
     }
 };
@@ -448,20 +472,28 @@ unsigned probeDtRoot(const char* root) {
 
 struct Runtime {
     std::mutex mutex;
+    unsigned bufferWorkers{};
+    std::condition_variable buffersIdle;
     VkInstance instance{};
     VkDevice device{};
     VkQueue queue{};
     bool nativeHip{}, wave32{}, wmma{};
     uint32_t wmmaShapes{}; // Native bundle subgroup bits 16..26, see hip_spv_wmma.py.
     uint32_t family{}, timestampBits{}, subgroupSize{}, subgroupOps{}, coopMatrixMask{};
-    size_t totalGlobalMem{};
+    size_t totalGlobalMem{}, defaultSlab{};
+    size_t stackSlabCap() const {
+        const auto target = limits.scratch ? limits.scratch : defaultSlab;
+        return std::min({target, aurora::maxStackSlab, totalGlobalMem / 2,
+                         maxBufferSize ? size_t(maxBufferSize) : SIZE_MAX});
+    }
     VkPhysicalDevice physical{};
     hipUUID uuid{};
     uint32_t coherentHeaps{};
     std::atomic<bool> primaryActive{};
     unsigned flags{}, primaryRefs{};
     std::map<hipCtx_t, unsigned> contextFlags;
-    // The BDA stack is provisioned at launch. Other limits remain query hints.
+    // Stack size is per lane. A nonzero scratch limit overrides the default
+    // slab budget in bytes. Heap and FIFO limits remain query hints.
     struct Limits {
         size_t stack = 65536, heap = 8 << 20, fifo = 1 << 20, scratch = 0;
     } limits;
@@ -550,7 +582,7 @@ struct Runtime {
             sharedScratch = {};
         }
         size_t target = std::max<size_t>(needed, std::max<size_t>(1024 * 1024, prev * 2));
-        if ((maxBufferSize && target > maxBufferSize) || target > aurora::stackSlabCap) target = needed;
+        if (target > stackSlabCap()) target = needed;
         bool limited = false;
         if (auto rc = createBuffer(nullptr, target, hipMemoryTypeDevice, 0, nullptr, limited, false, &sharedScratch))
             return rc;
@@ -756,6 +788,10 @@ struct Runtime {
         }
     }
     ~Runtime() {
+        {
+            std::unique_lock guard(mutex);
+            buffersIdle.wait(guard, [&] { return !bufferWorkers; });
+        }
         if (destructors.worker.joinable()) {
             {
                 std::lock_guard guard(mutex);
@@ -1196,6 +1232,20 @@ struct Runtime {
                 if (subgroupSize > 64 || std::getenv("AURORA_HIP_DISABLE_BALLOT"))
                     subgroupOps &= ~VK_SUBGROUP_FEATURE_BALLOT_BIT;
                 vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+                // totalGlobalMem also counts system RAM on discrete GPUs.
+                VkDeviceSize localBytes = 0;
+                for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+                    const auto& heap = memory.memoryHeaps[i];
+                    if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                        localBytes = std::max(localBytes, heap.size);
+                }
+                defaultSlab = aurora::defaultStackSlab(localBytes);
+                if (const char* env = std::getenv("AURORA_HIP_STACK_SLAB_CAP")) {
+                    size_t bytes{};
+                    const char* end = env + std::strlen(env);
+                    const auto parsed = std::from_chars(env, end, bytes);
+                    if (parsed.ec == std::errc{} && parsed.ptr == end && bytes) defaultSlab = bytes;
+                }
                 // Several types often reference the same physical heap.
                 // Count only heaps that can back our coherent allocations.
                 physical = gpu;
@@ -1215,32 +1265,74 @@ struct Runtime {
         return hipErrorNoDevice;
     }
 
+    // Only standalone allocation APIs can drop the lock. A dispatch, graph
+    // edit or symbol lookup can already hold live references into runtime state.
+    using Guard = std::unique_lock<std::mutex>;
+    struct BufferWork {
+        Runtime& r;
+        Guard* guard;
+        std::unique_ptr<Allocation> buffer;
+        MemoryPool::Blocks discard;
+
+        void unlock() {
+            if (!guard || !guard->owns_lock()) return;
+            ++r.bufferWorkers;
+            guard->unlock();
+        }
+        void lock() {
+            if (!guard || guard->owns_lock()) return;
+            guard->lock();
+            if (!--r.bufferWorkers) r.buffersIdle.notify_all();
+            // Another thread may have recorded a capture while we were away.
+            // This API never owns a capture frontier.
+            r.recording = nullptr;
+            r.capture = nullptr;
+        }
+        ~BufferWork() {
+            if (buffer || !discard.empty()) {
+                unlock();
+                buffer.reset();
+                discard.clear();
+            }
+            lock();
+        }
+    };
+
     // Keep requested bounds separate from Vulkan's rounded allocation size.
     hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags,
-                        MemoryPool* pool = nullptr, bool hostKey = false) {
+                        Guard* guard = nullptr, bool hostKey = false, hipMemPool_t pool = nullptr,
+                        hipStream_t stream = nullptr) {
         // Reject impossible sizes before the driver rounds them up to
         // its allocation granularity (SIZE_MAX wraps to zero on RADV).
         if (bytes > totalGlobalMem || (maxBufferSize && bytes > maxBufferSize) || bytes > SIZE_MAX - 3)
             return hipErrorOutOfMemory;
         bool limited = false;
-        auto rc = createBuffer(ptr, bytes, type, flags, pool, limited, hostKey);
+        auto attempt = [&] {
+            return createBuffer(ptr, bytes, type, flags, pool, limited, hostKey, nullptr, guard, stream);
+        };
+        auto rc = attempt();
         if (rc != hipErrorOutOfMemory || limited) return rc;
-        bool released = false;
-        for (auto& entry : pools) {
-            if (entry.second.idle.empty()) continue;
-            entry.second.releaseTo(0);
-            released = true;
+        {
+            BufferWork pressure{*this, guard};
+            for (auto& entry : pools) entry.second.releaseTo(0, &pressure.discard);
+            if (pressure.discard.empty()) return rc;
         }
-        return released ? createBuffer(ptr, bytes, type, flags, pool, limited, hostKey) : rc;
+        return attempt();
     }
 
     hipError_t createBuffer(void** ptr, size_t bytes, hipMemoryType type, unsigned allocationFlags,
-                            MemoryPool* pool, bool& limited, bool hostKey, aurora::ArgumentRing* ring = nullptr) {
-        auto a = std::make_unique<Allocation>(device);
+                            hipMemPool_t owner, bool& limited, bool hostKey, aurora::ArgumentRing* ring = nullptr,
+                            Guard* guard = nullptr, hipStream_t stream = nullptr) {
+        BufferWork work{*this, guard, std::make_unique<Allocation>(device)};
+        auto& a = work.buffer;
         a->size = bytes;
-        a->id = ++nextAllocation;
         a->type = type;
         a->allocationFlags = allocationFlags;
+        a->owner = owner;
+        const auto* selected = owner ? lookupPool(owner) : nullptr;
+        if (owner && !selected) return hipErrorInvalidValue;
+        const bool bounded = selected && selected->limit;
+        work.unlock();
         VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         // Byte and short kernels access the last partial storage word.
         // Keep allocation and copy bounds at the requested byte size.
@@ -1248,66 +1340,88 @@ struct Runtime {
         bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (hasBda) bc.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if (vkCreateBuffer(device, &bc, nullptr, &a->buffer))
-            return hipErrorOutOfMemory;
+        // Vulkan output parameters are undefined on failure. Only transfer
+        // successfully created objects to the rollback owner.
+        VkBuffer buffer;
+        if (vkCreateBuffer(device, &bc, nullptr, &buffer)) return hipErrorOutOfMemory;
+        a->buffer = buffer;
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, a->buffer, &req);
         if (req.size < bc.size) return hipErrorOutOfMemory;
-        if (pool && pool->limit) {
-            // Charge Vulkan's actual allocation granularity. Exceeding
-            // this pool's limit must never evict another pool's blocks.
-            if (req.size <= pool->limit) pool->releaseTo(pool->limit - req.size);
-            if (req.size > pool->limit - pool->reserved) {
+        if (bounded) {
+            // Reserve the rounded size across the driver call. Pool destruction
+            // is legal meanwhile, so only carry the handle across an unlock.
+            work.lock();
+            auto* pool = lookupPool(owner);
+            if (!pool) return hipErrorInvalidValue;
+            const auto available = pool->limit - pool->inFlight;
+            if (req.size <= available) pool->releaseTo(available - req.size, &work.discard);
+            if (req.size > available - pool->reserved) {
                 limited = true;
                 return hipErrorOutOfMemory;
             }
+            pool->inFlight += req.size;
+            work.unlock();
+            work.discard.clear();
         }
-        constexpr VkMemoryPropertyFlags flags =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        // Host and managed storage prefer CPU-cached memory. Device storage
-        // prefers DEVICE_LOCAL (ReBAR VRAM on discrete GPUs instead of PCIe
-        // GTT), falling back to any coherent host-visible type.
-        const VkMemoryPropertyFlags preferred = type != hipMemoryTypeDevice
-            ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        for (uint32_t n = 0; n < 2 * memory.memoryTypeCount; ++n) {
-            const uint32_t i = n % memory.memoryTypeCount;
-            const auto wanted = n < memory.memoryTypeCount ? flags | preferred : flags;
-            if (!(req.memoryTypeBits & (1u << i)) ||
-                (memory.memoryTypes[i].propertyFlags & wanted) != wanted)
-                continue;
+        const auto rc = mapBuffer(*a, req);
+        work.lock();
+        if (owner) {
+            auto* pool = lookupPool(owner);
+            if (!pool) return hipErrorInvalidValue;
+            if (bounded) pool->inFlight -= req.size;
+            if (!valid(stream)) return hipErrorInvalidResourceHandle;
+            if (auto error = checkUncaptured(stream)) return error;
+        } else if (guard && type == hipMemoryTypeHost) {
+            if (auto error = checkUnsafe()) return error;
+        }
+        if (rc) return rc;
+        if (ring) {
+            // Private dispatch storage never enters the public pointer map.
+            std::shared_ptr<Allocation> storage(std::move(a));
+            *ring = {std::shared_ptr<void>(storage, storage->data), storage->deviceAddress, bytes};
+            return hipSuccess;
+        }
+        const uintptr_t key = type == hipMemoryTypeDevice && hasBda && !hostKey
+                                ? a->deviceAddress : uintptr_t(a->data);
+        if (overlaps(key, bytes)) return hipErrorOutOfMemory;
+        a->key = key;
+        a->id = ++nextAllocation;
+        allocations.try_emplace(key, std::move(a));
+        resetAddresses.erase(key);
+        *ptr = reinterpret_cast<void*>(key);
+        return hipSuccess;
+    }
+
+    hipError_t mapBuffer(Allocation& a, const VkMemoryRequirements& req) const {
+        uint32_t allowed = req.memoryTypeBits;
+        while (allowed) {
+            const auto i = aurora::bufferMemoryType(memory, allowed, a.type, a.allocationFlags);
+            if (i == UINT32_MAX) break;
+            allowed &= ~(1u << i);
             VkMemoryAllocateInfo mc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
             addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
             if (hasBda) mc.pNext = &addressFlags;
             mc.memoryTypeIndex = i;
             mc.allocationSize = req.size;
-            if (vkAllocateMemory(device, &mc, nullptr, &a->memory))
-                continue;
-            if (vkBindBufferMemory(device, a->buffer, a->memory, 0) ||
-                vkMapMemory(device, a->memory, 0, req.size, 0, &a->data))
+            VkDeviceMemory storage;
+            if (vkAllocateMemory(device, &mc, nullptr, &storage)) continue;
+            a.memory = storage;
+            void* mapping;
+            if (vkBindBufferMemory(device, a.buffer, storage, 0) ||
+                vkMapMemory(device, storage, 0, req.size, 0, &mapping))
                 return hipErrorOutOfMemory;
-            a->heap = memory.memoryTypes[i].heapIndex;
-            a->uncached = !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            a->reserved = req.size;
+            a.data = mapping;
+            a.heap = memory.memoryTypes[i].heapIndex;
+            a.uncached = !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            a.reserved = req.size;
             if (hasBda) {
                 VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-                info.buffer = a->buffer;
-                a->deviceAddress = getAddress(device, &info);
-                if (!a->deviceAddress) return hipErrorOutOfMemory;
+                info.buffer = a.buffer;
+                a.deviceAddress = getAddress(device, &info);
+                if (!a.deviceAddress) return hipErrorOutOfMemory;
             }
-            if (ring) {
-                // Private dispatch storage never enters the public pointer map.
-                std::shared_ptr<Allocation> owner(std::move(a));
-                *ring = {std::shared_ptr<void>(owner, owner->data), owner->deviceAddress, bytes};
-                return hipSuccess;
-            }
-            const uintptr_t key = type == hipMemoryTypeDevice && hasBda && !hostKey
-                                    ? a->deviceAddress : uintptr_t(a->data);
-            if (overlaps(key, bytes)) return hipErrorOutOfMemory;
-            a->key = key;
-            allocations.emplace(key, std::move(a));
-            resetAddresses.erase(key);
-            *ptr = reinterpret_cast<void*>(key);
             return hipSuccess;
         }
         return hipErrorOutOfMemory;
@@ -1336,42 +1450,41 @@ struct Runtime {
         return hipSuccess;
     }
 
-    hipError_t allocateAsync(void** ptr, size_t bytes, hipMemPool_t owner, hipStream_t stream) {
+    hipError_t allocateAsync(void** ptr, size_t bytes, hipMemPool_t owner, hipStream_t stream, Guard& guard) {
         if (!valid(stream)) return hipErrorInvalidResourceHandle;
         auto* selected = lookupPool(owner);
         if (!selected) return hipErrorInvalidValue;
-        auto& pool = *selected;
         if (auto rc = checkUncaptured(stream)) return rc;
         if (!bytes) return hipSuccess;
-        if (pool.limit && bytes > pool.limit) return hipErrorOutOfMemory;
+        if (selected->limit && bytes > selected->limit) return hipErrorOutOfMemory;
         if (!pending.empty()) {
             auto rc = aurora::queryThrough(device, pending.rbegin()->first);
             if (rc != hipSuccess && rc != hipErrorNotReady) return rc;
             retireFrees();
         }
-        auto it = pool.idle.find(bytes);
-        if (it != pool.idle.end()) {
+        auto it = selected->idle.find(bytes);
+        if (it != selected->idle.end()) {
             const auto key = it->second->key;
             if (overlaps(key, bytes)) return hipErrorOutOfMemory;
-            auto node = pool.idle.extract(it);
+            auto node = selected->idle.extract(it);
             *ptr = reinterpret_cast<void*>(key);
             node.key() = key;
             node.mapped()->id = ++nextAllocation;
             allocations.insert(std::move(node));
         } else {
-            auto rc = allocate(ptr, bytes, pool.kind == hipMemAllocationTypeManaged ? hipMemoryTypeManaged
-                                                                                    : hipMemoryTypeDevice, 0, &pool);
-            if (rc != hipSuccess) return rc;
+            const auto type = selected->kind == hipMemAllocationTypeManaged
+                                ? hipMemoryTypeManaged : hipMemoryTypeDevice;
+            if (auto rc = allocate(ptr, bytes, type, 0, &guard, false, owner, stream)) return rc;
             auto& a = *allocations.at(reinterpret_cast<uintptr_t>(*ptr));
-            a.owner = owner;
-            pool.reserved += a.reserved;
-            pool.reservedHigh = std::max(pool.reservedHigh, pool.reserved);
+            selected = lookupPool(owner);
+            selected->reserved += a.reserved;
+            selected->reservedHigh = std::max(selected->reservedHigh, selected->reserved);
         }
         // Even without a new submission the allocation is a stream
         // operation. Forward inherited default-stream dependencies.
         depend(stream, tail(stream));
-        pool.used += bytes;
-        pool.usedHigh = std::max(pool.usedHigh, pool.used);
+        selected->used += bytes;
+        selected->usedHigh = std::max(selected->usedHigh, selected->used);
         return hipSuccess;
     }
 
@@ -1456,7 +1569,7 @@ struct ProcessRuntime {
         auto* r = instance;
         if (!r || !r->mutex.try_lock()) return;
         std::lock_guard guard(r->mutex, std::adopt_lock);
-        if (!r->device || !r->allocations.empty() || !r->pending.empty() ||
+        if (!r->device || r->bufferWorkers || !r->allocations.empty() || !r->pending.empty() ||
             !r->streams.empty() || !r->events.empty() || !r->graphs.empty() ||
             !r->executables.empty() || aurora::hasImages() ||
             !r->users.empty() || r->pools.size() != 1 || r->pools.begin()->second.reserved ||
@@ -1483,7 +1596,7 @@ Runtime& runtime() {
     return *ProcessRuntime::instance;
 }
 
-template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION()) {
+template <class F> hipError_t lockedWithGuard(F fn, const char* api = __builtin_FUNCTION()) {
     if (logging.load(std::memory_order_relaxed)) logCall(api);
     // A synchronizing caller can hold the device mutex awaiting this
     // callback. Reject recursive queue access before taking that lock.
@@ -1491,7 +1604,7 @@ template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION(
     auto& r = runtime();
     if (r.status)
         return record(r.status);
-    std::lock_guard guard(r.mutex);
+    std::unique_lock guard(r.mutex);
     if (!r.device) {
         Runtime fresh;
         if (fresh.status) return record(fresh.status);
@@ -1505,7 +1618,7 @@ template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION(
     r.recording = nullptr;
     r.capture = nullptr;
     try {
-        auto result = fn(r);
+        auto result = fn(r, guard);
         if (r.capture && result == hipSuccess) r.publishCapture();
         if (!r.pending.empty()) r.retireFrees();
         if (r.recording && result != hipSuccess && result != hipErrorNotReady)
@@ -1516,6 +1629,9 @@ template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION(
         r.retireGraphMemory();
         return record(hipErrorOutOfMemory);
     }
+}
+template <class F> hipError_t locked(F fn, const char* api = __builtin_FUNCTION()) {
+    return lockedWithGuard([&](Runtime& r, auto&) { return fn(r); }, api);
 }
 } // namespace
 
@@ -1938,17 +2054,17 @@ hipError_t allocate(void** ptr, size_t bytes, hipMemoryType type, unsigned flags
         return record(hipErrorInvalidValue);
     *ptr = nullptr;
     if (!bytes) return hipSuccess;
-    return locked([&](Runtime& r) {
+    return lockedWithGuard([&](Runtime& r, auto& guard) {
         if (type == hipMemoryTypeHost) {
             if (auto rc = r.checkUnsafe()) return rc;
         }
-        return r.allocate(ptr, bytes, type, flags);
+        return r.allocate(ptr, bytes, type, flags, &guard);
     });
 }
 hipError_t release(void* ptr, bool host, bool vmm = false) {
     if (!ptr)
         return hipSuccess;
-    return locked([&](Runtime& r) {
+    return lockedWithGuard([&](Runtime& r, auto& guard) {
         auto it = r.allocations.find(reinterpret_cast<uintptr_t>(ptr));
         if (it == r.allocations.end() || it->second->staging)
             return host || r.resetAddresses.count(uintptr_t(ptr)) ? hipErrorInvalidValue
@@ -1971,6 +2087,7 @@ hipError_t release(void* ptr, bool host, bool vmm = false) {
             pool->reserved -= it->second->reserved;
             pool->used -= it->second->size;
         }
+        Runtime::BufferWork work{r, &guard, std::move(it->second)};
         r.allocations.erase(it);
         return hipSuccess;
     });
@@ -1978,8 +2095,8 @@ hipError_t release(void* ptr, bool host, bool vmm = false) {
 } // namespace
 hipError_t aurora::allocateVmm(void** ptr, size_t bytes) {
     // A reservation can gain host access after creation via hipMemSetAccess.
-    return locked([&](Runtime& r) {
-        return r.allocate(ptr, bytes, hipMemoryTypeDevice, 0, nullptr, true);
+    return lockedWithGuard([&](Runtime& r, auto& guard) {
+        return r.allocate(ptr, bytes, hipMemoryTypeDevice, 0, &guard, true);
     });
 }
 hipError_t hipMalloc(void** ptr, size_t bytes) {
@@ -2163,12 +2280,16 @@ hipError_t hipMemPoolTrimTo(hipMemPool_t pool, size_t minimum) {
 hipError_t hipMallocFromPoolAsync(void** ptr, size_t bytes, hipMemPool_t pool, hipStream_t stream) {
     if (!ptr) return record(hipErrorInvalidValue);
     *ptr = nullptr;
-    return locked([&](Runtime& r) { return r.allocateAsync(ptr, bytes, pool, stream); });
+    return lockedWithGuard([&](Runtime& r, auto& guard) {
+        return r.allocateAsync(ptr, bytes, pool, stream, guard);
+    });
 }
 hipError_t hipMallocAsync(void** ptr, size_t bytes, hipStream_t stream) {
     if (!ptr) return record(hipErrorInvalidValue);
     *ptr = nullptr;
-    return locked([&](Runtime& r) { return r.allocateAsync(ptr, bytes, r.currentPool, stream); });
+    return lockedWithGuard([&](Runtime& r, auto& guard) {
+        return r.allocateAsync(ptr, bytes, r.currentPool, stream, guard);
+    });
 }
 hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
     return locked([&](Runtime& r) {
@@ -2629,6 +2750,8 @@ void copyRow(void* dst, const void* src, size_t bytes, const Allocation* source)
     const auto d = reinterpret_cast<uintptr_t>(dst), from = reinterpret_cast<uintptr_t>(src);
     if (source && source->uncached && streaming && bytes >= 64 && (d + bytes <= from || from + bytes <= d))
         return streamRow(static_cast<char*>(dst), static_cast<const char*>(src), bytes);
+#else
+    (void)source;
 #endif
     std::memmove(dst, src, bytes);
 }
@@ -2954,6 +3077,8 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
             if (!e) r.mark(nullptr);
             return e;
         }
+        // A device pointer can be written indirectly from any stream. The
+        // coherent mapping needs only producer completion, no staging copy.
         if (auto e = aurora::synchronize(r.device))
             return e;
         for (size_t row = 0; row < height; ++row)
@@ -3755,9 +3880,7 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
         perWgScratch = (raw + 15) & ~size_t(15);
         if (needsStack) {
             if (activeArgBytes < sizeof(aurora::StackArguments)) return hipErrorInvalidValue;
-            size_t cap = r.totalGlobalMem / 2;
-            if (r.maxBufferSize) cap = std::min<size_t>(cap, r.maxBufferSize);
-            if (auto rc = aurora::planStack(grid, block, r.limits.stack, cap, stack,
+            if (auto rc = aurora::planStack(grid, block, r.limits.stack, r.stackSlabCap(), stack,
                                              perWgScratch, totalScratch)) return rc;
             if (activeIndirect && stack.count > SIZE_MAX / aurora::argumentStride(activeArgBytes))
                 return hipErrorOutOfMemory;
@@ -4709,17 +4832,21 @@ hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
     if (!ms)
         return record(hipErrorInvalidValue);
     return locked([&](Runtime& r) {
-        if (!r.events.count(start) || !r.events.count(stop) || !r.events.at(start)->timed ||
-            !r.events.at(stop)->timed)
+        auto first = r.events.find(start), last = r.events.find(stop);
+        if (first == r.events.end() || last == r.events.end() ||
+            !first->second->timed || !last->second->timed)
             return hipErrorInvalidResourceHandle;
         // Two completed events may still have a queued timestamp.
-        auto& a = *r.events.at(start);
-        auto& b = *r.events.at(stop);
+        auto& a = *first->second;
+        auto& b = *last->second;
         if (a.timestamp && b.timestamp && std::max(a.marker, b.marker) <= aurora::completed()) {
-            if (auto rc = r.waitThrough(std::max(aurora::timestampSerial(a.timestamp),
-                                                 aurora::timestampSerial(b.timestamp)))) return rc;
+            const auto through = std::max(aurora::timestampSerial(a.timestamp),
+                                          aurora::timestampSerial(b.timestamp));
+            if (through > aurora::completed()) {
+                if (auto rc = r.waitThrough(through)) return rc;
+            }
         }
-        return aurora::elapsed(ms, r.events.at(start)->timestamp, r.events.at(stop)->timestamp,
+        return aurora::elapsed(ms, a.timestamp, b.timestamp,
                                r.props.limits.timestampPeriod, r.timestampBits);
     });
 }

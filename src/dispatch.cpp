@@ -602,31 +602,27 @@ hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t
 // Emit an intra-batch device dependency barrier before appending a new command
 // after an earlier command in the same command buffer.
 void emitIntraBarrier(Batch& batch) {
-    if (!batch.ops)
+    if (!batch.ops || (!batch.lastWasTimestamp && !batch.pendingWrites))
         return;
-    if (batch.lastWasTimestamp) {
-        // Keep subsequent kernels and copies from starting before the timestamp.
-        vkCmdPipelineBarrier(batch.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 0, nullptr);
-    } else if (batch.pendingWrites) {
-        // One graph level can contain both transfers and compute. Include
-        // every stage since the last barrier, including readers for WAR.
-        VkPipelineStageFlags srcStage = 0;
-        if (batch.pendingWrites & VK_ACCESS_SHADER_WRITE_BIT)
-            srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        if (batch.pendingWrites & VK_ACCESS_TRANSFER_WRITE_BIT)
-            srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-        VkMemoryBarrier barrier{};
-        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask = batch.pendingWrites;
-        batch.pendingWrites = 0;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(batch.cmd, srcStage,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &barrier, 0, nullptr, 0, nullptr);
-    }
+    // Keep subsequent kernels and copies from starting before a preceding
+    // timestamp, and never skip flushing pending shader/transfer writes when
+    // a timestamp also intervened.
+    VkPipelineStageFlags srcStage =
+        batch.lastWasTimestamp ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0;
+    if (batch.pendingWrites & VK_ACCESS_SHADER_WRITE_BIT)
+        srcStage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (batch.pendingWrites & VK_ACCESS_TRANSFER_WRITE_BIT)
+        srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = batch.pendingWrites;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    const uint32_t count = batch.pendingWrites ? 1u : 0u;
+    batch.pendingWrites = 0;
+    vkCmdPipelineBarrier(batch.cmd, srcStage,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, count, count ? &barrier : nullptr, 0, nullptr, 0, nullptr);
 }
 
 void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
@@ -779,15 +775,20 @@ void clearPipelines(VkDevice device) {
 
 hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
                            std::shared_ptr<Timestamp>& out) try {
-    auto sample = std::make_shared<Timestamp>(device);
-    VkQueryPoolCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    info.queryCount = 1;
-    const auto status = vkCreateQueryPool(device, &info, nullptr, &sample->pool);
-    if (status != VK_SUCCESS) {
-        sample->pool = VK_NULL_HANDLE;
-        return result(status);
+    // Once the previous batch has retired, the event can reset its own slot.
+    // A re-record while in flight still needs an independent query.
+    auto sample = out && out.use_count() == 1 && out->serial <= completed()
+                    ? out : std::make_shared<Timestamp>(device);
+    if (!sample->pool) {
+        VkQueryPoolCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = 1;
+        const auto status = vkCreateQueryPool(device, &info, nullptr, &sample->pool);
+        if (status != VK_SUCCESS) {
+            sample->pool = VK_NULL_HANDLE;
+            return result(status);
+        }
     }
 
     if (auto rc = acquireOpen(device, queue, family, 0))
@@ -1047,13 +1048,18 @@ hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 blo
 // progress never depends on a different wave releasing an atomic slot.
 hipError_t planStack(dim3 grid, dim3 block, size_t limit, size_t cap,
                      StackDispatch& plan, size_t& groupStride, size_t& bytes) {
-    cap = std::min(cap, stackSlabCap);
+    cap = std::min(cap, maxStackSlab);
     groupStride = (groupStride + 255) & ~size_t(255);
-    if (!limit || groupStride > cap || limit > cap) return hipErrorOutOfMemory;
+    // Individual lane stacks stay under 2 GiB (matching hip_clang_spv's
+    // i32 stack-offset checks) while the aggregate slab may span up to 4 GiB.
+    constexpr size_t maxLaneStack = (size_t(1) << 31) - 256u;
+    if (!limit || groupStride > cap || limit > cap || limit > maxLaneStack)
+        return hipErrorOutOfMemory;
     plan.stride = (limit + 255) & ~size_t(255);
     const size_t threads = size_t(block.x) * block.y * block.z;
     if (threads > (cap - groupStride) / plan.stride) return hipErrorOutOfMemory;
     groupStride += threads * plan.stride;
+    if (groupStride > UINT32_MAX) return hipErrorOutOfMemory;
     size_t groups = cap / groupStride;
     auto tile = [&](uint32_t n) {
         const auto width = std::min<size_t>(n, groups);
