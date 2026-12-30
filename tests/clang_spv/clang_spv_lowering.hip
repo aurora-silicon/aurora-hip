@@ -180,6 +180,43 @@ __global__ void fences(int* data, int* out) {
     asm volatile("v_nop" ::: "memory");
     out[i] = data[i] + 1;
 }
+
+// Regression: cross-workgroup BDA publication with pre-warmed L0/L1 cache lines.
+// Without Vulkan memory model MakeAvailable/MakeVisible barriers on __threadfence(),
+// consumers on other CUs can read stale zero-initialized lines cached before publication.
+struct PublishRec {
+    unsigned kind;
+    unsigned base;
+    unsigned size;
+    unsigned pad;
+};
+
+__global__ void bdaFencePublish(PublishRec* recs, unsigned* heads, unsigned* cnt, unsigned* bad) {
+    if (threadIdx.x != 0u) return;
+    unsigned sum = 0u;
+    for (unsigned i = 1u; i < 64u; ++i) sum += recs[i].pad;
+    if (sum == 0xdeadbeefu) *bad = 999u;
+    for (unsigned iter = 0u; iter < 32u; ++iter) {
+        unsigned cached = __atomic_load_n(&heads[iter], __ATOMIC_RELAXED);
+        if (cached != 0xffffffffu) {
+            __threadfence();
+            if (recs[cached].kind != 13u || recs[cached].base != iter || recs[cached].size != 8u)
+                atomicAdd(bad, 1u);
+            continue;
+        }
+        unsigned id = atomicAdd(cnt, 1u);
+        recs[id].kind = 13u;
+        recs[id].base = iter;
+        recs[id].size = 8u;
+        __threadfence();
+        unsigned prev = atomicCAS(&heads[iter], 0xffffffffu, id);
+        if (prev != 0xffffffffu) {
+            __threadfence();
+            if (recs[prev].kind != 13u || recs[prev].base != iter || recs[prev].size != 8u)
+                atomicAdd(bad, 1u);
+        }
+    }
+}
 __global__ void lanes(unsigned* lo, unsigned* hi, unsigned* lane) {
     int i = threadIdx.x;
     lo[i] = __mbcnt_lo(0xffffffffu, 0);
@@ -351,6 +388,26 @@ int main() {
     delay<<<1, 1>>>(100000000);
     OK(hipDeviceSynchronize());
     CHECK(std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(1));
+    PublishRec* recs;
+    unsigned *pubHeads, *pubCnt, *pubBad;
+    constexpr size_t pubCap = 4112;
+    OK(hipMallocManaged(&recs, pubCap * sizeof(PublishRec)));
+    OK(hipMallocManaged(&pubHeads, 32 * sizeof(unsigned)));
+    OK(hipMallocManaged(&pubCnt, sizeof(unsigned)));
+    OK(hipMallocManaged(&pubBad, sizeof(unsigned)));
+    for (int pass = 0; pass < 8; ++pass) {
+        std::memset(recs, 0, pubCap * sizeof(PublishRec));
+        for (int i = 0; i < 32; ++i) pubHeads[i] = 0xffffffffu;
+        *pubCnt = 1u;
+        *pubBad = 0u;
+        bdaFencePublish<<<128, 32>>>(recs, pubHeads, pubCnt, pubBad);
+        OK(hipDeviceSynchronize());
+        CHECK(*pubBad == 0u);
+    }
+    OK(hipFree(pubBad));
+    OK(hipFree(pubCnt));
+    OK(hipFree(pubHeads));
+    OK(hipFree(recs));
     std::puts("lowering: ok");
     return 0;
 }
