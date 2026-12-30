@@ -624,6 +624,8 @@ class Shader:
         self.wide_globals = set()
         self.counter = False
         self.wmma = None
+        self.use_vmm = False
+        self.vmm_sync = False
         self.device_scope = 1
         self.min_warp = 0
         self.subgroup_ops = 0
@@ -1678,18 +1680,31 @@ class Shader:
             arg = self.value(args[1])
             encode = self.half_bits if ty == 'half' else lambda x: x
             decode = self.to_half if ty == 'half' else lambda x: x
+            phys_vmm = self.vmm_sync and address.space == PHYSICAL[0]
             if opcode == 57:
                 op = llvm.GetAtomicRMWBinOp(v)
-                semantics = self.semantics(llvm.GetOrdering(v), address.space)
-                return decode(self.narrow_atomic(
+                ord_v = llvm.GetOrdering(v)
+                if phys_vmm and ord_v in (5, 6, 7):
+                    self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x2044)}')
+                semantics = self.semantics(ord_v, address.space)
+                res = decode(self.narrow_atomic(
                     address, ty, lambda old: encode(self.narrow_compute(op, ty, decode(old), arg)),
                     semantics))
+                if phys_vmm and ord_v in (4, 6, 7):
+                    self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x4042)}')
+                return res
+            ord_s = llvm.GetCmpXchgSuccessOrdering(v)
+            ord_f = llvm.GetCmpXchgFailureOrdering(v)
+            if phys_vmm and ord_s in (5, 6, 7):
+                self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x2044)}')
             expected, desired = encode(arg), encode(self.value(args[2]))
             # A mismatch writes the observed word back, so it needs no exit.
             old = self.narrow_atomic(
                 address, ty, lambda old: self.op(
                     'Select', self.op('IEqual', old, expected, ty='%bool'), desired, old),
-                self.semantics(llvm.GetCmpXchgSuccessOrdering(v), address.space))
+                self.semantics(ord_s, address.space))
+            if phys_vmm and (ord_s in (4, 6, 7) or ord_f in (4, 6, 7)):
+                self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x4042)}')
             return decode(old), self.op('IEqual', old, expected, ty='%bool')
         wide = ty in ('i64', 'double')
         if (not isinstance(address, Address) or ty not in ('i32', 'i64', 'float', 'double')
@@ -1706,25 +1721,47 @@ class Shader:
             return x if ty == 'i32' else self.op('Bitcast', x, ty=TYPES[ty])
 
         arg = self.value(args[1])
+        phys_vmm = self.vmm_sync and address.space == PHYSICAL[0]
         if opcode == 57 and llvm.GetAtomicRMWBinOp(v) == 4:
-            semantics = self.semantics(llvm.GetOrdering(v), address.space)
-            return decode(self.atomic_retry(ptr, scope, 4, encode(arg), wide=wide, semantics=semantics))
+            ord_v = llvm.GetOrdering(v)
+            if phys_vmm and ord_v in (5, 6, 7):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x2044)}')
+            semantics = self.semantics(ord_v, address.space)
+            res = decode(self.atomic_retry(ptr, scope, 4, encode(arg), wide=wide, semantics=semantics))
+            if phys_vmm and ord_v in (4, 6, 7):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042)}')
+            return res
         if opcode == 56:  # cmpxchg returns {previous, exchanged}.
-            success = self.semantics(llvm.GetCmpXchgSuccessOrdering(v), address.space)
-            failure = self.semantics(llvm.GetCmpXchgFailureOrdering(v), address.space, 'load')
+            ord_s = llvm.GetCmpXchgSuccessOrdering(v)
+            ord_f = llvm.GetCmpXchgFailureOrdering(v)
+            if phys_vmm and ord_s in (5, 6, 7):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x2044)}')
+            success = self.semantics(ord_s, address.space)
+            failure = self.semantics(ord_f, address.space, 'load')
             expected = encode(arg)
             old = self.op('AtomicCompareExchange', ptr, scope, success, failure,
                           encode(self.value(args[2])), expected, ty=bits)
+            if phys_vmm and (ord_s in (4, 6, 7) or ord_f in (4, 6, 7)):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042)}')
             return decode(old), self.op('IEqual', old, expected, ty='%bool')
         op = llvm.GetAtomicRMWBinOp(v)
-        semantics = self.semantics(llvm.GetOrdering(v), address.space)
+        ord_v = llvm.GetOrdering(v)
+        if phys_vmm and ord_v in (5, 6, 7):
+            self.body.append(f'OpMemoryBarrier {scope} {self.const(0x2044)}')
+        semantics = self.semantics(ord_v, address.space)
         if op in (11, 12, 13, 14) or (op in (15, 16) and not wide):
-            return self.atomic_retry(ptr, scope, op, arg, wide=wide, semantics=semantics)
+            res = self.atomic_retry(ptr, scope, op, arg, wide=wide, semantics=semantics)
+            if phys_vmm and ord_v in (4, 6, 7):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042)}')
+            return res
         operations = {0: 'Exchange', 1: 'IAdd', 2: 'ISub', 3: 'And', 5: 'Or', 6: 'Xor',
                       7: 'SMax', 8: 'SMin', 9: 'UMax', 10: 'UMin'}
         if op not in operations:
             raise ValueError('unsupported atomicrmw')
-        return decode(self.op('Atomic' + operations[op], ptr, scope, semantics, encode(arg), ty=bits))
+        res = decode(self.op('Atomic' + operations[op], ptr, scope, semantics, encode(arg), ty=bits))
+        if phys_vmm and ord_v in (4, 6, 7):
+            self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042)}')
+        return res
 
     # Clang uses i16 for plain __half copies. Bitcast via a pair to keep
     # payload bits intact without requiring the optional shaderInt16 feature.
@@ -1809,6 +1846,8 @@ class Shader:
             index = self.op('ShiftRightLogical', address.offset, self.const(3 if count == 2 else 4))
             ptr = self.op('AccessChain', address.base, index, ty=f'%wg_v{count}')
             elem = '%u'
+            ops = (['Volatile'] if volatile else []) + (['NonPrivatePointer'] if self.use_vmm else [])
+            flags = '|'.join(ops)
         else:
             ty = {('%u', 2): '%wide', ('%u', 4): '%mask',
                   ('%f', 2): '%fpair', ('%h', 2): '%hh'}.get((elem, count))
@@ -1816,7 +1855,8 @@ class Shader:
                 ty = f'%vec{count}_{elem[1:]}'
                 self.vector_types[ty] = elem, count
             ptr = self.physical_pointer(address.offset, ty)
-            flags = ('Volatile|' if volatile else '') + f'Aligned {align}'
+            npp = '|NonPrivatePointer' if self.use_vmm else ''
+            flags = ('Volatile|' if volatile else '') + f'Aligned{npp} {align}'
         reg = TYPES[kind]
         convert = 'UConvert' if elem in ('%byte', '%short') else 'Bitcast'
         if data is None:
@@ -1995,7 +2035,8 @@ class Shader:
         self.needs_half |= element == '%h'
         self.needs_double |= element == '%d'
         ptr = self.physical_pointer(address.offset, element)
-        flags = ('Volatile|' if volatile else '') + f'Aligned {align}'
+        npp = '|NonPrivatePointer' if self.use_vmm else ''
+        flags = ('Volatile|' if volatile else '') + f'Aligned{npp} {align}'
         if data is None:
             value = self.op('Load', ptr, flags, ty=element)
             if ty in ('i8', 'i16'):
@@ -2030,10 +2071,14 @@ class Shader:
                 if data is None:
                     aligned = self.op('BitwiseAnd', address.offset, self.const64(-4), ty='%ulong')
                     word = self.op('AtomicLoad', self.physical_pointer(aligned, '%u'), self.const(self.device_scope), semantics)
+                    if self.vmm_sync and ordering in (4, 6, 7):
+                        self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x4042)}')
                     shift = self.op('BitwiseAnd', self.op('UConvert', address.offset), self.const(3))
                     bits = self.op('BitFieldUExtract', word, self.op('IMul', shift, self.const(8)),
                                    self.const(8 if ty == 'i8' else 16))
                     return self.to_half(bits) if ty == 'half' else bits
+                if self.vmm_sync and ordering in (5, 6, 7):
+                    self.body.append(f'OpMemoryBarrier {self.const(self.device_scope)} {self.const(0x2044)}')
                 bits = self.half_bits(data) if ty == 'half' else data
                 self.narrow_atomic(address, ty, lambda old: bits, semantics)
                 return
@@ -2048,18 +2093,28 @@ class Shader:
             order = self.semantics(ordering, address.space,
                                    'load' if data is None else 'store')
             bits = '%ulong' if wide else '%u'
+            phys_vmm = self.vmm_sync and address.space == PHYSICAL[0]
             if data is None:
                 result = self.op('AtomicLoad', ptr, scope, order, ty=bits)
+                if phys_vmm and ordering in (4, 6, 7):
+                    self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042)}')
                 return result if ty == 'i32' else self.op('Bitcast', result, ty=TYPES[ty])
+            if phys_vmm and ordering in (5, 6, 7):
+                self.body.append(f'OpMemoryBarrier {scope} {self.const(0x2044)}')
             val = data if ty == 'i32' else self.op('Bitcast', data, ty=bits)
             self.body.append(f'OpAtomicStore {ptr} {scope} {order} {val}')
             return
+        mem_ops = list(volatile)
+        if self.use_vmm and address.space in ('Workgroup', 'StorageBuffer'):
+            mem_ops.append('NonPrivatePointer')
+        mem_flags = ['|'.join(mem_ops)] if mem_ops else []
+        mem_suffix = ' ' + mem_flags[0] if mem_flags else ''
         if address.base in self.wide_shared:
             p = self.atomic_pointer(address, True)
             if wide:
                 if data is None:
-                    return self.op('Bitcast', self.op('Load', p, *volatile, ty='%ulong'), ty=TYPES[ty])
-                self.body.append(f'OpStore {p} {self.op("Bitcast", data, ty="%ulong")}{suffix}')
+                    return self.op('Bitcast', self.op('Load', p, *mem_flags, ty='%ulong'), ty=TYPES[ty])
+                self.body.append(f'OpStore {p} {self.op("Bitcast", data, ty="%ulong")}{mem_suffix}')
                 return
             shift = self.op('IMul', self.op('BitwiseAnd', address.offset, self.const(7)), self.const(8))
             width = self.const(8 if ty == 'i8' else 16 if ty in ('i16', 'half') else 32)
@@ -2081,21 +2136,21 @@ class Shader:
             index = self.op('ShiftRightLogical', address.offset, self.const(1))
             p = self.op('AccessChain', address.base, self.const(0), index, ty='%halfPtr')
             if data is None:
-                value = self.op('Load', p, *volatile, ty='%h')
+                value = self.op('Load', p, *mem_flags, ty='%h')
                 return self.half_bits(value) if ty == 'i16' else value
             value = self.to_half(data) if ty == 'i16' else data
-            self.body.append(f'OpStore {p} {value}{suffix}')
+            self.body.append(f'OpStore {p} {value}{mem_suffix}')
             return
         p = self.word_pointer(address)
         if wide:
             q = self.word_pointer(address, 1)
             if data is None:
-                pair = self.pair(self.op('Load', p, *volatile), self.op('Load', q, *volatile))
+                pair = self.pair(self.op('Load', p, *mem_flags), self.op('Load', q, *mem_flags))
                 return self.op('Bitcast', pair, ty='%d') if ty == 'double' else pair
             if ty == 'double':
                 data = self.op('Bitcast', data, ty='%wide')
-            self.body.append(f'OpStore {p} {self.extract(data, 0)}{suffix}')
-            self.body.append(f'OpStore {q} {self.extract(data, 1)}{suffix}')
+            self.body.append(f'OpStore {p} {self.extract(data, 0)}{mem_suffix}')
+            self.body.append(f'OpStore {q} {self.extract(data, 1)}{mem_suffix}')
         elif ty in ('i8', 'i16', 'half'):
             shift = self.op('BitwiseAnd', address.offset, self.const(3))
             shift = self.op('IMul', shift, self.const(8))
@@ -2110,7 +2165,7 @@ class Shader:
                     self.body.extend([f'OpSelectionMerge {merge} None',
                                       f'OpBranchConditional %singleThread {st_lbl} {mt_lbl}'])
                     self.label(st_lbl)
-                    w_st = self.op('Load', p)
+                    w_st = self.op('Load', p, *mem_flags)
                     self.body.append(f'OpBranch {merge}')
                     self.label(mt_lbl)
                     w_mt = self.op('AtomicLoad', p, scope, narrow)
@@ -2119,7 +2174,7 @@ class Shader:
                     word = self.op('Phi', w_st, st_lbl, w_mt, mt_lbl)
                 else:
                     word = (self.op('AtomicLoad', p, scope, narrow) if shared
-                            else self.op('Load', p))
+                            else self.op('Load', p, *mem_flags))
                 bits = self.op('BitFieldUExtract', word, shift, width)
                 return self.to_half(bits) if ty == 'half' else bits
             bits = self.half_bits(data) if ty == 'half' else data
@@ -2131,8 +2186,8 @@ class Shader:
                     self.body.extend([f'OpSelectionMerge {merge} None',
                                       f'OpBranchConditional %singleThread {st_lbl} {mt_lbl}'])
                     self.label(st_lbl)
-                    word = self.op('BitFieldInsert', self.op('Load', p), bits, shift, width)
-                    self.body.extend([f'OpStore {p} {word}', f'OpBranch {merge}'])
+                    word = self.op('BitFieldInsert', self.op('Load', p, *mem_flags), bits, shift, width)
+                    self.body.extend([f'OpStore {p} {word}{mem_suffix}', f'OpBranch {merge}'])
                     self.label(mt_lbl)
                     self.atomic_retry(p, scope, None, bits, (shift, width), semantics=narrow)
                     self.body.append(f'OpBranch {merge}')
@@ -2146,10 +2201,10 @@ class Shader:
                 raise ValueError('store to read-only memory')
         elif ty in ('float', 'i32', 'packed'):
             if data is None:
-                word = self.op('Load', p, *volatile)
+                word = self.op('Load', p, *mem_flags)
                 return self.op('Bitcast', word, ty='%f') if ty == 'float' else word
             word = self.op('Bitcast', data) if ty == 'float' else data
-            self.body.append(f'OpStore {p} {word}{suffix}')
+            self.body.append(f'OpStore {p} {word}{mem_suffix}')
         else:
             raise ValueError(f'unsupported memory operation on {ty}')
 
@@ -2322,19 +2377,21 @@ class Shader:
             self.reduction = self.allocation('Workgroup', 1)
         p = self.word_pointer(self.reduction)
         scope, relaxed = self.const(2), self.const(0)
-        barrier = f'OpControlBarrier {scope} {scope} {self.const(0x148)}'
+        barrier = f'OpControlBarrier {scope} {scope} {self.const(0x6148 if self.vmm_sync else 0x148)}'
+        npp = ['NonPrivatePointer'] if self.use_vmm else []
+        npp_suffix = ' NonPrivatePointer' if self.use_vmm else ''
         first = self.op('IEqual', self.op('Load', '%localIndex'), relaxed, ty='%bool')
         init, merge = self.fresh(), self.fresh()
         self.body.extend([f'OpSelectionMerge {merge} None',
                           f'OpBranchConditional {first} {init} {merge}'])
         self.label(init)
         identity = self.const(-1 if operation == 'And' else 0)
-        self.body.extend([f'OpStore {p} {identity}', f'OpBranch {merge}'])
+        self.body.extend([f'OpStore {p} {identity}{npp_suffix}', f'OpBranch {merge}'])
         self.label(merge)
         self.body.append(barrier)
         self.op('Atomic' + operation, p, scope, relaxed, value)
         self.body.append(barrier)
-        result = self.op('Load', p)
+        result = self.op('Load', p, *npp)
         self.body.append(barrier)
         return result
 
@@ -2435,15 +2492,14 @@ class Shader:
                     ptr = self.atomic_pointer(addr, False)
                     scope = self.const(self.device_scope)
                     order = self.semantics(4 if load else 5, addr.space)
-                    # GLSL450 SPIR-V ignores Acquire/Release semantics on OpAtomicLoad/
-                    # OpAtomicStore for non-atomic PhysicalStorageBuffer accesses; emit
-                    # an explicit Device memory barrier so weakly-ordered GPUs (AGX)
-                    # flush prior stores before release and invalidate L1 after acquire.
+                    # Emit an explicit QueueFamily/Device memory barrier so weakly-ordered
+                    # GPUs (RADV GFX11 / AGX) flush prior non-atomic BDA stores before
+                    # release and invalidate L0/L1 after acquire.
                     if load:
                         res = self.op('AtomicLoad', ptr, scope, order)
-                        self.body.append(f'OpMemoryBarrier {scope} {self.const(0x42)}')
+                        self.body.append(f'OpMemoryBarrier {scope} {self.const(0x4042 if self.vmm_sync else 0x42)}')
                         return res
-                    self.body.append(f'OpMemoryBarrier {scope} {self.const(0x44)}')
+                    self.body.append(f'OpMemoryBarrier {scope} {self.const(0x2044 if self.vmm_sync else 0x44)}')
                     self.body.append(f'OpAtomicStore {ptr} {scope} {order} {self.value(args[1])}')
                     return
         if text.strip() == b'v_dot2_f32_f16 $0, $1, $2, $0' and kind(v) == 'float':
@@ -2576,11 +2632,12 @@ class Shader:
             return self.stack_size
         if name == 'llvm.amdgcn.wave.barrier':
             self.subgroup_ops |= 1
-            self.body.append(f'OpControlBarrier {self.const(3)} {self.const(3)} {self.const(0x148)}')
+            self.body.append(f'OpControlBarrier {self.const(3)} {self.const(3)} {self.const(0x6148 if self.vmm_sync else 0x148)}')
             return
         if name == 'llvm.amdgcn.s.barrier':
             # AcquireRelease | WorkgroupMemory | UniformMemory, Workgroup scope.
-            self.body.append(f'OpControlBarrier {self.const(2)} {self.const(2)} {self.const(0x148)}')
+            # Under Vulkan memory model, make non-private BDA accesses available/visible too.
+            self.body.append(f'OpControlBarrier {self.const(2)} {self.const(2)} {self.const(0x6148 if self.vmm_sync else 0x148)}')
             return
         for intrinsic, var in [('workitem', '%localId'), ('workgroup', '%groupId')]:
             if name in [f'llvm.amdgcn.{intrinsic}.id.{axis}' for axis in 'xyz']:
@@ -3004,7 +3061,15 @@ class Shader:
                     llvm.GetValueName(llvm.GetCalledValue(adjacent)) == b'llvm.amdgcn.s.barrier'):
                 return
         # UniformMemory | WorkgroupMemory, covering both HIP address spaces.
-        self.body.append(f'OpMemoryBarrier {self.const(scopes[name])} {self.const(order | 0x140)}')
+        # Under Vulkan memory model, include MakeAvailable/MakeVisible so non-private
+        # PhysicalStorageBuffer loads/stores synchronize across workgroups.
+        av = 0
+        if self.vmm_sync:
+            if order in (4, 8):
+                av |= 0x2000  # MakeAvailable
+            if order in (2, 8):
+                av |= 0x4000  # MakeVisible
+        self.body.append(f'OpMemoryBarrier {self.const(scopes[name])} {self.const(order | 0x140 | av)}')
 
     def compare_pointers(self, pred, a, b):
         cmp = ('IEqual', 'INotEqual', 'UGreaterThan', 'UGreaterThanEqual',
@@ -3817,17 +3882,18 @@ class Shader:
         self.label(overflow)
         self.body.append('OpReturn')
         self.label(ok)
+        npp = '|NonPrivatePointer' if self.use_vmm else ''
         for v, (_, data) in self.stack_objects.items():
             base = self.advance(self.stack_base, offsets[v])
             self.values[v] = base
             if data:
                 for i, (word,) in enumerate(struct.iter_unpack('<I', data + bytes(-len(data) % 4))):
                     ptr = self.physical_pointer(self.advance(base, 4 * i).offset, '%u')
-                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned 4')
+                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned{npp} 4')
         for v, entries in self.stack_tables.items():
             for i, item in enumerate(entries):
                 ptr = self.physical_pointer(self.advance(self.values[v], 8 * i).offset, '%ulong')
-                self.body.append(f'OpStore {ptr} {self.value(item).offset} Aligned 8')
+                self.body.append(f'OpStore {ptr} {self.value(item).offset} Aligned{npp} 8')
         self.stack_base = self.advance(self.stack_base, size)
         self.stack_size = self.op('ISub', self.stack_size, self.const(size))
 
@@ -3869,11 +3935,13 @@ class Shader:
         else:
             base = Address('PushConstant', '%pc', self.const(0))
 
+        npp = '|NonPrivatePointer' if self.use_vmm else ''
+
         def address_at(offset):
             if indirect:
                 bits = self.op('IAdd', base.offset, self.const64(offset), ty='%ulong')
                 ptr = self.physical_pointer(bits, '%ulong')
-                value = self.op('Load', ptr, 'Aligned 8', ty='%ulong')
+                value = self.op('Load', ptr, f'Aligned{npp} 8', ty='%ulong')
             else:
                 slot = offset // 4
                 bits = self.pair(self.push_word(slot), self.push_word(slot + 1))
@@ -3884,7 +3952,7 @@ class Shader:
             if indirect:
                 bits = self.op('IAdd', base.offset, self.const64(offset), ty='%ulong')
                 ptr = self.physical_pointer(bits, '%u')
-                return self.op('Load', ptr, 'Aligned 4', ty='%u')
+                return self.op('Load', ptr, f'Aligned{npp} 4', ty='%u')
             return self.push_word(offset // 4)
 
         for i, arg in enumerate(args):
@@ -4577,6 +4645,7 @@ class Shader:
                 for block in self.cfg.instructions.values() for v in block):
             from hip_spv_wmma import Wmma
             self.wmma = Wmma(self)
+            self.use_vmm = True
             # Vulkan memory model without optional DeviceScope.
             self.device_scope = 5  # QueueFamily
         # Workgroup variables must have one storage type for their entire
@@ -4628,6 +4697,50 @@ class Shader:
                             todo.extend(x for x in operands(base) if kind(x) == 'ptr')
         self.incoming = {}
         self.plan_shared_spill(fn)
+        if self.bda:
+            # Under GLSL450, raw PhysicalStorageBuffer accesses cannot carry
+            # Coherent, so Vulkan compilers (RADV/ACO, AGX) may keep BDA loads
+            # cached in L0/L1 across OpMemoryBarrier/OpControlBarrier. When a
+            # BDA kernel uses cross-workgroup fences, ordered non-workgroup
+            # atomics, or spilled __shared__ in BDA, enable Vulkan memory model
+            # availability/visibility barriers (vmm_sync) while keeping pure
+            # WMMA GEMM kernels free of MakeAvailable/MakeVisible cache bypass.
+            if self.spilled_shared or self.dynamic_spill_active:
+                self.vmm_sync = True
+            else:
+                for cfg in self.graphs:
+                    for block in cfg.instructions.values():
+                        for v in block:
+                            op = llvm.GetInstructionOpcode(v)
+                            if op == 55 and scope_name(v) in ('', 'cluster', 'agent'):
+                                self.vmm_sync = True
+                                break
+                            if op in (27, 28, 57) and llvm.GetOrdering(v) >= 4:
+                                ptr_op = operands(v)[1 if op == 28 else 0]
+                                if llvm.GetPointerAddressSpace(llvm.TypeOf(ptr_op)) != 3:
+                                    self.vmm_sync = True
+                                    break
+                            if op == 56 and max(llvm.GetCmpXchgSuccessOrdering(v),
+                                                llvm.GetCmpXchgFailureOrdering(v)) >= 4:
+                                if llvm.GetPointerAddressSpace(llvm.TypeOf(operands(v)[0])) != 3:
+                                    self.vmm_sync = True
+                                    break
+                            if op == 45:
+                                callee = llvm.GetCalledValue(v)
+                                if llvm.IsAInlineAsm(callee):
+                                    length = ct.c_size_t()
+                                    raw = ct.string_at(llvm.GetInlineAsmAsmString(callee, ct.byref(length)), length.value)
+                                    if b''.join(raw.split()) in (b'ld.acquire.gpu.global.u32$0,[$1];',
+                                                                 b'st.release.gpu.global.u32[$0],$1;'):
+                                        self.vmm_sync = True
+                                        break
+                        if self.vmm_sync:
+                            break
+                    if self.vmm_sync:
+                        break
+            if self.vmm_sync:
+                self.use_vmm = True
+                self.device_scope = 5  # QueueFamily
         self.label(self.fresh())
         self.arguments(fn, args)
         for v in self.sram_shared:
@@ -4779,6 +4892,8 @@ class Shader:
             if self.wmma:
                 interface += ' %waveId'
                 subgroup += self.wmma.headers(declarations)
+            elif self.use_vmm:
+                subgroup += 'OpCapability VulkanMemoryModel\n'
             # SPIR-V 1.4+ lists every statically used global variable.
             for declaration in declarations:
                 if ' = OpVariable ' in declaration and not declaration.endswith(' Input'):
@@ -4802,7 +4917,7 @@ class Shader:
             ])
         return f"""OpCapability Shader
 {subgroup}{half}%glsl = OpExtInstImport "GLSL.std.450"
-OpMemoryModel {model} {'Vulkan' if self.wmma else 'GLSL450'}
+OpMemoryModel {model} {'Vulkan' if self.use_vmm else 'GLSL450'}
 OpEntryPoint GLCompute %main "main" %localId %groupId %groups{interface}
 OpExecutionMode %main LocalSize 1 1 1
 OpDecorate %localId BuiltIn LocalInvocationId

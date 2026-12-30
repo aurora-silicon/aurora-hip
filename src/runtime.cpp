@@ -539,7 +539,7 @@ struct Runtime {
             break;
         }
     }
-    bool hasBudget{}, hasBda{}, hasStorage8{}, hasScalarLayout{};
+    bool hasBudget{}, hasBda{}, hasVmm{}, hasStorage8{}, hasScalarLayout{};
     VkDeviceSize maxBufferSize{};
     PFN_vkGetBufferDeviceAddress getAddress{};
     bool hasHalf{}, hasDouble{}, bufferAtomics64{}, sharedAtomics64{};
@@ -1020,6 +1020,13 @@ struct Runtime {
                 } float8{static_cast<VkStructureType>(1000567000)};
 #endif
                 uint32_t detectedCoopMask = 0;
+                bool enableVmm = false;
+                if (hasVmmExt) {
+                    VkPhysicalDeviceFeatures2 vmmFeat{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    vmmFeat.pNext = &vmm;
+                    vkGetPhysicalDeviceFeatures2(gpu, &vmmFeat);
+                }
                 if (hasCoopExt && hasVmmExt && !std::getenv("AURORA_HIP_DISABLE_COOPMAT")) {
                     auto getCoopProps =
                         reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
@@ -1027,8 +1034,7 @@ struct Runtime {
                                                   "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
                     VkPhysicalDeviceFeatures2 features{
                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-                    features.pNext = &vmm;
-                    vmm.pNext = &coopFeat;
+                    features.pNext = &coopFeat;
                     // Tensor shaders use SPIR-V 1.6 and the fixed subgroup shapes
                     // below. Flexible dimensions and workgroup scope are independent.
                     if (hasCoop2Ext && app.apiVersion >= VK_API_VERSION_1_3 &&
@@ -1123,10 +1129,8 @@ struct Runtime {
                         }
                     }
                     if (detectedCoopMask) {
-                        vmm.vulkanMemoryModelDeviceScope = VK_FALSE;
-                        vmm.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+                        enableVmm = true;
                         coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;
-                        appendFeature(&vmm);
                         appendFeature(&coopFeat);
                         if (tensor.cooperativeMatrixTensorAddressing) {
                             tensor = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
@@ -1146,10 +1150,18 @@ struct Runtime {
                         }
                         enabled[dc.enabledExtensionCount++] =
                             VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-                        if (!core)
-                            enabled[dc.enabledExtensionCount++] =
-                                VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
                     }
+                }
+                if (hasBda && vmm.vulkanMemoryModel) enableVmm = true;
+                if (enableVmm && vmm.vulkanMemoryModel) {
+                    vmm.pNext = nullptr;
+                    vmm.vulkanMemoryModelDeviceScope = VK_FALSE;
+                    vmm.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+                    appendFeature(&vmm);
+                    hasVmm = true;
+                    if (!core)
+                        enabled[dc.enabledExtensionCount++] =
+                            VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
                 }
                 // Byte cooperative matrices also use this feature without BDA.
                 hasStorage8 = storage8.storageBuffer8BitAccess &&
@@ -3826,6 +3838,20 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
     });
 }
 
+static bool spirvUsesVulkanMemoryModel(const uint32_t* code, size_t bytes) {
+    const size_t words = bytes / sizeof(uint32_t);
+    for (size_t i = 5; i < words;) {
+        const uint32_t word = code[i];
+        const uint32_t len = word >> 16;
+        const uint32_t op = word & 0xffffu;
+        if (!len || i + len > words) break;
+        if (op == 14u) return len >= 3 && code[i + 2] == 3u; // OpMemoryModel ... Vulkan
+        if (op == 17u && len >= 2 && code[i + 1] == 5345u) return true; // OpCapability VulkanMemoryModel
+        i += len;
+    }
+    return false;
+}
+
 static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared,
                                   hipStream_t stream, const uint32_t* code, size_t bytes,
                                   const void* argData, size_t argBytes, const void* const* tracked,
@@ -3872,6 +3898,8 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
     if (auto rc = aurora::validateBda(r.props.limits, grid, block, activeCode, activeBytes,
                                       activeArgBytes, activeIndirect))
         return rc;
+    if (!r.hasVmm && spirvUsesVulkanMemoryModel(activeCode, activeBytes))
+        return hipErrorNotSupported;
     size_t perWgScratch = 0, totalScratch = 0;
     aurora::StackDispatch stack;
     if (useScratch) {
