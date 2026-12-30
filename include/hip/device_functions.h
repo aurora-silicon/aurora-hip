@@ -26,6 +26,7 @@ __device__ int __any(int);
 __device__ int __all(int);
 __device__ unsigned __lane_id();
 __device__ unsigned __byte_perm(unsigned, unsigned, unsigned);
+__device__ unsigned __vcmpeq4(unsigned, unsigned);
 __device__ int __hadd(int, int);
 __device__ int __rhadd(int, int);
 __device__ unsigned __uhadd(unsigned, unsigned);

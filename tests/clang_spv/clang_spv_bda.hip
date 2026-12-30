@@ -74,6 +74,38 @@ __global__ void unpack(const Quant* blocks, uint8_t* codes, float* out) {
     out[i] = __half2float(block.scale) * code;
 }
 
+// Regression: a BDA kernel with a Private/Workgroup pointer merged against an
+// uninitialized (poison/undef) path across structured branches must canonicalize
+// before the merge block rather than emitting OpUConvert between OpPhis.
+__global__ void poison_ptr_phi(const int* mode, int* out, int n) {
+    __shared__ int sbuf[16];
+    int lbuf[8];
+    int i = threadIdx.x;
+    sbuf[i & 15] = i * 3 + 1;
+    for (int k = 0; k < 8; ++k) lbuf[k] = i * 10 + k;
+    __syncthreads();
+
+    int* p_priv;
+    int* p_wg;
+    bool has_priv = false;
+    bool has_wg = false;
+    for (int step = 0; step < n; ++step) {
+        int m = mode[step];
+        if (m == 1) {
+            p_priv = &lbuf[(i + step) & 7];
+            has_priv = true;
+        } else if (m == 2) {
+            p_wg = &sbuf[(i + step) & 15];
+            has_wg = true;
+        } else if (m == 3 && has_priv) {
+            *p_priv += 5;
+        } else if (m == 4 && has_wg) {
+            out[i] += *p_wg;
+        }
+    }
+    if (has_priv) out[i] += *p_priv;
+}
+
 int main(int argc, char** argv) {
     float initial[8] = {2, 3, 5, 7, 11, 13, 17, 19};
     float *device, *managed, *host;
@@ -161,6 +193,22 @@ int main(int argc, char** argv) {
         CHECK(codes[i + 1] == (i & 15));
         CHECK(decoded[i] == (i & 15) * (i < 16 ? 0.5f : 2.f));
     }
+
+    int *modes, *phi_out;
+    OK(hipMallocManaged(&modes, 4 * sizeof(int)));
+    OK(hipMallocManaged(&phi_out, 16 * sizeof(int)));
+    modes[0] = 1; modes[1] = 2; modes[2] = 3; modes[3] = 4;
+    for (int i = 0; i < 16; ++i) phi_out[i] = 0;
+    poison_ptr_phi<<<1, 16>>>(modes, phi_out, 4);
+    OK(hipGetLastError());
+    OK(hipDeviceSynchronize());
+    for (int i = 0; i < 16; ++i) {
+        int expect_wg = (((i + 1) & 15) * 3 + 1);
+        int expect_priv = i * 10 + (i & 7) + 5;
+        CHECK(phi_out[i] == expect_wg + expect_priv);
+    }
+    OK(hipFree(phi_out));
+    OK(hipFree(modes));
 
     // Every node needs its own snapshot, including the hidden symbol address.
     hipStream_t stream;
