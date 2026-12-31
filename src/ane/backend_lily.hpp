@@ -17,6 +17,7 @@ namespace aurora::ane {
 inline constexpr bool kCompiledWithLilyAne = true;
 using DeviceInfoRecord = lily_ane_device_info_t;
 using SurfaceDescRecord = lily_ane_surface_desc_t;
+using Fp16ProjectionDesc = lily_ane_fp16_projection_t;
 using WeightMatrixDesc = lily_ane_weight_matrix_t;
 #else
 inline constexpr bool kCompiledWithLilyAne = false;
@@ -39,6 +40,10 @@ enum lily_ane_quant_t {
 
 inline constexpr uint32_t LILY_ANE_SURFACE_DIR_INPUT = 1u;
 inline constexpr uint32_t LILY_ANE_SURFACE_DIR_OUTPUT = 2u;
+
+inline constexpr uint32_t LILY_ANE_DMABUF_RDONLY = 0u;
+inline constexpr uint32_t LILY_ANE_DMABUF_RDWR = 2u;
+inline constexpr uint32_t LILY_ANE_DMABUF_CLOEXEC = 0x80000u;
 
 struct DeviceInfoRecord {
     char path[256];
@@ -64,6 +69,13 @@ struct SurfaceDescRecord {
     uint32_t row_stride_bytes;
     uint32_t channels;
     uint32_t spatial_width;
+};
+
+struct Fp16ProjectionDesc {
+    size_t input_index;
+    size_t channels;
+    const uint16_t* weights_f16;
+    const uint16_t* bias_f16;
 };
 
 struct WeightMatrixDesc {
@@ -155,6 +167,10 @@ public:
     static hipError_t compileLinearFp16(uint32_t targetChip, size_t m, size_t k, size_t n,
                                         const uint16_t* weightsF16, const uint16_t* biasF16,
                                         CompiledHwx& out);
+    static hipError_t compileFp16Projections(uint32_t targetChip, size_t m, size_t inputCount,
+                                             const size_t* inputChannels, size_t outputCount,
+                                             const Fp16ProjectionDesc* outputs,
+                                             CompiledHwx& out);
     static hipError_t compileLinearInt8(uint32_t targetChip, size_t m, size_t k, size_t n,
                                         const int8_t* weightsI8, const float* scalesF32,
                                         size_t scaleCount, const uint16_t* biasF16,

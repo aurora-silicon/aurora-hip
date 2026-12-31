@@ -60,9 +60,17 @@ typedef struct AuroraAneSplitDecision {
     int useAne;               /* 0 if GPU-alone is predicted faster */
 } AuroraAneSplitDecision;
 
+typedef struct AuroraAneSharedSurface* auroraAneSharedSurface_t;
 typedef struct AuroraAneLinear* auroraAneLinear_t;
+typedef struct AuroraAneMultiLinear* auroraAneMultiLinear_t;
 typedef struct AuroraAneSubgraph* auroraAneSubgraph_t;
 typedef struct AuroraAneFrozenLinear* auroraAneFrozenLinear_t;
+
+typedef struct AuroraAneProjectionSpec {
+    size_t outChannels;
+    const void* weightsHost; /* row-major [outChannels, inChannels] */
+    const void* biasHost;    /* optional [outChannels], or NULL */
+} AuroraAneProjectionSpec;
 
 // Device capability queries (safe to call on any host, including non-Apple Linux).
 int auroraAneAvailable(void);
@@ -110,6 +118,19 @@ hipError_t auroraAneSurfaceGeluErf(const void* srcSurfF16, size_t srcStrideBytes
                                    hipStream_t stream);
 
 // -------------------------------------------------------------------------
+// Shared external ANE surfaces (reusable across multiple compiled programs)
+// -------------------------------------------------------------------------
+// Allocates an ANE external surface that can be bound into multiple compiled
+// programs (e.g., all 32-48 transformer layers sharing one input/output
+// surface pair) to reduce resident DMA-BUF and ANE surface memory.
+// Callers must keep a shared surface alive until all programs bound to it
+// are destroyed, and must not execute two programs sharing the same surface
+// concurrently.
+hipError_t auroraAneSharedSurfaceCreate(size_t sizeBytes, auroraAneSharedSurface_t* out);
+void auroraAneSharedSurfaceDestroy(auroraAneSharedSurface_t surface);
+size_t auroraAneSharedSurfaceSizeBytes(const auroraAneSharedSurface_t surface);
+
+// -------------------------------------------------------------------------
 // Compiled ANE linear projections & fused MLP subgraphs
 // -------------------------------------------------------------------------
 
@@ -121,6 +142,15 @@ hipError_t auroraAneSurfaceGeluErf(const void* srcSurfF16, size_t srcStrideBytes
 hipError_t auroraAneLinearCreate(size_t chunkM, size_t k, size_t n, const void* weightsHost,
                                  const void* biasHost, hipDataType weightDtype,
                                  AuroraAneQuant quant, auroraAneLinear_t* out);
+
+// Variant of auroraAneLinearCreate binding optional caller-owned shared
+// external input and/or output surfaces (either may be NULL to allocate a
+// dedicated surface for that slot).
+hipError_t auroraAneLinearCreateShared(size_t chunkM, size_t k, size_t n, const void* weightsHost,
+                                       const void* biasHost, hipDataType weightDtype,
+                                       AuroraAneQuant quant, auroraAneSharedSurface_t sharedInput,
+                                       auroraAneSharedSurface_t sharedOutput,
+                                       auroraAneLinear_t* out);
 
 void auroraAneLinearDestroy(auroraAneLinear_t linear);
 size_t auroraAneLinearResidentBytes(const auroraAneLinear_t linear);
@@ -137,11 +167,40 @@ hipError_t auroraAneLinearFinish(auroraAneLinear_t linear, void* yDev, hipDataTy
 // Runs Y[M, N] = X[M, K] @ W^T (+ bias), automatically chunking over M and
 // optionally running [0..split) on ANE concurrently with [split..M) on GPU
 // via `blas` when `gpuWeightsDev != NULL` and `policy != FULL_ANE`.
+// Under AURORA_ANE_SPLIT_AUTO, caches a live 2-point GPU-timestamp calibration
+// decision per (program, m, dtype) unless AURORA_ANE_AUTOCALIB=0.
 hipError_t auroraAneLinearForward(auroraAneLinear_t linear, hipblasHandle_t blas,
                                   const void* xDev, const void* gpuWeightsDev,
                                   const void* gpuBiasDev, void* yDev, hipDataType dtype, size_t m,
                                   AuroraAneSplitPolicy policy, double explicitAneShare,
                                   hipStream_t stream);
+
+// Inspect or clear cached live 2-point auto-calibration decisions.
+hipError_t auroraAneGetCachedSplitDecision(const auroraAneLinear_t linear, size_t m,
+                                           hipDataType dtype, AuroraAneSplitDecision* out,
+                                           int* outFound);
+void auroraAneClearCalibrationCache(void);
+
+// Multi-output FP16 projections sharing a single input surface and a single
+// ANE execution kick (e.g. fused Q/K/V or Gate+Up projections).
+// `numOutputs` must be in [1, 15]. `sharedInput` and `sharedOutputs` (array of
+// length `numOutputs`, individual entries may be NULL) are optional.
+hipError_t auroraAneMultiLinearCreate(size_t chunkM, size_t inChannels, size_t numOutputs,
+                                      const AuroraAneProjectionSpec* projections,
+                                      hipDataType weightDtype,
+                                      auroraAneSharedSurface_t sharedInput,
+                                      const auroraAneSharedSurface_t* sharedOutputs,
+                                      auroraAneMultiLinear_t* out);
+void auroraAneMultiLinearDestroy(auroraAneMultiLinear_t multi);
+size_t auroraAneMultiLinearOutputCount(const auroraAneMultiLinear_t multi);
+size_t auroraAneMultiLinearResidentBytes(const auroraAneMultiLinear_t multi);
+int auroraAneMultiLinearUsesDmaBuf(const auroraAneMultiLinear_t multi);
+size_t auroraAneMultiLinearChunkM(const auroraAneMultiLinear_t multi);
+hipError_t auroraAneMultiLinearKick(auroraAneMultiLinear_t multi, const void* xDev,
+                                    hipDataType dtype, size_t m, hipStream_t stream);
+hipError_t auroraAneMultiLinearFinish(auroraAneMultiLinear_t multi, void* const* yDevs,
+                                      hipDataType dtype, size_t m, int accumulate,
+                                      hipStream_t stream);
 
 // Fused SwiGLU, GeGLU, and GELU-ERF MLP subgraphs compiled into a single
 // L2-chained HWX program (`Y = act(X @ W_gate^T) * (X @ W_up^T) @ W_down^T`).

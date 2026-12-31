@@ -12,6 +12,15 @@ if(NOT _aurora_ane_mode MATCHES "^(AUTO|ON|OFF)$")
     "AURORA_HIP_ENABLE_ANE must be AUTO, ON, or OFF (got '${AURORA_HIP_ENABLE_ANE}')")
 endif()
 
+set(AURORA_HIP_BUNDLE_LILY_ANE "AUTO" CACHE STRING
+    "Bundle liblily_ane into CMAKE_INSTALL_PREFIX/lib (AUTO, ON, OFF)")
+set_property(CACHE AURORA_HIP_BUNDLE_LILY_ANE PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${AURORA_HIP_BUNDLE_LILY_ANE}" _aurora_bundle_lily_mode)
+if(NOT _aurora_bundle_lily_mode MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR
+    "AURORA_HIP_BUNDLE_LILY_ANE must be AUTO, ON, or OFF (got '${AURORA_HIP_BUNDLE_LILY_ANE}')")
+endif()
+
 set(AURORA_HIP_LILY_ANE_PREFIX "" CACHE PATH
     "Prefix containing lily_ane.h and liblily_ane.{so,a}")
 set(AURORA_HIP_LILY_ANE_INCLUDE_DIR "" CACHE PATH
@@ -94,6 +103,9 @@ add_library(aurora_ane
   src/ane/calibration.cpp
   src/ane/interop_kernels.cpp
   src/ane/backend_lily.cpp
+  src/ane/weights.cpp
+  src/ane/runtime_program.cpp
+  src/ane/split_dispatch.cpp
   src/ane/engine.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/ane_shaders.hpp")
 target_include_directories(aurora_ane PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -101,32 +113,57 @@ target_link_libraries(aurora_ane PUBLIC aurora_hipblas aurora_hip)
 target_compile_options(aurora_ane PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 if(AURORA_FOUND_LILY_ANE)
   get_filename_component(_lily_ane_filename "${_aurora_lily_ane_lib}" NAME)
+  if(_aurora_bundle_lily_mode STREQUAL "ON")
+    set(_bundle_lily_ane ON)
+  elseif(_aurora_bundle_lily_mode STREQUAL "OFF")
+    set(_bundle_lily_ane OFF)
+  elseif(_aurora_lily_ane_lib MATCHES "^/(usr/)?lib(64)?/")
+    set(_bundle_lily_ane OFF)
+  else()
+    set(_bundle_lily_ane ON)
+  endif()
   target_compile_definitions(aurora_ane PRIVATE AURORA_HAS_LILY_ANE=1)
   target_include_directories(aurora_ane PRIVATE "${_aurora_lily_ane_inc}")
-  target_link_libraries(aurora_ane PRIVATE
-    $<BUILD_INTERFACE:${_aurora_lily_ane_lib}>
-    $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/lib/${_lily_ane_filename}>)
+  if(_bundle_lily_ane)
+    target_link_libraries(aurora_ane PRIVATE
+      $<BUILD_INTERFACE:${_aurora_lily_ane_lib}>
+      $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/lib/${_lily_ane_filename}>)
+    if(_aurora_lily_ane_lib MATCHES "\\.a$")
+      install(FILES "${_aurora_lily_ane_lib}" DESTINATION lib)
+    elseif(_aurora_lily_ane_lib MATCHES "\\.so")
+      install(PROGRAMS "${_aurora_lily_ane_lib}" DESTINATION lib)
+    endif()
+  else()
+    target_link_libraries(aurora_ane PRIVATE
+      $<BUILD_INTERFACE:${_aurora_lily_ane_lib}>
+      $<INSTALL_INTERFACE:${_aurora_lily_ane_lib}>)
+  endif()
   if(_aurora_lily_ane_lib MATCHES "\\.a$")
     target_link_libraries(aurora_ane PRIVATE dl pthread m)
-    install(FILES "${_aurora_lily_ane_lib}" DESTINATION lib)
-  elseif(_aurora_lily_ane_lib MATCHES "\\.so")
-    install(PROGRAMS "${_aurora_lily_ane_lib}" DESTINATION lib)
   endif()
+  message(STATUS "aurora_ane: bundle liblily_ane = ${_bundle_lily_ane}")
 endif()
 set_target_properties(aurora_ane PROPERTIES INSTALL_RPATH "$ORIGIN" EXPORT_NAME ane)
 
 # -------------------------------------------------------------------------
-# aurora_quant: affine Q4/Q8, INT8-activation CoopMat & sorted grouped MoE
+# aurora_quant: affine Q4/Q8, NVFP4/WHT, INT8-activation CoopMat & sorted MoE
 # -------------------------------------------------------------------------
 add_custom_command(
   OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
   COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/quant_nax_shaders.py"
           "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
   DEPENDS tools/quant_nax_shaders.py VERBATIM)
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp"
+  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/nvfp4_shaders.py"
+          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp"
+  DEPENDS tools/nvfp4_shaders.py VERBATIM)
 add_library(aurora_quant
   src/quant_nax.cpp
+  src/nvfp4.cpp
   src/moe_sorted.cpp
-  "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp")
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp")
 target_include_directories(aurora_quant PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(aurora_quant PUBLIC aurora_hip)
 target_compile_options(aurora_quant PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -177,8 +214,22 @@ if(BUILD_TESTING)
   add_test(NAME quant_nax COMMAND test_quant_nax)
   set_tests_properties(quant_nax PROPERTIES SKIP_RETURN_CODE 77)
 
+  add_executable(test_nvfp4 tests/nvfp4.cpp)
+  target_link_libraries(test_nvfp4 PRIVATE aurora_quant aurora_hip)
+  add_test(NAME nvfp4 COMMAND test_nvfp4)
+  set_tests_properties(nvfp4 PROPERTIES SKIP_RETURN_CODE 77)
+
   add_executable(test_gdn tests/gdn.cpp)
   target_link_libraries(test_gdn PRIVATE aurora_gdn aurora_hip)
   add_test(NAME gdn COMMAND test_gdn)
   set_tests_properties(gdn PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# Optional benchmark harness (excluded from default build and CTest).
+add_executable(bench_ane_kernels EXCLUDE_FROM_ALL tests/bench_ane_kernels.cpp)
+target_link_libraries(bench_ane_kernels PRIVATE
+  aurora_ane aurora_quant aurora_hipblas aurora_hip)
+target_compile_options(bench_ane_kernels PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+if(AURORA_FOUND_LILY_ANE)
+  target_compile_definitions(bench_ane_kernels PRIVATE AURORA_HAS_LILY_ANE=1)
 endif()

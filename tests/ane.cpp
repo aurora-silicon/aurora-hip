@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <limits>
+#include <string>
 #include <vector>
 
 #ifdef AURORA_HAS_LILY_ANE
@@ -197,6 +198,37 @@ void testCalibration() {
                                                   0.75, -0.25, 64, 64, 128, 32) == 0);
 
     std::printf("[PASS] calibration\n");
+}
+
+void testWave2ApiValidation() {
+    auroraAneClearCalibrationCache();
+    auroraAneClearCalibrationCache();
+
+    AuroraAneSplitDecision dec{};
+    int found = 1;
+    REQUIRE(auroraAneGetCachedSplitDecision(nullptr, 256, HIP_R_32F, &dec, &found) ==
+            hipErrorInvalidValue);
+
+    REQUIRE(auroraAneSharedSurfaceSizeBytes(nullptr) == 0);
+    auroraAneSharedSurfaceDestroy(nullptr);
+
+    REQUIRE(auroraAneMultiLinearOutputCount(nullptr) == 0);
+    REQUIRE(auroraAneMultiLinearResidentBytes(nullptr) == 0);
+    REQUIRE(auroraAneMultiLinearUsesDmaBuf(nullptr) == 0);
+    REQUIRE(auroraAneMultiLinearChunkM(nullptr) == 0);
+    auroraAneMultiLinearDestroy(nullptr);
+
+    auroraAneSharedSurface_t surf = nullptr;
+    REQUIRE(auroraAneSharedSurfaceCreate(0, &surf) == hipErrorInvalidValue);
+    REQUIRE(auroraAneSharedSurfaceCreate(16384, nullptr) == hipErrorInvalidValue);
+
+    auroraAneMultiLinear_t multi = nullptr;
+    REQUIRE(auroraAneMultiLinearCreate(64, 64, 0, nullptr, HIP_R_32F, nullptr, nullptr, &multi) ==
+            hipErrorInvalidValue);
+    REQUIRE(auroraAneMultiLinearCreate(64, 64, 16, nullptr, HIP_R_32F, nullptr, nullptr, &multi) ==
+            hipErrorInvalidValue);
+
+    std::printf("[PASS] wave2 API validation\n");
 }
 
 void testSurfaceLayout() {
@@ -577,7 +609,55 @@ void testHwxCompileOnly() {
         REQUIRE(lily_ane_compiled_hwx_data(c, &len) != nullptr && len > 0);
         lily_ane_compiled_destroy(c);
 
-        std::printf("[PASS] HWX compile validation H%u (FP16/INT8/INT4 + SwiGLU/GeGLU/GELU)\n", chip);
+        // Multi-output FP16 projection: fused Q/K/V (3 outputs: 64, 32, 32).
+        const size_t qkvIn = k;
+        const size_t qkvOuts[3] = {64, 32, 32};
+        const auto qF32 = randomVec<float>(qkvOuts[0] * qkvIn, 1111u, 0.25f);
+        const auto kF32 = randomVec<float>(qkvOuts[1] * qkvIn, 1112u, 0.25f);
+        const auto vF32 = randomVec<float>(qkvOuts[2] * qkvIn, 1113u, 0.25f);
+        std::vector<uint16_t> qF16(qF32.size()), kF16(kF32.size()), vF16(vF32.size());
+        for (size_t i = 0; i < qF16.size(); ++i) {
+            _Float16 h = static_cast<_Float16>(qF32[i]);
+            std::memcpy(&qF16[i], &h, 2);
+        }
+        for (size_t i = 0; i < kF16.size(); ++i) {
+            _Float16 h = static_cast<_Float16>(kF32[i]);
+            std::memcpy(&kF16[i], &h, 2);
+        }
+        for (size_t i = 0; i < vF16.size(); ++i) {
+            _Float16 h = static_cast<_Float16>(vF32[i]);
+            std::memcpy(&vF16[i], &h, 2);
+        }
+        const lily_ane_fp16_projection_t qkvDescs[3] = {
+            {0, qkvOuts[0], qF16.data(), nullptr},
+            {0, qkvOuts[1], kF16.data(), nullptr},
+            {0, qkvOuts[2], vF16.data(), nullptr},
+        };
+        REQUIRE(lily_ane_compile_fp16_projections(chip, m, &qkvIn, 1, qkvDescs, 3, &c) ==
+                LILY_ANE_OK);
+        REQUIRE(lily_ane_compiled_hwx_data(c, &len) != nullptr && len > 0);
+        size_t sCount = 0;
+        REQUIRE(lily_ane_compiled_surface_descs(c, nullptr, 0, &sCount) == LILY_ANE_OK ||
+                sCount == 4);
+        REQUIRE(sCount == 4);
+        lily_ane_compiled_destroy(c);
+
+        // Multi-output FP16 projection: fused Gate+Up (2 outputs: 128, 128).
+        const lily_ane_fp16_projection_t guDescs[2] = {
+            {0, ff, gateF16.data(), nullptr},
+            {0, ff, upF16.data(), nullptr},
+        };
+        REQUIRE(lily_ane_compile_fp16_projections(chip, m, &k, 1, guDescs, 2, &c) ==
+                LILY_ANE_OK);
+        REQUIRE(lily_ane_compiled_hwx_data(c, &len) != nullptr && len > 0);
+        sCount = 0;
+        REQUIRE(lily_ane_compiled_surface_descs(c, nullptr, 0, &sCount) == LILY_ANE_OK ||
+                sCount == 3);
+        REQUIRE(sCount == 3);
+        lily_ane_compiled_destroy(c);
+
+        std::printf("[PASS] HWX compile validation H%u (FP16/INT8/INT4 + SwiGLU/GeGLU/GELU + QKV/GateUp)\n",
+                    chip);
     }
 }
 #endif
@@ -762,13 +842,308 @@ void testLiveAneHardware(hipblasHandle_t blas, hipStream_t stream) {
     REQUIRE(relL2(std::vector<double>(dxFl.begin(), dxFl.end()), dxRef) < 0.02);
     auroraAneFrozenLinearDestroy(fl);
 
-    std::printf("[PASS] live ANE hardware (linear, split, subgraphs, frozen fwd/bwd)\n");
+    // 1. Shared external ANE surfaces bound into two separate linear programs.
+    if (info.supportsExternalSurfaces) {
+        const size_t inBytes = auroraAneSurfaceAllocBytes(k, chunkM);
+        const size_t outBytes = auroraAneSurfaceAllocBytes(n, chunkM);
+        auroraAneSharedSurface_t sharedIn = nullptr;
+        auroraAneSharedSurface_t sharedOut = nullptr;
+        OK(auroraAneSharedSurfaceCreate(inBytes, &sharedIn));
+        OK(auroraAneSharedSurfaceCreate(outBytes, &sharedOut));
+        REQUIRE(auroraAneSharedSurfaceSizeBytes(sharedIn) >= inBytes);
+        REQUIRE(auroraAneSharedSurfaceSizeBytes(sharedOut) >= outBytes);
+
+        const auto wHostB = randomVec<float>(n * k, 8331u, 0.25f);
+
+        // Undersized shared surface must fail cleanly with hipErrorInvalidValue.
+        if (inBytes > 16384u) {
+            auroraAneSharedSurface_t tinyIn = nullptr;
+            if (auroraAneSharedSurfaceCreate(16384u, &tinyIn) == hipSuccess && tinyIn) {
+                auroraAneLinear_t badLin = nullptr;
+                REQUIRE(auroraAneLinearCreateShared(chunkM, k, n, wHost.data(), nullptr, HIP_R_32F,
+                                                    AURORA_ANE_QUANT_FP16, tinyIn, sharedOut,
+                                                    &badLin) == hipErrorInvalidValue);
+                REQUIRE(badLin == nullptr);
+                auroraAneSharedSurfaceDestroy(tinyIn);
+            }
+        }
+
+        auroraAneLinear_t linA = nullptr;
+        auroraAneLinear_t linB = nullptr;
+        OK(auroraAneLinearCreateShared(chunkM, k, n, wHost.data(), nullptr, HIP_R_32F,
+                                       AURORA_ANE_QUANT_FP16, sharedIn, sharedOut, &linA));
+        OK(auroraAneLinearCreateShared(chunkM, k, n, wHostB.data(), nullptr, HIP_R_32F,
+                                       AURORA_ANE_QUANT_FP16, sharedIn, sharedOut, &linB));
+        REQUIRE(auroraAneLinearResidentBytes(linA) > 0);
+        REQUIRE(auroraAneLinearResidentBytes(linB) > 0);
+
+        DeviceBuf<float> dXShared(chunkM * k);
+        DeviceBuf<float> dYA(chunkM * n);
+        DeviceBuf<float> dYB(chunkM * n);
+        const auto xShared = randomVec<float>(chunkM * k, 5151u, 0.25f);
+        dXShared.put(xShared);
+
+        OK(auroraAneLinearKick(linA, dXShared.p, HIP_R_32F, chunkM, stream));
+        OK(auroraAneLinearFinish(linA, dYA.p, HIP_R_32F, chunkM, 0, stream));
+        OK(auroraAneLinearKick(linB, dXShared.p, HIP_R_32F, chunkM, stream));
+        OK(auroraAneLinearFinish(linB, dYB.p, HIP_R_32F, chunkM, 0, stream));
+        OK(hipStreamSynchronize(stream));
+
+        const auto yA = dYA.get();
+        const auto yB = dYB.get();
+        std::vector<double> refA(chunkM * n, 0.0);
+        std::vector<double> refB(chunkM * n, 0.0);
+        for (size_t r = 0; r < chunkM; ++r) {
+            for (size_t c = 0; c < n; ++c) {
+                double accA = 0.0;
+                double accB = 0.0;
+                for (size_t p = 0; p < k; ++p) {
+                    const double xv = double(xShared[r * k + p]);
+                    accA += xv * double(wHost[c * k + p]);
+                    accB += xv * double(wHostB[c * k + p]);
+                }
+                refA[r * n + c] = accA;
+                refB[r * n + c] = accB;
+            }
+        }
+        REQUIRE(relL2(std::vector<double>(yA.begin(), yA.end()), refA) < 0.02);
+        REQUIRE(relL2(std::vector<double>(yB.begin(), yB.end()), refB) < 0.02);
+
+        auroraAneLinearDestroy(linA);
+        auroraAneLinearDestroy(linB);
+        auroraAneSharedSurfaceDestroy(sharedIn);
+        auroraAneSharedSurfaceDestroy(sharedOut);
+        std::printf("[PASS] live ANE shared external surfaces (linA + linB)\n");
+    } else {
+        std::printf("[SKIP] live ANE shared external surfaces (supportsExternalSurfaces=0)\n");
+    }
+
+    // 2. Multi-output FP16 AneMultiLinear (fused Q/K/V: out=[64, 32, 32], in=64, chunkM=64).
+    {
+        const size_t qkvIn = 64;
+        const size_t qkvOut[3] = {64, 32, 32};
+        const auto wQ = randomVec<float>(qkvOut[0] * qkvIn, 6101u, 0.25f);
+        const auto wK = randomVec<float>(qkvOut[1] * qkvIn, 6102u, 0.25f);
+        const auto wV = randomVec<float>(qkvOut[2] * qkvIn, 6103u, 0.25f);
+        const auto bQ = randomVec<float>(qkvOut[0], 6201u, 0.1f);
+        const auto bK = randomVec<float>(qkvOut[1], 6202u, 0.1f);
+        const auto bV = randomVec<float>(qkvOut[2], 6203u, 0.1f);
+        const AuroraAneProjectionSpec specs[3] = {
+            {qkvOut[0], wQ.data(), bQ.data()},
+            {qkvOut[1], wK.data(), bK.data()},
+            {qkvOut[2], wV.data(), bV.data()},
+        };
+
+        const auto xQkv = randomVec<float>(chunkM * qkvIn, 6301u, 0.25f);
+        const auto initQ = randomVec<float>(chunkM * qkvOut[0], 6401u, 0.5f);
+        const auto initK = randomVec<float>(chunkM * qkvOut[1], 6402u, 0.5f);
+        const auto initV = randomVec<float>(chunkM * qkvOut[2], 6403u, 0.5f);
+        DeviceBuf<float> dXQkv(xQkv.size());
+        DeviceBuf<float> dQ(chunkM * qkvOut[0]);
+        DeviceBuf<float> dK(chunkM * qkvOut[1]);
+        DeviceBuf<float> dV(chunkM * qkvOut[2]);
+        dXQkv.put(xQkv);
+
+        auto refProj = [&](const std::vector<float>& w, const std::vector<float>& b, size_t oc) {
+            std::vector<double> ref(chunkM * oc, 0.0);
+            for (size_t r = 0; r < chunkM; ++r) {
+                for (size_t c = 0; c < oc; ++c) {
+                    double acc = double(b[c]);
+                    for (size_t p = 0; p < qkvIn; ++p) {
+                        acc += double(xQkv[r * qkvIn + p]) * double(w[c * qkvIn + p]);
+                    }
+                    ref[r * oc + c] = acc;
+                }
+            }
+            return ref;
+        };
+        const auto refQ = refProj(wQ, bQ, qkvOut[0]);
+        const auto refK = refProj(wK, bK, qkvOut[1]);
+        const auto refV = refProj(wV, bV, qkvOut[2]);
+
+        auto runMultiCheck = [&](const char* label, bool forceMmap) {
+            struct NoDmaBufGuard {
+                bool active{false};
+                bool hadPrev{false};
+                std::string prev;
+                explicit NoDmaBufGuard(bool enable) : active(enable) {
+                    if (active) {
+                        const char* cur = std::getenv("AURORA_ANE_NO_DMABUF");
+                        hadPrev = (cur != nullptr);
+                        if (cur) {
+                            prev = cur;
+                        }
+                        setenv("AURORA_ANE_NO_DMABUF", "1", 1);
+                    }
+                }
+                ~NoDmaBufGuard() {
+                    if (!active) {
+                        return;
+                    }
+                    if (hadPrev) {
+                        setenv("AURORA_ANE_NO_DMABUF", prev.c_str(), 1);
+                    } else {
+                        unsetenv("AURORA_ANE_NO_DMABUF");
+                    }
+                }
+            };
+
+            auroraAneMultiLinear_t multi = nullptr;
+            hipError_t createRc = hipSuccess;
+            {
+                NoDmaBufGuard envGuard(forceMmap);
+                createRc = auroraAneMultiLinearCreate(
+                    chunkM, qkvIn, 3, specs, HIP_R_32F, nullptr, nullptr, &multi);
+                if (createRc == hipErrorNotSupported) {
+                    // H16 kernels advertise h16_max_outputs=1; verify single-output
+                    // AneMultiLinear still works under the same transport mode and
+                    // skip the 3-output QKV check.
+                    auroraAneMultiLinear_t single = nullptr;
+                    OK(auroraAneMultiLinearCreate(
+                        chunkM, qkvIn, 1, specs, HIP_R_32F, nullptr, nullptr, &single));
+                    REQUIRE(auroraAneMultiLinearOutputCount(single) == 1);
+                    if (forceMmap) {
+                        REQUIRE(auroraAneMultiLinearUsesDmaBuf(single) == 0);
+                    }
+                    void* yOne[1] = {dQ.p};
+                    dQ.zero();
+                    OK(auroraAneMultiLinearKick(single, dXQkv.p, HIP_R_32F, chunkM, stream));
+                    OK(auroraAneMultiLinearFinish(single, yOne, HIP_R_32F, chunkM, 0, stream));
+                    OK(hipStreamSynchronize(stream));
+                    const auto gotQ1 = dQ.get();
+                    REQUIRE(relL2(std::vector<double>(gotQ1.begin(), gotQ1.end()), refQ) < 0.02);
+                    auroraAneMultiLinearDestroy(single);
+                    std::printf("[SKIP] live ANE multi-output QKV (%s: driver max_outputs < 3 on H%u; 1-output OK)\n",
+                                label, info.chipFamily);
+                    return;
+                }
+            }
+            OK(createRc);
+            REQUIRE(auroraAneMultiLinearOutputCount(multi) == 3);
+            REQUIRE(auroraAneMultiLinearChunkM(multi) == chunkM);
+            REQUIRE(auroraAneMultiLinearResidentBytes(multi) > 0);
+            if (forceMmap) {
+                REQUIRE(auroraAneMultiLinearUsesDmaBuf(multi) == 0);
+            }
+
+            void* yDevs[3] = {dQ.p, dK.p, dV.p};
+            dQ.zero();
+            dK.zero();
+            dV.zero();
+            OK(auroraAneMultiLinearKick(multi, dXQkv.p, HIP_R_32F, chunkM, stream));
+            OK(auroraAneMultiLinearFinish(multi, yDevs, HIP_R_32F, chunkM, /*accumulate=*/0, stream));
+            OK(hipStreamSynchronize(stream));
+
+            const auto gotQ = dQ.get();
+            const auto gotK = dK.get();
+            const auto gotV = dV.get();
+            REQUIRE(relL2(std::vector<double>(gotQ.begin(), gotQ.end()), refQ) < 0.02);
+            REQUIRE(relL2(std::vector<double>(gotK.begin(), gotK.end()), refK) < 0.02);
+            REQUIRE(relL2(std::vector<double>(gotV.begin(), gotV.end()), refV) < 0.02);
+
+            // Check accumulate = 1.
+            dQ.put(initQ);
+            dK.put(initK);
+            dV.put(initV);
+            OK(auroraAneMultiLinearKick(multi, dXQkv.p, HIP_R_32F, chunkM, stream));
+            OK(auroraAneMultiLinearFinish(multi, yDevs, HIP_R_32F, chunkM, /*accumulate=*/1, stream));
+            OK(hipStreamSynchronize(stream));
+
+            auto checkAcc = [&](const std::vector<float>& got, const std::vector<float>& init,
+                                const std::vector<double>& ref) {
+                std::vector<double> expected(ref.size());
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    expected[i] = double(init[i]) + ref[i];
+                }
+                REQUIRE(relL2(std::vector<double>(got.begin(), got.end()), expected) < 0.02);
+            };
+            checkAcc(dQ.get(), initQ, refQ);
+            checkAcc(dK.get(), initK, refK);
+            checkAcc(dV.get(), initV, refV);
+
+            // NULL output element validation must fail cleanly without dropping valid args.
+            void* badDevs[3] = {dQ.p, nullptr, dV.p};
+            OK(auroraAneMultiLinearKick(multi, dXQkv.p, HIP_R_32F, chunkM, stream));
+            REQUIRE(auroraAneMultiLinearFinish(multi, badDevs, HIP_R_32F, chunkM, 0, stream) ==
+                    hipErrorInvalidValue);
+            OK(auroraAneMultiLinearFinish(multi, yDevs, HIP_R_32F, chunkM, 0, stream));
+            OK(hipStreamSynchronize(stream));
+
+            auroraAneMultiLinearDestroy(multi);
+            std::printf("[PASS] live ANE multi-output QKV (%s)\n", label);
+        };
+
+        runMultiCheck(info.supportsDmaBufSync ? "dmabuf" : "mmap", false);
+        if (info.supportsDmaBufSync) {
+            runMultiCheck("mmap", true);
+        }
+    }
+
+    // 3. Live 2-point GPU-timestamp auto-calibration (AURORA_ANE_SPLIT_AUTO).
+    {
+        auroraAneClearCalibrationCache();
+        const size_t mCal = 256; // 4 * chunkM
+        const auto xCal = randomVec<float>(mCal * k, 7101u, 0.25f);
+        DeviceBuf<float> dXCal(xCal.size());
+        DeviceBuf<float> dYCal(mCal * n);
+        dXCal.put(xCal);
+        dYCal.zero();
+
+        auroraAneLinear_t linCal = nullptr;
+        OK(auroraAneLinearCreate(chunkM, k, n, wHost.data(), nullptr, HIP_R_32F,
+                                 AURORA_ANE_QUANT_FP16, &linCal));
+
+        AuroraAneSplitDecision dec{};
+        int found = 1;
+        REQUIRE(auroraAneGetCachedSplitDecision(linCal, mCal, HIP_R_32F, nullptr, &found) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraAneGetCachedSplitDecision(linCal, mCal, HIP_R_32F, &dec, nullptr) ==
+                hipErrorInvalidValue);
+        OK(auroraAneGetCachedSplitDecision(linCal, mCal, HIP_R_32F, &dec, &found));
+        REQUIRE(found == 0);
+
+        OK(auroraAneLinearForward(linCal, blas, dXCal.p, dW.p, nullptr, dYCal.p, HIP_R_32F,
+                                  mCal, AURORA_ANE_SPLIT_AUTO, 0.0, stream));
+        OK(hipStreamSynchronize(stream));
+
+        if (auroraAneLinearUsesDmaBuf(linCal)) {
+            OK(auroraAneGetCachedSplitDecision(linCal, mCal, HIP_R_32F, &dec, &found));
+            REQUIRE(found == 1);
+            REQUIRE(dec.aneShare >= 0.0 && dec.aneShare <= 1.0);
+            REQUIRE(dec.contentionFactor >= 0.0);
+            std::printf("  [live ANE] auto-calib m=%zu share=%.3f u=%.3f gain=%.3f useAne=%d\n",
+                        mCal, dec.aneShare, dec.contentionFactor, dec.predictedGain, dec.useAne);
+        }
+
+        const auto yCal = dYCal.get();
+        std::vector<double> yCalRef(mCal * n, 0.0);
+        for (size_t r = 0; r < mCal; ++r) {
+            for (size_t c = 0; c < n; ++c) {
+                double acc = 0.0;
+                for (size_t p = 0; p < k; ++p) {
+                    acc += double(xCal[r * k + p]) * double(wHost[c * k + p]);
+                }
+                yCalRef[r * n + c] = acc;
+            }
+        }
+        REQUIRE(relL2(std::vector<double>(yCal.begin(), yCal.end()), yCalRef) < 0.02);
+
+        auroraAneClearCalibrationCache();
+        OK(auroraAneGetCachedSplitDecision(linCal, mCal, HIP_R_32F, &dec, &found));
+        REQUIRE(found == 0);
+
+        auroraAneLinearDestroy(linCal);
+        std::printf("[PASS] live ANE 2-point auto-calibration\n");
+    }
+
+    std::printf("[PASS] live ANE hardware (linear, split, subgraphs, frozen fwd/bwd, shared, QKV, autocalib)\n");
 }
 
 } // namespace
 
 int main() {
     testCalibration();
+    testWave2ApiValidation();
     testSurfaceLayout();
 
 #ifdef AURORA_HAS_LILY_ANE
