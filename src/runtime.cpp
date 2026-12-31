@@ -107,6 +107,12 @@ struct Allocation {
     bool symbol{}; // Owned by a global variable, never by hipFree.
     bool syncMemops{};
     bool uncached{}; // CPU reads bypass the cache. See copyRow.
+    bool readOnly{};
+    bool unmapOnDestroy{true};
+    bool externalOwned{};
+    bool isExternalHost{};
+    bool isDmaBuf{};
+    bool quarantined{};
     uint64_t id{};
     hipMemoryType type{};
     unsigned allocationFlags{};
@@ -125,7 +131,9 @@ struct Allocation {
     Hints hints;
     explicit Allocation(VkDevice d) : device(d) {}
     ~Allocation() {
-        if (data)
+        if (quarantined || aurora::isDeviceFaulted())
+            return;
+        if (data && unmapOnDestroy)
             vkUnmapMemory(device, memory);
         vkDestroyBuffer(device, buffer, nullptr);
         vkFreeMemory(device, memory, nullptr);
@@ -540,6 +548,8 @@ struct Runtime {
         }
     }
     bool hasBudget{}, hasBda{}, hasVmm{}, hasStorage8{}, hasScalarLayout{};
+    AuroraExternalInteropCaps externalCaps{};
+    bool dmaBufImportable{}, dmaBufExportable{}, dmaBufDedicatedOnly{};
     VkDeviceSize maxBufferSize{};
     PFN_vkGetBufferDeviceAddress getAddress{};
     bool hasHalf{}, hasDouble{}, bufferAtomics64{}, sharedAtomics64{};
@@ -592,6 +602,7 @@ struct Runtime {
     // Addresses invalidated by reset have lost their device context.
     std::set<uintptr_t> resetAddresses;
     uint64_t nextAllocation{};
+    uint64_t nextSyntheticKey = 0x100000000000ull;
     Destructors destructors;
     std::map<hipUserObject_t, UserEntry> users;
     std::map<hipGraph_t, GraphView> graphs;
@@ -805,14 +816,28 @@ struct Runtime {
         if (device) {
             executables.clear();
             aurora::clearPipelines(device);
-            sharedScratch = {};
-            events.clear();
-            pending.clear();
-            pools.clear();
-            allocations.clear();
-            vkDestroyDevice(device, nullptr);
+            if (!aurora::isDeviceFaulted()) {
+                sharedScratch = {};
+                events.clear();
+                pending.clear();
+                pools.clear();
+                allocations.clear();
+                vkDestroyDevice(device, nullptr);
+            } else {
+                // Quarantine device handles on a faulted device to prevent hang/double-free.
+                for (auto& entry : allocations) entry.second->quarantined = true;
+                for (auto& entry : pending) entry.second->quarantined = true;
+                for (auto& p : pools)
+                    for (auto& b : p.second.idle) b.second->quarantined = true;
+                sharedScratch = {};
+                events.clear();
+                pending.clear();
+                pools.clear();
+                allocations.clear();
+            }
         }
-        vkDestroyInstance(instance, nullptr);
+        if (!aurora::isDeviceFaulted())
+            vkDestroyInstance(instance, nullptr);
     }
 
     hipError_t init() {
@@ -867,6 +892,9 @@ struct Runtime {
                 bool hasBfloatExt = false, hasFloat8Ext = false;
                 constexpr const char* float8Name = "VK_EXT_shader_float8";
                 bool hasVmmExt = core, hasAtomic64 = core;
+                bool hasExtMemFd = false, hasExtMemDmaBuf = false, hasQueueFamilyForeign = false;
+                bool hasExtSemFd = false, hasExtMemHost = false;
+                bool hasPageableExt = false, hasMemoryPriorityExt = false;
                 uint32_t extensions = 0;
                 if (!vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensions, nullptr)) {
                     std::vector<VkExtensionProperties> list(extensions);
@@ -889,12 +917,23 @@ struct Runtime {
                             hasBfloatExt |= std::strcmp(ext.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0;
                             hasAtomic64 |= std::strcmp(ext.extensionName, VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) == 0;
                             hasVmmExt |= std::strcmp(ext.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0;
+                            hasExtMemFd |= std::strcmp(ext.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0;
+                            hasExtMemDmaBuf |= std::strcmp(ext.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0;
+                            hasQueueFamilyForeign |= std::strcmp(ext.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0;
+                            hasExtSemFd |= std::strcmp(ext.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
+                            hasExtMemHost |= std::strcmp(ext.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0;
+                            hasPageableExt |= std::strcmp(ext.extensionName, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) == 0;
+                            hasMemoryPriorityExt |= std::strcmp(ext.extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) == 0;
                         }
                 }
-                const char* enabled[12]{};
+                const char* enabled[24]{};
                 dc.ppEnabledExtensionNames = enabled;
+                auto addExtension = [&](const char* name) {
+                    if (dc.enabledExtensionCount < 24)
+                        enabled[dc.enabledExtensionCount++] = name;
+                };
                 hasBudget &= !std::getenv("AURORA_HIP_DISABLE_MEMORY_BUDGET");
-                if (hasBudget) enabled[dc.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+                if (hasBudget) addExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
                 VkBaseOutStructure* nextTail = nullptr;
                 auto appendFeature = [&](void* feat) {
                     auto* node = static_cast<VkBaseOutStructure*>(feat);
@@ -1103,6 +1142,12 @@ struct Runtime {
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                                         detectedCoopMask |= aurora::CoopMatFP16_16x16x16_F32;
+                                    if (hasHalf && s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
+                                        s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatFP16_8x8x8_F32;
                                     if (bfloat.shaderBFloat16Type && bfloat.shaderBFloat16CooperativeMatrix &&
                                         !s.saturatingAccumulation && s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
                                         s.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
@@ -1110,6 +1155,13 @@ struct Runtime {
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                         s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                                         detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
+                                    if (bfloat.shaderBFloat16Type && bfloat.shaderBFloat16CooperativeMatrix &&
+                                        !s.saturatingAccumulation && s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
+                                        s.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                                        s.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                        detectedCoopMask |= aurora::CoopMatBF16_8x8x8_F32;
                                     if (core && int8Arithmetic && storage8.storageBuffer8BitAccess &&
                                         !s.saturatingAccumulation &&
                                         s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
@@ -1143,13 +1195,12 @@ struct Runtime {
                             appendFeature(&float8);
                             enabled[dc.enabledExtensionCount++] = float8Name;
                         }
-                        if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) {
+                        if (detectedCoopMask & (aurora::CoopMatBF16_16x16x16_F32 | aurora::CoopMatBF16_8x8x8_F32)) {
                             bfloat.shaderBFloat16DotProduct = VK_FALSE;
                             appendFeature(&bfloat);
-                            enabled[dc.enabledExtensionCount++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+                            addExtension(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
                         }
-                        enabled[dc.enabledExtensionCount++] =
-                            VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                        addExtension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
                     }
                 }
                 if (hasBda && vmm.vulkanMemoryModel) enableVmm = true;
@@ -1160,8 +1211,7 @@ struct Runtime {
                     appendFeature(&vmm);
                     hasVmm = true;
                     if (!core)
-                        enabled[dc.enabledExtensionCount++] =
-                            VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
+                        addExtension(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
                 }
                 // Byte cooperative matrices also use this feature without BDA.
                 hasStorage8 = storage8.storageBuffer8BitAccess &&
@@ -1176,7 +1226,36 @@ struct Runtime {
                 if (hasStorage8) {
                     storage8.uniformAndStorageBuffer8BitAccess = storage8.storagePushConstant8 = VK_FALSE;
                     appendFeature(&storage8);
-                    if (!core) enabled[dc.enabledExtensionCount++] = VK_KHR_8BIT_STORAGE_EXTENSION_NAME;
+                    if (!core) addExtension(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+                }
+                const bool enableDmaBuf = hasExtMemFd && hasExtMemDmaBuf;
+                if (enableDmaBuf) {
+                    addExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+                    addExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+                }
+                if (hasQueueFamilyForeign)
+                    addExtension(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+                if (hasExtSemFd)
+                    addExtension(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+                if (hasExtMemHost)
+                    addExtension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+                VkPhysicalDeviceMemoryPriorityFeaturesEXT priorityFeat{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+                VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageableFeat{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+                bool pageableEnabled = false;
+                if (hasPageableExt && hasMemoryPriorityExt) {
+                    VkPhysicalDeviceFeatures2 memFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    memFeat.pNext = &priorityFeat;
+                    priorityFeat.pNext = &pageableFeat;
+                    vkGetPhysicalDeviceFeatures2(gpu, &memFeat);
+                    if (priorityFeat.memoryPriority && pageableFeat.pageableDeviceLocalMemory) {
+                        pageableEnabled = true;
+                        appendFeature(&priorityFeat);
+                        appendFeature(&pageableFeat);
+                        addExtension(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+                        addExtension(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+                    }
                 }
                 if (vkCreateDevice(gpu, &dc, nullptr, &device))
                     return hipErrorInitializationError;
@@ -1186,6 +1265,55 @@ struct Runtime {
                     if (!getAddress) return hipErrorInitializationError;
                 }
                 coopMatrixMask = detectedCoopMask;
+                externalCaps = {};
+                dmaBufImportable = dmaBufExportable = dmaBufDedicatedOnly = false;
+                if (enableDmaBuf) {
+                    VkPhysicalDeviceExternalBufferInfo extBufInfo{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+                    extBufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    if (hasBda) extBufInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                    extBufInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    VkExternalBufferProperties extBufProps{
+                        VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+                    vkGetPhysicalDeviceExternalBufferProperties(gpu, &extBufInfo, &extBufProps);
+                    const auto feats = extBufProps.externalMemoryProperties.externalMemoryFeatures;
+                    dmaBufImportable = !!(feats & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+                    dmaBufExportable = !!(feats & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT);
+                    dmaBufDedicatedOnly = !!(feats & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+                    externalCaps.hasDmaBuf = (dmaBufImportable || dmaBufExportable) ? 1 : 0;
+                }
+                externalCaps.hasQueueFamilyForeign = hasQueueFamilyForeign ? 1 : 0;
+                if (hasExtSemFd) {
+                    VkPhysicalDeviceExternalSemaphoreInfo extSemInfo{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+                    extSemInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                    VkExternalSemaphoreProperties extSemProps{
+                        VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+                    vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &extSemInfo, &extSemProps);
+                    externalCaps.hasExternalSemaphoreFd = 1;
+                    externalCaps.hasSyncFileImport =
+                        !!(extSemProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT);
+                    externalCaps.hasSyncFileExport =
+                        !!(extSemProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
+                }
+                if (hasExtMemHost) {
+                    VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+                    VkPhysicalDeviceProperties2 hostProp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    hostProp2.pNext = &hostProps;
+                    vkGetPhysicalDeviceProperties2(gpu, &hostProp2);
+                    externalCaps.hasExternalMemoryHost = 1;
+                    externalCaps.minImportedHostPointerAlignment =
+                        hostProps.minImportedHostPointerAlignment ? size_t(hostProps.minImportedHostPointerAlignment) : 1;
+                }
+                externalCaps.hasPageableDeviceLocalMemory = pageableEnabled ? 1 : 0;
+                externalCaps.hasCoopMatBf16_8x8x8 = !!(detectedCoopMask & aurora::CoopMatBF16_8x8x8_F32);
+                externalCaps.hasCoopMatFp16_8x8x8 = !!(detectedCoopMask & aurora::CoopMatFP16_8x8x8_F32);
+                externalCaps.hasCoopMatInt8_16x16x16 = !!(detectedCoopMask & aurora::CoopMatINT8_16x16x16_I32);
+                externalCaps.hasCoopMat16x16x16 =
+                    !!(detectedCoopMask & (aurora::CoopMatFP16_16x16x16_F32 | aurora::CoopMatBF16_16x16x16_F32));
                 if (detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32) wmmaShapes |= 1u << 18;
                 if (!arithmetic.shaderInt8) wmmaShapes &= (1u << 19) - 1;
                 const char* opt = std::getenv("AURORA_HIP_WMMA");
@@ -1515,8 +1643,9 @@ struct Runtime {
         size_t offset;
         size_t remaining;
         char* host(const void* fallback = nullptr) const {
-            return alloc ? static_cast<char*>(alloc->data) + offset
-                         : static_cast<char*>(const_cast<void*>(fallback));
+            if (alloc)
+                return alloc->data ? static_cast<char*>(alloc->data) + offset : nullptr;
+            return static_cast<char*>(const_cast<void*>(fallback));
         }
     };
     Span find(const void* ptr) {
@@ -1626,6 +1755,10 @@ template <class F> hipError_t lockedWithGuard(F fn, const char* api = __builtin_
         r.physical = fresh.physical;
         r.getAddress = fresh.getAddress;
         r.queue = fresh.queue;
+        r.externalCaps = fresh.externalCaps;
+        r.dmaBufImportable = fresh.dmaBufImportable;
+        r.dmaBufExportable = fresh.dmaBufExportable;
+        r.dmaBufDedicatedOnly = fresh.dmaBufDedicatedOnly;
     }
     r.recording = nullptr;
     r.capture = nullptr;
@@ -2081,7 +2214,7 @@ hipError_t release(void* ptr, bool host, bool vmm = false) {
         if (it == r.allocations.end() || it->second->staging)
             return host || r.resetAddresses.count(uintptr_t(ptr)) ? hipErrorInvalidValue
                                                                   : hipErrorInvalidDevicePointer;
-        if (it->second->symbol) return hipErrorInvalidDevicePointer;
+        if (it->second->symbol || it->second->externalOwned) return hipErrorInvalidDevicePointer;
         if ((it->second->type == hipMemoryTypeHost) != host &&
             (host || (it->second->allocationFlags & hipHostMallocMapped)))
             return hipErrorInvalidDevicePointer;
@@ -2771,6 +2904,8 @@ void copyRow(void* dst, const void* src, size_t bytes, const Allocation* source)
 // A synchronous copy within device memory need not wait for the device. Use
 // the host while the queue is idle, and otherwise queue behind pending work.
 bool defersCopy(Runtime& r, Runtime::Span d, Runtime::Span s) {
+    if ((d.alloc && !d.alloc->data) || (s.alloc && !s.alloc->data))
+        return true;
     auto device = [](Runtime::Span x) {
         return x.alloc && x.alloc->type == hipMemoryTypeDevice && !x.alloc->staging && !x.alloc->syncMemops;
     };
@@ -2797,6 +2932,8 @@ hipError_t validateCopy(Runtime::Span d, Runtime::Span s, hipMemcpyKind kind) {
     };
     if (!d.alloc && !s.alloc && (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToHost))
         return hipErrorInvalidValue;
+    if (d.alloc && d.alloc->readOnly)
+        return hipErrorNotPermitted;
     bool valid = false;
     switch (kind) {
     case hipMemcpyDefault:
@@ -2855,7 +2992,8 @@ struct Volume {
         end = span.offset + (pos.z + e.depth - 1) * slice + tail;
         size_t start = pos.z * slice + row;
         span.offset += start;
-        data = span.alloc ? span.host() : static_cast<char*>(p.ptr) + start;
+        data = span.alloc ? (span.alloc->data ? span.host() : nullptr)
+                          : static_cast<char*>(p.ptr) + start;
         return true;
     }
     bool aligned(hipExtent e) const {
@@ -2891,6 +3029,58 @@ void prepareHostCopy(Graph& graph, Command& cmd, const hipMemcpy3DParms& p, Volu
     };
 }
 
+hipError_t stageUnmappedCopy(Runtime& r, Runtime::Span d, void* dst, size_t dpitch, size_t dslice,
+                             Runtime::Span s, const void* src, size_t spitch, size_t sslice,
+                             size_t width, size_t height, size_t depth) {
+    if (d.alloc && s.alloc && !copiesWords(d, dpitch, s, spitch, width, height))
+        return hipErrorNotSupported;
+    if ((height > 1 && width > SIZE_MAX / height) ||
+        (depth > 1 && width * height > SIZE_MAX / depth))
+        return hipErrorOutOfMemory;
+    const size_t total = width * height * depth;
+    auto stage = std::make_unique<Allocation>(r.device);
+    stage->size = total;
+    stage->type = hipMemoryTypeHost;
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bc.size = (total + 3) & ~VkDeviceSize(3);
+    bc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf{};
+    if (vkCreateBuffer(r.device, &bc, nullptr, &buf)) return hipErrorOutOfMemory;
+    stage->buffer = buf;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(r.device, buf, &req);
+    if (auto e = r.mapBuffer(*stage, req)) return e;
+    const size_t plane = width * height;
+    if (d.alloc && !d.alloc->data) {
+        const char* from = s.alloc ? s.host() : static_cast<const char*>(src);
+        if (!from) return hipErrorNotSupported;
+        if (s.alloc) {
+            if (auto e = aurora::synchronize(r.device)) return e;
+        }
+        for (size_t z = 0; z < depth; ++z)
+            for (size_t row = 0; row < height; ++row)
+                std::memmove(static_cast<char*>(stage->data) + z * plane + row * width,
+                             from + z * sslice + row * spitch, width);
+        if (auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
+                                      stage->buffer, 0, width, 0, height, dpitch, width,
+                                      depth, dslice, plane))
+            return e;
+        return aurora::synchronize(r.device);
+    }
+    char* to = d.alloc ? d.host() : static_cast<char*>(dst);
+    if (!to) return hipErrorNotSupported;
+    if (auto e = aurora::transfer(r.device, r.queue, r.family, stage->buffer, 0,
+                                  s.alloc->buffer, s.offset, width, 0, height, width, spitch,
+                                  depth, plane, sslice))
+        return e;
+    if (auto e = aurora::synchronize(r.device)) return e;
+    for (size_t z = 0; z < depth; ++z)
+        for (size_t row = 0; row < height; ++row)
+            std::memmove(to + z * dslice + row * dpitch,
+                         static_cast<const char*>(stage->data) + z * plane + row * width, width);
+    return hipSuccess;
+}
+
 hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, hipStream_t stream) {
     if (p.srcArray || p.dstArray) {
         if (auto rc = aurora::resolveArrayCopy(p)) return record(rc);
@@ -2908,6 +3098,7 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
         if (!d.bind(r, p.dstPtr, p.dstPos, e)) return hipErrorInvalidValue;
         if (fill) {
             if (!d.span.alloc) return hipErrorInvalidValue;
+            if (d.span.alloc->readOnly) return hipErrorNotPermitted;
         } else {
             if (!s.bind(r, p.srcPtr, p.srcPos, e)) return hipErrorInvalidValue;
             if (auto rc = validateCopy(d.span, s.span, p.kind)) return rc;
@@ -2940,6 +3131,12 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
             auto rc = submit(r);
             if (!rc) r.mark(async ? stream : nullptr);
             return rc;
+        }
+        if ((d.span.alloc && !d.span.alloc->data) || (!fill && s.span.alloc && !s.span.alloc->data)) {
+            if (fill || r.capture) return hipErrorNotSupported;
+            return stageUnmappedCopy(r, d.span, d.data, d.pitch, d.slice,
+                                     s.span, s.data, s.pitch, s.slice,
+                                     e.width, e.height, e.depth);
         }
         if (r.capture) {
             auto& graph = *r.capture->data;
@@ -3089,6 +3286,10 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
             if (!e) r.mark(nullptr);
             return e;
         }
+        // Unmapped external buffers (e.g. read-only dma-bufs) have no CPU mapping;
+        // stage host transfers through a temporary mapped buffer.
+        if ((d.alloc && !d.alloc->data) || (s.alloc && !s.alloc->data))
+            return stageUnmappedCopy(r, d, dst, dpitch, 0, s, src, spitch, 0, width, height, 1);
         // A device pointer can be written indirectly from any stream. The
         // coherent mapping needs only producer completion, no staging copy.
         if (auto e = aurora::synchronize(r.device))
@@ -4395,6 +4596,10 @@ hipError_t decodeValues(Runtime& r, unsigned count, const hipStreamBatchMemOpPar
         auto span = r.find(arg.address);
         if (uintptr_t(arg.address) % width || span.remaining < width)
             return hipErrorInvalidValue;
+        if (span.alloc) {
+            if (!span.alloc->data) return hipErrorNotSupported;
+            if (!wait && span.alloc->readOnly) return hipErrorNotPermitted;
+        }
         if (wait ? arg.flags > hipStreamWaitValueNor :
             arg.flags && arg.flags != hipExtStreamWriteValueIncrement &&
                          arg.flags != hipExtStreamWriteValueDecrement) return hipErrorInvalidValue;
@@ -4540,6 +4745,11 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
                 r.mark(stream);
             return e;
         }
+        if ((d.alloc && !d.alloc->data) || (s.alloc && !s.alloc->data)) {
+            if (r.capture)
+                return hipErrorNotSupported;
+            return stageUnmappedCopy(r, d, dst, dpitch, 0, s, src, spitch, 0, width, height, 1);
+        }
         if (r.capture) {
             auto& graph = *r.capture->data;
             auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemcpy, nullptr);
@@ -4620,7 +4830,9 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
         if (!d.alloc || d.offset % sizeof(T) || (height > 1 && pitch % sizeof(T)) ||
             !fitsRows(pitch, width, height, d))
             return hipErrorInvalidValue;
-        if (async && !d.alloc->staging && !((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
+        if (d.alloc->readOnly) return hipErrorNotPermitted;
+        if ((async || !d.alloc->data) && !d.alloc->staging &&
+            !((d.offset | width | (height > 1 ? pitch : 0)) & 3)) {
             uint32_t word = uint32_t(value);
             if constexpr (sizeof(T) == 1) word *= 0x01010101u;
             if constexpr (sizeof(T) == 2) word *= 0x00010001u;
@@ -4643,6 +4855,8 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
                 r.mark(stream);
             return e;
         }
+        if (!d.alloc->data)
+            return hipErrorNotSupported;
         if (r.capture) {
             auto& graph = *r.capture->data;
             auto& cmd = graph.commands.emplace_back(hipGraphNodeTypeMemset, nullptr);
@@ -5950,6 +6164,8 @@ static auto prepareMemset(const hipMemsetParams* params) {
         auto d = r.find(p.dst);
         if (!d.alloc || !fitsRows(pitch, bytes, p.height, d) || d.offset % p.elementSize)
             return hipErrorInvalidValue;
+        if (d.alloc->readOnly)
+            return hipErrorNotPermitted;
         if (p.height > 1 && !d.offset && d.alloc->pitchedWidth &&
             (bytes > d.alloc->pitchedWidth || p.height > d.alloc->pitchedHeight))
             return hipErrorInvalidValue;
@@ -5959,6 +6175,8 @@ static auto prepareMemset(const hipMemsetParams* params) {
         command.params = std::make_shared<NodeParams>(p);
         inputs.remember(command, d.alloc);
         if (d.alloc->staging || ((bytes | pitch | d.offset) & 3)) {
+            if (!d.alloc->data)
+                return hipErrorNotSupported;
             prepareHostFill(command, d.host(), pitch, bytes, p.height, word);
             return hipSuccess;
         }
@@ -5992,6 +6210,8 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params, const HIP_MEMCPY3D* dr
         if (e.width > p.dstPtr.pitch || e.width > p.srcPtr.pitch) return hipErrorInvalidPitchValue;
         if (!d.bind(r, p.dstPtr, p.dstPos, e) || !s.bind(r, p.srcPtr, p.srcPos, e))
             return hipErrorInvalidValue;
+        if (d.span.alloc && d.span.alloc->readOnly)
+            return hipErrorNotPermitted;
         // Graph copies between two mapped allocations can use the
         // device path even when the supplied hint names a host endpoint.
         if (auto rc = validateCopy(d.span, s.span, p.kind)) {
@@ -6003,6 +6223,8 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params, const HIP_MEMCPY3D* dr
         if (d.span.alloc && d.span.alloc == s.span.alloc && d.end > s.span.offset && s.end > d.span.offset)
             return hipErrorInvalidValue;
         if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) || e.width % 4) {
+            if ((d.span.alloc && !d.span.alloc->data) || (s.span.alloc && !s.span.alloc->data))
+                return hipErrorNotSupported;
             prepareHostCopy(inputs, command, p, d, s);
             command.params = original;
             return hipSuccess;
@@ -6067,6 +6289,8 @@ hipError_t copyBatch(size_t count, size_t* failed, hipStream_t stream, Decode de
             auto& s = item.src;
             if (!d.bind(r, p.dstPtr, {}, e) || !s.bind(r, p.srcPtr, {}, e))
                 return fail(hipErrorInvalidValue);
+            if (d.span.alloc && d.span.alloc->readOnly)
+                return fail(hipErrorNotPermitted);
             if (d.span.alloc && d.span.alloc == s.span.alloc &&
                 d.end > s.span.offset && s.end > d.span.offset) return fail(hipErrorInvalidValue);
             if (!d.span.alloc || !s.span.alloc || !d.aligned(e) || !s.aligned(e) ||
@@ -6090,6 +6314,13 @@ hipError_t copyBatch(size_t count, size_t* failed, hipStream_t stream, Decode de
             return hipSuccess;
         }
         if (!gpu) {
+            for (const auto& item : items) {
+                if ((item.dst.span.alloc && !item.dst.span.alloc->data) ||
+                    (item.src.span.alloc && !item.src.span.alloc->data)) {
+                    if (failed) *failed = item.index;
+                    return hipErrorNotSupported;
+                }
+            }
             // Pageable lifetimes end at return. One wait covers the entire
             // mixed batch, including all earlier device work.
             if (auto rc = aurora::synchronize(r.device)) return rc;
@@ -7255,3 +7486,147 @@ extern "C" hipError_t auroraHipGetDevicePropertiesV2(void* out, int device) {
 extern "C" hipError_t auroraHipGetDevicePropertiesV3(void* out, int device) {
     return legacyProperties(out, device, offsetof(hipDeviceProp_t, coopMatMask));
 }
+
+namespace aurora {
+
+hipError_t recordExternalError(hipError_t error) { return record(error); }
+
+hipError_t withExternalRuntime(hipError_t (*fn)(ExternalRuntimeView&, void*), void* arg) {
+    return locked([&](Runtime& r) {
+        ExternalRuntimeView view{};
+        view.instance = r.instance;
+        view.physical = r.physical;
+        view.device = r.device;
+        view.queue = r.queue;
+        view.family = r.family;
+        view.memory = &r.memory;
+        view.hasBda = r.hasBda;
+        view.dmaBufImportable = r.dmaBufImportable;
+        view.dmaBufExportable = r.dmaBufExportable;
+        view.dmaBufDedicatedOnly = r.dmaBufDedicatedOnly;
+        view.getAddress = r.getAddress;
+        view.caps = r.externalCaps;
+        view.owner = &r;
+        return fn(view, arg);
+    });
+}
+
+hipError_t registerExternalBuffer(ExternalRuntimeView& view, const ExternalBufferInfo& info,
+                                  void** outDevPtr) {
+    auto& r = *static_cast<Runtime*>(view.owner);
+    if (!outDevPtr || !info.buffer || !info.memory || !info.size)
+        return hipErrorInvalidValue;
+    uintptr_t key = 0;
+    // Prefer the native BDA GPU address so BDA kernels can dereference the
+    // returned pointer directly. If the same underlying GEM BO is already
+    // registered (e.g. re-importing a self-exported DMA-BUF or creating a
+    // second read-only alias on drivers that deduplicate imported BO VAs),
+    // fall back to a non-overlapping host mapping or synthetic handle key so
+    // each imported handle keeps its own readOnly flag and lifetime.
+    if (view.hasBda && info.deviceAddress &&
+        !r.overlaps(static_cast<uintptr_t>(info.deviceAddress), info.size)) {
+        key = static_cast<uintptr_t>(info.deviceAddress);
+    } else if (info.data && !r.overlaps(reinterpret_cast<uintptr_t>(info.data), info.size)) {
+        key = reinterpret_cast<uintptr_t>(info.data);
+    } else {
+        if (info.size > UINT64_MAX - 0xFFFFull)
+            return hipErrorOutOfMemory;
+        const uint64_t stride = (static_cast<uint64_t>(info.size) + 0xFFFFull) & ~uint64_t(0xFFFFull);
+        uint64_t candidate = r.nextSyntheticKey;
+        for (size_t attempt = 0; attempt < 1024; ++attempt) {
+            if (candidate > UINT64_MAX - stride)
+                return hipErrorOutOfMemory;
+            if (!r.overlaps(static_cast<uintptr_t>(candidate), info.size)) {
+                key = static_cast<uintptr_t>(candidate);
+                r.nextSyntheticKey = candidate + stride;
+                break;
+            }
+            candidate += stride;
+        }
+        if (!key)
+            return hipErrorOutOfMemory;
+    }
+    auto a = std::make_unique<Allocation>(r.device);
+    a->buffer = info.buffer;
+    a->memory = info.memory;
+    a->deviceAddress = info.deviceAddress;
+    a->data = info.data;
+    a->size = info.size;
+    a->heap = info.heap;
+    a->reserved = info.reserved;
+    a->type = info.hostMemory ? hipMemoryTypeHost : hipMemoryTypeDevice;
+    a->readOnly = info.readOnly;
+    a->unmapOnDestroy = info.unmapOnDestroy;
+    a->externalOwned = true;
+    a->isExternalHost = info.hostMemory;
+    a->isDmaBuf = info.dmaBuf;
+    a->key = key;
+    a->id = ++r.nextAllocation;
+    r.allocations.try_emplace(key, std::move(a));
+    r.resetAddresses.erase(key);
+    *outDevPtr = reinterpret_cast<void*>(key);
+    return hipSuccess;
+}
+
+hipError_t lookupExternalBuffer(ExternalRuntimeView& view, const void* devPtr,
+                                ExternalBufferInfo& outInfo, bool exactBase) {
+    auto& r = *static_cast<Runtime*>(view.owner);
+    if (!devPtr) return hipErrorInvalidDevicePointer;
+    const auto span = r.find(devPtr);
+    if (!span.alloc || (exactBase && span.offset != 0))
+        return hipErrorInvalidDevicePointer;
+    const auto& a = *span.alloc;
+    outInfo = {};
+    outInfo.buffer = a.buffer;
+    outInfo.memory = a.memory;
+    outInfo.deviceAddress = a.deviceAddress;
+    outInfo.data = a.data;
+    outInfo.size = a.size;
+    outInfo.heap = a.heap;
+    outInfo.reserved = a.reserved;
+    outInfo.readOnly = a.readOnly;
+    outInfo.unmapOnDestroy = a.unmapOnDestroy;
+    outInfo.hostMemory = a.isExternalHost;
+    outInfo.dmaBuf = a.isDmaBuf;
+    outInfo.externalOwned = a.externalOwned;
+    return hipSuccess;
+}
+
+hipError_t freeExternalBufferLocked(ExternalRuntimeView& view, void* devPtr,
+                                    bool isHostMemory, bool quarantine) {
+    auto& r = *static_cast<Runtime*>(view.owner);
+    if (!devPtr) return hipSuccess;
+    auto it = r.allocations.find(reinterpret_cast<uintptr_t>(devPtr));
+    if (it == r.allocations.end())
+        return hipErrorInvalidDevicePointer;
+    auto& a = *it->second;
+    if (!a.externalOwned || a.isExternalHost != isHostMemory)
+        return hipErrorInvalidDevicePointer;
+    if (!quarantine) {
+        if (auto rc = aurora::synchronize(r.device)) {
+            if (aurora::isDeviceFaulted()) {
+                a.quarantined = true;
+                r.allocations.erase(it);
+                return hipSuccess;
+            }
+            return rc;
+        }
+    } else {
+        a.quarantined = true;
+    }
+    r.allocations.erase(it);
+    return hipSuccess;
+}
+
+hipError_t validateExternalStream(ExternalRuntimeView& view, hipStream_t stream) {
+    auto& r = *static_cast<Runtime*>(view.owner);
+    if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
+    return r.checkUncaptured(stream);
+}
+
+void markExternalStream(ExternalRuntimeView& view, hipStream_t stream) {
+    auto& r = *static_cast<Runtime*>(view.owner);
+    r.mark(stream);
+}
+
+} // namespace aurora

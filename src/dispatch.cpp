@@ -3,6 +3,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <future>
@@ -10,11 +11,65 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 
 namespace aurora {
+
+namespace {
+std::atomic<bool> gFaulted{false};
+std::atomic<uint64_t> gAcceptedSerial{0};
+std::atomic<uint64_t> gCompletedSerial{0};
+std::mutex gFaultMutex;
+std::string gFaultMessage;
+
+void bumpAccepted(uint64_t serial) {
+    if (!serial) return;
+    uint64_t cur = gAcceptedSerial.load(std::memory_order_relaxed);
+    while (serial > cur &&
+           !gAcceptedSerial.compare_exchange_weak(cur, serial, std::memory_order_release,
+                                                  std::memory_order_relaxed)) {
+    }
+}
+
+void bumpCompleted(uint64_t serial) {
+    if (!serial) return;
+    uint64_t cur = gCompletedSerial.load(std::memory_order_relaxed);
+    while (serial > cur &&
+           !gCompletedSerial.compare_exchange_weak(cur, serial, std::memory_order_release,
+                                                  std::memory_order_relaxed)) {
+    }
+}
+} // namespace
+
+void recordDeviceFault(const char* message) {
+    {
+        std::lock_guard lock(gFaultMutex);
+        if (gFaultMessage.empty())
+            gFaultMessage = message && message[0] ? message : "Vulkan queue failure";
+    }
+    gFaulted.store(true, std::memory_order_release);
+}
+
+bool isDeviceFaulted() { return gFaulted.load(std::memory_order_acquire); }
+
+hipError_t deviceFaultStatus(char* msgBuf, size_t msgCap) {
+    if (!isDeviceFaulted()) {
+        if (msgBuf && msgCap) msgBuf[0] = '\0';
+        return hipSuccess;
+    }
+    if (msgBuf && msgCap) {
+        std::lock_guard lock(gFaultMutex);
+        const size_t n = std::min(msgCap - 1, gFaultMessage.size());
+        std::memcpy(msgBuf, gFaultMessage.data(), n);
+        msgBuf[n] = '\0';
+    }
+    return hipErrorLaunchFailure;
+}
+
+uint64_t acceptedSerial() { return gAcceptedSerial.load(std::memory_order_acquire); }
 
 // Each recording has its own query slot. Re-recording or destroying the event
 // cannot invalidate a previous recording still owned by an in-flight batch.
@@ -25,7 +80,10 @@ struct Timestamp {
     VkDevice device;
     VkQueryPool pool{};
     uint64_t serial{};
-    ~Timestamp() { vkDestroyQueryPool(device, pool, nullptr); }
+    ~Timestamp() {
+        if (!isDeviceFaulted())
+            vkDestroyQueryPool(device, pool, nullptr);
+    }
 };
 
 namespace {
@@ -87,6 +145,7 @@ struct Pipeline {
     VkPipeline pipeline{};
 
     ~Pipeline() {
+        if (isDeviceFaulted()) return;
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyPipelineLayout(device, layout, nullptr);
         vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -132,6 +191,11 @@ struct Batch {
     // A cache eviction must leave pipelines alive until the batch fence signals.
     std::vector<std::shared_ptr<Pipeline>> pipelines;
     std::vector<std::shared_ptr<Timestamp>> timestamps;
+    // External semaphores referenced by this submission stay alive until fence retirement.
+    std::vector<VkSemaphore> waitSemaphores;
+    std::vector<VkPipelineStageFlags> waitStages;
+    std::vector<VkSemaphore> signalSemaphores;
+    std::vector<std::shared_ptr<void>> semLifetimes;
     // Valid for a host operation or a submission queued behind one.
     std::future<VkResult> deferred;
 
@@ -148,10 +212,15 @@ struct Batch {
         descriptorBuffersUsed = 0;
         pipelines.clear();
         timestamps.clear();
+        waitSemaphores.clear();
+        waitStages.clear();
+        signalSemaphores.clear();
+        semLifetimes.clear();
         deferred = {};
     }
 
     ~Batch() {
+        if (isDeviceFaulted()) return;
         vkDestroyFence(device, fence, nullptr);
         vkDestroyCommandPool(device, commands, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
@@ -214,6 +283,7 @@ public:
 
 struct QueueState {
     VkQueue queue{};
+    uint32_t lastFamily{};
     uint64_t submitted{};
     uint64_t graphBarriers{};
     uint64_t flushed{};
@@ -224,11 +294,34 @@ struct QueueState {
     std::list<Batch> open;
     std::list<Batch> outstanding;
     std::list<Batch> idle;
+    std::vector<VkSemaphore> pendingWaitSemaphores;
+    std::vector<VkPipelineStageFlags> pendingWaitStages;
+    std::vector<std::shared_ptr<void>> pendingWaitLifetimes;
+    uint64_t pendingWaitFirstSerial{};
+    uint64_t pendingWaitSerial{};
     HostQueue host;
     bool deferring() const {
         return !outstanding.empty() && outstanding.back().deferred.valid() &&
                outstanding.back().deferred.wait_for(std::chrono::seconds(0)) !=
                    std::future_status::ready;
+    }
+    uint64_t attachPendingWaits(Batch& batch) {
+        if (pendingWaitSemaphores.empty()) return 0;
+        batch.waitSemaphores.insert(batch.waitSemaphores.end(),
+                                    pendingWaitSemaphores.begin(), pendingWaitSemaphores.end());
+        batch.waitStages.insert(batch.waitStages.end(),
+                                pendingWaitStages.begin(), pendingWaitStages.end());
+        batch.semLifetimes.insert(batch.semLifetimes.end(),
+                                  pendingWaitLifetimes.begin(), pendingWaitLifetimes.end());
+        const uint64_t firstWait = pendingWaitFirstSerial;
+        if (firstWait)
+            batch.firstSerial = batch.firstSerial ? std::min(batch.firstSerial, firstWait) : firstWait;
+        pendingWaitSemaphores.clear();
+        pendingWaitStages.clear();
+        pendingWaitLifetimes.clear();
+        pendingWaitFirstSerial = 0;
+        pendingWaitSerial = 0;
+        return firstWait;
     }
 };
 QueueState* state = nullptr;
@@ -356,6 +449,8 @@ hipError_t flushOpen(VkDevice device);
 hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
     if (!state)
         return hipSuccess;
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
     if (through > state->flushed && !state->open.empty()) {
         if (auto rc = flushOpen(device))
             return rc;
@@ -368,8 +463,14 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
                 return hipErrorNotReady;
             const auto rc = front.deferred.get();
             if (rc != VK_SUCCESS || !front.fence) {
-                if (rc == VK_SUCCESS)
+                if (rc == VK_SUCCESS) {
                     state->completed = front.lastSerial;
+                    bumpCompleted(front.lastSerial);
+                } else {
+                    recordDeviceFault(rc == VK_ERROR_DEVICE_LOST
+                                          ? "deferred queue operation reported VK_ERROR_DEVICE_LOST"
+                                          : "deferred queue operation failed");
+                }
                 state->outstanding.pop_front();
                 if (rc != VK_SUCCESS)
                     return result(rc);
@@ -380,11 +481,22 @@ hipError_t retire(VkDevice device, size_t allowed_pending, uint64_t through) {
         const auto status = state->outstanding.size() > allowed_pending
                                 ? vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX)
                                 : vkGetFenceStatus(device, fence);
-        if (status != VK_SUCCESS)
+        if (status != VK_SUCCESS) {
+            if (status != VK_NOT_READY) {
+                recordDeviceFault(status == VK_ERROR_DEVICE_LOST
+                                      ? "fence wait reported VK_ERROR_DEVICE_LOST"
+                                      : "fence wait failed");
+            }
             return result(status);
+        }
         state->completed = front.lastSerial;
+        bumpCompleted(front.lastSerial);
         if (front.graph && state->idleGraphs.size() < max_idle_batches) {
             front.graph.reset();
+            front.waitSemaphores.clear();
+            front.waitStages.clear();
+            front.signalSemaphores.clear();
+            front.semLifetimes.clear();
             state->idleGraphs.splice(state->idleGraphs.end(), state->outstanding, state->outstanding.begin());
         } else if (front.commands && front.fence && state->idle.size() < max_idle_batches) {
             front.resetMetadata();
@@ -421,20 +533,42 @@ hipError_t finishRecording(Batch& batch) {
     return result(vkEndCommandBuffer(batch.cmd));
 }
 
-hipError_t submitBatch(Batch& batch, VkCommandBuffer cmd) {
-    auto submit = [queue = state->queue, cmd, fence = batch.fence] {
+hipError_t submitBatch(Batch& batch, VkCommandBuffer cmd, uint64_t serial) {
+    auto submit = [queue = state->queue, cmd, fence = batch.fence, serial,
+                   waits = batch.waitSemaphores, stages = batch.waitStages,
+                   signals = batch.signalSemaphores] {
+        if (isDeviceFaulted())
+            return VK_ERROR_DEVICE_LOST;
         VkSubmitInfo info{};
         info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         info.commandBufferCount = 1;
         info.pCommandBuffers = &cmd;
-        return vkQueueSubmit(queue, 1, &info, fence);
+        if (!waits.empty()) {
+            info.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
+            info.pWaitSemaphores = waits.data();
+            info.pWaitDstStageMask = stages.data();
+        }
+        if (!signals.empty()) {
+            info.signalSemaphoreCount = static_cast<uint32_t>(signals.size());
+            info.pSignalSemaphores = signals.data();
+        }
+        const auto rc = vkQueueSubmit(queue, 1, &info, fence);
+        if (rc == VK_SUCCESS) {
+            bumpAccepted(serial);
+        } else {
+            recordDeviceFault(rc == VK_ERROR_DEVICE_LOST
+                                  ? "vkQueueSubmit returned VK_ERROR_DEVICE_LOST"
+                                  : "vkQueueSubmit failed");
+        }
+        return rc;
     };
-    if (state->deferring()) return state->host.push(batch, submit);
+    if (state->deferring()) return state->host.push(batch, std::move(submit));
     return result(submit());
 }
 
 hipError_t flushOpen(VkDevice device) {
     if (!state || state->open.empty()) return hipSuccess;
+    if (isDeviceFaulted()) return hipErrorLaunchFailure;
     if (!state->open.front().ops) {
         state->open.clear();
         return hipSuccess;
@@ -448,11 +582,20 @@ hipError_t flushOpen(VkDevice device) {
     std::list<Batch> pending;
     pending.splice(pending.end(), state->open);
     auto& batch = pending.front();
+    state->attachPendingWaits(batch);
 
-    state->flushed = batch.lastSerial;
     if (auto rc = finishRecording(batch)) return rc;
-    if (auto rc = submitBatch(batch, batch.cmd)) return rc;
+    if (auto rc = submitBatch(batch, batch.cmd, batch.lastSerial)) return rc;
+    state->flushed = batch.lastSerial;
     state->outstanding.splice(state->outstanding.end(), pending);
+    return hipSuccess;
+}
+
+hipError_t drainDeferred(VkDevice device) {
+    while (state && state->deferring()) {
+        auto rc = retire(device, 0, state->flushed);
+        if (rc != hipSuccess) return rc;
+    }
     return hipSuccess;
 }
 
@@ -527,9 +670,12 @@ hipError_t createFence(Batch& b) {
 // needing `needBuffers` storage buffer descriptors (0 if none).
 hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t needBuffers,
                         size_t argumentBytes = 0) try {
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
     if (!state)
         state = new QueueState;
     state->queue = queue;
+    state->lastFamily = family;
 
     const uint32_t needSets = needBuffers ? 1u : 0u;
     if (!state->open.empty()) {
@@ -683,8 +829,10 @@ hipError_t endCompiledGraph(CompiledGraph& graph) {
 }
 
 hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGraph>& graph) {
+    if (isDeviceFaulted()) return hipErrorLaunchFailure;
     const auto device = graph->recording.device;
     state->queue = queue;
+    state->lastFamily = graph->recording.family;
     if (auto rc = flushOpen(device)) return rc;
     auto rc = retire(device, max_outstanding - 1, state->flushed);
     if (rc != hipSuccess && rc != hipErrorNotReady) return rc;
@@ -699,19 +847,143 @@ hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGrap
     }
     auto& batch = pending.front();
     batch.graph = graph;
-    if (auto error = submitBatch(batch, graph->recording.cmd)) return error;
-    batch.firstSerial = batch.lastSerial = state->flushed = ++state->submitted;
+    const uint64_t firstWait = state->attachPendingWaits(batch);
+    const uint64_t serial = state->submitted + 1;
+    if (auto error = submitBatch(batch, graph->recording.cmd, serial)) return error;
+    state->submitted = serial;
+    batch.firstSerial = firstWait ? std::min(firstWait, serial) : serial;
+    batch.lastSerial = state->flushed = serial;
     state->outstanding.splice(state->outstanding.end(), pending);
     return hipSuccess;
+}
+
+hipError_t waitExternalSemaphore(VkDevice device, VkQueue queue, uint32_t family,
+                                 VkSemaphore sem, std::shared_ptr<void> lifetime) try {
+    if (!sem) return hipErrorInvalidHandle;
+    if (isDeviceFaulted()) return hipErrorLaunchFailure;
+    if (!state) state = new QueueState;
+    state->queue = queue;
+    state->lastFamily = family;
+    if (auto rc = flushOpen(device)) return rc;
+    state->pendingWaitSemaphores.reserve(state->pendingWaitSemaphores.size() + 1);
+    state->pendingWaitStages.reserve(state->pendingWaitStages.size() + 1);
+    state->pendingWaitLifetimes.reserve(state->pendingWaitLifetimes.size() + 1);
+    state->pendingWaitSemaphores.push_back(sem);
+    state->pendingWaitStages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+    state->pendingWaitLifetimes.push_back(std::move(lifetime));
+    const uint64_t serial = ++state->submitted;
+    if (!state->pendingWaitFirstSerial)
+        state->pendingWaitFirstSerial = serial;
+    state->pendingWaitSerial = serial;
+    return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
+}
+
+static hipError_t flushPendingWaits(VkDevice device, VkQueue queue, uint32_t family) {
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
+    if (!state || state->pendingWaitSemaphores.empty())
+        return hipSuccess;
+    state->queue = queue;
+    state->lastFamily = family;
+    if (!state->open.empty() && state->open.front().ops)
+        return flushOpen(device);
+    if (auto rc = acquireOpen(device, queue, family, 0))
+        return rc;
+    commitOp(state->open.front(), false, false, false);
+    return flushOpen(device);
+}
+
+hipError_t signalExternalSemaphore(VkDevice device, VkQueue queue, uint32_t family,
+                                   VkSemaphore sem, std::shared_ptr<void> lifetime) try {
+    if (!sem) return hipErrorInvalidHandle;
+    if (isDeviceFaulted()) return hipErrorLaunchFailure;
+    if (!state) state = new QueueState;
+    state->queue = queue;
+    state->lastFamily = family;
+    // vkGetSemaphoreFdKHR requires the signaling vkQueueSubmit to have already
+    // returned VK_SUCCESS on the host; drain any active deferred host callback first.
+    if (auto rc = drainDeferred(device)) return rc;
+    if (state->open.empty() || !state->open.front().ops) {
+        if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
+        commitOp(state->open.front(), false, false, false);
+    }
+    const auto progress = retire(device, max_outstanding - 1, state->flushed);
+    if (progress != hipSuccess && progress != hipErrorNotReady)
+        return progress;
+
+    std::list<Batch> pending;
+    pending.splice(pending.end(), state->open);
+    auto& batch = pending.front();
+    state->attachPendingWaits(batch);
+    batch.signalSemaphores.push_back(sem);
+    batch.semLifetimes.push_back(std::move(lifetime));
+
+    if (auto rc = finishRecording(batch)) return rc;
+    if (auto rc = submitBatch(batch, batch.cmd, batch.lastSerial)) return rc;
+    state->flushed = batch.lastSerial;
+    state->outstanding.splice(state->outstanding.end(), pending);
+    return hipSuccess;
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
+}
+
+hipError_t recordForeignBufferBarrier(VkDevice device, VkQueue queue, uint32_t family,
+                                      VkBuffer buffer, VkDeviceSize size, bool release) try {
+    if (!buffer) return hipErrorInvalidValue;
+    if (isDeviceFaulted()) return hipErrorLaunchFailure;
+    if (!state) state = new QueueState;
+    state->queue = queue;
+    state->lastFamily = family;
+    // Split cleanly so release has no trailing host barrier and acquire picks up
+    // any pending external semaphore wait immediately before becoming visible.
+    if (auto rc = flushOpen(device)) return rc;
+    if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
+    auto& batch = state->open.front();
+    VkBufferMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.buffer = buffer;
+    barrier.offset = 0;
+    barrier.size = size ? size : VK_WHOLE_SIZE;
+    VkPipelineStageFlags srcStage{};
+    VkPipelineStageFlags dstStage{};
+    if (release) {
+        barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.srcQueueFamilyIndex = family;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dstStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    } else {
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        barrier.dstQueueFamilyIndex = family;
+        srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    vkCmdPipelineBarrier(batch.cmd, srcStage, dstStage, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    commitOp(batch, false, false, false);
+    return flushOpen(device);
+} catch (const std::bad_alloc&) {
+    return hipErrorOutOfMemory;
 }
 
 thread_local bool inHostCallback = false;
 
 hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
                        hipStreamCallback_t callback, hipStream_t stream, std::shared_ptr<void> lifetime) try {
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
     if (!state)
         state = new QueueState;
     state->queue = queue;
+    if (auto rc = flushPendingWaits(device, queue, state->lastFamily))
+        return rc;
     if (auto rc = flushOpen(device))
         return rc;
     auto rc = retire(device, max_outstanding - 1, state->flushed);
@@ -721,7 +993,7 @@ hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
     auto& batch = pending.emplace_back(device);
     rc = state->host.push(batch, [queue, params, callback, stream, lifetime = std::move(lifetime)] {
         // No later submission can enter the queue until the callback returns.
-        auto status = vkQueueWaitIdle(queue);
+        auto status = isDeviceFaulted() ? VK_ERROR_DEVICE_LOST : vkQueueWaitIdle(queue);
         inHostCallback = true;
         try {
             if (callback) callback(stream, result(status), params.userData);
@@ -737,24 +1009,43 @@ hipError_t enqueueHost(VkDevice device, VkQueue queue, hipHostNodeParams params,
     batch.firstSerial = serial;
     batch.lastSerial = serial;
     state->flushed = serial;
+    bumpAccepted(serial);
     state->outstanding.splice(state->outstanding.end(), pending);
     return hipSuccess;
 } catch (const std::bad_alloc&) {
     return hipErrorOutOfMemory;
 }
 
-uint64_t completed() { return state ? state->completed : 0; }
+uint64_t completed() { return state ? state->completed : gCompletedSerial.load(std::memory_order_acquire); }
+
+uint64_t completedAtomic() { return gCompletedSerial.load(std::memory_order_acquire); }
 
 uint64_t submitted() { return state ? state->submitted : 0; }
 
 hipError_t synchronizeThrough(VkDevice device, uint64_t serial) {
-    if (!state || serial <= state->completed)
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
+    if (!state)
+        return hipSuccess;
+    if (!state->pendingWaitSemaphores.empty() && serial >= state->pendingWaitFirstSerial) {
+        if (auto rc = flushPendingWaits(device, state->queue, state->lastFamily))
+            return rc;
+    }
+    if (serial <= state->completed)
         return hipSuccess;
     return retire(device, 0, serial);
 }
 
 hipError_t queryThrough(VkDevice device, uint64_t serial) {
-    if (!state || serial <= state->completed)
+    if (isDeviceFaulted())
+        return hipErrorLaunchFailure;
+    if (!state)
+        return hipSuccess;
+    if (!state->pendingWaitSemaphores.empty() && serial >= state->pendingWaitFirstSerial) {
+        if (auto rc = flushPendingWaits(device, state->queue, state->lastFamily))
+            return rc;
+    }
+    if (serial <= state->completed)
         return hipSuccess;
     return retire(device, max_outstanding, serial);
 }
@@ -763,14 +1054,29 @@ hipError_t synchronize(VkDevice device) { return synchronizeThrough(device, subm
 
 hipError_t query(VkDevice device) { return queryThrough(device, submitted()); }
 
-void abandonQueueAfterFork() { state = nullptr; }
+void abandonQueueAfterFork() {
+    state = nullptr;
+    gFaulted.store(false, std::memory_order_release);
+    gAcceptedSerial.store(0, std::memory_order_release);
+    gCompletedSerial.store(0, std::memory_order_release);
+    std::lock_guard lock(gFaultMutex);
+    gFaultMessage.clear();
+}
 
 void clearPipelines(VkDevice device) {
+    if (isDeviceFaulted()) {
+        // Quarantine queue resources on a faulted device to avoid hanging on lost fences.
+        if (state) state->host.stop();
+        state = nullptr;
+        return;
+    }
     if (state) state->host.stop();
     if (synchronize(device) != hipSuccess)
         vkDeviceWaitIdle(device);
     delete state;
     state = nullptr;
+    gAcceptedSerial.store(0, std::memory_order_release);
+    gCompletedSerial.store(0, std::memory_order_release);
 }
 
 hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,

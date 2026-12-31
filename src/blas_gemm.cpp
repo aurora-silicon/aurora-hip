@@ -61,7 +61,13 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     const auto feature = integer ? CoopMatINT8_16x16x16_I32 :
                          fp32 ? CoopMatFP32_8x8x8_F32 :
                          bf ? CoopMatBF16_16x16x16_F32 : CoopMatFP16_16x16x16_F32;
-    const bool coop = (caps.mask & feature) && sg >= 16 && sg <= 64;
+    const char* disableCoopEnv = std::getenv("AURORA_HIP_DISABLE_COOPMAT");
+    const bool disableCoop = disableCoopEnv && std::strcmp(disableCoopEnv, "0") != 0;
+    const bool coop = !disableCoop && (caps.mask & feature) && sg >= 16 && sg <= 64;
+    const bool coop8 = !coop && !disableCoop && !fp32 && !integer && !fused &&
+                       (bf ? (caps.mask & CoopMatBF16_8x8x8_F32)
+                           : (caps.mask & CoopMatFP16_8x8x8_F32)) &&
+                       sg == 32 && caps.maxInvocations >= 128;
     const int mode = (ta ? 2 : 0) | (tb ? 1 : 0);
     // Packed loads cannot read across the end of a Vulkan descriptor.
     // Only the portable integer path needs the final partial words.
@@ -393,12 +399,13 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
 
     // Route narrow memory-bound GEMV / tiny-batch shapes (n=1..4 decode, etc.)
     // to the scalar SKINNY reduction, while sending LoRA r>=8 shapes with large K
-    // to hardware matrix cores (+ Split-K when under-occupied).
+    // and M4 8x8x8 tiles (min(m, n) >= 8 or k < 64) to hardware matrix cores.
     const bool loraMatrix = coop && !fp32 && std::min(m, n) >= 8 &&
                             std::max(m, n) >= 256 && k >= 512;
     const bool fp32LoraMatrix = coop && hasCm2 && fp32 && std::min(m, n) >= 16 &&
                                 std::max(m, n) >= 256 && k >= 512;
     const int skinnyMax = (coop && !fp32) ? (loraMatrix ? 7 : (hasCm2 ? 8 : 15))
+                                          : coop8 ? 7
                                           : (fp32LoraMatrix ? 15 : 32);
     if (k >= 64 && std::min(m, n) <= skinnyMax && caps.maxInvocations >= 128) {
         // Normalize the short axis to M via C^T = B^T A^T. For GEMV this
@@ -419,6 +426,11 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
         const auto& tile = variants[(m == 1 ? 0 : m <= 8 ? 2 : 4) + int(tb)];
         return launchTile(tile.shader, tile.rows, tile.cols, dim3(128),
                           128 * tile.rows * sizeof(float), true, transC);
+    }
+    if (coop8 && k >= 1 && m >= 1 && n >= 1) {
+        const auto* m8 = bfb ? bfb_coop_m8 : bf ? bf_coop_m8 :
+                         isHalfOut ? h_coop_m8 : hf_coop_m8;
+        return launchTile(m8[mode], 64, 64, dim3(128), 11264);
     }
 
     if (coop && hasCm2) {

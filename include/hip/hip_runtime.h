@@ -1827,6 +1827,8 @@ enum CoopMatrixMask : uint32_t {
     CoopMatBF16_16x16x16_F32 = 1u << 2,
     CoopMat2 = 1u << 3, // Tensor addressing for supported KHR shapes.
     CoopMatINT8_16x16x16_I32 = 1u << 4,
+    CoopMatBF16_8x8x8_F32 = 1u << 10, // M4 8x8x8 BF16 cooperative matrix (bits 6..9 reserved for FP8).
+    CoopMatFP16_8x8x8_F32 = 1u << 11, // M4 8x8x8 FP16 cooperative matrix.
 };
 struct CoopMatrixCaps {
     uint32_t mask;

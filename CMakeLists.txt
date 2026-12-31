@@ -4,7 +4,7 @@ find_package(Vulkan 1.1 REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLC glslc REQUIRED)
 include(CTest)
-add_library(aurora_hip src/clang_bundle.cpp src/device.cpp src/runtime.cpp src/dispatch.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
+add_library(aurora_hip src/clang_bundle.cpp src/device.cpp src/runtime.cpp src/dispatch.cpp src/interop.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
 target_compile_features(aurora_hip PUBLIC cxx_std_17)
 target_include_directories(aurora_hip PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -598,8 +598,10 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME clang_spv COMMAND Python3::Interpreter -B ${PROJECT_SOURCE_DIR}/tests/test_clang_spv.py ${PROJECT_BINARY_DIR} "${SPIRV_VAL}")
   endif()
 endif()
+include(cmake/AuroraSubsystems.cmake)
 install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse
         aurora_rocprim aurora_miopen aurora_hipsolver aurora_train aurora_qlora aurora_moe aurora_fp8
+        ${AURORA_SUBSYSTEM_TARGETS}
         EXPORT AuroraHIPTargets DESTINATION lib)
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)
