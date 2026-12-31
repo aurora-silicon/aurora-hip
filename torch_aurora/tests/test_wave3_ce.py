@@ -303,3 +303,87 @@ def test_trainable_device_shift(batch, ignored, dtype):
     for a, b in zip(got[1:], ref[1:], strict=True):
         assert (a - b).norm() <= (2e-5 if dtype == torch.float32 else 0.015) * b.norm()
     assert au.cpu_fallback_count() == before
+
+
+@pytest.mark.parametrize("chunk", [16, 128])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_trainable_logits_retain_exact_gradients(monkeypatch, chunk, ignored):
+    torch.manual_seed(334)
+    h = torch.randn(83, 32, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(128, 32, device="aurora", dtype=h.dtype, requires_grad=True)
+    ids = torch.arange(83)
+    ids[::1 if ignored else 5] = -100
+    labels = ids.to("aurora")
+    before = au.cpu_fallback_count()
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", raising=False)
+
+    def run(enabled):
+        monkeypatch.setenv("AURORA_HIP_TRAIN_CE_LOGITS", enabled)
+        shapes = []
+
+        def pack(tensor):
+            shapes.append(tuple(tensor.shape))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            loss = au.chunked_cross_entropy(h, w, labels, label_smoothing=0.1, chunk_size=chunk)
+        assert ((83, 128) in shapes) == (enabled == "1")
+        results = [loss.detach().cpu()]
+        for scale in (-1.5, 0.0, 2.0):
+            grads = torch.autograd.grad(loss, (h, w), torch.full_like(loss, scale), retain_graph=True)
+            results.extend(g.cpu() for g in grads)
+        return results
+
+    torch.testing.assert_close(run("1"), run("0"), rtol=0, atol=0, equal_nan=True)
+    assert au.cpu_fallback_count() == before
+
+
+def test_trainable_logits_cache_cap_and_priority(monkeypatch):
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_LOGITS", "1")
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", raising=False)
+
+    def cached(rows, vocab):
+        h = torch.randn(rows, 16, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(vocab, 16, device="aurora", dtype=h.dtype, requires_grad=True)
+        labels = torch.arange(rows, device="aurora") % vocab
+        shapes = []
+
+        def pack(tensor):
+            shapes.append(tuple(tensor.shape))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            au.chunked_cross_entropy(h, w, labels, chunk_size=128)
+        return (rows, vocab) in shapes
+
+    assert not cached(1025, 65536)
+    assert cached(128, 256)
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", "1")
+    assert not cached(128, 256)
+
+
+def test_trainable_logits_graph_reloads_projection(monkeypatch):
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_LOGITS", "1")
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", raising=False)
+    h = torch.randn(17, 16, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(64, 16, device="aurora", dtype=h.dtype, requires_grad=True)
+    labels = torch.arange(17, device="aurora")
+    grad = torch.ones((), device="aurora")
+
+    def step():
+        loss = au.chunked_cross_entropy(h, w, labels, label_smoothing=0.1, chunk_size=5)
+        return loss, *torch.autograd.grad(loss, (h, w), grad)
+
+    step()
+    graph = au.Graph()
+    with au.graph(graph):
+        captured = step()
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_LOGITS")
+    for scale in (-2.0, 0.375):
+        h.detach().copy_(torch.randn_like(h))
+        w.detach().copy_(torch.randn_like(w))
+        grad.fill_(scale)
+        graph.replay()
+        actual = [t.cpu() for t in captured]
+        for got, want in zip(actual, step(), strict=True):
+            torch.testing.assert_close(got, want.cpu(), rtol=0, atol=0)

@@ -289,7 +289,7 @@ python3 examples/train_llm_aurora.py \
 
 - `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
   over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
-  when present, or a checkpointed Python fallback when absent. Eliminates the
+  when present, or a checkpointed Python fallback when absent. By default it avoids the
   full `[B * S, vocab_size]` logits buffer (2.5–5 GiB on 7B/32B LoRA with
   151,936 vocab). The standard non-chunked path also passes BF16/FP16 logits
   directly into `F.cross_entropy` without an intermediate `logits.float()` cast
@@ -408,8 +408,8 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
 4. **Chunked LM Head + Cross-Entropy:** when `labels is not None` and `lm_head`
    is an unbiased `nn.Linear`, shifts hidden states and labels and calls
    `torch_aurora.chunked_cross_entropy(..., chunk_size=ce_chunk_size)` directly,
-   returning `CausalLMOutputWithPast(loss=loss, logits=None)` without ever
-   materializing `[B * S, vocab_size]` logits. When `labels is None` (e.g.,
+   returning `CausalLMOutputWithPast(loss=loss, logits=None)`. By default
+   only one chunk of logits is allocated. When `labels is None` (e.g.,
    generation or RL logprob scoring), full logits are returned normally.
    With 2-D CPU int64 labels, the patch skips the common ignored prompt
    prefix, keeping the last prompt state and allowing up to 63 extra rows
@@ -499,8 +499,15 @@ same inputs and check memory and training parity before enabling it.
 | Option | Effect |
 |---|---|
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
+| `AURORA_HIP_TRAIN_CE_LOGITS=1` | Retain the BF16 logits for backward when hidden states and head weights both need gradients and the full projection fits in 128 MiB. Larger projections recompute. Eligible gradient precomputation takes priority if both options are enabled. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
 | `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+
+The logits option saves a vocabulary projection during backward without
+changing when gradients are scaled. Each backward reads the saved logits
+and writes a separate chunk of gradients, so a retained graph can use
+different upstream scales. The limit is per live projection. For example,
+2,048 positions and 32,000 vocabulary entries cost 125 MiB per projection.
 
 In wide mode, forward uses at most 2,048 weight rows per strip for
 inputs with 24,576–32,768 features, 3,072–8,192 outputs, and at least

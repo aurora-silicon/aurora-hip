@@ -12,8 +12,8 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
 3. ``RoPE`` (``apply_rotary_pos_emb``) -> ``torch_aurora.fused_rope``
    (dispatches ``auroraRopeForward/Backward`` without ``rotate_half`` / ``cat``).
 4. Causal LM loss -> ``torch_aurora.chunked_cross_entropy`` (computes shifted
-   LM-head cross-entropy in token chunks without materializing ``[B*S, V]``
-   logits when ``labels is not None``).
+   LM-head cross-entropy in token chunks when ``labels is not None`` and
+   keeps only one chunk of logits by default).
 5. Optional 4-bit QLoRA (``qlora=True``) -> replaces target ``nn.Linear``
    projections with :class:`torch_aurora.qlora.QloraLinear` backed by
    ``libaurora_qlora`` NF4/INT4 kernels and trainable LoRA adapters.
