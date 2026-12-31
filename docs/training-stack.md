@@ -501,6 +501,7 @@ same inputs and check memory and training parity before enabling it.
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
 | `AURORA_HIP_TRAIN_CE_LOGITS=1` | Retain the BF16 logits for backward when hidden states and head weights both need gradients and the full projection fits in 128 MiB. Larger projections recompute. Eligible gradient precomputation takes priority if both options are enabled. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
+| `AURORA_HIP_DECODE4=1` | Opt in to a four-row BF16 projection on 32-lane CoopMat2 devices. Requires contiguous, pair-aligned reduction axes, 512–8192 input channels and at least 256 outputs. The subgroup sum changes FP32 reduction order. Leave unset for the original reduction. |
 | `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
 
 The logits option saves a vocabulary projection during backward without

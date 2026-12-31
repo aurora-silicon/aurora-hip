@@ -1823,6 +1823,9 @@ void main() {
 # All guarded variants use element offsets. Keep the global loads contiguous
 # in the stored orientation, then normalize the layout in shared memory.
 GUARDED = r'''#version 460
+#if DECODE4
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #if TENSOR
 #extension GL_NV_cooperative_matrix2 : require
 #endif
@@ -2597,6 +2600,39 @@ void main() {
 }
 '''
 
+# Four simultaneous completions share each weight load. Assign one output
+# column per subgroup, keeping the reduction in registers.
+DECODE4 = GUARDED + r"""
+layout(binding=0) readonly buffer APairs { uint ap[]; };
+layout(binding=1) readonly buffer BPairs { uint bp[]; };
+
+vec2 unpackBF(uint x) {
+    return uintBitsToFloat(uvec2(x << 16u, x & 0xffff0000u));
+}
+
+void main() {
+    uint batch = gl_WorkGroupID.z;
+    uint a0 = (baseA + batch * strideA) >> 1u;
+    uint b0 = (baseB + batch * strideB) >> 1u;
+    uint c0 = baseC + batch * strideC;
+    for (uint col = gl_WorkGroupID.x * 4u + gl_SubgroupID; col < n;
+         col += gl_NumWorkGroups.x * 4u) {
+        vec4 sum = vec4(0);
+        for (uint p = gl_SubgroupInvocationID; p < k / 2u; p += 32u) {
+            vec2 w = unpackBF(bp[b0 + col * (ldb / 2u) + p]);
+            for (uint i = 0u; i < 4u; i++) {
+                vec2 x = unpackBF(ap[a0 + i * (lda / 2u) + p]);
+                sum[i] = fma(w.y, x.y, fma(w.x, x.x, sum[i]));
+            }
+        }
+        sum = subgroupAdd(sum);
+        if (gl_SubgroupInvocationID == 0u)
+            for (uint i = 0u; i < 4u; i++) writeC(c0, i, col, sum[i]);
+    }
+}
+"""
+
+
 # Normalize skinny-N as C^T = B^T A^T in the launcher. B holds the weights.
 # Map the low lane bits to whichever axis is contiguous, then distribute
 # the final reductions across every (row, column) pair.
@@ -2879,6 +2915,8 @@ def main() -> None:
     for tag in ('s', 'h', 'hf', 'bf', 'bfb'):
         types = dict(HALF=int(tag in ('h', 'hf')), BF=int(tag in ('bf', 'bfb')),
                      C_F32=int(tag in ('s', 'hf', 'bf')), C_BF16=int(tag == 'bfb'))
+        if tag == 'bfb':
+            specs.append(("bfb_decode4", DECODE4, 'vulkan1.1', dict(types, ROWS=4, DECODE4=1)))
         for rows, cols in ((1, 1), (8, 2), (16, 8)):
             for tb in (0, 1):
                 specs.append((f"{tag}_skinny_{rows}{'t' if tb else 'n'}", SKINNY, 'vulkan1.1',

@@ -569,6 +569,15 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
             ta = !ta;
             tb = !tb;
         }
+        // Contiguous K on both operands permits paired BF16 loads. Long
+        // reductions (e.g. K=14336) still favor the shared-memory path.
+        if (bfb && coop && hasCm2 && sg == 32 && (caps.mask & SubgroupArithmetic) &&
+            m == 4 && ta && !tb && n >= 256 && k >= 512 && k <= 8192 && k % 2 == 0 &&
+            aligned(offA, lda, strideA, 2) && aligned(offB, ldb, strideB, 2)) {
+            const char* flag = std::getenv("AURORA_HIP_DECODE4");
+            if (flag && std::strcmp(flag, "1") == 0)
+                return launchTile(bfb_decode4, 4, 4, dim3(128), 0, true, transC);
+        }
         const auto* variants = fp32 ? s_skinny : bfb ? bfb_skinny : bf ? bf_skinny :
                                isHalfOut ? h_skinny : hf_skinny;
         const auto& tile = variants[(m == 1 ? 0 : m <= 8 ? 2 : 4) + int(tb)];

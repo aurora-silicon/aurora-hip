@@ -5301,6 +5301,8 @@ aurora::CoopMatrixCaps aurora::coopMatrixCaps() {
     aurora::CoopMatrixCaps caps{};
     locked([&](Runtime& r) {
         caps.mask = r.coopMatrixMask;
+        if (r.subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+            caps.mask |= aurora::SubgroupArithmetic;
         caps.subgroupSize = r.subgroupSize;
         caps.maxInvocations = r.props.limits.maxComputeWorkGroupInvocations;
         return hipSuccess;
