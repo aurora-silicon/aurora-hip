@@ -428,6 +428,19 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                           128 * tile.rows * sizeof(float), true, transC);
     }
     if (coop8 && k >= 1 && m >= 1 && n >= 1) {
+        const char* smallM8Env = std::getenv("AURORA_HIP_COOP_M8_SMALL");
+        const bool smallM8Enabled = (!smallM8Env || std::strcmp(smallM8Env, "0") != 0) &&
+                                    k >= 64;
+        if (smallM8Enabled && m <= 16) {
+            const auto* m8s = bfb ? bfb_coop_m8_s16 : bf ? bf_coop_m8_s16 :
+                              isHalfOut ? h_coop_m8_s16 : hf_coop_m8_s16;
+            return launchTile(m8s[mode], 16, 32, dim3(64), 4352);
+        }
+        if (smallM8Enabled && n <= 16) {
+            const auto* m8n = bfb ? bfb_coop_m8_n16 : bf ? bf_coop_m8_n16 :
+                              isHalfOut ? h_coop_m8_n16 : hf_coop_m8_n16;
+            return launchTile(m8n[mode], 32, 16, dim3(64), 4352);
+        }
         const auto* m8 = bfb ? bfb_coop_m8 : bf ? bf_coop_m8 :
                          isHalfOut ? h_coop_m8 : hf_coop_m8;
         return launchTile(m8[mode], 64, 64, dim3(128), 11264);
