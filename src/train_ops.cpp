@@ -36,14 +36,14 @@ int width(int d) {
 }
 
 // On Apple GPUs many blocks updating the same dWeight vector serialize.
-// On RADV the extra read costs more than the atomics. Aurora exposes one
-// device and reports Vulkan's vendor and device IDs in gcnArchName.
+// On RADV the extra read costs more than the atomics. Cache for Aurora's
+// single device. The Asahi driver can advertise Mesa's Vulkan vendor ID.
 bool preferColumnRmsWeight() {
     static const bool useColumns = [] {
         hipDeviceProp_t props{};
-        constexpr char apple[] = "vulkan-106b:";
+        constexpr char apple[] = "Apple ";
         return hipGetDeviceProperties(&props, 0) == hipSuccess && props.hasShuffle &&
-               props.warpSize == 32 && !std::strncmp(props.gcnArchName, apple, sizeof(apple) - 1);
+               props.warpSize == 32 && !std::strncmp(props.name, apple, sizeof(apple) - 1);
     }();
     return useColumns;
 }

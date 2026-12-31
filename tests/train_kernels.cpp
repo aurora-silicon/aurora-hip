@@ -2,6 +2,7 @@
 // Double precision references operate on the actual (rounded) inputs.
 // Capture each operation or dependent chain before checking device results.
 #include <algorithm>
+#define AURORA_TRAIN_INTERNAL
 #include <aurora/train.h>
 #include <chrono>
 #include <cmath>
@@ -48,12 +49,29 @@ template <class T> struct Buffer {
     }
 };
 
-template <class F> void capture(F enqueue, int repeats = 1) {
+template <class F> void capture(F enqueue, int repeats = 1, const void* expectedKernel = nullptr) {
     hipGraph_t graph;
     hipGraphExec_t exec;
     OK(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
     enqueue();
     OK(hipStreamEndCapture(stream, &graph));
+    if (expectedKernel) {
+        size_t count = 0;
+        OK(hipGraphGetNodes(graph, nullptr, &count));
+        std::vector<hipGraphNode_t> nodes(count);
+        OK(hipGraphGetNodes(graph, nodes.data(), &count));
+        int found = 0;
+        for (auto node : nodes) {
+            hipGraphNodeType type;
+            OK(hipGraphNodeGetType(node, &type));
+            if (type == hipGraphNodeTypeKernel) {
+                hipKernelNodeParams params{};
+                OK(hipGraphKernelNodeGetParams(node, &params));
+                found += params.func == expectedKernel;
+            }
+        }
+        REQUIRE(found == 1);
+    }
     OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int i = 0; i < repeats; ++i)
         OK(hipGraphLaunch(exec, stream));
@@ -200,7 +218,8 @@ template <class T> void ceDevScale(I n, bool inplace, float smoothing, bool useD
 template <class ResT, class AddT, class WT, class NormT>
 void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, bool withDAddend,
                               bool withDWeight, bool aliasSumToRes, bool aliasDSumToNext,
-                              I alignOff = 0, bool aliasDAddendToDNorm = false) {
+                              I alignOff = 0, bool aliasDAddendToDNorm = false,
+                              const void* expectedKernel = nullptr) {
     constexpr float eps = 1e-5f;
     I total = rows * n;
     Buffer<ResT> res(total + alignOff), sumOut(total + alignOff), dSumNext(total + alignOff),
@@ -249,7 +268,7 @@ void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, b
                 dNormP, dSumNextP, sumP, wP, rstd.p, dSumOutP, dAddendP, dWeightP, dtype<ResT>,
                 dtype<AddT>, dtype<WT>, dtype<NormT>, rows, n, stream));
         },
-        (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2);
+        (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2, expectedKernel);
 
     std::vector<double> gw(n, 0.0);
     for (I r = 0; r < rows; ++r) {
@@ -299,7 +318,14 @@ void residualRmsNormMixedSuite() {
     residualRmsNormMixedCase<float, BF, float, BF>(8, 768, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(4, 4096, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(300, 768, true, true, true, true, false, false);
-    residualRmsNormMixedCase<float, BF, float, BF>(2048, 768, true, true, true, true, false, false);
+    // Numerical parity alone also passes if the optimized path never runs.
+    hipDeviceProp_t props{};
+    OK(hipGetDeviceProperties(&props, 0));
+    const void* expected = nullptr;
+    if (props.warpSize == 32 && props.hasShuffle && !std::strncmp(props.name, "Apple ", 6))
+        expected = aurora::train::kernel(aurora::train::ResidualRmsWeight, HIP_R_16BF);
+    residualRmsNormMixedCase<float, BF, float, BF>(2048, 768, true, true, true, true, false, false,
+                                                   0, false, expected);
     residualRmsNormMixedCase<float, BF, float, BF>(256, 768, true, true, true, false, false, false);
     // Check the column reduction across partial tiles and ensure the
     // in-place dNorm update cannot race the read of the original gradients.
