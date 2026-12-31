@@ -93,6 +93,15 @@ struct Small { int data[30]; };
 struct Large { int data[31]; };
 extern "C" __global__ void at_limit(int* out, Small s) { *out = s.data[29]; }
 extern "C" __global__ void past_limit(int* out, Large s) { *out = s.data[30]; }
+__device__ __attribute__((noinline)) int visit(int n, volatile int* p) {
+    if (n < 2) return p[n];
+    int v = p[n];
+    __threadfence();
+    return v + visit(n - 1, p) + visit(n - 2, p);
+}
+extern "C" __global__ void mixed(volatile int* out, int n) {
+    out[0] = visit(n, out);
+}
 """)
         version, _, *kernels = image.splitlines()
         rows = {line.split()[0]: line.split() for line in kernels}
@@ -102,9 +111,25 @@ extern "C" __global__ void past_limit(int* out, Large s) { *out = s.data[30]; }
         if version != 'AURORA_HIP_9' or fields[11:-1] != [
                 'bias', '1', '0', '40', '0', '0', '0:24:0,24:8:1', '0', '32']:
             raise RuntimeError(f'unexpected BDA metadata: {fields[:-1]}')
-        code = b''.join(struct.pack('<I', int(fields[-1][i:i+8], 16))
-                        for i in range(0, len(fields[-1]), 8))
-        asm = subprocess.check_output(['spirv-dis', '-'], input=code).decode()
+
+        def disassemble(words):
+            code = b''.join(struct.pack('<I', int(words[i:i+8], 16))
+                            for i in range(0, len(words), 8))
+            return code, subprocess.check_output(['spirv-dis', '-'], input=code).decode()
+
+        # Only the user's pointee is volatile. Even when the trampoline
+        # reloads the pointer from a private frame, the pointee stays shared.
+        _, mixed = disassemble(rows['mixed'][-1])
+        if 'OpMemoryModel PhysicalStorageBuffer64 Vulkan' not in mixed or 'OpMemoryBarrier' not in mixed:
+            raise RuntimeError('missing device fence in recursive kernel')
+        for op in ('OpLoad', 'OpStore'):
+            accesses = [line for line in mixed.splitlines() if op in line and 'Aligned' in line]
+            if (not any('Volatile' in line for line in accesses) or
+                    not any('Volatile' not in line for line in accesses) or
+                    any(('Volatile' in line) != ('NonPrivatePointer' in line) for line in accesses)):
+                raise RuntimeError(f'incorrect private frame or shared {op} in recursive kernel')
+
+        code, asm = disassemble(fields[-1])
         if (struct.unpack_from('<I', code, 4)[0] != 0x00010500 or
                 'OpMemoryModel PhysicalStorageBuffer64 GLSL450' not in asm or
                 'OpConvertUToPtr' not in asm or 'DescriptorSet' in asm or 'Binding' in asm):

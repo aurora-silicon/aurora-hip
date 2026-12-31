@@ -152,6 +152,10 @@ class Address:
     # Physical addresses carry the full 64-bit byte address in offset.
     # Logical allocations use a variable ID and a 32-bit byte offset.
     offset: str
+    # A lane's stack and the immutable launch packet cannot communicate
+    # between invocations. This describes the address, never a pointer
+    # fetched from it. GEP/advance preserve it, rebuild drops it at merges.
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -1855,7 +1859,7 @@ class Shader:
                 ty = f'%vec{count}_{elem[1:]}'
                 self.vector_types[ty] = elem, count
             ptr = self.physical_pointer(address.offset, ty)
-            npp = '|NonPrivatePointer' if self.use_vmm else ''
+            npp = '|NonPrivatePointer' if self.use_vmm and not address.private else ''
             flags = ('Volatile|' if volatile else '') + f'Aligned{npp} {align}'
         reg = TYPES[kind]
         convert = 'UConvert' if elem in ('%byte', '%short') else 'Bitcast'
@@ -2035,7 +2039,7 @@ class Shader:
         self.needs_half |= element == '%h'
         self.needs_double |= element == '%d'
         ptr = self.physical_pointer(address.offset, element)
-        npp = '|NonPrivatePointer' if self.use_vmm else ''
+        npp = '|NonPrivatePointer' if self.use_vmm and not address.private else ''
         flags = ('Volatile|' if volatile else '') + f'Aligned{npp} {align}'
         if data is None:
             value = self.op('Load', ptr, flags, ty=element)
@@ -3882,18 +3886,17 @@ class Shader:
         self.label(overflow)
         self.body.append('OpReturn')
         self.label(ok)
-        npp = '|NonPrivatePointer' if self.use_vmm else ''
         for v, (_, data) in self.stack_objects.items():
             base = self.advance(self.stack_base, offsets[v])
             self.values[v] = base
             if data:
                 for i, (word,) in enumerate(struct.iter_unpack('<I', data + bytes(-len(data) % 4))):
                     ptr = self.physical_pointer(self.advance(base, 4 * i).offset, '%u')
-                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned{npp} 4')
+                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned 4')
         for v, entries in self.stack_tables.items():
             for i, item in enumerate(entries):
                 ptr = self.physical_pointer(self.advance(self.values[v], 8 * i).offset, '%ulong')
-                self.body.append(f'OpStore {ptr} {self.value(item).offset} Aligned{npp} 8')
+                self.body.append(f'OpStore {ptr} {self.value(item).offset} Aligned 8')
         self.stack_base = self.advance(self.stack_base, size)
         self.stack_size = self.op('ISub', self.stack_size, self.const(size))
 
@@ -3931,17 +3934,15 @@ class Shader:
         self.decorations.extend(['OpMemberDecorate %params 0 Offset 0', 'OpDecorate %params Block'])
         if indirect:
             ptr = self.op('AccessChain', '%pc', self.const(0), ty='%pcAddress')
-            base = Address(*PHYSICAL, self.op('Load', ptr, ty='%ulong'))
+            base = Address(*PHYSICAL, self.op('Load', ptr, ty='%ulong'), private=True)
         else:
             base = Address('PushConstant', '%pc', self.const(0))
-
-        npp = '|NonPrivatePointer' if self.use_vmm else ''
 
         def address_at(offset):
             if indirect:
                 bits = self.op('IAdd', base.offset, self.const64(offset), ty='%ulong')
                 ptr = self.physical_pointer(bits, '%ulong')
-                value = self.op('Load', ptr, f'Aligned{npp} 8', ty='%ulong')
+                value = self.op('Load', ptr, 'Aligned 8', ty='%ulong')
             else:
                 slot = offset // 4
                 bits = self.pair(self.push_word(slot), self.push_word(slot + 1))
@@ -3952,7 +3953,7 @@ class Shader:
             if indirect:
                 bits = self.op('IAdd', base.offset, self.const64(offset), ty='%ulong')
                 ptr = self.physical_pointer(bits, '%u')
-                return self.op('Load', ptr, f'Aligned{npp} 4', ty='%u')
+                return self.op('Load', ptr, 'Aligned 4', ty='%u')
             return self.push_word(offset // 4)
 
         for i, arg in enumerate(args):
@@ -4004,7 +4005,8 @@ class Shader:
                 count = self.op('IMul', self.op('IMul', '%sx', '%sy'), '%sz')
                 distance = self.op('IMul', self.op('ISub', count, index), self.stack_size)
                 start = self.op('UConvert', self.op('ISub', scratch_stride, distance), ty='%ulong')
-                self.stack_base = Address(*PHYSICAL, self.op('IAdd', self.wg_scratch_base, start, ty='%ulong'))
+                self.stack_base = Address(*PHYSICAL, self.op('IAdd', self.wg_scratch_base, start,
+                                                            ty='%ulong'), private=True)
                 if self.stack_objects or self.first_frame:
                     self.stack_prefix()
             # Populate all spilled global addresses in the entry block so they dominate every use.
@@ -4784,7 +4786,7 @@ class Shader:
             return name
 
         def address(value):
-            return Address(*PHYSICAL, parameter('%ulong', value.offset))
+            return replace(value, offset=parameter('%ulong', value.offset))
 
         self.values[llvm.GetParam(fn, 0)] = parameter('%u')
         self.values[llvm.GetParam(fn, 1)] = parameter('%u')

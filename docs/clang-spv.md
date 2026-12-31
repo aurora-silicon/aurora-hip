@@ -245,8 +245,13 @@ addresses. Null is zero. GEP sign-extends narrow indices and applies the
 LLVM data layout for array strides and record offsets. At a memory access
 `OpConvertUToPtr` creates a typed physical pointer. Loads and stores carry
 an explicit alignment, splitting underaligned values when necessary.
-Workgroup and private memory keep their logical storage classes. A choice
-between these classes still needs a branch at the access.
+Device fences, ordered global atomics and shared-memory spills select the
+Vulkan memory model with queue-family scope for device synchronization.
+Loads and stores that can communicate between invocations carry
+`NonPrivatePointer`, including spilled shared memory. The immutable launch
+packet and each invocation's own physical stack need no such marking.
+Loading a pointer from a frame does not make its pointee private. Unknown
+addresses, including mixed pointer merges, retain the conservative marking.
 
 Kernels have no storage buffer descriptor bindings. The host packs explicit
 parameters in declaration order at their device ABI alignment, preserving
