@@ -760,9 +760,19 @@ def _is_plain_unbiased_linear(mod: nn.Module) -> bool:
     )
 
 
-def _causal_loss_rows(hidden, labels, ignore_index):
+def _causal_loss_rows(hidden, labels, ignore_index, *, frozen=False):
     """Drop the common masked SFT prefix when the collator supplies host labels."""
     targets = labels[..., 1:]
+    if (
+        frozen and labels.device.type == "aurora" and labels.dtype == torch.long
+        and labels.shape == hidden.shape[:2] and labels.shape[1] >= 256
+        and labels.shape[1] % 64 == 0 and hidden.shape[-1] % 64 == 0
+    ):
+        # Use the final state as an ignored row. This keeps both vocabulary
+        # GEMMs tiled and avoids copying hidden states across batch boundaries.
+        last = torch.full_like(labels[..., :1], ignore_index)
+        ids = torch.cat((targets, last), dim=-1)
+        return hidden.reshape(-1, hidden.shape[-1]), ids.view(-1)
     rows = hidden[..., :-1, :]
     if (
         labels.device.type == "cpu" and labels.ndim == 2
@@ -880,7 +890,9 @@ def _patch_causal_lm_forward(
             return _build_causal_lm_output(loss, outputs, return_dict)
 
         if shift_labels_arg is None:
-            shift_hidden, shift_labels = _causal_loss_rows(hidden_states, labels, ignore_index)
+            shift_hidden, shift_labels = _causal_loss_rows(
+                hidden_states, labels, ignore_index, frozen=not lm_head.weight.requires_grad
+            )
         else:
             shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
             shift_labels = shift_labels_arg.contiguous().reshape(-1)

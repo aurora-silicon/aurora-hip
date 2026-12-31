@@ -241,3 +241,28 @@ def test_prompt_trim_keeps_full_gemm_tiles():
     assert h.shape == (256, 8)
     assert torch.equal(h.view(2, 128, 8), x[:, 127:255])
     assert torch.equal(ids.view(2, 128), labels[:, 128:])
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_shift_preserves_device_tiles(batch, ignored):
+    from torch_aurora.hf_patch import _causal_loss_rows
+
+    torch.manual_seed(333)
+    x = torch.randn(batch, 256, 128, device="aurora", requires_grad=True)
+    w = torch.randn(128, 128, device="aurora") * 0.0625
+    labels = torch.randint(0, 128, (batch, 256))
+    labels[:, :256 if ignored else 42] = -17
+    ids = labels.to("aurora")
+    before = au.cpu_fallback_count()
+
+    def calc(frozen):
+        h, targets = _causal_loss_rows(x, ids, -17, frozen=frozen)
+        assert targets.numel() == batch * (256 if frozen else 255)
+        loss = au.chunked_cross_entropy(h, w, targets, -17, 0.0, 256)
+        dx = torch.autograd.grad(loss, x)[0]
+        assert dx[:, -1].cpu().count_nonzero() == 0
+        return loss.detach().cpu(), dx.cpu()
+
+    torch.testing.assert_close(calc(True), calc(False), equal_nan=True)
+    assert au.cpu_fallback_count() == before
