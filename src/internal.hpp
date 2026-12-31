@@ -1,6 +1,7 @@
 #pragma once
 #include <aurora/interop.h>
 #include <hip/hip_runtime.h>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -138,10 +139,82 @@ uint64_t recordedGraphBarriers();
 hipError_t endCompiledGraph(CompiledGraph& graph);
 hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGraph>& graph);
 
+// Eager command-buffer DAG barrier elision: buffer access tracking, BDA hints,
+// and telemetry counters.
+struct BufferAccess {
+    VkBuffer buffer{};
+    VkDeviceSize offset{};
+    VkDeviceSize size{};
+    bool isWrite{};
+};
+
+constexpr size_t kMaxTrackedSpans = 64;
+
+struct AccessList {
+    BufferAccess spans[kMaxTrackedSpans]{};
+    uint32_t count{};
+    bool opaqueRead{};
+    bool opaqueWrite{};
+
+    static AccessList opaque() {
+        AccessList list;
+        list.opaqueRead = true;
+        list.opaqueWrite = true;
+        return list;
+    }
+
+    void add(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, bool isWrite) {
+        if (!buffer) {
+            if (isWrite) opaqueWrite = true;
+            else opaqueRead = true;
+            return;
+        }
+        if (count < kMaxTrackedSpans) {
+            spans[count++] = {buffer, offset, size, isWrite};
+        } else {
+            if (isWrite) opaqueWrite = true;
+            else opaqueRead = true;
+        }
+    }
+};
+
+struct AccessHint {
+    const void* ptr;
+    size_t bytes; // 0 = whole allocation
+    bool write;
+};
+
+// Optional thread-local hint consumed by the very next BDA launch on this thread.
+// Automatically cleared even on launch error. Unhinted BDA launches remain opaque
+// (conservative barrier).
+class ScopedBdaAccessHint {
+public:
+    ScopedBdaAccessHint(const AccessHint* hints, size_t count);
+    ScopedBdaAccessHint(std::initializer_list<AccessHint> hints);
+    ~ScopedBdaAccessHint();
+    ScopedBdaAccessHint(const ScopedBdaAccessHint&) = delete;
+    ScopedBdaAccessHint& operator=(const ScopedBdaAccessHint&) = delete;
+
+private:
+    static constexpr size_t kInlineCapacity = 16;
+    AccessHint inlineHints_[kInlineCapacity]{};
+    std::vector<AccessHint> overflow_;
+    const AccessHint* prevHints_{};
+    size_t prevCount_{};
+    bool prevActive_{};
+};
+
+void clearBdaAccessHint();
+
+uint64_t elidedEagerBarriers();
+uint64_t emittedEagerBarriers();
+void resetEagerBarrierStats();
+
 struct CopyRegion {
     VkBuffer dst, src;
     VkDeviceSize dstOffset, srcOffset;
     size_t width, height, depth, dstPitch, srcPitch, dstSlice, srcSlice;
+    bool dstExternal{}, srcExternal{};
 };
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
                      const CopyRegion* regions, size_t count);
@@ -151,7 +224,8 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
                     size_t spitch, size_t depth = 1, size_t dslice = 0, size_t sslice = 0,
-                    CompiledGraph* graph = nullptr);
+                    CompiledGraph* graph = nullptr, bool dstExternal = false,
+                    bool srcExternal = false);
 // Graph sizing and batch packing must agree on the BDA argument alignment.
 constexpr size_t argumentStride(size_t bytes) { return (bytes + 15) & ~size_t(15); }
 
@@ -191,7 +265,7 @@ hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                        const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
                        bool indirect, uint32_t dynamicWords, CompiledGraph* graph = nullptr,
-                       const StackDispatch* stack = nullptr);
+                       const StackDispatch* stack = nullptr, const AccessList* access = nullptr);
 hipError_t validateDispatch(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                             const uint32_t* code, size_t bytes,
                             const std::vector<VkDescriptorBufferInfo>& buffers,
@@ -201,5 +275,12 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
                     const std::vector<uint32_t>& scalars, uint32_t dynamicWords,
-                    CompiledGraph* graph = nullptr);
+                    CompiledGraph* graph = nullptr, uint64_t externalMask = 0,
+                    bool anyHighExternal = false);
 } // namespace aurora
+
+extern "C" {
+uint64_t auroraElidedEagerBarriers();
+uint64_t auroraEmittedEagerBarriers();
+void auroraResetEagerBarrierStats();
+}

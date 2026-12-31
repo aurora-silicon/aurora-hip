@@ -552,6 +552,312 @@ __global__ void normGradBias(const T* dy, const T* x, const T* w, const float* m
     normGradImpl<T, true>(dy, x, w, mean, rstd, dx, dw, db, rows, n);
 }
 
+// Fused residual add + RMSNorm forward: computes sumOut = T(residual + addend) and
+// normOut = T(float(sumOut) * rstd * weight) in a single pass. Keeps rounded sum values
+// in registers for hidden dims up to 6144 (covering 125M/1B/7B/32B) to eliminate the
+// second DRAM read of sumOut while matching unfused `sum = r + a; rms_norm(sum)` bit-for-bit.
+template <class T>
+__global__ void residualRmsNormFwd(const T* residual, const T* addend, const T* w, T* sumOut,
+                                   T* normOut, float* rstd, I rows, I n, float eps) {
+    __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
+    constexpr int kMaxReg = 24; // 24 floats/thread covers cols <= 6144 (96 B registers).
+    constexpr int kMaxVecIters = kMaxReg / W;
+    bool allAligned = aligned16(residual) && aligned16(addend) && aligned16(sumOut) &&
+                      aligned16(normOut) && (!w || aligned16(w)) && (n % W == 0);
+
+    if (allAligned && n <= kMaxReg * I(block)) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const T* resr = residual + base;
+            const T* addr = addend + base;
+            T* sumr = sumOut + base;
+            T* normr = normOut + base;
+            float sReg[kMaxReg];
+            float ss = 0.f;
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+                    float rv[W], av[W], sv[W];
+                    Vec128<T>::load(resr + off, rv);
+                    Vec128<T>::load(addr + off, av);
+#pragma unroll
+                    for (int k = 0; k < W; ++k) {
+                        float s = float(T(rv[k] + av[k]));
+                        sv[k] = s;
+                        sReg[iter * W + k] = s;
+                        ss += s * s;
+                    }
+                    Vec128<T>::store(sumr + off, sv);
+                }
+            }
+            float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+            if (!threadIdx.x)
+                rstd[r] = inv;
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+                    float wv[W], ov[W];
+                    if (w)
+                        Vec128<T>::load(w + off, wv);
+#pragma unroll
+                    for (int k = 0; k < W; ++k)
+                        ov[k] = sReg[iter * W + k] * inv * (w ? wv[k] : 1.f);
+                    Vec128<T>::store(normr + off, ov);
+                }
+            }
+        }
+        return;
+    }
+
+    if (allAligned) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const T* resr = residual + base;
+            const T* addr = addend + base;
+            T* sumr = sumOut + base;
+            T* normr = normOut + base;
+            float ss = 0.f;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float rv[W], av[W], sv[W];
+                Vec128<T>::load(resr + off, rv);
+                Vec128<T>::load(addr + off, av);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float s = float(T(rv[k] + av[k]));
+                    sv[k] = s;
+                    ss += s * s;
+                }
+                Vec128<T>::store(sumr + off, sv);
+            }
+            float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+            if (!threadIdx.x)
+                rstd[r] = inv;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float sv[W], wv[W];
+                Vec128<T>::load(sumr + off, sv);
+                if (w)
+                    Vec128<T>::load(w + off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k)
+                    sv[k] = sv[k] * inv * (w ? wv[k] : 1.f);
+                Vec128<T>::store(normr + off, sv);
+            }
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        const T* resr = residual + base;
+        const T* addr = addend + base;
+        T* sumr = sumOut + base;
+        T* normr = normOut + base;
+        float ss = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            T st = T(float(resr[j]) + float(addr[j]));
+            sumr[j] = st;
+            float s = float(st);
+            ss += s * s;
+        }
+        float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+        if (!threadIdx.x)
+            rstd[r] = inv;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = float(sumr[j]) * inv;
+            normr[j] = T(z * (w ? float(w[j]) : 1.f));
+        }
+    }
+}
+
+// Fused residual add + RMSNorm backward:
+//   dsumOut = (dsumNext ? dsumNext : 0) + d_rms_norm_dx(dnorm, sumIn, w, rstd)
+//   dw[j]  += sum_r (dnorm[r, j] * sumIn[r, j] * rstd[r])
+template <class T>
+__global__ void residualRmsNormBwd(const T* dnorm, const T* dsumNext, const T* sumIn, const T* w,
+                                   const float* rstd, T* dsumOut, float* dw, I rows, I n) {
+    __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
+    constexpr int kMaxAcc = 24; // Covers cols <= 6144 with 24 floats/thread (96 B).
+    constexpr int kMaxVecIters = kMaxAcc / W;
+    bool allAligned = aligned16(sumIn) && aligned16(dnorm) && aligned16(dsumOut) &&
+                      (!dsumNext || aligned16(dsumNext)) && (!w || aligned16(w)) && (n % W == 0);
+
+    if (dw && n <= kMaxAcc * I(block)) {
+        float dwAcc[kMaxAcc] = {};
+        if (allAligned) {
+            I vecCount = n / W;
+            for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+                I base = r * n;
+                const T* xr = sumIn + base;
+                const T* dyr = dnorm + base;
+                const T* dnr = dsumNext ? dsumNext + base : nullptr;
+                T* dxr = dsumOut + base;
+                float inv = rstd[r], dot = 0.f;
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W];
+                        Vec128<T>::load(xr + off, xv);
+                        Vec128<T>::load(dyr + off, gv);
+                        if (w)
+                            Vec128<T>::load(w + off, wv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = xv[k] * inv, g = gv[k];
+                            float v = g * (w ? wv[k] : 1.f);
+                            dot += v * z;
+                            dwAcc[iter * W + k] += g * z;
+                        }
+                    }
+                }
+                float a = fold(dot, scratch) / float(n);
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W], nv[W];
+                        Vec128<T>::load(xr + off, xv);
+                        Vec128<T>::load(dyr + off, gv);
+                        if (w)
+                            Vec128<T>::load(w + off, wv);
+                        if (dnr)
+                            Vec128<T>::load(dnr + off, nv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = xv[k] * inv;
+                            float v = gv[k] * (w ? wv[k] : 1.f);
+                            float dx = (v - z * a) * inv;
+                            gv[k] = dnr ? (nv[k] + dx) : dx;
+                        }
+                        Vec128<T>::store(dxr + off, gv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+#pragma unroll
+                    for (int k = 0; k < W; ++k)
+                        atomicAdd(dw + off + k, dwAcc[iter * W + k]);
+                }
+            }
+            return;
+        }
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const T* dnr = dsumNext ? dsumNext + base : nullptr;
+            float inv = rstd[r], dot = 0.f;
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = float(sumIn[base + j]) * inv, g = float(dnorm[base + j]);
+                    float v = g * (w ? float(w[j]) : 1.f);
+                    dot += v * z;
+                    dwAcc[iter] += g * z;
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = float(sumIn[base + j]) * inv;
+                    float v = float(dnorm[base + j]) * (w ? float(w[j]) : 1.f);
+                    float dx = (v - z * a) * inv;
+                    dsumOut[base + j] = T(dnr ? (float(dnr[j]) + dx) : dx);
+                }
+            }
+        }
+        for (int iter = 0; iter < kMaxAcc; ++iter) {
+            I j = I(iter) * block + threadIdx.x;
+            if (j < n)
+                atomicAdd(dw + j, dwAcc[iter]);
+        }
+        return;
+    }
+
+    if (allAligned) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const T* xr = sumIn + base;
+            const T* dyr = dnorm + base;
+            const T* dnr = dsumNext ? dsumNext + base : nullptr;
+            T* dxr = dsumOut + base;
+            float inv = rstd[r], dot = 0.f;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W];
+                Vec128<T>::load(xr + off, xv);
+                Vec128<T>::load(dyr + off, gv);
+                if (w)
+                    Vec128<T>::load(w + off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = xv[k] * inv, g = gv[k];
+                    float v = g * (w ? wv[k] : 1.f);
+                    dot += v * z;
+                    if (dw)
+                        atomicAdd(dw + off + k, g * z);
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W], nv[W], dxv[W];
+                Vec128<T>::load(xr + off, xv);
+                Vec128<T>::load(dyr + off, gv);
+                if (w)
+                    Vec128<T>::load(w + off, wv);
+                if (dnr)
+                    Vec128<T>::load(dnr + off, nv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = xv[k] * inv;
+                    float v = gv[k] * (w ? wv[k] : 1.f);
+                    float dx = (v - z * a) * inv;
+                    dxv[k] = dnr ? (nv[k] + dx) : dx;
+                }
+                Vec128<T>::store(dxr + off, dxv);
+            }
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        const T* dnr = dsumNext ? dsumNext + base : nullptr;
+        float inv = rstd[r], dot = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = float(sumIn[base + j]) * inv, g = float(dnorm[base + j]);
+            float v = g * (w ? float(w[j]) : 1.f);
+            dot += v * z;
+            if (dw)
+                atomicAdd(dw + j, g * z);
+        }
+        float a = fold(dot, scratch) / float(n);
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = float(sumIn[base + j]) * inv;
+            float v = float(dnorm[base + j]) * (w ? float(w[j]) : 1.f);
+            float dx = (v - z * a) * inv;
+            dsumOut[base + j] = T(dnr ? (float(dnr[j]) + dx) : dx);
+        }
+    }
+}
+
 __device__ inline float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 
 __device__ inline float actFwdScalar(float z, int kind) {
@@ -825,6 +1131,197 @@ __global__ void adam(T* p, const void* g, float* m, float* v, float* master, int
         if (master)
             master[i] = w;
         p[i] = T(w);
+    }
+}
+
+template <class T>
+__global__ void adamMulti(AdamWBatch batch, int gt, float lrHost, const float* lrDev, float b1,
+                          float b2, float eps, float wd, float fallbackStep, float scale) {
+    I totalChunks = batch.count ? batch.chunkEnd[batch.count - 1] : 0;
+    float lr = lrDev ? *lrDev : lrHost;
+    float oneMinusB1 = 1.f - b1, oneMinusB2 = 1.f - b2;
+    float decay = 1.f - lr * wd;
+    int lastTi = -1;
+    float stepSize = 0.f, invBc2 = 1.f;
+    for (I c = blockIdx.x; c < totalChunks; c += gridDim.x) {
+        int lo = 0, hi = batch.count - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (batch.chunkEnd[mid] <= c)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        int ti = lo;
+        const AuroraAdamWTensorDesc& d = batch.items[ti];
+        if (ti != lastTi) {
+            float st = d.step ? *d.step : fallbackStep;
+            float bc1 = b1 > 0.f ? (st == 1.f ? oneMinusB1 : 1.f - powf(b1, st)) : 1.f;
+            float bc2 = b2 > 0.f ? (st == 1.f ? oneMinusB2 : 1.f - powf(b2, st)) : 1.f;
+            stepSize = lr / bc1;
+            invBc2 = 1.f / bc2;
+            lastTi = ti;
+        }
+        I localChunk = c - (ti ? batch.chunkEnd[ti - 1] : 0);
+        I start = localChunk * batch.chunkElems;
+        I end = start + batch.chunkElems;
+        if (end > d.n)
+            end = d.n;
+        T* p = static_cast<T*>(d.param);
+        const void* g = d.grad;
+        float* m = d.expAvg;
+        float* v = d.expAvgSq;
+        float* master = d.masterParam;
+        bool vec = Vec4<T>::aligned(p) && alignedGrad4(g, gt) && aligned16(m) && aligned16(v) &&
+                   (!master || aligned16(master));
+        I vecEnd = vec ? (end & ~I(3)) : start;
+        I vStart = start >> 2;
+        I vEnd = vecEnd >> 2;
+        for (I vi = vStart + threadIdx.x; vi < vEnd; vi += block) {
+            I off = vi << 2;
+            float gv[4], mv[4], vv[4], wv[4];
+            readFloat4(g, gt, off, gv);
+            Vec4<float>::load(m + off, mv);
+            Vec4<float>::load(v + off, vv);
+            if (master)
+                Vec4<float>::load(master + off, wv);
+            else
+                Vec4<T>::load(p + off, wv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float z = gv[k] * scale;
+                float a = b1 * mv[k] + oneMinusB1 * z;
+                float b = b2 * vv[k] + oneMinusB2 * z * z;
+                float w = wv[k] * decay - stepSize * a / (sqrtf(b * invBc2) + eps);
+                mv[k] = a;
+                vv[k] = b;
+                wv[k] = w;
+            }
+            Vec4<float>::store(m + off, mv);
+            Vec4<float>::store(v + off, vv);
+            if (master)
+                Vec4<float>::store(master + off, wv);
+            Vec4<T>::store(p + off, wv);
+        }
+        for (I i = vecEnd + threadIdx.x; i < end; i += block) {
+            float z = readFloat(g, gt, i) * scale;
+            float a = b1 * m[i] + oneMinusB1 * z;
+            float b = b2 * v[i] + oneMinusB2 * z * z;
+            float w = master ? master[i] : float(p[i]);
+            w = w * decay - stepSize * a / (sqrtf(b * invBc2) + eps);
+            m[i] = a;
+            v[i] = b;
+            if (master)
+                master[i] = w;
+            p[i] = T(w);
+        }
+    }
+}
+
+template <class T> __global__ void multiNormSq(MultiTensorBatch batch, float* outSquares) {
+    __shared__ float scratch[8];
+    constexpr I W = Vec128<T>::kWidth;
+    I totalChunks = batch.count ? batch.chunkEnd[batch.count - 1] : 0;
+    for (I c = blockIdx.x; c < totalChunks; c += gridDim.x) {
+        int lo = 0, hi = batch.count - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (batch.chunkEnd[mid] <= c)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        int ti = lo;
+        const AuroraMultiTensorItem& d = batch.items[ti];
+        I localChunk = c - (ti ? batch.chunkEnd[ti - 1] : 0);
+        I start = localChunk * batch.chunkElems[ti];
+        I end = start + batch.chunkElems[ti];
+        if (end > d.n)
+            end = d.n;
+        const T* x = static_cast<const T*>(d.ptr);
+        bool vec = aligned16(x);
+        I vecEnd = vec ? (end / W) * W : start;
+        I vStart = vec ? start / W : 0;
+        I vEnd = vec ? vecEnd / W : 0;
+        float ss = 0.f;
+        for (I vi = vStart + threadIdx.x; vi < vEnd; vi += block) {
+            float xv[W];
+            Vec128<T>::load(x + vi * W, xv);
+#pragma unroll
+            for (int k = 0; k < W; ++k)
+                ss += xv[k] * xv[k];
+        }
+        for (I i = vecEnd + threadIdx.x; i < end; i += block) {
+            float v = float(x[i]);
+            ss += v * v;
+        }
+        float part = fold(ss, scratch);
+        if (!threadIdx.x)
+            atomicAdd(outSquares + d.outIndex, part);
+    }
+}
+
+template <class T>
+__global__ void multiPointwise(MultiTensorBatch batch, int op, float hostScalar,
+                               const void* devScalar, int scalarType) {
+    float s = devScalar ? readFloat(devScalar, scalarType, 0) : hostScalar;
+    if (op == AURORA_MT_MUL_SCALAR && s == 1.f)
+        return;
+    if (op == AURORA_MT_SUB_SCALAR) {
+        op = AURORA_MT_ADD_SCALAR;
+        s = -s;
+    }
+    constexpr I W = Vec128<T>::kWidth;
+    I totalChunks = batch.count ? batch.chunkEnd[batch.count - 1] : 0;
+    for (I c = blockIdx.x; c < totalChunks; c += gridDim.x) {
+        int lo = 0, hi = batch.count - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (batch.chunkEnd[mid] <= c)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        int ti = lo;
+        const AuroraMultiTensorItem& d = batch.items[ti];
+        I localChunk = c - (ti ? batch.chunkEnd[ti - 1] : 0);
+        I start = localChunk * batch.chunkElems[ti];
+        I end = start + batch.chunkElems[ti];
+        if (end > d.n)
+            end = d.n;
+        T* x = static_cast<T*>(d.ptr);
+        bool vec = aligned16(x);
+        I vecEnd = vec ? (end / W) * W : start;
+        I vStart = vec ? start / W : 0;
+        I vEnd = vec ? vecEnd / W : 0;
+        if (op == AURORA_MT_ZERO) {
+            for (I vi = vStart + threadIdx.x; vi < vEnd; vi += block)
+                Vec128<T>::storeZero(x + vi * W);
+            for (I i = vecEnd + threadIdx.x; i < end; i += block)
+                x[i] = T(0.f);
+        } else if (op == AURORA_MT_ADD_SCALAR) {
+            for (I vi = vStart + threadIdx.x; vi < vEnd; vi += block) {
+                float xv[W];
+                Vec128<T>::load(x + vi * W, xv);
+#pragma unroll
+                for (int k = 0; k < W; ++k)
+                    xv[k] += s;
+                Vec128<T>::store(x + vi * W, xv);
+            }
+            for (I i = vecEnd + threadIdx.x; i < end; i += block)
+                x[i] = T(float(x[i]) + s);
+        } else {
+            for (I vi = vStart + threadIdx.x; vi < vEnd; vi += block) {
+                float xv[W];
+                Vec128<T>::load(x + vi * W, xv);
+#pragma unroll
+                for (int k = 0; k < W; ++k)
+                    xv[k] *= s;
+                Vec128<T>::store(x + vi * W, xv);
+            }
+            for (I i = vecEnd + threadIdx.x; i < end; i += block)
+                x[i] = T(float(x[i]) * s);
+        }
     }
 }
 
@@ -1137,6 +1634,10 @@ template <class T> static const void* floatKernel(Kernel k) {
         return (const void*)normGrad<T>;
     case NormGradBias:
         return (const void*)normGradBias<T>;
+    case ResidualRmsNorm:
+        return (const void*)residualRmsNormFwd<T>;
+    case ResidualRmsNormGrad:
+        return (const void*)residualRmsNormBwd<T>;
     case Activation:
         return (const void*)activation<T>;
     case Rope:
@@ -1145,8 +1646,14 @@ template <class T> static const void* floatKernel(Kernel k) {
         return (const void*)embed<T>;
     case Adam:
         return (const void*)adam<T>;
+    case AdamMulti:
+        return (const void*)adamMulti<T>;
     case NormSq:
         return (const void*)normSq<T>;
+    case MultiNormSq:
+        return (const void*)multiNormSq<T>;
+    case MultiPointwise:
+        return (const void*)multiPointwise<T>;
     case Scale:
         return (const void*)scaleInplace<T>;
     case Binary:

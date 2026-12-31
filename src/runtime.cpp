@@ -3063,7 +3063,7 @@ hipError_t stageUnmappedCopy(Runtime& r, Runtime::Span d, void* dst, size_t dpit
                              from + z * sslice + row * spitch, width);
         if (auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
                                       stage->buffer, 0, width, 0, height, dpitch, width,
-                                      depth, dslice, plane))
+                                      depth, dslice, plane, nullptr, d.alloc->externalOwned, false))
             return e;
         return aurora::synchronize(r.device);
     }
@@ -3071,7 +3071,7 @@ hipError_t stageUnmappedCopy(Runtime& r, Runtime::Span d, void* dst, size_t dpit
     if (!to) return hipErrorNotSupported;
     if (auto e = aurora::transfer(r.device, r.queue, r.family, stage->buffer, 0,
                                   s.alloc->buffer, s.offset, width, 0, height, width, spitch,
-                                  depth, plane, sslice))
+                                  depth, plane, sslice, nullptr, false, s.alloc->externalOwned))
         return e;
     if (auto e = aurora::synchronize(r.device)) return e;
     for (size_t z = 0; z < depth; ++z)
@@ -3114,7 +3114,8 @@ hipError_t volumeTransfer(hipMemcpy3DParms p, bool fill, int value, bool async, 
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
                     d.span.offset, fill ? VK_NULL_HANDLE : s.span.alloc->buffer, s.span.offset,
                     e.width, (value & 255u) * 0x01010101u, e.height, d.pitch, s.pitch,
-                    e.depth, d.slice, s.slice, recording);
+                    e.depth, d.slice, s.slice, recording, d.span.alloc->externalOwned,
+                    fill ? false : s.span.alloc->externalOwned);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(fill ? hipGraphNodeTypeMemset : hipGraphNodeTypeMemcpy, submit);
@@ -3282,7 +3283,8 @@ hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
         if (auto rc = r.checkImplicit()) return rc;
         if (copiesWords(d, dpitch, s, spitch, width, height) && defersCopy(r, d, s)) {
             auto e = aurora::transfer(r.device, r.queue, r.family, d.alloc->buffer, d.offset,
-                                      s.alloc->buffer, s.offset, width, 0, height, dpitch, spitch);
+                                      s.alloc->buffer, s.offset, width, 0, height, dpitch, spitch,
+                                      1, 0, 0, nullptr, d.alloc->externalOwned, s.alloc->externalOwned);
             if (!e) r.mark(nullptr);
             return e;
         }
@@ -3716,11 +3718,17 @@ hipError_t hipSetupArgument(const void* arg, size_t size, size_t offset) {
 }
 
 hipError_t hipLaunchByPtr(const void* fn) {
-    if (launchStack.empty()) return record(hipErrorMissingConfiguration);
+    if (launchStack.empty()) {
+        aurora::clearBdaAccessHint();
+        return record(hipErrorMissingConfiguration);
+    }
     auto config = std::move(launchStack.back());
     launchStack.pop_back();
     hipFunction_t handle;
-    if (auto rc = occupancyHandle(fn, handle)) return rc;
+    if (auto rc = occupancyHandle(fn, handle)) {
+        aurora::clearBdaAccessHint();
+        return rc;
+    }
     size_t size = config.arguments.size();
     void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, config.arguments.data(),
                      HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
@@ -3773,7 +3781,10 @@ hipError_t hipOccupancyAvailableDynamicSMemPerBlock(size_t* bytes, const void* a
 hipError_t hipLaunchCooperativeKernel(const void* address, dim3 grid, dim3 block, void** args,
                                       unsigned shared, hipStream_t stream) {
     hipFunction_t fn;
-    if (auto rc = occupancyHandle(address, fn)) return rc;
+    if (auto rc = occupancyHandle(address, fn)) {
+        aurora::clearBdaAccessHint();
+        return rc;
+    }
     return hipModuleLaunchCooperativeKernel(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z,
                                              shared, stream, args);
 }
@@ -3878,7 +3889,8 @@ static hipError_t prepareLaunch(Runtime& r, const std::vector<Allocation*>& stag
         }
         if (auto rc = aurora::transfer(r.device, r.queue, r.family, dst.alloc->buffer, dst.offset,
                                        src.alloc->buffer, src.offset, t.width, 0, t.height,
-                                       t.pitch, t.sourcePitch))
+                                       t.pitch, t.sourcePitch, 1, 0, 0, nullptr,
+                                       dst.alloc->externalOwned, src.alloc->externalOwned))
             return rc;
     }
     return hipSuccess;
@@ -3911,6 +3923,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
     const size_t scalarCount = scalars.size();
     std::vector<VkDescriptorBufferInfo> buffers;
     buffers.reserve(pointers.size());
+    uint64_t externalMask = 0;
+    bool anyHighExternal = false;
     if (subviews)
         scalars.reserve(scalars.size() + pointers.size());
     for (auto ptr : pointers) {
@@ -3935,6 +3949,13 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         if (s.alloc->staging) {
             if (capture) return hipErrorNotSupported;
             staged.push_back(s.alloc);
+        }
+        if (s.alloc->externalOwned) {
+            const size_t binding = buffers.size();
+            if (binding < 64)
+                externalMask |= (1ull << binding);
+            else
+                anyHighExternal = true;
         }
         // Descriptor alignment can exceed the element size. Bind the
         // closest aligned prefix and let the shader skip that prefix.
@@ -3994,10 +4015,10 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         const uint32_t descBufs = static_cast<uint32_t>(buffers.size());
         auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared,
                                           words = std::move(words), buffers = std::move(buffers),
-                                          scalars = std::move(scalars)](Runtime& ctx, aurora::CompiledGraph* recording) {
+                                          scalars = std::move(scalars), externalMask, anyHighExternal](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::dispatch(ctx.device, ctx.queue, ctx.family, ctx.props.limits, grid, block,
                             words.data(), words.size() * 4, buffers, scalars,
-                            static_cast<uint32_t>(shared / 4), recording);
+                            static_cast<uint32_t>(shared / 4), recording, externalMask, anyHighExternal);
         });
         cmd.gpuOnly = gpuOnly;
         cmd.descriptorSets = descSets;
@@ -4014,7 +4035,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
     }
     if (auto rc = prepareLaunch(r, staged, textures)) return rc;
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
-                           bytes, buffers, scalars, static_cast<uint32_t>(shared / 4));
+                           bytes, buffers, scalars, static_cast<uint32_t>(shared / 4), nullptr,
+                           externalMask, anyHighExternal);
     if (result) return result;
     r.mark(stream);
     if (auto rc = finishLaunch(r, staged)) return rc;
@@ -4053,6 +4075,82 @@ static bool spirvUsesVulkanMemoryModel(const uint32_t* code, size_t bytes) {
     return false;
 }
 
+namespace {
+struct ActiveBdaHint {
+    const aurora::AccessHint* hints{};
+    size_t count{};
+    bool active{};
+};
+thread_local ActiveBdaHint gBdaAccessHint{};
+
+ActiveBdaHint takeBdaAccessHint() {
+    const ActiveBdaHint consumed = gBdaAccessHint;
+    gBdaAccessHint = {};
+    return consumed;
+}
+
+aurora::AccessList resolveBdaAccessHint(Runtime& r, const ActiveBdaHint& hint, bool allowElision) {
+    if (!allowElision || !hint.active || !hint.hints || !hint.count ||
+        hint.count > aurora::kMaxTrackedSpans)
+        return aurora::AccessList::opaque();
+    aurora::AccessList resolved{};
+    for (size_t i = 0; i < hint.count; ++i) {
+        const auto& h = hint.hints[i];
+        const void* ptr = h.ptr;
+        if (!ptr)
+            return aurora::AccessList::opaque();
+        if (aurora::resolveVmm(ptr, h.bytes ? h.bytes : 1, h.write) != hipSuccess)
+            return aurora::AccessList::opaque();
+        const auto s = r.find(ptr);
+        if (!s.alloc || !s.alloc->buffer || s.alloc->staging || !s.remaining)
+            return aurora::AccessList::opaque();
+        if (h.bytes && h.bytes > s.remaining)
+            return aurora::AccessList::opaque();
+        const VkDeviceSize len = h.bytes ? h.bytes : s.remaining;
+        if (s.alloc->externalOwned) {
+            if (h.write)
+                resolved.opaqueWrite = true;
+            else
+                resolved.opaqueRead = true;
+        } else {
+            resolved.add(s.alloc->buffer, s.offset, len, h.write);
+        }
+    }
+    return resolved;
+}
+} // namespace
+
+aurora::ScopedBdaAccessHint::ScopedBdaAccessHint(const AccessHint* hints, size_t count)
+    : prevHints_(gBdaAccessHint.hints),
+      prevCount_(gBdaAccessHint.count),
+      prevActive_(gBdaAccessHint.active) {
+    if (hints && count) {
+        if (count <= kInlineCapacity) {
+            std::memcpy(inlineHints_, hints, count * sizeof(AccessHint));
+            gBdaAccessHint = {inlineHints_, count, true};
+        } else {
+            overflow_.assign(hints, hints + count);
+            gBdaAccessHint = {overflow_.data(), overflow_.size(), true};
+        }
+    } else {
+        // Explicit empty scope overrides any outer hint and resolves conservatively to opaque.
+        gBdaAccessHint = {nullptr, 0, true};
+    }
+}
+
+aurora::ScopedBdaAccessHint::ScopedBdaAccessHint(std::initializer_list<AccessHint> hints)
+    : ScopedBdaAccessHint(hints.begin(), hints.size()) {}
+
+aurora::ScopedBdaAccessHint::~ScopedBdaAccessHint() {
+    gBdaAccessHint = {prevHints_, prevCount_, prevActive_};
+}
+
+void aurora::clearBdaAccessHint() {
+    gBdaAccessHint.hints = nullptr;
+    gBdaAccessHint.count = 0;
+    gBdaAccessHint.active = false;
+}
+
 static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared,
                                   hipStream_t stream, const uint32_t* code, size_t bytes,
                                   const void* argData, size_t argBytes, const void* const* tracked,
@@ -4063,7 +4161,8 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                                   uint32_t staticSpillBytes = 0, uint32_t scratchOffset = 0,
                                   const uint32_t* spillCode = nullptr, size_t spillBytes = 0,
                                   uint32_t spillArgBytes = 0, uint32_t spillScratchOffset = 0,
-                                  bool spillIndirectArgs = false) {
+                                  bool spillIndirectArgs = false,
+                                  ActiveBdaHint bdaHint = {}) {
     if (!r.hasBda || (needsDouble && !r.hasDouble) ||
         (needsAtomics64 && !(r.bufferAtomics64 && r.sharedAtomics64))) return hipErrorNotSupported;
     if ((argBytes && !argData) || (count && !tracked)) return hipErrorInvalidValue;
@@ -4235,9 +4334,12 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
         if (auto rc = recordEvent(r, stream, start)) return rc;
     }
     if (auto rc = prepareLaunch(r, staged, textures)) return rc;
+    const bool allowBdaElision = !useScratch && staged.empty() && textures.empty() && stack.count <= 1;
+    const aurora::AccessList bdaAccess = resolveBdaAccessHint(r, bdaHint, allowBdaElision);
     if (auto rc = aurora::dispatchBda(r.device, r.queue, r.family, r.props.limits, grid, block,
                                      activeCode, activeBytes, dispatchData, activeArgBytes,
-                                     activeIndirect, activeDynamicWords, nullptr, &stack)) return rc;
+                                     activeIndirect, activeDynamicWords, nullptr, &stack,
+                                     &bdaAccess)) return rc;
     r.mark(stream);
     if (auto rc = finishLaunch(r, staged)) return rc;
     return stop ? recordEvent(r, stream, stop) : hipSuccess;
@@ -4252,6 +4354,7 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
                              const uint32_t* spillCode, size_t spillBytes,
                              uint32_t spillArgBytes, uint32_t spillScratchOffset,
                              bool spillIndirectArgs) {
+    const ActiveBdaHint bdaHint = takeBdaAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
@@ -4260,7 +4363,7 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
                                dynamic, indirect, needsHalf, needsDouble, needsAtomics64,
                                subgroupOps, minWarpSize, start, stop, nullptr, staticSpillBytes,
                                scratchOffset, spillCode, spillBytes, spillArgBytes,
-                               spillScratchOffset, spillIndirectArgs);
+                               spillScratchOffset, spillIndirectArgs, bdaHint);
     });
 }
 
@@ -4268,7 +4371,8 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
 // Module globals are already allocated. Registered globals use shadow keys.
 static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& k, dim3 grid,
                           dim3 block, size_t shared, hipStream_t stream, void** args, void** extra,
-                          hipEvent_t start, hipEvent_t stop, const aurora::KernelRegistration* entry) {
+                          hipEvent_t start, hipEvent_t stop, const aurora::KernelRegistration* entry,
+                          ActiveBdaHint bdaHint) {
     if (!r.hasBda) return hipErrorNotSupported;
     if ((args && extra) || (!args && !extra && k.argSpecCount) || (k.argSpecCount && !k.argSpecs) ||
         (k.ptrPatchCount && !k.ptrPatches) || (k.symbolCount && (!k.symbols || !k.symbolOffsets)))
@@ -4320,16 +4424,17 @@ static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& 
                            k.dynamic, k.indirectArgs, k.needsHalf, k.needsDouble, k.needsAtomics64,
                            k.subgroupOps, k.minWarpSize, start, stop, entry, k.staticSpillBytes,
                            k.scratchOffset, k.spillCode, k.spillBytes, k.spillArgBytes,
-                           k.spillScratchOffset, k.spillIndirectArgs);
+                           k.spillScratchOffset, k.spillIndirectArgs, bdaHint);
 }
 
 hipError_t aurora::launchModuleBda(const KernelInfo& k, dim3 grid, dim3 block, size_t shared,
                                    hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
+    const ActiveBdaHint bdaHint = takeBdaAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
         return packBda(r, r.capture ? r.capture->data.get() : nullptr, k, grid, block, shared,
-                       stream, args, extra, start, stop, nullptr);
+                       stream, args, extra, start, stop, nullptr, bdaHint);
     });
 }
 
@@ -4343,13 +4448,23 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     auto* entry = table.head;
     while (entry && (handle ? entry->handle != handle : entry->address != key))
         entry = entry->next;
-    if (!entry) return handle ? hipErrorInvalidResourceHandle : hipErrorInvalidDeviceFunction;
+    if (!entry) {
+        aurora::clearBdaAccessHint();
+        return handle ? hipErrorInvalidResourceHandle : hipErrorInvalidDeviceFunction;
+    }
     const auto& k = entry->info;
-    if (shared > r.sharedLimit(k.bda && (k.spillCode || k.staticSpillBytes))) return hipErrorInvalidValue;
-    if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads))
+    if (shared > r.sharedLimit(k.bda && (k.spillCode || k.staticSpillBytes))) {
+        aurora::clearBdaAccessHint();
+        return hipErrorInvalidValue;
+    }
+    if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads)) {
+        aurora::clearBdaAccessHint();
         return hipErrorInvalidConfiguration;
+    }
     if (k.bda)
-        return packBda(r, capture, k, grid, block, shared, stream, args, extra, start, stop, entry);
+        return packBda(r, capture, k, grid, block, shared, stream, args, extra, start, stop, entry,
+                       takeBdaAccessHint());
+    aurora::clearBdaAccessHint();
     if (extra && !handle) return hipErrorNotSupported;
     std::vector<const void*> pointers;
     std::vector<uint32_t> scalars;
@@ -4367,10 +4482,19 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
 
 hipError_t aurora::launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
                                 hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
-    if (!handle) return hipErrorInvalidResourceHandle;
+    if (!handle) {
+        aurora::clearBdaAccessHint();
+        return hipErrorInvalidResourceHandle;
+    }
     return locked([&](Runtime& r) {
-        if (!r.valid(stream)) return hipErrorInvalidValue;
-        if (auto rc = r.checkCapture(stream)) return rc;
+        if (!r.valid(stream)) {
+            aurora::clearBdaAccessHint();
+            return hipErrorInvalidValue;
+        }
+        if (auto rc = r.checkCapture(stream)) {
+            aurora::clearBdaAccessHint();
+            return rc;
+        }
         return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, nullptr, grid, block, args, shared, stream, handle, extra, start, stop);
     });
 }
@@ -4383,14 +4507,23 @@ hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** ar
     auto key = reinterpret_cast<uintptr_t>(address);
     if (key && key < aurora::nextHandle.load(std::memory_order_relaxed)) {
         if (auto fn = aurora::libraryFunction(reinterpret_cast<hipKernel_t>(key))) {
-            if (shared > UINT32_MAX) return record(hipErrorInvalidConfiguration);
+            if (shared > UINT32_MAX) {
+                aurora::clearBdaAccessHint();
+                return record(hipErrorInvalidConfiguration);
+            }
             return hipModuleLaunchKernel(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z,
                                          unsigned(shared), stream, args, nullptr);
         }
     }
     return locked([&](Runtime& r) {
-        if (!r.valid(stream)) return hipErrorInvalidValue;
-        if (auto rc = r.checkCapture(stream)) return rc;
+        if (!r.valid(stream)) {
+            aurora::clearBdaAccessHint();
+            return hipErrorInvalidValue;
+        }
+        if (auto rc = r.checkCapture(stream)) {
+            aurora::clearBdaAccessHint();
+            return rc;
+        }
         return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, address, grid, block, args, shared, stream);
     });
 }
@@ -4724,7 +4857,8 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
             auto submit = [=](Runtime& ctx, aurora::CompiledGraph* recording = nullptr) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
                                         d.offset, s.alloc->buffer, s.offset, width, 0, height,
-                                        dpitch, spitch, 1, 0, 0, recording);
+                                        dpitch, spitch, 1, 0, 0, recording,
+                                        d.alloc->externalOwned, s.alloc->externalOwned);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(hipGraphNodeTypeMemcpy, submit);
@@ -4839,7 +4973,8 @@ hipError_t fillRows(void* dst, size_t pitch, T value, size_t count, size_t heigh
             auto submit = [=](Runtime& ctx, aurora::CompiledGraph* recording = nullptr) {
                 return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
                                         d.offset, VK_NULL_HANDLE, 0, width,
-                                        word, height, pitch, 0, 1, 0, 0, recording);
+                                        word, height, pitch, 0, 1, 0, 0, recording,
+                                        d.alloc->externalOwned, false);
             };
             if (r.capture) {
                 r.capture->data->commands.emplace_back(hipGraphNodeTypeMemset, submit);
@@ -6183,7 +6318,8 @@ static auto prepareMemset(const hipMemsetParams* params) {
         command.gpuOnly = true;
         command.run = [=](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.alloc->buffer,
-                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0, 1, 0, 0, recording);
+                                    d.offset, VK_NULL_HANDLE, 0, bytes, word, p.height, pitch, 0, 1, 0, 0, recording,
+                                    d.alloc->externalOwned, false);
         };
         return hipSuccess;
     };
@@ -6236,7 +6372,8 @@ static auto prepareMemcpy(const hipMemcpy3DParms* params, const HIP_MEMCPY3D* dr
         command.run = [=](Runtime& ctx, aurora::CompiledGraph* recording) {
             return aurora::transfer(ctx.device, ctx.queue, ctx.family, d.span.alloc->buffer,
                                     d.span.offset, s.span.alloc->buffer, s.span.offset,
-                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice, recording);
+                                    e.width, 0, e.height, d.pitch, s.pitch, e.depth, d.slice, s.slice, recording,
+                                    d.span.alloc->externalOwned, s.span.alloc->externalOwned);
         };
         return hipSuccess;
     };
@@ -6342,7 +6479,8 @@ hipError_t copyBatch(size_t count, size_t* failed, hipStream_t stream, Decode de
             const auto& s = item.src;
             auto e = item.params.extent;
             regions.push_back({d.span.alloc->buffer, s.span.alloc->buffer, d.span.offset, s.span.offset,
-                               e.width, e.height, e.depth, d.pitch, s.pitch, d.slice, s.slice});
+                               e.width, e.height, e.depth, d.pitch, s.pitch, d.slice, s.slice,
+                               d.span.alloc->externalOwned, s.span.alloc->externalOwned});
         }
         if (auto rc = aurora::copyBatch(r.device, r.queue, r.family, regions.data(), regions.size())) return rc;
         r.mark(stream);
@@ -7301,14 +7439,23 @@ static hipError_t launchList(const hipLaunchParams* list, int devices, unsigned 
 }
 hipError_t hipLaunchCooperativeKernelMultiDevice(hipLaunchParams* list, int devices, unsigned flags) {
     if (auto rc = launchList(list, devices, flags, hipCooperativeLaunchMultiDeviceNoPreSync |
-                                                   hipCooperativeLaunchMultiDeviceNoPostSync)) return rc;
-    if (list->sharedMem > UINT32_MAX) return record(hipErrorInvalidConfiguration);
+                                                   hipCooperativeLaunchMultiDeviceNoPostSync)) {
+        aurora::clearBdaAccessHint();
+        return rc;
+    }
+    if (list->sharedMem > UINT32_MAX) {
+        aurora::clearBdaAccessHint();
+        return record(hipErrorInvalidConfiguration);
+    }
     return hipLaunchCooperativeKernel(list->func, list->gridDim, list->blockDim, list->args,
                                       unsigned(list->sharedMem), list->stream);
 }
 hipError_t hipExtLaunchMultiKernelMultiDevice(hipLaunchParams* list, int devices, unsigned flags) {
     if (auto rc = launchList(list, devices, flags, hipCooperativeLaunchMultiDeviceNoPreSync |
-                                                   hipCooperativeLaunchMultiDeviceNoPostSync)) return rc;
+                                                   hipCooperativeLaunchMultiDeviceNoPostSync)) {
+        aurora::clearBdaAccessHint();
+        return rc;
+    }
     return hipLaunchKernel(list->func, list->gridDim, list->blockDim, list->args, list->sharedMem, list->stream);
 }
 

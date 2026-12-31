@@ -323,7 +323,52 @@ void main() {
     MC acc[RM * RN];
     for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
 
-#if PREFETCH
+#if K4
+    // Four-step K unroll (64 elements = 128 bytes = 1 full cache line per row/col)
+    // for TN (TA=1, TB=0), where both A and B are K-contiguous. Consuming all four
+    // 16-element slices back-to-back eliminates L1 set-conflict evictions on power-of-2
+    // strides while interleaving the second B strip's loads with the first strip's MMAs.
+    uint p = kStart;
+    for (; p + 64u <= kEnd; p += 64u) {
+        MA x[RM * 4];
+        for (int i = 0; i < RM; ++i) {
+            uint aOff = a0 + (row + uint(i * 16)) * lda + p;
+            for (int kk = 0; kk < 4; ++kk)
+                coopMatLoad(x[i * 4 + kk], a, aOff + uint(kk * 16), lda, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        MB y0[4];
+        uint bOff0 = b0 + col * ldb + p;
+        for (int kk = 0; kk < 4; ++kk)
+            coopMatLoad(y0[kk], b, bOff0 + uint(kk * 16), ldb, gl_CooperativeMatrixLayoutColumnMajor);
+#if RN == 2
+        MB y1[4];
+        uint bOff1 = b0 + (col + 16u) * ldb + p;
+        for (int kk = 0; kk < 4; ++kk) {
+            coopMatLoad(y1[kk], b, bOff1 + uint(kk * 16), ldb, gl_CooperativeMatrixLayoutColumnMajor);
+            for (int i = 0; i < RM; ++i)
+                acc[i] = coopMatMulAdd(x[i * 4 + kk], y0[kk], acc[i]);
+        }
+        for (int kk = 0; kk < 4; ++kk)
+            for (int i = 0; i < RM; ++i)
+                acc[RM + i] = coopMatMulAdd(x[i * 4 + kk], y1[kk], acc[RM + i]);
+#else
+        for (int kk = 0; kk < 4; ++kk)
+            for (int i = 0; i < RM; ++i)
+                acc[i] = coopMatMulAdd(x[i * 4 + kk], y0[kk], acc[i]);
+#endif
+    }
+    for (; p < kEnd; p += 16u) {
+        MA x[RM];
+        MB y[RN];
+        for (int i = 0; i < RM; ++i)
+            coopMatLoad(x[i], a, a0 + (row + uint(i * 16)) * lda + p, lda, gl_CooperativeMatrixLayoutRowMajor);
+        for (int j = 0; j < RN; ++j)
+            coopMatLoad(y[j], b, b0 + p + (col + uint(j * 16)) * ldb, ldb, gl_CooperativeMatrixLayoutColumnMajor);
+        for (int j = 0; j < RN; ++j)
+            for (int i = 0; i < RM; ++i)
+                acc[j * RM + i] = coopMatMulAdd(x[i], y[j], acc[j * RM + i]);
+    }
+#elif PREFETCH
     if (kStart < kEnd) {
         MA x0[RM];
         MB y0[RN];
@@ -624,13 +669,27 @@ void main() {
     const uint b0 = baseB + batch * strideB;
     const uint c0 = baseC + batch * strideC;
 
-    const uint m0 = gl_WorkGroupID.x * TILE_M;
-    const uint n0 = gl_WorkGroupID.y * TILE_N;
+    uint wgx = gl_WorkGroupID.x;
+    uint wgy = gl_WorkGroupID.y;
+    uint lin = wgy * tilesM + wgx;
+    uint strip_tiles = tilesM * 8u;
+    uint strip = lin / strip_tiles;
+    uint rem = lin - strip * strip_tiles;
+    uint first_n = strip * 8u;
+    uint width_n = min(8u, tilesN - first_n);
+    wgy = first_n + (rem % width_n);
+    wgx = rem / width_n;
+    const uint m0 = wgx * TILE_M;
+    const uint n0 = wgy * TILE_N;
     const uint mr = m0 + row_loc;
     const uint nr = n0 + row_loc;
+    const uint v8_blk = (tid & 7u) * 8u;
+    const uint k_half = tid >> 3u;
 
     const bool fast_a = (TA != 0) && (((a0 | lda) & 7u) == 0u) && (mr < m);
+    const bool fast_a_n = (TA == 0) && (((a0 | lda) & 7u) == 0u) && (m0 + v8_blk + 8u <= m);
     const bool fast_b = (TB == 0) && (((b0 | ldb) & 7u) == 0u) && (nr < n);
+    const bool fast_b_t = (TB != 0) && (((b0 | ldb) & 7u) == 0u) && (n0 + v8_blk + 8u <= n);
 
     const uint sg_m = (sg >> 1u) * 32u;
     const uint sg_n = (sg & 1u) * 32u;
@@ -662,15 +721,51 @@ void main() {
             }
         }
 #else
-        for (uint c_i = 0u; c_i < 16u; ++c_i) {
-            const uint kk = k0 + col_loc + c_i;
-            s_a[s_base + c_i] = (mr < m && kk < k) ? a[a0 + kk * lda + mr] : INPUT(0.0);
+        if (fast_a_n && k0 + TILE_K <= k) {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = k_half + step * 16u;
+                const uint ap = (a0 + (k0 + kk_loc) * lda + m0 + v8_blk) >> 3u;
+                const uvec4 av = a4[ap];
+                const uint sb = v8_blk * S_STRIDE + kk_loc;
+                s_a[sb + 0u * S_STRIDE] = m8_lo(av.x); s_a[sb + 1u * S_STRIDE] = m8_hi(av.x);
+                s_a[sb + 2u * S_STRIDE] = m8_lo(av.y); s_a[sb + 3u * S_STRIDE] = m8_hi(av.y);
+                s_a[sb + 4u * S_STRIDE] = m8_lo(av.z); s_a[sb + 5u * S_STRIDE] = m8_hi(av.z);
+                s_a[sb + 6u * S_STRIDE] = m8_lo(av.w); s_a[sb + 7u * S_STRIDE] = m8_hi(av.w);
+            }
+        } else {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = k_half + step * 16u;
+                const uint kk = k0 + kk_loc;
+                const uint sb = v8_blk * S_STRIDE + kk_loc;
+                for (uint r_i = 0u; r_i < 8u; ++r_i) {
+                    const uint r = m0 + v8_blk + r_i;
+                    s_a[sb + r_i * S_STRIDE] = (r < m && kk < k) ? a[a0 + kk * lda + r] : INPUT(0.0);
+                }
+            }
         }
 #endif
 #if TB
-        for (uint c_i = 0u; c_i < 16u; ++c_i) {
-            const uint kk = k0 + col_loc + c_i;
-            s_b[s_base + c_i] = (nr < n && kk < k) ? b[b0 + kk * ldb + nr] : INPUT(0.0);
+        if (fast_b_t && k0 + TILE_K <= k) {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = k_half + step * 16u;
+                const uint bp = (b0 + (k0 + kk_loc) * ldb + n0 + v8_blk) >> 3u;
+                const uvec4 bv = b4[bp];
+                const uint sb = v8_blk * S_STRIDE + kk_loc;
+                s_b[sb + 0u * S_STRIDE] = m8_lo(bv.x); s_b[sb + 1u * S_STRIDE] = m8_hi(bv.x);
+                s_b[sb + 2u * S_STRIDE] = m8_lo(bv.y); s_b[sb + 3u * S_STRIDE] = m8_hi(bv.y);
+                s_b[sb + 4u * S_STRIDE] = m8_lo(bv.z); s_b[sb + 5u * S_STRIDE] = m8_hi(bv.z);
+                s_b[sb + 6u * S_STRIDE] = m8_lo(bv.w); s_b[sb + 7u * S_STRIDE] = m8_hi(bv.w);
+            }
+        } else {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = k_half + step * 16u;
+                const uint kk = k0 + kk_loc;
+                const uint sb = v8_blk * S_STRIDE + kk_loc;
+                for (uint c_i = 0u; c_i < 8u; ++c_i) {
+                    const uint c_pos = n0 + v8_blk + c_i;
+                    s_b[sb + c_i * S_STRIDE] = (c_pos < n && kk < k) ? b[b0 + kk * ldb + c_pos] : INPUT(0.0);
+                }
+            }
         }
 #else
         if (fast_b && k0 + TILE_K <= k) {
@@ -716,14 +811,14 @@ void main() {
 
     const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
-    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint lr0 = e0 & 7u, lc0 = e0 >> 3u;
     const uint e1 = e0 + 1u;
-    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    const uint lr1 = e1 & 7u, lc1 = e1 >> 3u;
     for (uint i = 0u; i < 4u; ++i) {
         const uint r0 = m0 + sg_m + 8u * i + lr0;
         const uint r1 = m0 + sg_m + 8u * i + lr1;
         for (uint j = 0u; j < 4u; ++j) {
-            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutColumnMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             m8_store_elem(c0, r0, n0 + sg_n + 8u * j + lc0, s_out[out_base + e0]);
@@ -854,9 +949,15 @@ void main() {
     const uint n0 = gl_WorkGroupID.y * TILE_N;
     const uint mr = m0 + a_row_loc;
     const uint nr = n0 + b_row_loc;
+    const uint a_m8_blk = (tid & 1u) * 8u;
+    const uint a_k_loc = tid >> 1u;
+    const uint b_n8_blk = (tid & 3u) * 8u;
+    const uint b_k_half = tid >> 2u;
 
     const bool fast_a = (TA != 0) && (((a0 | lda) & 7u) == 0u) && (mr < m);
+    const bool fast_a_n = (TA == 0) && (((a0 | lda) & 7u) == 0u) && (m0 + a_m8_blk + 8u <= m);
     const bool fast_b = (TB == 0) && (((b0 | ldb) & 7u) == 0u) && (nr < n);
+    const bool fast_b_t = (TB != 0) && (((b0 | ldb) & 7u) == 0u) && (n0 + b_n8_blk + 8u <= n);
 
     const uint sg_n = sg * 16u;
 
@@ -883,15 +984,45 @@ void main() {
             }
         }
 #else
-        for (uint c_i = 0u; c_i < 8u; ++c_i) {
-            const uint kk = k0 + a_col_loc + c_i;
-            s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + kk * lda + mr] : INPUT(0.0);
+        if (fast_a_n && k0 + TILE_K <= k) {
+            const uint ap = (a0 + (k0 + a_k_loc) * lda + m0 + a_m8_blk) >> 3u;
+            const uvec4 av = a4[ap];
+            const uint sb = a_m8_blk * S_STRIDE + a_k_loc;
+            s_a[sb + 0u * S_STRIDE] = m8_lo(av.x); s_a[sb + 1u * S_STRIDE] = m8_hi(av.x);
+            s_a[sb + 2u * S_STRIDE] = m8_lo(av.y); s_a[sb + 3u * S_STRIDE] = m8_hi(av.y);
+            s_a[sb + 4u * S_STRIDE] = m8_lo(av.z); s_a[sb + 5u * S_STRIDE] = m8_hi(av.z);
+            s_a[sb + 6u * S_STRIDE] = m8_lo(av.w); s_a[sb + 7u * S_STRIDE] = m8_hi(av.w);
+        } else {
+            const uint kk = k0 + a_k_loc;
+            const uint sb = a_m8_blk * S_STRIDE + a_k_loc;
+            for (uint r_i = 0u; r_i < 8u; ++r_i) {
+                const uint r = m0 + a_m8_blk + r_i;
+                s_a[sb + r_i * S_STRIDE] = (r < m && kk < k) ? a[a0 + kk * lda + r] : INPUT(0.0);
+            }
         }
 #endif
 #if TB
-        for (uint c_i = 0u; c_i < 16u; ++c_i) {
-            const uint kk = k0 + b_col_loc + c_i;
-            s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + kk * ldb + nr] : INPUT(0.0);
+        if (fast_b_t && k0 + TILE_K <= k) {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = b_k_half + step * 16u;
+                const uint bp = (b0 + (k0 + kk_loc) * ldb + n0 + b_n8_blk) >> 3u;
+                const uvec4 bv = b4[bp];
+                const uint sb = b_n8_blk * S_STRIDE + kk_loc;
+                s_b[sb + 0u * S_STRIDE] = m8_lo(bv.x); s_b[sb + 1u * S_STRIDE] = m8_hi(bv.x);
+                s_b[sb + 2u * S_STRIDE] = m8_lo(bv.y); s_b[sb + 3u * S_STRIDE] = m8_hi(bv.y);
+                s_b[sb + 4u * S_STRIDE] = m8_lo(bv.z); s_b[sb + 5u * S_STRIDE] = m8_hi(bv.z);
+                s_b[sb + 6u * S_STRIDE] = m8_lo(bv.w); s_b[sb + 7u * S_STRIDE] = m8_hi(bv.w);
+            }
+        } else {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = b_k_half + step * 16u;
+                const uint kk = k0 + kk_loc;
+                const uint sb = b_n8_blk * S_STRIDE + kk_loc;
+                for (uint c_i = 0u; c_i < 8u; ++c_i) {
+                    const uint c_pos = n0 + b_n8_blk + c_i;
+                    s_b[sb + c_i * S_STRIDE] = (c_pos < n && kk < k) ? b[b0 + kk * ldb + c_pos] : INPUT(0.0);
+                }
+            }
         }
 #else
         if (fast_b && k0 + TILE_K <= k) {
@@ -937,14 +1068,14 @@ void main() {
 
     const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
-    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint lr0 = e0 & 7u, lc0 = e0 >> 3u;
     const uint e1 = e0 + 1u;
-    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    const uint lr1 = e1 & 7u, lc1 = e1 >> 3u;
     for (uint i = 0u; i < 2u; ++i) {
         const uint r0 = m0 + 8u * i + lr0;
         const uint r1 = m0 + 8u * i + lr1;
         for (uint j = 0u; j < 2u; ++j) {
-            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutColumnMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             m8_store_elem(c0, r0, n0 + sg_n + 8u * j + lc0, s_out[out_base + e0]);
@@ -1076,9 +1207,15 @@ void main() {
     const uint n0 = gl_WorkGroupID.y * TILE_N;
     const uint mr = m0 + a_row_loc;
     const uint nr = n0 + b_row_loc;
+    const uint a_m8_blk = (tid & 3u) * 8u;
+    const uint a_k_half = tid >> 2u;
+    const uint b_n8_blk = (tid & 1u) * 8u;
+    const uint b_k_loc = tid >> 1u;
 
     const bool fast_a = (TA != 0) && (((a0 | lda) & 7u) == 0u) && (mr < m);
+    const bool fast_a_n = (TA == 0) && (((a0 | lda) & 7u) == 0u) && (m0 + a_m8_blk + 8u <= m);
     const bool fast_b = (TB == 0) && (((b0 | ldb) & 7u) == 0u) && (nr < n);
+    const bool fast_b_t = (TB != 0) && (((b0 | ldb) & 7u) == 0u) && (n0 + b_n8_blk + 8u <= n);
 
     const uint sg_m = sg * 16u;
 
@@ -1110,15 +1247,45 @@ void main() {
             }
         }
 #else
-        for (uint c_i = 0u; c_i < 16u; ++c_i) {
-            const uint kk = k0 + a_col_loc + c_i;
-            s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + kk * lda + mr] : INPUT(0.0);
+        if (fast_a_n && k0 + TILE_K <= k) {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = a_k_half + step * 16u;
+                const uint ap = (a0 + (k0 + kk_loc) * lda + m0 + a_m8_blk) >> 3u;
+                const uvec4 av = a4[ap];
+                const uint sb = a_m8_blk * S_STRIDE + kk_loc;
+                s_a[sb + 0u * S_STRIDE] = m8_lo(av.x); s_a[sb + 1u * S_STRIDE] = m8_hi(av.x);
+                s_a[sb + 2u * S_STRIDE] = m8_lo(av.y); s_a[sb + 3u * S_STRIDE] = m8_hi(av.y);
+                s_a[sb + 4u * S_STRIDE] = m8_lo(av.z); s_a[sb + 5u * S_STRIDE] = m8_hi(av.z);
+                s_a[sb + 6u * S_STRIDE] = m8_lo(av.w); s_a[sb + 7u * S_STRIDE] = m8_hi(av.w);
+            }
+        } else {
+            for (uint step = 0u; step < 2u; ++step) {
+                const uint kk_loc = a_k_half + step * 16u;
+                const uint kk = k0 + kk_loc;
+                const uint sb = a_m8_blk * S_STRIDE + kk_loc;
+                for (uint r_i = 0u; r_i < 8u; ++r_i) {
+                    const uint r = m0 + a_m8_blk + r_i;
+                    s_a[sb + r_i * S_STRIDE] = (r < m && kk < k) ? a[a0 + kk * lda + r] : INPUT(0.0);
+                }
+            }
         }
 #endif
 #if TB
-        for (uint c_i = 0u; c_i < 8u; ++c_i) {
-            const uint kk = k0 + b_col_loc + c_i;
-            s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + kk * ldb + nr] : INPUT(0.0);
+        if (fast_b_t && k0 + TILE_K <= k) {
+            const uint bp = (b0 + (k0 + b_k_loc) * ldb + n0 + b_n8_blk) >> 3u;
+            const uvec4 bv = b4[bp];
+            const uint sb = b_n8_blk * S_STRIDE + b_k_loc;
+            s_b[sb + 0u * S_STRIDE] = m8_lo(bv.x); s_b[sb + 1u * S_STRIDE] = m8_hi(bv.x);
+            s_b[sb + 2u * S_STRIDE] = m8_lo(bv.y); s_b[sb + 3u * S_STRIDE] = m8_hi(bv.y);
+            s_b[sb + 4u * S_STRIDE] = m8_lo(bv.z); s_b[sb + 5u * S_STRIDE] = m8_hi(bv.z);
+            s_b[sb + 6u * S_STRIDE] = m8_lo(bv.w); s_b[sb + 7u * S_STRIDE] = m8_hi(bv.w);
+        } else {
+            const uint kk = k0 + b_k_loc;
+            const uint sb = b_n8_blk * S_STRIDE + b_k_loc;
+            for (uint c_i = 0u; c_i < 8u; ++c_i) {
+                const uint c_pos = n0 + b_n8_blk + c_i;
+                s_b[sb + c_i * S_STRIDE] = (c_pos < n && kk < k) ? b[b0 + kk * ldb + c_pos] : INPUT(0.0);
+            }
         }
 #else
         if (fast_b && k0 + TILE_K <= k) {
@@ -1159,14 +1326,14 @@ void main() {
 
     const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
-    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint lr0 = e0 & 7u, lc0 = e0 >> 3u;
     const uint e1 = e0 + 1u;
-    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    const uint lr1 = e1 & 7u, lc1 = e1 >> 3u;
     for (uint i = 0u; i < 2u; ++i) {
         const uint r0 = m0 + sg_m + 8u * i + lr0;
         const uint r1 = m0 + sg_m + 8u * i + lr1;
         for (uint j = 0u; j < 2u; ++j) {
-            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutColumnMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             m8_store_elem(c0, r0, n0 + 8u * j + lc0, s_out[out_base + e0]);
@@ -2604,6 +2771,30 @@ def main() -> None:
                                       dict(SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=ta, TB=tb, C_F32=1, PREFETCH=pref, SPLITK=1)))
                 specs.append((f"{ctag}_coop_sm_{mt}", H_COOP_SM, 'vulkan1.2',
                               dict(SG_M=2, SG_N=2, RM=1, RN=2, BK=32, PAD=8, TA=ta, TB=tb, C_F32=c_f32)))
+
+    # Dedicated TN (TA=1, TB=0) direct NAX tiles for SG32/CoopMat2 (Apple M5):
+    # - 2x2_4sg_k4 (64x64, 4 subgroups) accelerates tiny-K LoRA up-projections (k <= 64);
+    #   large-K 64x64 TN stays on 4x2_2sg to preserve full register occupancy.
+    # - Skinny 2-subgroup tiles (16x64, 32x64, 64x16, 64x32) accelerate LoRA down/dA TN GEMMs.
+    coop_dir_tn_k4_tiles = [
+        ('2x2_4sg_k4',   2, 2, 2, 2),
+        ('2x2_2sg_m_k4', 2, 1, 2, 2),
+        ('2x1_2sg_k4',   2, 1, 2, 1),
+        ('2x2_2sg_n_k4', 1, 2, 2, 2),
+        ('1x2_2sg_k4',   1, 2, 1, 2),
+    ]
+    for ctag, cdefs in [
+        ('h',   dict(BF=0, C_F32=0, C_BF16=0)),
+        ('hf',  dict(BF=0, C_F32=1, C_BF16=0)),
+        ('bf',  dict(BF=1, C_F32=1, C_BF16=0)),
+        ('bfb', dict(BF=1, C_F32=0, C_BF16=1)),
+    ]:
+        for tname, sgm, sgn, rm, rn in coop_dir_tn_k4_tiles:
+            specs.append((f"{ctag}_coop_dir_{tname}_tn", H_COOP_DIR, 'vulkan1.2',
+                          dict(cdefs, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=1, TB=0, PREFETCH=0, K4=1)))
+            if ctag in ('hf', 'bf') and tname != '2x2_4sg_k4':
+                specs.append((f"{ctag}_coop_dir_{tname}_splitk_tn", H_COOP_DIR, 'vulkan1.2',
+                              dict(cdefs, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=1, TB=0, PREFETCH=0, K4=1, SPLITK=1)))
 
     # FP32->FP32 8x8x8 cooperative matrix:
     # - Direct swizzled + register-prefetched 64x32 (4x2x4sg for M5)

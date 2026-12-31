@@ -33,7 +33,30 @@ struct AuroraAneSubgraph {
     std::unique_ptr<aurora::ane::AneRuntimeProgram> prog;
 };
 
+namespace aurora::ane {
+
+hipError_t kickSplitLinear(AneRuntimeProgram* prog, bool transposeWeight,
+                           hipblasHandle_t blas,
+                           const void* xDev, const void* gpuWeightsDev,
+                           const void* gpuBiasDev, hipDataType dtype, size_t m,
+                           size_t inCols, size_t outCols,
+                           AuroraAneSplitPolicy policy, double explicitAneShare,
+                           hipStream_t stream, AuroraAneSplitState* outState);
+
+hipError_t finishSplitLinear(AneRuntimeProgram* prog, AuroraAneSplitState* state,
+                             bool expectedTransposeWeight,
+                             hipblasHandle_t blas,
+                             const void* xDev, const void* gpuWeightsDev,
+                             const void* gpuBiasDev, void* yDev,
+                             int accumulate, hipStream_t stream);
+
+hipError_t abortSplitLinear(AneRuntimeProgram* prog, AuroraAneSplitState* state,
+                            hipStream_t stream);
+
+} // namespace aurora::ane
+
 struct AuroraAneFrozenLinear {
+    size_t chunkM = 0;
     size_t inFeatures = 0;
     size_t outFeatures = 0;
     size_t minAneTokens = 0;
@@ -491,6 +514,7 @@ hipError_t auroraAneFrozenLinearCreate(size_t chunkM, size_t inFeatures, size_t 
     }
 
     auto handle = std::make_unique<AuroraAneFrozenLinear>();
+    handle->chunkM = chunkM;
     handle->inFeatures = inFeatures;
     handle->outFeatures = outFeatures;
     handle->minAneTokens = minAneTokens;
@@ -531,6 +555,18 @@ void auroraAneFrozenLinearDestroy(auroraAneFrozenLinear_t fl) {
     delete fl;
 }
 
+size_t auroraAneFrozenLinearChunkM(const auroraAneFrozenLinear_t fl) {
+    return fl ? fl->chunkM : 0u;
+}
+
+int auroraAneFrozenLinearHasForwardAne(const auroraAneFrozenLinear_t fl) {
+    return (fl && fl->fwd && !fl->fwd->isFaulted()) ? 1 : 0;
+}
+
+int auroraAneFrozenLinearHasBackwardAne(const auroraAneFrozenLinear_t fl) {
+    return (fl && fl->bwd && !fl->bwd->isFaulted()) ? 1 : 0;
+}
+
 hipError_t auroraAneFrozenLinearForward(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
                                         const void* xDev, const void* gpuWeightsDev,
                                         const void* gpuBiasDev, void* yDev, hipDataType dtype,
@@ -540,7 +576,7 @@ hipError_t auroraAneFrozenLinearForward(auroraAneFrozenLinear_t fl, hipblasHandl
         return hipErrorInvalidValue;
     }
     AneRuntimeProgram* prog =
-        (fl->fwd && tokens >= fl->minAneTokens) ? fl->fwd.get() : nullptr;
+        (fl->fwd && (tokens >= fl->minAneTokens || !gpuWeightsDev)) ? fl->fwd.get() : nullptr;
     return runSplitLinear(prog, /*transposeWeight=*/false, blas,
                           xDev, gpuWeightsDev, gpuBiasDev, yDev, dtype, tokens,
                           fl->inFeatures, fl->outFeatures, policy, explicitAneShare, stream);
@@ -555,10 +591,79 @@ hipError_t auroraAneFrozenLinearBackwardInput(auroraAneFrozenLinear_t fl, hipbla
         return hipErrorInvalidValue;
     }
     AneRuntimeProgram* prog =
-        (fl->bwd && tokens >= fl->minAneTokens) ? fl->bwd.get() : nullptr;
+        (fl->bwd && (tokens >= fl->minAneTokens || !gpuWeightsDev)) ? fl->bwd.get() : nullptr;
     return runSplitLinear(prog, /*transposeWeight=*/true, blas,
                           dyDev, gpuWeightsDev, /*gpuBiasDev=*/nullptr, dxDev, dtype, tokens,
                           fl->outFeatures, fl->inFeatures, policy, explicitAneShare, stream);
+}
+
+hipError_t auroraAneFrozenLinearKickForward(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
+                                            const void* xDev, const void* gpuWeightsDev,
+                                            const void* gpuBiasDev, hipDataType dtype,
+                                            size_t tokens, AuroraAneSplitPolicy policy,
+                                            double explicitAneShare, hipStream_t stream,
+                                            AuroraAneSplitState* outState) {
+    if (!fl) {
+        return hipErrorInvalidValue;
+    }
+    AneRuntimeProgram* prog =
+        (fl->fwd && (tokens >= fl->minAneTokens || !gpuWeightsDev)) ? fl->fwd.get() : nullptr;
+    return kickSplitLinear(prog, /*transposeWeight=*/false, blas,
+                           xDev, gpuWeightsDev, gpuBiasDev, dtype, tokens,
+                           fl->inFeatures, fl->outFeatures, policy, explicitAneShare,
+                           stream, outState);
+}
+
+hipError_t auroraAneFrozenLinearFinishForward(auroraAneFrozenLinear_t fl,
+                                              AuroraAneSplitState* state, hipblasHandle_t blas,
+                                              const void* xDev, const void* gpuWeightsDev,
+                                              const void* gpuBiasDev, void* yDev, int accumulate,
+                                              hipStream_t stream) {
+    if (!fl) {
+        return hipErrorInvalidValue;
+    }
+    return finishSplitLinear(fl->fwd.get(), state, /*expectedTransposeWeight=*/false, blas,
+                             xDev, gpuWeightsDev, gpuBiasDev, yDev, accumulate, stream);
+}
+
+hipError_t auroraAneFrozenLinearKickBackwardInput(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
+                                                  const void* dyDev, const void* gpuWeightsDev,
+                                                  hipDataType dtype, size_t tokens,
+                                                  AuroraAneSplitPolicy policy,
+                                                  double explicitAneShare, hipStream_t stream,
+                                                  AuroraAneSplitState* outState) {
+    if (!fl) {
+        return hipErrorInvalidValue;
+    }
+    AneRuntimeProgram* prog =
+        (fl->bwd && (tokens >= fl->minAneTokens || !gpuWeightsDev)) ? fl->bwd.get() : nullptr;
+    return kickSplitLinear(prog, /*transposeWeight=*/true, blas,
+                           dyDev, gpuWeightsDev, /*gpuBiasDev=*/nullptr, dtype, tokens,
+                           fl->outFeatures, fl->inFeatures, policy, explicitAneShare,
+                           stream, outState);
+}
+
+hipError_t auroraAneFrozenLinearFinishBackwardInput(auroraAneFrozenLinear_t fl,
+                                                    AuroraAneSplitState* state,
+                                                    hipblasHandle_t blas, const void* dyDev,
+                                                    const void* gpuWeightsDev, void* dxDev,
+                                                    int accumulate, hipStream_t stream) {
+    if (!fl) {
+        return hipErrorInvalidValue;
+    }
+    return finishSplitLinear(fl->bwd.get(), state, /*expectedTransposeWeight=*/true, blas,
+                             dyDev, gpuWeightsDev, /*gpuBiasDev=*/nullptr, dxDev, accumulate,
+                             stream);
+}
+
+hipError_t auroraAneFrozenLinearAbortSplit(auroraAneFrozenLinear_t fl, AuroraAneSplitState* state,
+                                           hipStream_t stream) {
+    if (!fl || !state) {
+        return hipErrorInvalidValue;
+    }
+    AneRuntimeProgram* prog =
+        (state->transposeWeight != 0) ? fl->bwd.get() : fl->fwd.get();
+    return abortSplitLinear(prog, state, stream);
 }
 
 } // extern "C"

@@ -14,9 +14,10 @@ Generates `quant_nax_shaders.hpp` (`namespace aurora::quant_nax_spv`):
   - moe_sorted_small_{f32,f16,bf16}
   - moe_sorted_wide_{f32,f16,bf16}
   - moe_sorted_wide_nax_{f16,bf16}
+  - moe_sorted_wide_nax_dir_{f16,bf16}_{32,64}
   - moe_affine_small_{q4,q8}_{f32,f16,bf16}
   - moe_affine_wide_{q4,q8}_{f32,f16,bf16}
-  - moe_affine_wide_nax_{q4,q8}_{f16,bf16}
+  - moe_affine_wide_nax_{dir,sm}_{q4,q8}_{f16,bf16}
 """
 import concurrent.futures
 import os
@@ -912,7 +913,7 @@ void main() {
                 }
             }
         }
-        for (uint r = 0u; r < 8u; ++r) {
+        for (uint r = 0u; r < chunk; ++r) {
             sm_red[w][l] = acc[r];
             barrier();
             if (l < 16u) sm_red[w][l] += sm_red[w][l + 16u];
@@ -923,7 +924,7 @@ void main() {
             barrier();
             if (l < 2u) sm_red[w][l] += sm_red[w][l + 2u];
             barrier();
-            if (l == 0u && validCol && r < chunk) {
+            if (l == 0u && validCol) {
                 uint idx = c0 + (rBase + r) * n + col;
                 float v = alpha * (sm_red[w][0] + sm_red[w][1]);
                 if (beta != 0.0) v += beta * T_READ(c[idx]);
@@ -957,7 +958,7 @@ shared float sm_b[32][20];
 
 void main() {
     uvec4 counts = meta[m0 + 0u];
-    uint bucketIdx = gl_WorkGroupID.y;
+    uint bucketIdx = gl_WorkGroupID.z;
     if (counts.z == 0u || bucketIdx >= counts.y) return;
 
     uvec4 tile = meta[m0 + 260u + bucketIdx];
@@ -970,10 +971,10 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint tx = tid & 15u;
     uint ty = tid >> 4u;
-    uint col0 = gl_WorkGroupID.x * 32u;
+    uint col0 = gl_WorkGroupID.y * 32u;
     uint expertB = b0 + expert * n * k;
 
-    for (uint rm = gl_WorkGroupID.z * 32u; rm < rows; rm += gl_NumWorkGroups.z * 32u) {
+    for (uint rm = gl_WorkGroupID.x * 32u; rm < rows; rm += gl_NumWorkGroups.x * 32u) {
         vec4 acc = vec4(0.0);
         for (uint p = 0u; p < k; p += 16u) {
             for (uint i = tid; i < 512u; i += 256u) {
@@ -1016,7 +1017,138 @@ void main() {
 
 
 # ---------------------------------------------------------------------------
-# 10. Dense sorted MoE — wide-M NAX 16x16x16 cooperative matrix (FP16 / BF16)
+# 10a. Dense sorted MoE — wide-M direct zero-barrier NAX (FP16 / BF16)
+#      Requires K % 16 == 0, N % 64 == 0, and 16-byte aligned A/B/C.
+#      Matches `aurora_moe` COOP inner loop: 1 subgroup per WG computing
+#      32x64 (SG=32) or 64x64 (SG=64) directly from global memory with zero
+#      K-loop barriers and direct FP16 coopMatStore on complete tiles.
+# ---------------------------------------------------------------------------
+MOE_SORTED_WIDE_NAX_DIR = r"""#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#if BF
+#extension GL_EXT_bfloat16 : require
+#define T_MAT bfloat16_t
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define T_MAT float16_t
+#endif
+#pragma use_vulkan_memory_model
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer A { T_MAT a[]; };
+layout(binding=1) readonly buffer B { T_MAT b[]; };
+layout(binding=2) buffer C { T_MAT c[]; };
+layout(binding=3) readonly buffer Meta { uvec4 meta[]; };
+layout(push_constant) uniform Params {
+    uint k, n;
+    float alpha, beta;
+    uint a0, b0, c0, m0;
+};
+
+#define MA coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
+#define BN 64u
+#define RM (BM / 16)
+#define RN 4
+
+shared T_MAT smallA[16 * 16];
+shared float result[16 * 64];
+
+void main() {
+    uvec4 counts = meta[m0 + 0u];
+    uint bucketIdx = gl_WorkGroupID.z;
+    if (counts.z == 0u || bucketIdx >= counts.y) return;
+
+    uvec4 tile = meta[m0 + 260u + bucketIdx];
+    uint rowStart = tile.x;
+    uint expert = tile.y;
+    uint rowEnd = tile.z;
+    uint rows = (rowEnd > rowStart) ? (rowEnd - rowStart) : 0u;
+    if (rows == 0u) return;
+
+    uint tid = gl_LocalInvocationIndex;
+    uint col0 = gl_WorkGroupID.y * BN;
+    uint left = a0 + rowStart * k;
+    uint right = b0 + expert * n * k;
+    uint dst = c0 + rowStart * n;
+
+    for (uint rm = gl_WorkGroupID.x * uint(BM); rm < rows; rm += gl_NumWorkGroups.x * uint(BM)) {
+        MC acc[RM * RN];
+        for (int i = 0; i < RM * RN; ++i) acc[i] = MC(0.0);
+
+        for (uint p = 0u; p < k; p += 16u) {
+            MA x[RM];
+            MB y[RN];
+            if (rows < 16u) {
+                for (uint t = tid; t < 256u; t += uint(SG)) {
+                    uint lr = t >> 4u;
+                    smallA[t] = (lr < rows) ? a[left + lr * k + p + (t & 15u)] : T_MAT(0.0);
+                }
+                barrier();
+                coopMatLoad(x[0], smallA, 0u, 16u, ROW);
+                barrier();
+                for (int i = 1; i < RM; ++i) x[i] = x[0];
+            } else {
+                for (int i = 0; i < RM; ++i) {
+                    uint r = min(rm + uint(i) * 16u, rows - 16u);
+                    coopMatLoad(x[i], a, left + r * k + p, k, ROW);
+                }
+            }
+            for (int j = 0; j < RN; ++j) {
+                coopMatLoad(y[j], b, right + (col0 + uint(j) * 16u) * k + p, k, COL);
+            }
+            for (int i = 0; i < RM; ++i)
+                for (int j = 0; j < RN; ++j)
+                    acc[i * RN + j] = coopMatMulAdd(x[i], y[j], acc[i * RN + j]);
+        }
+
+        for (int i = 0; i < RM; ++i) {
+            uint r = rm + uint(i) * 16u;
+            if (r >= rows) break;
+#if !BF
+            if (r + 16u <= rows) {
+                for (int j = 0; j < RN; ++j) {
+                    uint idx = dst + r * n + col0 + uint(j) * 16u;
+                    MC value = acc[i * RN + j] * alpha;
+                    if (beta != 0.0) {
+                        MH old;
+                        coopMatLoad(old, c, idx, n, ROW);
+                        value = value + MC(old) * beta;
+                    }
+                    coopMatStore(MH(value), c, idx, n, ROW);
+                }
+                continue;
+            }
+#endif
+            for (int j = 0; j < RN; ++j) {
+                coopMatStore(acc[i * RN + j], result, uint(j) * 16u, BN, ROW);
+            }
+            barrier();
+            uint shift = (rows < 16u) ? 0u : (r - min(r, rows - 16u));
+            uint totalCopy = min(16u, rows - r) * BN;
+            for (uint t = tid; t < totalCopy; t += uint(SG)) {
+                uint idx = dst + (r + (t >> 6u)) * n + col0 + (t & 63u);
+                float v = alpha * result[shift * BN + t];
+                if (beta != 0.0) v += beta * float(c[idx]);
+                c[idx] = T_MAT(v);
+            }
+            barrier();
+        }
+    }
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 10b. Dense sorted MoE — wide-M NAX 64x64x32 general/unaligned tail (FP16/BF16)
+#      2 subgroups per WG; each subgroup owns 32x64 (2x4 = 8 16x16 tiles).
 # ---------------------------------------------------------------------------
 MOE_SORTED_WIDE_NAX = r"""#version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -1043,17 +1175,19 @@ layout(push_constant) uniform Params {
     uint a0, b0, c0, m0;
 };
 
-#define MatA coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define MatB coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define MatC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
 
-shared T_MAT sm_a[32 * 24];
-shared T_MAT sm_b[32 * 24];
-shared float sm_c[32 * 32];
+shared T_MAT sm_a[64 * 40];
+shared T_MAT sm_b[64 * 40];
+shared float sm_out[2][256];
 
 void main() {
     uvec4 counts = meta[m0 + 0u];
-    uint bucketIdx = gl_WorkGroupID.y;
+    uint bucketIdx = gl_WorkGroupID.z;
     if (counts.z == 0u || bucketIdx >= counts.y) return;
 
     uvec4 tile = meta[m0 + 260u + bucketIdx];
@@ -1066,52 +1200,80 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint nThreads = gl_WorkGroupSize.x;
     uint sg = gl_SubgroupID;
-    uint sgM = (sg >> 1u) * 16u;
-    uint sgN = (sg & 1u) * 16u;
-    uint col0 = gl_WorkGroupID.x * 32u;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgSize = gl_SubgroupSize;
+    uint sgM = sg * 32u;
+    uint col0 = gl_WorkGroupID.y * 64u;
     uint expertB = b0 + expert * n * k;
 
-    for (uint rm = gl_WorkGroupID.z * 32u; rm < rows; rm += gl_NumWorkGroups.z * 32u) {
-        MatC acc = MatC(0.0);
-        for (uint p = 0u; p < k; p += 16u) {
-            for (uint i = tid; i < 512u; i += nThreads) {
-                uint r = i >> 4u;
-                uint kk = i & 15u;
+    for (uint rm = gl_WorkGroupID.x * 64u; rm < rows; rm += gl_NumWorkGroups.x * 64u) {
+        MC acc[8];
+        for (int i = 0; i < 8; ++i) acc[i] = MC(0.0);
+
+        for (uint p = 0u; p < k; p += 32u) {
+            for (uint i = tid; i < 2048u; i += nThreads) {
+                uint r = i >> 5u;
+                uint kk = i & 31u;
                 uint gr = rm + r;
                 uint gk = p + kk;
-                sm_a[r * 24u + kk] = (gr < rows && gk < k)
+                sm_a[r * 40u + kk] = (gr < rows && gk < k)
                     ? a[a0 + (rowStart + gr) * k + gk] : T_MAT(0.0);
                 uint gc = col0 + r;
-                sm_b[r * 24u + kk] = (gc < n && gk < k)
+                sm_b[r * 40u + kk] = (gc < n && gk < k)
                     ? b[expertB + gc * k + gk] : T_MAT(0.0);
             }
             barrier();
-            if (sg < 4u) {
-                MatA ma;
-                MatB mb;
-                coopMatLoad(ma, sm_a, sgM * 24u, 24u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, sm_b, sgN * 24u, 24u, gl_CooperativeMatrixLayoutColumnMajor);
-                acc = coopMatMulAdd(ma, mb, acc);
+            if (sg < 2u) {
+                for (uint kk = 0u; kk < 32u; kk += 16u) {
+                    MA xa0, xa1;
+                    MB yb0, yb1, yb2, yb3;
+                    coopMatLoad(xa0, sm_a, sgM * 40u + kk, 40u, ROW);
+                    coopMatLoad(xa1, sm_a, (sgM + 16u) * 40u + kk, 40u, ROW);
+                    coopMatLoad(yb0, sm_b,  0u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb1, sm_b, 16u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb2, sm_b, 32u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb3, sm_b, 48u * 40u + kk, 40u, COL);
+                    acc[0] = coopMatMulAdd(xa0, yb0, acc[0]);
+                    acc[1] = coopMatMulAdd(xa0, yb1, acc[1]);
+                    acc[2] = coopMatMulAdd(xa0, yb2, acc[2]);
+                    acc[3] = coopMatMulAdd(xa0, yb3, acc[3]);
+                    acc[4] = coopMatMulAdd(xa1, yb0, acc[4]);
+                    acc[5] = coopMatMulAdd(xa1, yb1, acc[5]);
+                    acc[6] = coopMatMulAdd(xa1, yb2, acc[6]);
+                    acc[7] = coopMatMulAdd(xa1, yb3, acc[7]);
+                }
             }
             barrier();
         }
-        if (sg < 4u) {
-            coopMatStore(acc, sm_c, sgM * 32u + sgN, 32u, gl_CooperativeMatrixLayoutRowMajor);
-        }
-        barrier();
-        for (uint i = tid; i < 1024u; i += nThreads) {
-            uint r = i >> 5u;
-            uint col = i & 31u;
-            uint gr = rm + r;
-            uint gc = col0 + col;
-            if (gr < rows && gc < n) {
-                uint idx = c0 + (rowStart + gr) * n + gc;
-                float v = alpha * sm_c[i];
-                if (beta != 0.0) v += beta * float(c[idx]);
-                c[idx] = T_MAT(v);
+
+        if (sg < 2u) {
+            for (int i = 0; i < 2; ++i) {
+                uint r = rm + sgM + uint(i) * 16u;
+                if (r >= rows) break;
+                uint validRows = min(16u, rows - r);
+                for (int j = 0; j < 4; ++j) {
+                    uint cBase = col0 + uint(j) * 16u;
+                    if (cBase >= n) break;
+                    coopMatStore(acc[i * 4 + j], sm_out[sg], 0u, 16u, ROW);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    uint totalCopy = validRows * 16u;
+                    for (uint t = lane; t < totalCopy; t += sgSize) {
+                        uint lr = t >> 4u;
+                        uint lc = t & 15u;
+                        uint gc = cBase + lc;
+                        if (gc < n) {
+                            uint idx = c0 + (rowStart + r + lr) * n + gc;
+                            float v = alpha * sm_out[sg][t];
+                            if (beta != 0.0) v += beta * float(c[idx]);
+                            c[idx] = T_MAT(v);
+                        }
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
             }
         }
-        barrier();
     }
 }
 """
@@ -1155,6 +1317,7 @@ void main() {
     uint col = gl_WorkGroupID.x * 4u + w;
     bool validCol = col < n;
     uint nGroups = k / groupSize;
+    uint gsShift = (groupSize == 64u) ? 6u : 5u;
     uint wordsPerRow = k / CPW;
     uint wBase = w0 + (expert * n + col) * wordsPerRow;
     uint sBase = (expert * n + col) * nGroups;
@@ -1168,7 +1331,7 @@ void main() {
             for (uint wi = l; wi < wordsPerRow; wi += 32u) {
                 uint word = wPacked[wBase + wi];
                 uint kBase = wi * CPW;
-                uint grp = kBase / groupSize;
+                uint grp = kBase >> gsShift;
                 float sc = wScales[ws0 + sBase + grp];
                 float bi = wBiases[wb0 + sBase + grp];
                 float wv[CPW];
@@ -1184,7 +1347,7 @@ void main() {
                 }
             }
         }
-        for (uint r = 0u; r < 8u; ++r) {
+        for (uint r = 0u; r < chunk; ++r) {
             sm_red[w][l] = acc[r];
             barrier();
             if (l < 16u) sm_red[w][l] += sm_red[w][l + 16u];
@@ -1195,7 +1358,7 @@ void main() {
             barrier();
             if (l < 2u) sm_red[w][l] += sm_red[w][l + 2u];
             barrier();
-            if (l == 0u && validCol && r < chunk) {
+            if (l == 0u && validCol) {
                 c[c0 + (rBase + r) * n + col] = T_WRITE(sm_red[w][0] + sm_red[w][1]);
             }
             barrier();
@@ -1229,7 +1392,7 @@ shared float sm_b[32][20];
 
 void main() {
     uvec4 counts = meta[m0 + 0u];
-    uint bucketIdx = gl_WorkGroupID.y;
+    uint bucketIdx = gl_WorkGroupID.z;
     if (counts.z == 0u || bucketIdx >= counts.y) return;
 
     uvec4 tile = meta[m0 + 260u + bucketIdx];
@@ -1242,15 +1405,16 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint tx = tid & 15u;
     uint ty = tid >> 4u;
-    uint col0 = gl_WorkGroupID.x * 32u;
-    uint nGroups = k / groupSize;
+    uint col0 = gl_WorkGroupID.y * 32u;
+    uint gsShift = (groupSize == 64u) ? 6u : 5u;
+    uint nGroups = k >> gsShift;
     uint wordsPerRow = k / CPW;
     uint expRow = expert * n;
 
-    for (uint rm = gl_WorkGroupID.z * 32u; rm < rows; rm += gl_NumWorkGroups.z * 32u) {
+    for (uint rm = gl_WorkGroupID.x * 32u; rm < rows; rm += gl_NumWorkGroups.x * 32u) {
         vec4 acc = vec4(0.0);
         for (uint p = 0u; p < k; p += 16u) {
-            uint grp = p / groupSize;
+            uint grp = p >> gsShift;
             for (uint i = tid; i < 512u; i += 256u) {
                 uint r = i >> 4u;
                 uint kk = i & 15u;
@@ -1297,9 +1461,15 @@ void main() {
 
 
 # ---------------------------------------------------------------------------
-# 13. Affine quantized grouped MoE — wide-M NAX 16x16x16 (zero dequant slab!)
-#     Every unsigned Q4/Q8 code 0..255 is exact in BF16/FP16; accumulates raw
-#     dot(a, q) per group into FP32 coopmat and folds scale/bias once per group.
+# 13. Affine quantized grouped MoE — wide-M NAX 64x64x32 (zero dequant slab!)
+#     2 subgroups per WG; each subgroup owns 32x64 (2x4 = 8 FP32 coopmat
+#     accumulators kept in registers across the entire K loop).
+#     Coalesced 1-packed-word-per-thread Q4/Q8 dequant directly into padded
+#     sm_b (stride 40 = 80B, 16-byte aligned, bank-conflict-free).
+#     DIRECT_A=1: double-buffered sm_b (1 barrier per K=32, 32 MMAs/barrier),
+#     direct coopMatLoad of A (zero sm_a for rows >= 16), and direct FP16
+#     coopMatStore on complete aligned tiles.
+#     DIRECT_A=0: shared-memory A fallback for unaligned A subviews.
 # ---------------------------------------------------------------------------
 MOE_AFFINE_WIDE_NAX = r"""#version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -1323,25 +1493,101 @@ layout(binding=3) readonly buffer WBiases { float wBiases[]; };
 layout(binding=4) writeonly buffer C { T_MAT c[]; };
 layout(binding=5) readonly buffer Meta { uvec4 meta[]; };
 layout(push_constant) uniform Params {
-    uint k, n, groupSize;
+    uint k, n, groupSize, flags;
     uint a0, w0, ws0, wb0, c0, m0;
 };
 
-#define CPW (32u / BITS)
-#define MASK ((1u << BITS) - 1u)
-#define MatA coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define MatB coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define MatC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<T_MAT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
 
-shared T_MAT sm_a[32 * 24];
-shared T_MAT sm_b[32 * 24];
-shared float sm_sx[32];
-shared float sm_c[32 * 32];
-shared float sm_acc[32 * 32];
+#if DIRECT_A
+shared T_MAT sm_b[2][64 * 40];
+shared T_MAT small_a[2][16 * 40];
+#else
+shared T_MAT sm_a[64 * 40];
+shared T_MAT sm_b[64 * 40];
+#endif
+shared float sm_out[2][256];
+
+#if DIRECT_A
+void load_tile(uint buf, uint p, uint rowStart, uint rows, uint col0, uint expRow,
+               uint nGroups, uint wordsPerRow, uint gsShift, uint tid, uint nThreads) {
+    uint grp = p >> gsShift;
+#if BITS == 4
+    uint pWord = p >> 3u;
+    for (uint wi = tid; wi < 256u; wi += nThreads) {
+        uint colLocal = wi >> 2u;
+        uint wInCol = wi & 3u;
+        uint gc = col0 + colLocal;
+        uint base = colLocal * 40u + (wInCol << 3u);
+        if (gc < n) {
+            uint wRow = expRow + gc;
+            uint word = wPacked[w0 + wRow * wordsPerRow + pWord + wInCol];
+            uint sIdx = wRow * nGroups + grp;
+            float sc = wScales[ws0 + sIdx];
+            float bi = wBiases[wb0 + sIdx];
+            sm_b[buf][base + 0u] = T_MAT(fma(float((word >>  0u) & 15u), sc, bi));
+            sm_b[buf][base + 1u] = T_MAT(fma(float((word >>  4u) & 15u), sc, bi));
+            sm_b[buf][base + 2u] = T_MAT(fma(float((word >>  8u) & 15u), sc, bi));
+            sm_b[buf][base + 3u] = T_MAT(fma(float((word >> 12u) & 15u), sc, bi));
+            sm_b[buf][base + 4u] = T_MAT(fma(float((word >> 16u) & 15u), sc, bi));
+            sm_b[buf][base + 5u] = T_MAT(fma(float((word >> 20u) & 15u), sc, bi));
+            sm_b[buf][base + 6u] = T_MAT(fma(float((word >> 24u) & 15u), sc, bi));
+            sm_b[buf][base + 7u] = T_MAT(fma(float((word >> 28u) & 15u), sc, bi));
+        } else {
+            sm_b[buf][base + 0u] = T_MAT(0.0);
+            sm_b[buf][base + 1u] = T_MAT(0.0);
+            sm_b[buf][base + 2u] = T_MAT(0.0);
+            sm_b[buf][base + 3u] = T_MAT(0.0);
+            sm_b[buf][base + 4u] = T_MAT(0.0);
+            sm_b[buf][base + 5u] = T_MAT(0.0);
+            sm_b[buf][base + 6u] = T_MAT(0.0);
+            sm_b[buf][base + 7u] = T_MAT(0.0);
+        }
+    }
+#else
+    uint pWord = p >> 2u;
+    for (uint wi = tid; wi < 512u; wi += nThreads) {
+        uint colLocal = wi >> 3u;
+        uint wInCol = wi & 7u;
+        uint gc = col0 + colLocal;
+        uint base = colLocal * 40u + (wInCol << 2u);
+        if (gc < n) {
+            uint wRow = expRow + gc;
+            uint word = wPacked[w0 + wRow * wordsPerRow + pWord + wInCol];
+            uint sIdx = wRow * nGroups + grp;
+            float sc = wScales[ws0 + sIdx];
+            float bi = wBiases[wb0 + sIdx];
+            sm_b[buf][base + 0u] = T_MAT(fma(float((word >>  0u) & 255u), sc, bi));
+            sm_b[buf][base + 1u] = T_MAT(fma(float((word >>  8u) & 255u), sc, bi));
+            sm_b[buf][base + 2u] = T_MAT(fma(float((word >> 16u) & 255u), sc, bi));
+            sm_b[buf][base + 3u] = T_MAT(fma(float((word >> 24u) & 255u), sc, bi));
+        } else {
+            sm_b[buf][base + 0u] = T_MAT(0.0);
+            sm_b[buf][base + 1u] = T_MAT(0.0);
+            sm_b[buf][base + 2u] = T_MAT(0.0);
+            sm_b[buf][base + 3u] = T_MAT(0.0);
+        }
+    }
+#endif
+    if (rows < 16u) {
+        for (uint i = tid; i < 512u; i += nThreads) {
+            uint lr = i >> 5u;
+            uint kk = i & 31u;
+            small_a[buf][lr * 40u + kk] = (lr < rows)
+                ? a[a0 + (rowStart + lr) * k + p + kk] : T_MAT(0.0);
+        }
+    }
+}
+#endif
 
 void main() {
     uvec4 counts = meta[m0 + 0u];
-    uint bucketIdx = gl_WorkGroupID.y;
+    uint bucketIdx = gl_WorkGroupID.z;
     if (counts.z == 0u || bucketIdx >= counts.y) return;
 
     uvec4 tile = meta[m0 + 260u + bucketIdx];
@@ -1354,86 +1600,195 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     uint nThreads = gl_WorkGroupSize.x;
     uint sg = gl_SubgroupID;
-    uint sgM = (sg >> 1u) * 16u;
-    uint sgN = (sg & 1u) * 16u;
-    uint col0 = gl_WorkGroupID.x * 32u;
-    uint nGroups = k / groupSize;
-    uint wordsPerRow = k / CPW;
-    uint kSteps = groupSize >> 4u;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgSize = gl_SubgroupSize;
+    uint sgM = sg * 32u;
+    uint col0 = gl_WorkGroupID.y * 64u;
+    uint gsShift = (groupSize == 64u) ? 6u : 5u;
+    uint nGroups = k >> gsShift;
+    uint wordsPerRow = k >> (BITS == 4 ? 3u : 2u);
     uint expRow = expert * n;
+    uint left = a0 + rowStart * k;
+    uint dst = c0 + rowStart * n;
 
-    for (uint rm = gl_WorkGroupID.z * 32u; rm < rows; rm += gl_NumWorkGroups.z * 32u) {
-        for (uint i = tid; i < 1024u; i += nThreads) sm_acc[i] = 0.0;
+    uint firstRm = gl_WorkGroupID.x * 64u;
+    for (uint rm = firstRm; rm < rows; rm += gl_NumWorkGroups.x * 64u) {
+        MC acc[8];
+        for (int i = 0; i < 8; ++i) acc[i] = MC(0.0);
+
+#if DIRECT_A
+        if (rm != firstRm) barrier();
+        uint cur = 0u;
+        load_tile(0u, 0u, rowStart, rows, col0, expRow, nGroups, wordsPerRow, gsShift, tid, nThreads);
         barrier();
 
-        for (uint g = 0u; g < nGroups; ++g) {
-            uint kBase = g * groupSize;
-            for (uint r = tid; r < 32u; r += nThreads) {
-                float sx = 0.0;
-                uint gr = rm + r;
-                if (gr < rows) {
-                    uint ab = a0 + (rowStart + gr) * k + kBase;
-                    for (uint kk = 0u; kk < groupSize; ++kk) sx += float(a[ab + kk]);
-                }
-                sm_sx[r] = sx;
-            }
-            MatC blk = MatC(0.0);
-            for (uint ks = 0u; ks < kSteps; ++ks) {
-                uint p = kBase + ks * 16u;
-                for (uint i = tid; i < 512u; i += nThreads) {
-                    uint r = i >> 4u;
-                    uint kk = i & 15u;
-                    uint gr = rm + r;
-                    uint gk = p + kk;
-                    sm_a[r * 24u + kk] = (gr < rows)
-                        ? a[a0 + (rowStart + gr) * k + gk] : T_MAT(0.0);
-                    uint gc = col0 + r;
-                    float qf = 0.0;
-                    if (gc < n) {
-                        uint wRow = expRow + gc;
-                        uint word = wPacked[w0 + wRow * wordsPerRow + gk / CPW];
-                        qf = float((word >> ((gk % CPW) * BITS)) & MASK);
+        for (uint p = 0u; p < k; p += 32u) {
+            if (sg < 2u) {
+                for (uint kk = 0u; kk < 32u; kk += 16u) {
+                    MA xa0, xa1;
+                    if (rows < 16u) {
+                        coopMatLoad(xa0, small_a[cur], kk, 40u, ROW);
+                        xa1 = xa0;
+                    } else {
+                        uint r0 = min(rm + sgM, rows - 16u);
+                        uint r1 = min(rm + sgM + 16u, rows - 16u);
+                        coopMatLoad(xa0, a, left + r0 * k + p + kk, k, ROW);
+                        coopMatLoad(xa1, a, left + r1 * k + p + kk, k, ROW);
                     }
-                    sm_b[r * 24u + kk] = T_MAT(qf);
+                    MB yb0, yb1, yb2, yb3;
+                    coopMatLoad(yb0, sm_b[cur],  0u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb1, sm_b[cur], 16u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb2, sm_b[cur], 32u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb3, sm_b[cur], 48u * 40u + kk, 40u, COL);
+                    acc[0] = coopMatMulAdd(xa0, yb0, acc[0]);
+                    acc[1] = coopMatMulAdd(xa0, yb1, acc[1]);
+                    acc[2] = coopMatMulAdd(xa0, yb2, acc[2]);
+                    acc[3] = coopMatMulAdd(xa0, yb3, acc[3]);
+                    acc[4] = coopMatMulAdd(xa1, yb0, acc[4]);
+                    acc[5] = coopMatMulAdd(xa1, yb1, acc[5]);
+                    acc[6] = coopMatMulAdd(xa1, yb2, acc[6]);
+                    acc[7] = coopMatMulAdd(xa1, yb3, acc[7]);
                 }
-                barrier();
-                if (sg < 4u) {
-                    MatA ma;
-                    MatB mb;
-                    coopMatLoad(ma, sm_a, sgM * 24u, 24u, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(mb, sm_b, sgN * 24u, 24u, gl_CooperativeMatrixLayoutColumnMajor);
-                    blk = coopMatMulAdd(ma, mb, blk);
-                }
-                barrier();
             }
-            if (sg < 4u) {
-                coopMatStore(blk, sm_c, sgM * 32u + sgN, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            if (p + 32u < k) {
+                uint nxt = cur ^ 1u;
+                load_tile(nxt, p + 32u, rowStart, rows, col0, expRow, nGroups, wordsPerRow,
+                          gsShift, tid, nThreads);
+                barrier();
+                cur = nxt;
             }
-            barrier();
-            for (uint i = tid; i < 1024u; i += nThreads) {
+        }
+#else
+        for (uint p = 0u; p < k; p += 32u) {
+            uint grp = p >> gsShift;
+            for (uint i = tid; i < 2048u; i += nThreads) {
                 uint r = i >> 5u;
-                uint col = i & 31u;
+                uint kk = i & 31u;
                 uint gr = rm + r;
-                uint gc = col0 + col;
-                if (gr < rows && gc < n) {
-                    uint sIdx = (expRow + gc) * nGroups + g;
+                sm_a[r * 40u + kk] = (gr < rows) ? a[left + gr * k + p + kk] : T_MAT(0.0);
+            }
+#if BITS == 4
+            uint pWord = p >> 3u;
+            for (uint wi = tid; wi < 256u; wi += nThreads) {
+                uint colLocal = wi >> 2u;
+                uint wInCol = wi & 3u;
+                uint gc = col0 + colLocal;
+                uint base = colLocal * 40u + (wInCol << 3u);
+                if (gc < n) {
+                    uint wRow = expRow + gc;
+                    uint word = wPacked[w0 + wRow * wordsPerRow + pWord + wInCol];
+                    uint sIdx = wRow * nGroups + grp;
                     float sc = wScales[ws0 + sIdx];
                     float bi = wBiases[wb0 + sIdx];
-                    sm_acc[i] = fma(sc, sm_c[i], fma(bi, sm_sx[r], sm_acc[i]));
+                    sm_b[base + 0u] = T_MAT(fma(float((word >>  0u) & 15u), sc, bi));
+                    sm_b[base + 1u] = T_MAT(fma(float((word >>  4u) & 15u), sc, bi));
+                    sm_b[base + 2u] = T_MAT(fma(float((word >>  8u) & 15u), sc, bi));
+                    sm_b[base + 3u] = T_MAT(fma(float((word >> 12u) & 15u), sc, bi));
+                    sm_b[base + 4u] = T_MAT(fma(float((word >> 16u) & 15u), sc, bi));
+                    sm_b[base + 5u] = T_MAT(fma(float((word >> 20u) & 15u), sc, bi));
+                    sm_b[base + 6u] = T_MAT(fma(float((word >> 24u) & 15u), sc, bi));
+                    sm_b[base + 7u] = T_MAT(fma(float((word >> 28u) & 15u), sc, bi));
+                } else {
+                    sm_b[base + 0u] = T_MAT(0.0);
+                    sm_b[base + 1u] = T_MAT(0.0);
+                    sm_b[base + 2u] = T_MAT(0.0);
+                    sm_b[base + 3u] = T_MAT(0.0);
+                    sm_b[base + 4u] = T_MAT(0.0);
+                    sm_b[base + 5u] = T_MAT(0.0);
+                    sm_b[base + 6u] = T_MAT(0.0);
+                    sm_b[base + 7u] = T_MAT(0.0);
+                }
+            }
+#else
+            uint pWord = p >> 2u;
+            for (uint wi = tid; wi < 512u; wi += nThreads) {
+                uint colLocal = wi >> 3u;
+                uint wInCol = wi & 7u;
+                uint gc = col0 + colLocal;
+                uint base = colLocal * 40u + (wInCol << 2u);
+                if (gc < n) {
+                    uint wRow = expRow + gc;
+                    uint word = wPacked[w0 + wRow * wordsPerRow + pWord + wInCol];
+                    uint sIdx = wRow * nGroups + grp;
+                    float sc = wScales[ws0 + sIdx];
+                    float bi = wBiases[wb0 + sIdx];
+                    sm_b[base + 0u] = T_MAT(fma(float((word >>  0u) & 255u), sc, bi));
+                    sm_b[base + 1u] = T_MAT(fma(float((word >>  8u) & 255u), sc, bi));
+                    sm_b[base + 2u] = T_MAT(fma(float((word >> 16u) & 255u), sc, bi));
+                    sm_b[base + 3u] = T_MAT(fma(float((word >> 24u) & 255u), sc, bi));
+                } else {
+                    sm_b[base + 0u] = T_MAT(0.0);
+                    sm_b[base + 1u] = T_MAT(0.0);
+                    sm_b[base + 2u] = T_MAT(0.0);
+                    sm_b[base + 3u] = T_MAT(0.0);
+                }
+            }
+#endif
+            barrier();
+            if (sg < 2u) {
+                for (uint kk = 0u; kk < 32u; kk += 16u) {
+                    MA xa0, xa1;
+                    MB yb0, yb1, yb2, yb3;
+                    coopMatLoad(xa0, sm_a, sgM * 40u + kk, 40u, ROW);
+                    coopMatLoad(xa1, sm_a, (sgM + 16u) * 40u + kk, 40u, ROW);
+                    coopMatLoad(yb0, sm_b,  0u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb1, sm_b, 16u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb2, sm_b, 32u * 40u + kk, 40u, COL);
+                    coopMatLoad(yb3, sm_b, 48u * 40u + kk, 40u, COL);
+                    acc[0] = coopMatMulAdd(xa0, yb0, acc[0]);
+                    acc[1] = coopMatMulAdd(xa0, yb1, acc[1]);
+                    acc[2] = coopMatMulAdd(xa0, yb2, acc[2]);
+                    acc[3] = coopMatMulAdd(xa0, yb3, acc[3]);
+                    acc[4] = coopMatMulAdd(xa1, yb0, acc[4]);
+                    acc[5] = coopMatMulAdd(xa1, yb1, acc[5]);
+                    acc[6] = coopMatMulAdd(xa1, yb2, acc[6]);
+                    acc[7] = coopMatMulAdd(xa1, yb3, acc[7]);
                 }
             }
             barrier();
         }
-        for (uint i = tid; i < 1024u; i += nThreads) {
-            uint r = i >> 5u;
-            uint col = i & 31u;
-            uint gr = rm + r;
-            uint gc = col0 + col;
-            if (gr < rows && gc < n) {
-                c[c0 + (rowStart + gr) * n + gc] = T_MAT(sm_acc[i]);
+#endif
+
+        if (sg < 2u) {
+            for (int i = 0; i < 2; ++i) {
+                uint r = rm + sgM + uint(i) * 16u;
+                if (r >= rows) break;
+#if !BF
+                if (r + 16u <= rows && col0 + 64u <= n && (flags & 1u) != 0u) {
+                    for (int j = 0; j < 4; ++j) {
+                        uint idx = dst + r * n + col0 + uint(j) * 16u;
+                        coopMatStore(MH(acc[i * 4 + j]), c, idx, n, ROW);
+                    }
+                    continue;
+                }
+#endif
+#if DIRECT_A
+                uint rLoad = (rows < 16u) ? 0u : min(r, rows - 16u);
+                uint shift = r - rLoad;
+#else
+                uint shift = 0u;
+#endif
+                uint validRows = min(16u, rows - r);
+                for (int j = 0; j < 4; ++j) {
+                    uint cBase = col0 + uint(j) * 16u;
+                    if (cBase >= n) break;
+                    coopMatStore(acc[i * 4 + j], sm_out[sg], 0u, 16u, ROW);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    uint totalCopy = validRows * 16u;
+                    for (uint t = lane; t < totalCopy; t += sgSize) {
+                        uint lr = t >> 4u;
+                        uint lc = t & 15u;
+                        uint gc = cBase + lc;
+                        if (gc < n) {
+                            c[dst + (r + lr) * n + gc] = T_MAT(sm_out[sg][(shift + lr) * 16u + lc]);
+                        }
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
             }
         }
-        barrier();
     }
 }
 """
@@ -1527,6 +1882,10 @@ def main() -> None:
         specs.append((f'moe_sorted_wide_{dname}', MOE_SORTED_WIDE_PORT, 'vulkan1.1', dict(DT=dt)))
     for dname, bf in (('f16', 0), ('bf16', 1)):
         specs.append((f'moe_sorted_wide_nax_{dname}', MOE_SORTED_WIDE_NAX, 'vulkan1.2', dict(BF=bf)))
+        for sg in (32, 64):
+            bm = 32 if sg == 32 else 64
+            specs.append((f'moe_sorted_wide_nax_dir_{dname}_{sg}', MOE_SORTED_WIDE_NAX_DIR,
+                          'vulkan1.2', dict(BF=bf, SG=sg, BM=bm)))
     for bits in (4, 8):
         for dname, dt in dtypes:
             specs.append((f'moe_affine_small_q{bits}_{dname}', MOE_AFFINE_SMALL, 'vulkan1.1',
@@ -1537,8 +1896,9 @@ def main() -> None:
                           dict(BITS=bits, DT=dt)))
     for bits in (4, 8):
         for dname, bf in (('f16', 0), ('bf16', 1)):
-            specs.append((f'moe_affine_wide_nax_q{bits}_{dname}', MOE_AFFINE_WIDE_NAX, 'vulkan1.2',
-                          dict(BITS=bits, BF=bf)))
+            for mode, direct_a in (('dir', 1), ('sm', 0)):
+                specs.append((f'moe_affine_wide_nax_{mode}_q{bits}_{dname}', MOE_AFFINE_WIDE_NAX,
+                              'vulkan1.2', dict(BITS=bits, BF=bf, DIRECT_A=direct_a)))
 
     workers = min(len(specs), max(1, os.cpu_count() or 1))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:

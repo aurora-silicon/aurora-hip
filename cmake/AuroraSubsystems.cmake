@@ -165,7 +165,7 @@ add_library(aurora_quant
   "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
   "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp")
 target_include_directories(aurora_quant PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(aurora_quant PUBLIC aurora_hip)
+target_link_libraries(aurora_quant PUBLIC aurora_hipblas aurora_hip)
 target_compile_options(aurora_quant PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 set_target_properties(aurora_quant PROPERTIES INSTALL_RPATH "$ORIGIN" EXPORT_NAME quant)
 
@@ -223,6 +223,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_gdn PRIVATE aurora_gdn aurora_hip)
   add_test(NAME gdn COMMAND test_gdn)
   set_tests_properties(gdn PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_dispatch_barriers tests/dispatch_barriers.cpp)
+  target_link_libraries(test_dispatch_barriers PRIVATE aurora_hip Vulkan::Vulkan)
+  add_test(NAME dispatch_barriers COMMAND test_dispatch_barriers)
+  set_tests_properties(dispatch_barriers PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Optional benchmark harness (excluded from default build and CTest).

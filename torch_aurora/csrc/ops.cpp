@@ -1238,24 +1238,173 @@ static void foreach_op(const Handle &h, Stack *stack) {
         result.reserve(xs.size());
 #ifdef AURORA_HAS_TRAIN_LIB
         if (order.toDouble() == 2) {
-            auto squares = make({int64_t(xs.size())}, at::kFloat).zero_();
-            for (size_t i = 0; i < xs.size(); ++i) {
-                auto x = xs[i].contiguous();
-                if (x.numel())
-                    check(auroraGradNormSq(x.data_ptr(), blas_type(x), x.numel(),
-                                           squares.data_ptr<float>() + i, stream()));
+            bool all_fp = true;
+            for (const auto &x : xs) {
+                auto st = x.scalar_type();
+                if (x.device().type() != key ||
+                    (st != at::kFloat && st != at::kHalf && st != at::kBFloat16)) {
+                    all_fp = false;
+                    break;
+                }
             }
-            auto norms = squares.sqrt();
-            for (size_t i = 0; i < xs.size(); ++i)
-                result.push_back(norms[i].to(dt.value_or(xs[i].scalar_type())));
-            s = {result};
-            return;
+            if (all_fp) {
+                auto squares = make({int64_t(xs.size())}, at::kFloat).zero_();
+                static constexpr hipDataType kDtypes[3] = {HIP_R_32F, HIP_R_16F, HIP_R_16BF};
+                AuroraMultiTensorItem buckets[3][AURORA_MULTI_TENSOR_MAX];
+                int counts[3] = {};
+                std::vector<Tensor> keep;
+                auto flush = [&](int bi) {
+                    if (!counts[bi])
+                        return;
+                    check(auroraMultiTensorNormSq(buckets[bi], counts[bi], kDtypes[bi],
+                                                  squares.data_ptr<float>(), stream()));
+                    counts[bi] = 0;
+                };
+                for (size_t i = 0; i < xs.size(); ++i) {
+                    if (!xs[i].numel())
+                        continue;
+                    Tensor x = xs[i].is_contiguous() ? xs[i] : xs[i].contiguous();
+                    if (!x.is_same(xs[i]))
+                        keep.push_back(x);
+                    int bi = x.scalar_type() == at::kFloat ? 0
+                           : x.scalar_type() == at::kHalf  ? 1
+                                                           : 2;
+                    buckets[bi][counts[bi]++] = {x.data_ptr(), x.numel(), int32_t(i), 0};
+                    if (counts[bi] == AURORA_MULTI_TENSOR_MAX)
+                        flush(bi);
+                }
+                for (int bi = 0; bi < 3; ++bi)
+                    flush(bi);
+                auto norms = squares.sqrt();
+                auto first_dt = dt.value_or(xs[0].scalar_type());
+                bool same_dt = true;
+                for (size_t i = 1; i < xs.size(); ++i) {
+                    if (dt.value_or(xs[i].scalar_type()) != first_dt) {
+                        same_dt = false;
+                        break;
+                    }
+                }
+                if (same_dt) {
+                    auto cast = norms.scalar_type() == first_dt ? norms : norms.to(first_dt);
+                    for (size_t i = 0; i < xs.size(); ++i)
+                        result.push_back(cast[i]);
+                } else {
+                    for (size_t i = 0; i < xs.size(); ++i)
+                        result.push_back(norms[i].to(dt.value_or(xs[i].scalar_type())));
+                }
+                s = {result};
+                return;
+            }
         }
 #endif
         for (auto &x : xs)
             result.push_back(at::linalg_vector_norm(x, order, std::nullopt, false, dt));
         s = {result};
         return;
+    }
+#ifdef AURORA_HAS_TRAIN_LIB
+    {
+        int mt_op = -1;
+        float host_scalar = 0.f;
+        const void *dev_scalar = nullptr;
+        hipDataType scalar_dt = HIP_R_32F;
+        Tensor scalar_keep;
+        bool valid_mt = true;
+        if (name == "aten::_foreach_zero_") {
+            mt_op = AURORA_MT_ZERO;
+        } else if (name == "aten::_foreach_add_") {
+            mt_op = AURORA_MT_ADD_SCALAR;
+            host_scalar = float(s[1].toScalar().toDouble());
+        } else if (name == "aten::_foreach_sub_") {
+            mt_op = AURORA_MT_SUB_SCALAR;
+            host_scalar = float(s[1].toScalar().toDouble());
+        } else if (s[1].isTensor()) {
+            auto st = s[1].toTensor();
+            TORCH_CHECK(!st.dim(), "Expected a scalar multiplier");
+            mt_op = AURORA_MT_MUL_SCALAR;
+            if (st.device().type() == key &&
+                (st.scalar_type() == at::kFloat || st.scalar_type() == at::kHalf ||
+                 st.scalar_type() == at::kBFloat16)) {
+                bool aliases_scalar = false;
+                if (st.has_storage()) {
+                    const auto &st_storage = st.storage();
+                    for (const auto &x : xs) {
+                        if (x.has_storage() && x.storage().is_alias_of(st_storage)) {
+                            aliases_scalar = true;
+                            break;
+                        }
+                    }
+                }
+                scalar_keep = aliases_scalar ? st.clone() : st.contiguous();
+                dev_scalar = scalar_keep.data_ptr();
+                scalar_dt = blas_type(scalar_keep);
+            } else if (st.is_cpu()) {
+                host_scalar = st.item<float>();
+            } else {
+                valid_mt = false;
+            }
+        } else {
+            mt_op = AURORA_MT_MUL_SCALAR;
+            host_scalar = float(s[1].toScalar().toDouble());
+        }
+        if (valid_mt && mt_op >= 0) {
+            static constexpr hipDataType kDtypes[3] = {HIP_R_32F, HIP_R_16F, HIP_R_16BF};
+            AuroraMultiTensorItem buckets[3][AURORA_MULTI_TENSOR_MAX];
+            int counts[3] = {};
+            auto flush = [&](int bi) {
+                if (!counts[bi])
+                    return;
+                check(auroraMultiTensorPointwise(buckets[bi], counts[bi], kDtypes[bi], mt_op,
+                                                 host_scalar, dev_scalar, scalar_dt, stream()));
+                counts[bi] = 0;
+            };
+            for (auto &x : xs) {
+                auto dt = x.scalar_type();
+                bool fast = x.device().type() == key && x.is_contiguous() &&
+                            (dt == at::kFloat || dt == at::kHalf || dt == at::kBFloat16);
+                if (fast) {
+                    if (!x.numel())
+                        continue;
+                    int bi = dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2;
+                    buckets[bi][counts[bi]++] = {x.data_ptr(), x.numel(), 0, 0};
+                    if (counts[bi] == AURORA_MULTI_TENSOR_MAX)
+                        flush(bi);
+                } else {
+                    if (name == "aten::_foreach_zero_")
+                        x.zero_();
+                    else if (name == "aten::_foreach_add_")
+                        x.add_(s[1].toScalar());
+                    else if (name == "aten::_foreach_sub_")
+                        x.sub_(s[1].toScalar());
+                    else if (s[1].isTensor())
+                        x.mul_(scalar_keep.defined() ? scalar_keep : s[1].toTensor());
+                    else
+                        x.mul_(s[1].toScalar());
+                }
+            }
+            for (int bi = 0; bi < 3; ++bi)
+                flush(bi);
+            s.clear();
+            return;
+        }
+    }
+#endif
+    Tensor fallback_scalar;
+    if (name != "aten::_foreach_zero_" && name != "aten::_foreach_add_" &&
+        name != "aten::_foreach_sub_" && s[1].isTensor()) {
+        auto st = s[1].toTensor();
+        TORCH_CHECK(!st.dim(), "Expected a scalar multiplier");
+        bool aliases_scalar = false;
+        if (st.has_storage()) {
+            const auto &st_storage = st.storage();
+            for (const auto &x : xs) {
+                if (x.has_storage() && x.storage().is_alias_of(st_storage)) {
+                    aliases_scalar = true;
+                    break;
+                }
+            }
+        }
+        fallback_scalar = aliases_scalar ? st.clone() : st;
     }
     for (auto &x : xs) {
         if (name == "aten::_foreach_zero_")
@@ -1264,10 +1413,9 @@ static void foreach_op(const Handle &h, Stack *stack) {
             x.add_(s[1].toScalar());
         else if (name == "aten::_foreach_sub_")
             x.sub_(s[1].toScalar());
-        else if (s[1].isTensor()) {
-            TORCH_CHECK(!s[1].toTensor().dim(), "Expected a scalar multiplier");
-            x.mul_(s[1].toTensor());
-        } else
+        else if (s[1].isTensor())
+            x.mul_(fallback_scalar);
+        else
             x.mul_(s[1].toScalar());
     }
     s.clear();
@@ -1925,11 +2073,100 @@ static Tensor flash_attn_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_q, Tenso
 }
 #endif
 
+struct FusedResidualRmsNorm : torch::autograd::Function<FusedResidualRmsNorm> {
+    using Context = torch::autograd::AutogradContext;
+    using Tensors = torch::autograd::variable_list;
+    static Tensors forward(Context *ctx, Tensor residual, Tensor addend, Opt weight, double eps) {
+        auto rc = residual.contiguous();
+        auto ac = addend.contiguous();
+        auto wc = weight ? weight->contiguous() : Tensor();
+        int64_t cols = rc.size(-1);
+        int64_t rows = cols ? (rc.numel() / cols) : 0;
+        auto sum_out = make(rc.sizes(), rc.scalar_type());
+        auto norm_out = make(rc.sizes(), rc.scalar_type());
+        auto rstd = make({rows}, at::kFloat);
+        if (rows && cols)
+            check(auroraResidualRmsNormForward(
+                rc.data_ptr(), ac.data_ptr(), wc.defined() ? wc.data_ptr() : nullptr,
+                sum_out.data_ptr(), norm_out.data_ptr(), rstd.data_ptr<float>(), blas_type(rc),
+                rows, cols, float(eps), stream()));
+        ctx->save_for_backward({sum_out, wc, rstd});
+        return {norm_out, sum_out};
+    }
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        auto sum_in = saved[0], wc = saved[1], rstd = saved[2];
+        int64_t cols = sum_in.size(-1);
+        int64_t rows = cols ? (sum_in.numel() / cols) : 0;
+        bool need_dx = ctx->needs_input_grad(0) || ctx->needs_input_grad(1);
+        bool need_dw = wc.defined() && ctx->needs_input_grad(2);
+        auto dnorm = grads[0];
+        auto dsum_next = grads[1];
+        if (!dnorm.defined()) {
+            Tensor dx;
+            if (need_dx)
+                dx = dsum_next.defined() ? dsum_next : at::zeros_like(sum_in);
+            Tensor dw = need_dw ? at::zeros_like(wc) : Tensor();
+            return {ctx->needs_input_grad(0) ? dx : Tensor(),
+                    ctx->needs_input_grad(1) ? dx : Tensor(), dw, Tensor()};
+        }
+        auto dnorm_c = dnorm.to(sum_in.scalar_type()).contiguous();
+        auto dsum_next_c =
+            dsum_next.defined() ? dsum_next.to(sum_in.scalar_type()).contiguous() : Tensor();
+        auto dsum_out = make(sum_in.sizes(), sum_in.scalar_type());
+        bool deterministic = need_dw && at::globalContext().deterministicAlgorithms();
+        auto dw_f32 = need_dw && !deterministic ? make({cols}, at::kFloat) : Tensor();
+        if (rows && cols) {
+            check(auroraResidualRmsNormBackward(
+                dnorm_c.data_ptr(), dsum_next_c.defined() ? dsum_next_c.data_ptr() : nullptr,
+                sum_in.data_ptr(), wc.defined() ? wc.data_ptr() : nullptr, rstd.data_ptr<float>(),
+                dsum_out.data_ptr(), dw_f32.defined() ? dw_f32.data_ptr<float>() : nullptr,
+                blas_type(sum_in), rows, cols, stream()));
+            if (deterministic) {
+                auto normalized = sum_in.view({rows, cols}).to(at::kFloat) * rstd.view({rows, 1});
+                dw_f32 = (dnorm_c.view({rows, cols}).to(at::kFloat) * normalized).sum(0);
+            }
+        } else if (need_dw) {
+            dw_f32 = at::zeros({cols}, sum_in.options().dtype(at::kFloat));
+        }
+        auto dw = dw_f32.defined() ? dw_f32.to(wc.scalar_type()) : Tensor();
+        return {ctx->needs_input_grad(0) ? dsum_out : Tensor(),
+                ctx->needs_input_grad(1) ? dsum_out : Tensor(), dw, Tensor()};
+    }
+};
+
+// Returns (norm_out, sum_out) where sum_out = residual + addend and
+// norm_out = rms_norm(sum_out, weight, eps).
+static std::tuple<Tensor, Tensor> fused_residual_rms_norm(Tensor residual, Tensor addend,
+                                                          Opt weight, double eps) {
+    TORCH_CHECK(residual.device().type() == key && addend.device() == residual.device() &&
+                    residual.sizes().equals(addend.sizes()) && residual.dim() >= 1 && eps >= 0.0,
+                "fused_residual_rms_norm expects matching >=1D Aurora tensors and non-negative eps");
+    if (weight && !weight->defined())
+        weight.reset();
+    if (weight) {
+        TORCH_CHECK(weight->device() == residual.device() && weight->dim() == 1 &&
+                        weight->size(0) == residual.size(-1),
+                    "fused_residual_rms_norm expects 1D weight matching last dimension");
+        blas_type(*weight);
+    }
+    blas_type(residual);
+    blas_type(addend);
+    auto dt = at::promote_types(residual.scalar_type(), addend.scalar_type());
+    auto r = residual.scalar_type() == dt ? residual : residual.to(dt);
+    auto a = addend.scalar_type() == dt ? addend : addend.to(dt);
+    Opt w = weight ? Opt(weight->scalar_type() == dt ? *weight : weight->to(dt)) : std::nullopt;
+    auto outs = FusedResidualRmsNorm::apply(r, a, w, eps);
+    return {outs[0], outs[1]};
+}
+
 TORCH_LIBRARY(torch_aurora, m) {
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
     m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor",
           [](Tensor gate, Tensor up) { return SwiGLU::apply(gate, up); });
+    m.def("fused_residual_rms_norm(Tensor residual, Tensor addend, Tensor? weight=None, "
+          "float eps=1e-6) -> (Tensor, Tensor)", fused_residual_rms_norm);
     m.def("chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets, int ignore_index=-100, "
           "float label_smoothing=0., int chunk_size=1024) -> Tensor", chunked_cross_entropy);
 #ifdef AURORA_HAS_QLORA
@@ -2082,7 +2319,21 @@ static void fused_adamw(const Handle &, Stack *stack) {
     auto exp_avgs = s[2].toTensorVector();
     auto exp_avg_sqs = s[3].toTensorVector();
     auto state_steps = s[5].toTensorVector();
-    float lr = s[6].isTensor() ? s[6].toTensor().item<float>() : float(s[6].toDouble());
+    bool lr_is_tensor = s[6].isTensor();
+    Tensor lr_tensor = lr_is_tensor ? s[6].toTensor() : Tensor();
+    bool lr_on_device = lr_is_tensor && lr_tensor.device().type() == key &&
+                        lr_tensor.scalar_type() == at::kFloat && lr_tensor.numel() == 1;
+    bool have_host_lr = !lr_on_device;
+    float lr = have_host_lr ? (lr_is_tensor ? lr_tensor.item<float>() : float(s[6].toDouble()))
+                            : 0.0f;
+    const float *lr_dev_ptr = lr_on_device ? lr_tensor.data_ptr<float>() : nullptr;
+    auto get_host_lr = [&]() -> float {
+        if (!have_host_lr) {
+            lr = lr_tensor.item<float>();
+            have_host_lr = true;
+        }
+        return lr;
+    };
     double beta1 = s[7].toDouble();
     double beta2 = s[8].toDouble();
     double weight_decay = s[9].toDouble();
@@ -2096,6 +2347,9 @@ static void fused_adamw(const Handle &, Stack *stack) {
         s.clear();
         return;
     }
+    TORCH_CHECK(grads.size() == params.size() && exp_avgs.size() == params.size() &&
+                    exp_avg_sqs.size() == params.size() && state_steps.size() == params.size(),
+                "Invalid AdamW state");
     float gscale = maximize ? -1.0f : 1.0f;
     // GradScaler passes device scalars. Keep overflow, unscale and bias correction
     // on the same stream as the gradient checks, including skipped steps.
@@ -2107,9 +2361,7 @@ static void fused_adamw(const Handle &, Stack *stack) {
         TORCH_CHECK(type(grad_scale) == F32 && type(found_inf) == F32 && grad_scale.numel() == 1 &&
                         found_inf.numel() == 1,
                     "Invalid AMP state");
-        TORCH_CHECK(grads.size() == params.size() && exp_avgs.size() == params.size() &&
-                        exp_avg_sqs.size() == params.size() && state_steps.size() == params.size(),
-                    "Invalid AdamW state");
+        float host_lr = get_host_lr();
         for (size_t i = 0; i < params.size(); ++i) {
             auto p = params[i].contiguous(), g = grads[i].contiguous();
             auto m = exp_avgs[i].contiguous(), v = exp_avg_sqs[i].contiguous();
@@ -2120,7 +2372,7 @@ static void fused_adamw(const Handle &, Stack *stack) {
                             p.sizes() == v.sizes(),
                         "Invalid scaled AdamW operands");
             Adam args{p.numel(),  type(p),      type(g),      type(m),
-                      lr,         float(beta1), float(beta2), float(weight_decay),
+                      host_lr,    float(beta1), float(beta2), float(weight_decay),
                       float(eps), gscale};
             scaled_adam(stream(), args, p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(),
                         step.data_ptr(), grad_scale.data_ptr(), found_inf.data_ptr());
@@ -2133,43 +2385,64 @@ static void fused_adamw(const Handle &, Stack *stack) {
         s.clear();
         return;
     }
-    // Fetch all step counters in a single tiny D2H transfer instead of N syncs.
-    auto steps_cpu = at::stack(state_steps).to(at::kCPU, at::kFloat).contiguous();
-    const float *step_ptr = steps_cpu.data_ptr<float>();
+    // Batch contiguous fast-path parameters by (param_dtype, grad_dtype) into
+    // multi-tensor device-step launches: zero D2H syncs and ~32x fewer launches.
+    static constexpr hipDataType kDtypes[3] = {HIP_R_32F, HIP_R_16F, HIP_R_16BF};
+    auto fp_bucket = [](ScalarType st) -> int {
+        return st == at::kFloat ? 0 : st == at::kHalf ? 1 : st == at::kBFloat16 ? 2 : -1;
+    };
+    AuroraAdamWTensorDesc buckets[9][AURORA_ADAMW_BATCH_MAX];
+    int counts[9] = {};
+    auto flush = [&](int b) {
+        if (!counts[b])
+            return;
+        check(auroraAdamWMultiTensorStep(buckets[b], counts[b], kDtypes[b / 3], kDtypes[b % 3], lr,
+                                         lr_dev_ptr, float(beta1), float(beta2), float(eps),
+                                         float(weight_decay), 1.0f, gscale, stream()));
+        counts[b] = 0;
+    };
     for (size_t i = 0; i < params.size(); ++i) {
         auto &p = params[i];
         auto &g = grads[i];
         auto &m = exp_avgs[i];
         auto &v = exp_avg_sqs[i];
-        float step = step_ptr[i];
+        auto &step_t = state_steps[i];
         if (!p.numel())
             continue;
-        double bc1 = 1.0 - std::pow(beta1, double(step));
-        double bc2 = 1.0 - std::pow(beta2, double(step));
-        bool fast = p.is_contiguous() && g.is_contiguous() && m.is_contiguous() &&
-                    v.is_contiguous() && m.scalar_type() == at::kFloat &&
-                    v.scalar_type() == at::kFloat &&
-                    (p.scalar_type() == at::kFloat || p.scalar_type() == at::kHalf ||
-                     p.scalar_type() == at::kBFloat16) &&
-                    (g.scalar_type() == at::kFloat || g.scalar_type() == at::kHalf ||
-                     g.scalar_type() == at::kBFloat16);
+        int pi = fp_bucket(p.scalar_type());
+        int gi = fp_bucket(g.scalar_type());
+        bool fast = pi >= 0 && gi >= 0 && p.device().type() == key && g.device().type() == key &&
+                    m.device().type() == key && v.device().type() == key && p.is_contiguous() &&
+                    g.is_contiguous() && m.is_contiguous() && v.is_contiguous() &&
+                    p.sizes() == g.sizes() && p.sizes() == m.sizes() && p.sizes() == v.sizes() &&
+                    m.scalar_type() == at::kFloat && v.scalar_type() == at::kFloat &&
+                    step_t.device().type() == key && step_t.scalar_type() == at::kFloat &&
+                    step_t.numel() == 1;
         if (fast) {
-            check(auroraAdamWStep(p.data_ptr(), g.data_ptr(), m.data_ptr<float>(),
-                                  v.data_ptr<float>(), nullptr, blas_type(p), blas_type(g),
-                                  p.numel(), lr, float(beta1), float(beta2), float(eps),
-                                  float(weight_decay), float(bc1), float(bc2), gscale, stream()));
+            int b = pi * 3 + gi;
+            buckets[b][counts[b]++] = {p.data_ptr(), g.data_ptr(), m.data_ptr<float>(),
+                                       v.data_ptr<float>(), nullptr, step_t.data_ptr<float>(),
+                                       p.numel()};
+            if (counts[b] == AURORA_ADAMW_BATCH_MAX)
+                flush(b);
         } else {
+            float host_lr = get_host_lr();
+            float step = step_t.item<float>();
+            double bc1 = 1.0 - std::pow(beta1, double(step));
+            double bc2 = 1.0 - std::pow(beta2, double(step));
             auto gf = g.to(at::kFloat);
             if (gscale != 1.0f)
                 gf = gf * gscale;
             if (weight_decay != 0.0)
-                p.mul_(1.0 - double(lr) * weight_decay);
+                p.mul_(1.0 - double(host_lr) * weight_decay);
             m.lerp_(gf.to(m.scalar_type()), 1.0 - beta1);
             v.mul_(beta2).addcmul_(gf.to(v.scalar_type()), gf.to(v.scalar_type()), 1.0 - beta2);
             auto denom = (v.to(at::kFloat).sqrt() / std::sqrt(bc2)).add_(eps);
-            p.addcdiv_(m.to(p.scalar_type()), denom.to(p.scalar_type()), -double(lr) / bc1);
+            p.addcdiv_(m.to(p.scalar_type()), denom.to(p.scalar_type()), -double(host_lr) / bc1);
         }
     }
+    for (int b = 0; b < 9; ++b)
+        flush(b);
     s.clear();
 }
 #endif

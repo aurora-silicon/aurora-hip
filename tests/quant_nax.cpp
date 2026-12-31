@@ -449,147 +449,184 @@ void testInt8Act(hipStream_t stream) {
 
 void testMoeSorted(hipStream_t stream) {
     std::mt19937 rng(404);
-    // Mixed empty (0), small-M (1..4), and wide-M (32, 64) experts.
-    const std::vector<int32_t> counts{0, 1, 32, 0, 4, 64, 2, 0};
-    const int numExperts = int(counts.size());
-    std::vector<int32_t> offsets(numExperts + 1, 0);
-    for (int e = 0; e < numExperts; ++e) offsets[e + 1] = offsets[e] + counts[e];
-    const int totalTokens = offsets[numExperts];
-    const int K = 64, N = 48;
+    // Cover both unaligned tail (N=48, K=64) and aligned direct-NAX (N=128, K=128)
+    // across empty, small-M (<16), exact-tile (16, 32, 64), and inward-slide/multi-tile
+    // (17, 37, 80) row counts.
+    struct Case {
+        const char* tag;
+        std::vector<int32_t> counts;
+        int K;
+        int N;
+    };
+    const std::vector<Case> cases{
+        {"tail_48x64", {0, 1, 32, 0, 4, 64, 2, 0}, 64, 48},
+        {"dir_128x128", {0, 1, 5, 15, 16, 17, 32, 37, 64, 80, 0}, 128, 128},
+    };
 
-    DevBuf dOff(offsets.size() * 4u);
-    dOff.upload(offsets.data(), offsets.size() * 4u);
+    for (const auto& tc : cases) {
+        const int numExperts = int(tc.counts.size());
+        std::vector<int32_t> offsets(numExperts + 1, 0);
+        for (int e = 0; e < numExperts; ++e) offsets[e + 1] = offsets[e] + tc.counts[e];
+        const int totalTokens = offsets[numExperts];
+        const int K = tc.K, N = tc.N;
 
-    for (hipDataType dt : {HIP_R_32F, HIP_R_16F, HIP_R_16BF}) {
-        auto aF = makeRandom(size_t(totalTokens) * K, rng, -1.0f, 1.0f);
-        auto bF = makeRandom(size_t(numExperts) * N * K, rng, -1.0f, 1.0f);
-        auto cInitF = makeRandom(size_t(totalTokens) * N, rng, -0.5f, 0.5f);
+        DevBuf dOff(offsets.size() * 4u);
+        dOff.upload(offsets.data(), offsets.size() * 4u);
 
-        auto aBytes = packDtype(aF, dt);
-        auto bBytes = packDtype(bF, dt);
-        auto cInitBytes = packDtype(cInitF, dt);
-        auto aRt = unpackDtype(aBytes, dt);
-        auto bRt = unpackDtype(bBytes, dt);
-        auto cInitRt = unpackDtype(cInitBytes, dt);
+        for (hipDataType dt : {HIP_R_32F, HIP_R_16F, HIP_R_16BF}) {
+            auto aF = makeRandom(size_t(totalTokens) * K, rng, -1.0f, 1.0f);
+            auto bF = makeRandom(size_t(numExperts) * N * K, rng, -1.0f, 1.0f);
+            auto cInitF = makeRandom(size_t(totalTokens) * N, rng, -0.5f, 0.5f);
 
-        DevBuf dA(aBytes.size()), dB(bBytes.size()), dC(cInitBytes.size());
-        dA.upload(aBytes.data(), aBytes.size());
-        dB.upload(bBytes.data(), bBytes.size());
+            auto aBytes = packDtype(aF, dt);
+            auto bBytes = packDtype(bF, dt);
+            auto cInitBytes = packDtype(cInitF, dt);
+            auto aRt = unpackDtype(aBytes, dt);
+            auto bRt = unpackDtype(bBytes, dt);
+            auto cInitRt = unpackDtype(cInitBytes, dt);
 
-        for (int smallThreshold : {0, 4}) {
-            for (float beta : {0.0f, 1.0f}) {
-                const float alpha = 0.75f;
-                dC.upload(cInitBytes.data(), cInitBytes.size());
-                CHECK(auroraMoeSortedGroupedGemm(dA.ptr, dB.ptr, dC.ptr,
-                                                 static_cast<const int32_t*>(dOff.ptr), dt,
-                                                 numExperts, K, N, alpha, beta, smallThreshold,
-                                                 stream));
-                CHECK(hipStreamSynchronize(stream));
+            DevBuf dA(aBytes.size()), dB(bBytes.size()), dC(cInitBytes.size());
+            dA.upload(aBytes.data(), aBytes.size());
+            dB.upload(bBytes.data(), bBytes.size());
 
-                std::vector<uint8_t> cBytes(cInitBytes.size());
-                dC.download(cBytes.data(), cBytes.size());
-                auto got = unpackDtype(cBytes, dt);
+            for (int smallThreshold : {0, 4}) {
+                for (float beta : {0.0f, 1.0f}) {
+                    const float alpha = 0.75f;
+                    dC.upload(cInitBytes.data(), cInitBytes.size());
+                    CHECK(auroraMoeSortedGroupedGemm(dA.ptr, dB.ptr, dC.ptr,
+                                                     static_cast<const int32_t*>(dOff.ptr), dt,
+                                                     numExperts, K, N, alpha, beta, smallThreshold,
+                                                     stream));
+                    CHECK(hipStreamSynchronize(stream));
 
-                double maxErr = 0.0, maxRef = 1.0;
-                for (int e = 0; e < numExperts; ++e) {
-                    for (int r = offsets[e]; r < offsets[e + 1]; ++r) {
-                        for (int c = 0; c < N; ++c) {
-                            double sum = 0.0;
-                            for (int kk = 0; kk < K; ++kk) {
-                                sum += double(aRt[size_t(r * K + kk)]) *
-                                       double(bRt[size_t((e * N + c) * K + kk)]);
+                    std::vector<uint8_t> cBytes(cInitBytes.size());
+                    dC.download(cBytes.data(), cBytes.size());
+                    auto got = unpackDtype(cBytes, dt);
+
+                    double maxErr = 0.0, maxRef = 1.0;
+                    for (int e = 0; e < numExperts; ++e) {
+                        for (int r = offsets[e]; r < offsets[e + 1]; ++r) {
+                            for (int c = 0; c < N; ++c) {
+                                double sum = 0.0;
+                                for (int kk = 0; kk < K; ++kk) {
+                                    sum += double(aRt[size_t(r * K + kk)]) *
+                                           double(bRt[size_t((e * N + c) * K + kk)]);
+                                }
+                                double expected =
+                                    double(alpha) * sum +
+                                    (beta != 0.0f ? double(beta) * double(cInitRt[size_t(r * N + c)])
+                                                  : 0.0);
+                                double err = std::abs(double(got[size_t(r * N + c)]) - expected);
+                                maxErr = std::max(maxErr, err);
+                                maxRef = std::max(maxRef, std::abs(expected));
                             }
-                            double expected =
-                                double(alpha) * sum +
-                                (beta != 0.0f ? double(beta) * double(cInitRt[size_t(r * N + c)])
-                                              : 0.0);
-                            double err = std::abs(double(got[size_t(r * N + c)]) - expected);
-                            maxErr = std::max(maxErr, err);
-                            maxRef = std::max(maxRef, std::abs(expected));
                         }
                     }
-                }
-                double tol = dtypeTol(dt, maxRef) + 1e-3;
-                if (maxErr > tol) {
-                    std::fprintf(stderr, "moe_sorted %s thr=%d beta=%.1f FAIL: maxErr=%.6g tol=%.6g\n",
-                                 dtypeName(dt), smallThreshold, beta, maxErr, tol);
-                    std::exit(1);
+                    double tol = dtypeTol(dt, maxRef) + 1e-3;
+                    if (maxErr > tol) {
+                        std::fprintf(stderr, "moe_sorted %s %s thr=%d beta=%.1f FAIL: maxErr=%.6g tol=%.6g\n",
+                                     tc.tag, dtypeName(dt), smallThreshold, beta, maxErr, tol);
+                        std::exit(1);
+                    }
                 }
             }
+            std::printf("moe_sorted %-11s %-4s thr={0,4} beta={0,1} PASS\n",
+                        tc.tag, dtypeName(dt));
         }
-        std::printf("moe_sorted %-4s mixed={0,1,32,0,4,64,2,0} thr={0,4} beta={0,1} PASS\n",
-                    dtypeName(dt));
     }
 }
 
 void testMoeAffine(hipStream_t stream) {
     std::mt19937 rng(505);
-    const std::vector<int32_t> counts{0, 1, 32, 3, 48, 0};
-    const int numExperts = int(counts.size());
-    std::vector<int32_t> offsets(numExperts + 1, 0);
-    for (int e = 0; e < numExperts; ++e) offsets[e + 1] = offsets[e] + counts[e];
-    const int totalTokens = offsets[numExperts];
-    const int K = 128, N = 40;
+    struct Case {
+        const char* tag;
+        std::vector<int32_t> counts;
+        int K;
+        int N;
+        bool testUnalignedA;
+    };
+    const std::vector<Case> cases{
+        {"tail_40x128", {0, 1, 32, 3, 48, 0}, 128, 40, false},
+        {"dir_128x128", {0, 1, 5, 8, 9, 15, 16, 17, 32, 48, 64, 80, 0}, 128, 128, true},
+    };
 
-    DevBuf dOff(offsets.size() * 4u);
-    dOff.upload(offsets.data(), offsets.size() * 4u);
+    for (const auto& tc : cases) {
+        const int numExperts = int(tc.counts.size());
+        std::vector<int32_t> offsets(numExperts + 1, 0);
+        for (int e = 0; e < numExperts; ++e) offsets[e + 1] = offsets[e] + tc.counts[e];
+        const int totalTokens = offsets[numExperts];
+        const int K = tc.K, N = tc.N;
 
-    for (hipDataType dt : {HIP_R_32F, HIP_R_16F, HIP_R_16BF}) {
-        for (int bits : {4, 8}) {
-            for (int gs : {32, 64}) {
-                auto aF = makeRandom(size_t(totalTokens) * K, rng, -1.0f, 1.0f);
-                auto wF = makeRandom(size_t(numExperts) * N * K, rng, -1.0f, 1.0f);
-                std::vector<uint32_t> wPacked;
-                std::vector<float> wScales, wBiases;
-                refAffineQuant(wF, int64_t(numExperts) * N, K, bits, gs, wPacked, wScales, wBiases);
-                auto wDq = refAffineDequant(wPacked, wScales, wBiases, int64_t(numExperts) * N, K,
-                                            bits, gs);
+        DevBuf dOff(offsets.size() * 4u);
+        dOff.upload(offsets.data(), offsets.size() * 4u);
 
-                auto aBytes = packDtype(aF, dt);
-                auto aRt = unpackDtype(aBytes, dt);
-                DevBuf dA(aBytes.size());
-                DevBuf dW(wPacked.size() * 4u);
-                DevBuf dS(wScales.size() * 4u);
-                DevBuf dB(wBiases.size() * 4u);
-                DevBuf dC(size_t(totalTokens) * N * (dt == HIP_R_32F ? 4u : 2u));
-                dA.upload(aBytes.data(), aBytes.size());
-                dW.upload(wPacked.data(), wPacked.size() * 4u);
-                dS.upload(wScales.data(), wScales.size() * 4u);
-                dB.upload(wBiases.data(), wBiases.size() * 4u);
+        for (hipDataType dt : {HIP_R_32F, HIP_R_16F, HIP_R_16BF}) {
+            const size_t eb = dt == HIP_R_32F ? 4u : 2u;
+            for (int bits : {4, 8}) {
+                for (int gs : {32, 64}) {
+                    auto aF = makeRandom(size_t(totalTokens) * K, rng, -1.0f, 1.0f);
+                    auto wF = makeRandom(size_t(numExperts) * N * K, rng, -1.0f, 1.0f);
+                    std::vector<uint32_t> wPacked;
+                    std::vector<float> wScales, wBiases;
+                    refAffineQuant(wF, int64_t(numExperts) * N, K, bits, gs, wPacked, wScales,
+                                   wBiases);
+                    auto wDq = refAffineDequant(wPacked, wScales, wBiases, int64_t(numExperts) * N,
+                                                K, bits, gs);
 
-                CHECK(auroraMoeAffineGroupedGemm(dA.ptr, static_cast<const uint32_t*>(dW.ptr),
-                                                 static_cast<const float*>(dS.ptr),
-                                                 static_cast<const float*>(dB.ptr), dC.ptr,
-                                                 static_cast<const int32_t*>(dOff.ptr), dt,
-                                                 numExperts, K, N, bits, gs, stream));
-                CHECK(hipStreamSynchronize(stream));
+                    auto aBytes = packDtype(aF, dt);
+                    auto aRt = unpackDtype(aBytes, dt);
+                    DevBuf dA(aBytes.size() + 16u);
+                    DevBuf dW(wPacked.size() * 4u);
+                    DevBuf dS(wScales.size() * 4u);
+                    DevBuf dB(wBiases.size() * 4u);
+                    DevBuf dC(size_t(totalTokens) * N * eb);
+                    dW.upload(wPacked.data(), wPacked.size() * 4u);
+                    dS.upload(wScales.data(), wScales.size() * 4u);
+                    dB.upload(wBiases.data(), wBiases.size() * 4u);
 
-                std::vector<uint8_t> cBytes(size_t(totalTokens) * N * (dt == HIP_R_32F ? 4u : 2u));
-                dC.download(cBytes.data(), cBytes.size());
-                auto got = unpackDtype(cBytes, dt);
+                    const int numVariants = (tc.testUnalignedA && dt != HIP_R_32F) ? 2 : 1;
+                    for (int variant = 0; variant < numVariants; ++variant) {
+                        const size_t aOff = (variant == 1) ? eb : 0u;
+                        void* aPtr = static_cast<uint8_t*>(dA.ptr) + aOff;
+                        CHECK(hipMemcpy(aPtr, aBytes.data(), aBytes.size(), hipMemcpyHostToDevice));
 
-                double maxErr = 0.0, maxRef = 1.0;
-                for (int e = 0; e < numExperts; ++e) {
-                    for (int r = offsets[e]; r < offsets[e + 1]; ++r) {
-                        for (int c = 0; c < N; ++c) {
-                            double sum = 0.0;
-                            for (int kk = 0; kk < K; ++kk) {
-                                sum += double(aRt[size_t(r * K + kk)]) *
-                                       wDq[size_t((e * N + c) * K + kk)];
+                        CHECK(auroraMoeAffineGroupedGemm(
+                            aPtr, static_cast<const uint32_t*>(dW.ptr),
+                            static_cast<const float*>(dS.ptr), static_cast<const float*>(dB.ptr),
+                            dC.ptr, static_cast<const int32_t*>(dOff.ptr), dt, numExperts, K, N,
+                            bits, gs, stream));
+                        CHECK(hipStreamSynchronize(stream));
+
+                        std::vector<uint8_t> cBytes(size_t(totalTokens) * N * eb);
+                        dC.download(cBytes.data(), cBytes.size());
+                        auto got = unpackDtype(cBytes, dt);
+
+                        double maxErr = 0.0, maxRef = 1.0;
+                        for (int e = 0; e < numExperts; ++e) {
+                            for (int r = offsets[e]; r < offsets[e + 1]; ++r) {
+                                for (int c = 0; c < N; ++c) {
+                                    double sum = 0.0;
+                                    for (int kk = 0; kk < K; ++kk) {
+                                        sum += double(aRt[size_t(r * K + kk)]) *
+                                               wDq[size_t((e * N + c) * K + kk)];
+                                    }
+                                    double err = std::abs(double(got[size_t(r * N + c)]) - sum);
+                                    maxErr = std::max(maxErr, err);
+                                    maxRef = std::max(maxRef, std::abs(sum));
+                                }
                             }
-                            double err = std::abs(double(got[size_t(r * N + c)]) - sum);
-                            maxErr = std::max(maxErr, err);
-                            maxRef = std::max(maxRef, std::abs(sum));
+                        }
+                        double tol = dtypeTol(dt, maxRef) + 1e-3;
+                        if (maxErr > tol) {
+                            std::fprintf(stderr,
+                                         "moe_affine %s %s q%d gs%d unalignedA=%d FAIL: maxErr=%.6g tol=%.6g\n",
+                                         tc.tag, dtypeName(dt), bits, gs, variant, maxErr, tol);
+                            std::exit(1);
                         }
                     }
+                    std::printf("moe_affine %-11s %-4s q%d gs%d PASS\n",
+                                tc.tag, dtypeName(dt), bits, gs);
                 }
-                double tol = dtypeTol(dt, maxRef) + 1e-3;
-                if (maxErr > tol) {
-                    std::fprintf(stderr, "moe_affine %s q%d gs%d FAIL: maxErr=%.6g tol=%.6g\n",
-                                 dtypeName(dt), bits, gs, maxErr, tol);
-                    std::exit(1);
-                }
-                std::printf("moe_affine %-4s q%d gs%d PASS\n", dtypeName(dt), bits, gs);
             }
         }
     }

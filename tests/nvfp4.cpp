@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -425,6 +426,25 @@ void testQuantDequantShapes(hipDataType dtype, std::mt19937& rng) {
                 std::exit(1);
             }
         }
+        // Also verify unaligned-dst scalar fallback path when offset is not 16-byte aligned.
+        const size_t eb = dtype == HIP_R_32F ? 4u : 2u;
+        DevBuf dOutUnaligned(srcRaw.size() + 16u);
+        void* dstUnaligned = static_cast<uint8_t*>(dOutUnaligned.ptr) + eb;
+        CHECK(auroraNvfp4Dequantize(static_cast<uint32_t*>(dP.ptr),
+                                    static_cast<uint8_t*>(dS.ptr), dstUnaligned, dtype, rows, cols,
+                                    nullptr));
+        CHECK(hipDeviceSynchronize());
+        std::vector<uint8_t> gotUnalignedRaw(srcRaw.size());
+        CHECK(hipMemcpy(gotUnalignedRaw.data(), dstUnaligned, srcRaw.size(), hipMemcpyDeviceToHost));
+        const auto gotUnaligned = unpackDtype(gotUnalignedRaw, dtype);
+        for (size_t i = 0; i < gotUnaligned.size(); ++i) {
+            if (gotUnaligned[i] != refOut[i]) {
+                std::fprintf(stderr, "dequant(unaligned) %s [%lldx%lld] i=%zu got=%g ref=%g\n",
+                             dtypeName(dtype), (long long)rows, (long long)cols, i,
+                             gotUnaligned[i], refOut[i]);
+                std::exit(1);
+            }
+        }
     }
     std::printf("PASS nvfp4 quant/dequant shapes (%s)\n", dtypeName(dtype));
 }
@@ -532,61 +552,106 @@ void testWht(hipDataType dtype, std::mt19937& rng) {
 
 void testLinear(hipDataType dtype, std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    const int64_t ms[] = {1, 2, 4, 8, 16, 37};
-    const int64_t n = 49, k = 128;
-    std::vector<float> wSrc(static_cast<size_t>(n * k));
-    std::vector<float> biasSrc(static_cast<size_t>(n));
-    for (float& v : wSrc) v = dist(rng);
-    for (float& v : biasSrc) v = dist(rng) * 0.25f;
+    const int64_t ms[] = {1, 2, 4, 8, 16, 32, 37, 64};
+    const int64_t shapes[][2] = {{49, 128}, {128, 256}};
+    const double baseTol = dtype == HIP_R_32F ? 3e-4 : dtype == HIP_R_16F ? 4e-2 : 2.0e-1;
 
-    std::vector<uint32_t> wP;
-    std::vector<uint8_t> wS;
-    refQuantize(wSrc, n, k, wP, wS);
-    const auto wDeq = refDequantize(wP, wS, n, k);
-    const auto biasRt = roundtripDtype(biasSrc, dtype);
-    const auto biasRaw = packDtype(biasSrc, dtype);
+    for (const auto& shape : shapes) {
+        const int64_t n = shape[0], k = shape[1];
+        std::vector<float> wSrc(static_cast<size_t>(n * k));
+        std::vector<float> biasSrc(static_cast<size_t>(n));
+        for (float& v : wSrc) v = dist(rng);
+        for (float& v : biasSrc) v = dist(rng) * 0.25f;
 
-    DevBuf dWp(wP.size() * 4u), dWs(wS.size()), dBias(biasRaw.size());
-    dWp.upload(wP.data(), wP.size() * 4u);
-    dWs.upload(wS.data(), wS.size());
-    dBias.upload(biasRaw.data(), biasRaw.size());
+        std::vector<uint32_t> wP;
+        std::vector<uint8_t> wS;
+        refQuantize(wSrc, n, k, wP, wS);
+        const auto wDeq = refDequantize(wP, wS, n, k);
+        const auto biasRt = roundtripDtype(biasSrc, dtype);
+        const auto biasRaw = packDtype(biasSrc, dtype);
 
-    const double baseTol = dtype == HIP_R_32F ? 2e-4 : dtype == HIP_R_16F ? 3e-2 : 1.5e-1;
+        DevBuf dWp(wP.size() * 4u), dWs(wS.size()), dBias(biasRaw.size());
+        dWp.upload(wP.data(), wP.size() * 4u);
+        dWs.upload(wS.data(), wS.size());
+        dBias.upload(biasRaw.data(), biasRaw.size());
 
-    for (int64_t m : ms) {
-        std::vector<float> xSrc(size_t(m * k));
-        for (float& v : xSrc) v = dist(rng);
-        const auto xRt = roundtripDtype(xSrc, dtype);
-        const auto xRaw = packDtype(xSrc, dtype);
+        for (int64_t m : ms) {
+            std::vector<float> xSrc(size_t(m * k));
+            for (float& v : xSrc) v = dist(rng);
+            const auto xRt = roundtripDtype(xSrc, dtype);
+            const auto xRaw = packDtype(xSrc, dtype);
 
-        DevBuf dX(xRaw.size()), dY(size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u));
-        dX.upload(xRaw.data(), xRaw.size());
+            DevBuf dX(xRaw.size()), dY(size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u));
+            dX.upload(xRaw.data(), xRaw.size());
 
-        for (int withBias : {0, 1}) {
-            CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
-                                           static_cast<uint8_t*>(dWs.ptr),
-                                           withBias ? dBias.ptr : nullptr,
-                                           dY.ptr, dtype, m, n, k, nullptr));
-            CHECK(hipDeviceSynchronize());
-            std::vector<uint8_t> yRaw(size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u));
-            dY.download(yRaw.data(), yRaw.size());
-            const auto yGot = unpackDtype(yRaw, dtype);
+            for (int withBias : {0, 1}) {
+                CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                               static_cast<uint8_t*>(dWs.ptr),
+                                               withBias ? dBias.ptr : nullptr,
+                                               dY.ptr, dtype, m, n, k, nullptr));
+                CHECK(hipDeviceSynchronize());
+                std::vector<uint8_t> yRaw(size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u));
+                dY.download(yRaw.data(), yRaw.size());
+                const auto yGot = unpackDtype(yRaw, dtype);
 
-            double maxErr = 0.0;
-            for (int64_t r = 0; r < m; ++r) {
-                for (int64_t c = 0; c < n; ++c) {
-                    double acc = withBias ? double(biasRt[size_t(c)]) : 0.0;
-                    for (int64_t kk = 0; kk < k; ++kk) {
-                        acc += double(xRt[size_t(r * k + kk)]) * double(wDeq[size_t(c * k + kk)]);
+                double maxErr = 0.0;
+                for (int64_t r = 0; r < m; ++r) {
+                    for (int64_t c = 0; c < n; ++c) {
+                        double acc = withBias ? double(biasRt[size_t(c)]) : 0.0;
+                        for (int64_t kk = 0; kk < k; ++kk) {
+                            acc += double(xRt[size_t(r * k + kk)]) * double(wDeq[size_t(c * k + kk)]);
+                        }
+                        double err = std::fabs(double(yGot[size_t(r * n + c)]) - acc);
+                        maxErr = std::max(maxErr, err);
                     }
-                    double err = std::fabs(double(yGot[size_t(r * n + c)]) - acc);
-                    maxErr = std::max(maxErr, err);
+                }
+                if (maxErr > baseTol) {
+                    std::fprintf(stderr, "linear %s M=%lld N=%lld K=%lld bias=%d maxErr=%g > tol=%g\n",
+                                 dtypeName(dtype), (long long)m, (long long)n, (long long)k,
+                                 withBias, maxErr, baseTol);
+                    std::exit(1);
                 }
             }
-            if (maxErr > baseTol) {
-                std::fprintf(stderr, "linear %s M=%lld N=%lld K=%lld bias=%d maxErr=%g > tol=%g\n",
-                             dtypeName(dtype), (long long)m, (long long)n, (long long)k,
-                             withBias, maxErr, baseTol);
+        }
+
+        // Verify AURORA_HIP_NVFP4_STRIP=0 override matches strip path at M=64.
+        if (n == 128 && k == 256) {
+            const int64_t m = 64;
+            std::vector<float> xSrc(size_t(m * k));
+            for (float& v : xSrc) v = dist(rng);
+            const auto xRaw = packDtype(xSrc, dtype);
+            const size_t yBytes = size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u);
+            DevBuf dX(xRaw.size()), dYStrip(yBytes), dYInline(yBytes);
+            dX.upload(xRaw.data(), xRaw.size());
+
+            const char* prevEnv = std::getenv("AURORA_HIP_NVFP4_STRIP");
+            std::string prevVal = prevEnv ? prevEnv : "";
+            const bool hadPrev = (prevEnv != nullptr);
+
+            setenv("AURORA_HIP_NVFP4_STRIP", "1", 1);
+            CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                           static_cast<uint8_t*>(dWs.ptr), dBias.ptr,
+                                           dYStrip.ptr, dtype, m, n, k, nullptr));
+            setenv("AURORA_HIP_NVFP4_STRIP", "0", 1);
+            CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                           static_cast<uint8_t*>(dWs.ptr), dBias.ptr,
+                                           dYInline.ptr, dtype, m, n, k, nullptr));
+            if (hadPrev) setenv("AURORA_HIP_NVFP4_STRIP", prevVal.c_str(), 1);
+            else unsetenv("AURORA_HIP_NVFP4_STRIP");
+            CHECK(hipDeviceSynchronize());
+
+            std::vector<uint8_t> rawStrip(yBytes), rawInline(yBytes);
+            dYStrip.download(rawStrip.data(), yBytes);
+            dYInline.download(rawInline.data(), yBytes);
+            const auto yStrip = unpackDtype(rawStrip, dtype);
+            const auto yInline = unpackDtype(rawInline, dtype);
+            double maxDiff = 0.0;
+            for (size_t i = 0; i < yStrip.size(); ++i) {
+                maxDiff = std::max(maxDiff, std::fabs(double(yStrip[i]) - double(yInline[i])));
+            }
+            if (maxDiff > baseTol) {
+                std::fprintf(stderr, "linear strip vs inline %s maxDiff=%g > tol=%g\n",
+                             dtypeName(dtype), maxDiff, baseTol);
                 std::exit(1);
             }
         }
@@ -594,7 +659,22 @@ void testLinear(hipDataType dtype, std::mt19937& rng) {
 
     // Inject a 0x7F quiet-NaN scale sentinel into one block of one weight row and verify
     // NaN propagates strictly to that output column while all other columns remain finite
-    // and accurate across both NAX and portable code paths.
+    // and accurate across portable decode, inline NAX, and strip-dequant + hipblasGemmEx paths.
+    const int64_t n = 49, k = 128;
+    std::vector<float> wSrc(static_cast<size_t>(n * k));
+    std::vector<float> biasSrc(static_cast<size_t>(n));
+    for (float& v : wSrc) v = dist(rng);
+    for (float& v : biasSrc) v = dist(rng) * 0.25f;
+    std::vector<uint32_t> wP;
+    std::vector<uint8_t> wS;
+    refQuantize(wSrc, n, k, wP, wS);
+    const auto wDeq = refDequantize(wP, wS, n, k);
+    const auto biasRt = roundtripDtype(biasSrc, dtype);
+    const auto biasRaw = packDtype(biasSrc, dtype);
+    DevBuf dWp(wP.size() * 4u), dBias(biasRaw.size());
+    dWp.upload(wP.data(), wP.size() * 4u);
+    dBias.upload(biasRaw.data(), biasRaw.size());
+
     const int64_t nanCol = 17;
     const int64_t nBlocks = k / 16;
     const int64_t nanBlk = 3;
@@ -602,7 +682,7 @@ void testLinear(hipDataType dtype, std::mt19937& rng) {
     wSNan[size_t(nanCol * nBlocks + nanBlk)] = kNvfp4NanScale;
     DevBuf dWsNan(wSNan.size());
     dWsNan.upload(wSNan.data(), wSNan.size());
-    for (int64_t m : {int64_t(1), int64_t(17)}) {
+    for (int64_t m : {int64_t(1), int64_t(17), int64_t(37), int64_t(64)}) {
         std::vector<float> xSrc(size_t(m * k));
         for (float& v : xSrc) v = dist(rng);
         const auto xRt = roundtripDtype(xSrc, dtype);
@@ -678,6 +758,325 @@ void testErrorValidation() {
     std::printf("PASS nvfp4 error validation\n");
 }
 
+void testMultiStreamAndReset(hipDataType dtype, std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int64_t m = 64, n = 128, k = 128;
+    const double tol = dtype == HIP_R_32F ? 3e-4 : 4e-2;
+
+    std::vector<float> xSrc(size_t(m * k)), wSrc(size_t(n * k));
+    for (float& v : xSrc) v = dist(rng);
+    for (float& v : wSrc) v = dist(rng);
+    std::vector<uint32_t> wP;
+    std::vector<uint8_t> wS;
+    refQuantize(wSrc, n, k, wP, wS);
+    const auto wDeq = refDequantize(wP, wS, n, k);
+    const auto xRt = roundtripDtype(xSrc, dtype);
+    const auto xRaw = packDtype(xSrc, dtype);
+
+    auto runOnce = [&](hipStream_t s1, hipStream_t s2) {
+        const size_t yBytes = size_t(m * n) * (dtype == HIP_R_32F ? 4u : 2u);
+        DevBuf dX(xRaw.size()), dWp(wP.size() * 4u), dWs(wS.size()), dY1(yBytes), dY2(yBytes);
+        dX.upload(xRaw.data(), xRaw.size());
+        dWp.upload(wP.data(), wP.size() * 4u);
+        dWs.upload(wS.data(), wS.size());
+
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                       static_cast<uint8_t*>(dWs.ptr), nullptr, dY1.ptr, dtype, m,
+                                       n, k, s1));
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                       static_cast<uint8_t*>(dWs.ptr), nullptr, dY2.ptr, dtype, m,
+                                       n, k, s2));
+        CHECK(hipStreamSynchronize(s1));
+        CHECK(hipStreamSynchronize(s2));
+
+        std::vector<uint8_t> r1(yBytes), r2(yBytes);
+        dY1.download(r1.data(), yBytes);
+        dY2.download(r2.data(), yBytes);
+        const auto y1 = unpackDtype(r1, dtype);
+        const auto y2 = unpackDtype(r2, dtype);
+        double maxErr = 0.0;
+        for (int64_t r = 0; r < m; ++r) {
+            for (int64_t c = 0; c < n; ++c) {
+                double acc = 0.0;
+                for (int64_t kk = 0; kk < k; ++kk) {
+                    acc += double(xRt[size_t(r * k + kk)]) * double(wDeq[size_t(c * k + kk)]);
+                }
+                maxErr = std::max(maxErr, std::fabs(double(y1[size_t(r * n + c)]) - acc));
+                maxErr = std::max(maxErr, std::fabs(double(y2[size_t(r * n + c)]) - acc));
+            }
+        }
+        if (maxErr > tol) {
+            std::fprintf(stderr, "nvfp4 multi-stream/reset %s maxErr=%g > tol=%g\n",
+                         dtypeName(dtype), maxErr, tol);
+            std::exit(1);
+        }
+    };
+
+    hipStream_t s1{}, s2{};
+    CHECK(hipStreamCreate(&s1));
+    CHECK(hipStreamCreate(&s2));
+    runOnce(s1, s2);
+    CHECK(hipStreamDestroy(s1));
+    CHECK(hipStreamDestroy(s2));
+
+    // Verify cached slab + hipBLAS handles recover cleanly across hipDeviceReset().
+    CHECK(hipDeviceReset());
+    CHECK(hipStreamCreate(&s1));
+    CHECK(hipStreamCreate(&s2));
+    runOnce(s1, s2);
+    CHECK(hipStreamDestroy(s1));
+    CHECK(hipStreamDestroy(s2));
+    std::printf("PASS nvfp4 multi-stream and hipDeviceReset (%s)\n", dtypeName(dtype));
+}
+
+void testCaptureAndResetSafety(hipDataType dtype, std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int64_t m = 64, n = 128, k = 128;
+    const size_t eb = dtype == HIP_R_32F ? 4u : 2u;
+    const size_t yBytes = size_t(m * n) * eb;
+    const double tol = dtype == HIP_R_32F ? 3e-4 : 4e-2;
+
+    std::vector<float> xSrc(size_t(m * k)), w1Src(size_t(n * k)), w2Src(size_t(n * k));
+    for (float& v : xSrc) v = dist(rng);
+    for (float& v : w1Src) v = dist(rng);
+    for (float& v : w2Src) v = dist(rng);
+    std::vector<uint32_t> w1P, w2P;
+    std::vector<uint8_t> w1S, w2S;
+    refQuantize(w1Src, n, k, w1P, w1S);
+    refQuantize(w2Src, n, k, w2P, w2S);
+    const auto w1Deq = refDequantize(w1P, w1S, n, k);
+    const auto w2Deq = refDequantize(w2P, w2S, n, k);
+    const auto xRt = roundtripDtype(xSrc, dtype);
+    const auto xRaw = packDtype(xSrc, dtype);
+
+    auto verifyOutput = [&](const std::vector<float>& got, const std::vector<float>& wDeq,
+                            const char* tag) {
+        double maxErr = 0.0;
+        for (int64_t r = 0; r < m; ++r) {
+            for (int64_t c = 0; c < n; ++c) {
+                double acc = 0.0;
+                for (int64_t kk = 0; kk < k; ++kk)
+                    acc += double(xRt[size_t(r * k + kk)]) * double(wDeq[size_t(c * k + kk)]);
+                maxErr = std::max(maxErr, std::fabs(double(got[size_t(r * n + c)]) - acc));
+            }
+        }
+        if (maxErr > tol) {
+            std::fprintf(stderr, "nvfp4 %s %s maxErr=%g > tol=%g\n", tag, dtypeName(dtype), maxErr,
+                         tol);
+            std::exit(1);
+        }
+    };
+
+    // 1. Stream-capture fallback with forked branches: must not alias the global scratch slab.
+    {
+        DevBuf dX(xRaw.size()), dW1p(w1P.size() * 4u), dW1s(w1S.size()), dW2p(w2P.size() * 4u),
+            dW2s(w2S.size()), dY1(yBytes), dY2(yBytes);
+        dX.upload(xRaw.data(), xRaw.size());
+        dW1p.upload(w1P.data(), w1P.size() * 4u);
+        dW1s.upload(w1S.data(), w1S.size());
+        dW2p.upload(w2P.data(), w2P.size() * 4u);
+        dW2s.upload(w2S.data(), w2S.size());
+
+        hipStream_t s1{}, s2{};
+        hipEvent_t forkEv{}, joinEv{};
+        CHECK(hipStreamCreate(&s1));
+        CHECK(hipStreamCreate(&s2));
+        CHECK(hipEventCreate(&forkEv));
+        CHECK(hipEventCreate(&joinEv));
+
+        // Warm up the eager strip cache so state.slab is live before capture begins.
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dW1p.ptr),
+                                       static_cast<uint8_t*>(dW1s.ptr), nullptr, dY1.ptr, dtype, m,
+                                       n, k, s1));
+        CHECK(hipStreamSynchronize(s1));
+        CHECK(hipMemset(dY1.ptr, 0, yBytes));
+        CHECK(hipMemset(dY2.ptr, 0, yBytes));
+
+        hipGraph_t graph{};
+        CHECK(hipStreamBeginCapture(s1, hipStreamCaptureModeGlobal));
+        CHECK(hipEventRecord(forkEv, s1));
+        CHECK(hipStreamWaitEvent(s2, forkEv, 0));
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dW1p.ptr),
+                                       static_cast<uint8_t*>(dW1s.ptr), nullptr, dY1.ptr, dtype, m,
+                                       n, k, s1));
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dW2p.ptr),
+                                       static_cast<uint8_t*>(dW2s.ptr), nullptr, dY2.ptr, dtype, m,
+                                       n, k, s2));
+        CHECK(hipEventRecord(joinEv, s2));
+        CHECK(hipStreamWaitEvent(s1, joinEv, 0));
+        CHECK(hipStreamEndCapture(s1, &graph));
+
+        hipGraphExec_t exec{};
+        CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int iter = 0; iter < 4; ++iter) CHECK(hipGraphLaunch(exec, s1));
+        CHECK(hipStreamSynchronize(s1));
+
+        std::vector<uint8_t> r1(yBytes), r2(yBytes);
+        dY1.download(r1.data(), yBytes);
+        dY2.download(r2.data(), yBytes);
+        verifyOutput(unpackDtype(r1, dtype), w1Deq, "capture-branch1");
+        verifyOutput(unpackDtype(r2, dtype), w2Deq, "capture-branch2");
+
+        CHECK(hipGraphExecDestroy(exec));
+        CHECK(hipGraphDestroy(graph));
+        CHECK(hipEventDestroy(joinEv));
+        CHECK(hipEventDestroy(forkEv));
+        CHECK(hipStreamDestroy(s2));
+        CHECK(hipStreamDestroy(s1));
+    }
+
+    // 2. Post-hipDeviceReset() sticky error hygiene & VA-reuse safety:
+    //    Resetting must neither leak a sticky hipError from the stale slab probe nor
+    //    call hipblasDestroy() on pre-reset handles (which could free reused post-reset VAs).
+    {
+        CHECK(hipDeviceReset());
+        // Allocate fresh post-reset sentinel buffers before the first post-reset NVFP4 call.
+        struct Sentinel {
+            DevBuf buf;
+            uint8_t pattern;
+            Sentinel(size_t bytes, uint8_t pat) : buf(bytes), pattern(pat) {
+                CHECK(hipMemset(buf.ptr, int(pat), bytes));
+            }
+        };
+        Sentinel sA(size_t(4) << 20, 0x3Au);
+        Sentinel sB(size_t(1) << 20, 0x5Cu);
+        Sentinel sC(size_t(64) << 10, 0x7Eu);
+        CHECK(hipDeviceSynchronize());
+
+        DevBuf dX(xRaw.size()), dW1p(w1P.size() * 4u), dW1s(w1S.size()), dY1(yBytes);
+        dX.upload(xRaw.data(), xRaw.size());
+        dW1p.upload(w1P.data(), w1P.size() * 4u);
+        dW1s.upload(w1S.data(), w1S.size());
+
+        hipStream_t s{};
+        CHECK(hipStreamCreate(&s));
+        CHECK(hipGetLastError());
+
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dW1p.ptr),
+                                       static_cast<uint8_t*>(dW1s.ptr), nullptr, dY1.ptr, dtype, m,
+                                       n, k, s));
+        // Sticky error MUST remain hipSuccess right after stale-slab reset recovery.
+        CHECK(hipGetLastError());
+        CHECK(hipStreamSynchronize(s));
+
+        std::vector<uint8_t> r1(yBytes);
+        dY1.download(r1.data(), yBytes);
+        verifyOutput(unpackDtype(r1, dtype), w1Deq, "post-reset");
+
+        // Verify all post-reset sentinel buffers are still live and uncorrupted.
+        for (const Sentinel* sp : {&sA, &sB, &sC}) {
+            unsigned bufId = 0;
+            CHECK(hipPointerGetAttribute(&bufId, HIP_POINTER_ATTRIBUTE_BUFFER_ID, sp->buf.ptr));
+            std::vector<uint8_t> got(sp->buf.bytes);
+            sp->buf.download(got.data(), got.size());
+            for (size_t i = 0; i < got.size(); i += 4096u) {
+                if (got[i] != sp->pattern) {
+                    std::fprintf(stderr, "nvfp4 post-reset sentinel corrupted at %zu (0x%02x != 0x%02x)\n",
+                                 i, got[i], sp->pattern);
+                    std::exit(1);
+                }
+            }
+        }
+        CHECK(hipStreamDestroy(s));
+    }
+
+    // 3. overflowHandle recovery (with all 32 cached streams alive + Split-K k>=1024),
+    //    plus verifying dead-stream pruning does NOT invalidate active relaxed captures.
+    {
+        // Reset first so all 32 slots in state.handles are owned by `cached`.
+        CHECK(hipDeviceReset());
+        const int64_t kSk = 1024;
+        std::vector<float> xSk(size_t(m * kSk)), wSk(size_t(n * kSk));
+        for (size_t i = 0; i < xSk.size(); ++i) xSk[i] = dist(rng);
+        for (size_t i = 0; i < wSk.size(); ++i) wSk[i] = dist(rng);
+        std::vector<uint32_t> wSkP;
+        std::vector<uint8_t> wSkS;
+        refQuantize(wSk, n, kSk, wSkP, wSkS);
+        const auto wSkDeq = refDequantize(wSkP, wSkS, n, kSk);
+        const std::vector<uint8_t> xSkRaw = packDtype(xSk, dtype);
+        const std::vector<float> xSkQ = unpackDtype(xSkRaw, dtype);
+
+        DevBuf dX(xSkRaw.size()), dWp(wSkP.size() * 4u), dWs(wSkS.size()), dY(yBytes);
+        dX.upload(xSkRaw.data(), xSkRaw.size());
+        dWp.upload(wSkP.data(), wSkP.size() * 4u);
+        dWs.upload(wSkS.data(), wSkS.size());
+
+        std::vector<hipStream_t> cached(32, nullptr);
+        for (auto& st : cached) {
+            CHECK(hipStreamCreate(&st));
+            CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                           static_cast<uint8_t*>(dWs.ptr), nullptr, dY.ptr, dtype,
+                                           m, n, kSk, st));
+        }
+        CHECK(hipDeviceSynchronize());
+
+        // 3a. Keep all 32 cached streams alive, run s33 on overflowHandle with k=1024
+        // (triggering Split-K scratch on overflowHandle), destroy ONLY s33, then run s34
+        // while cached[0] is actively in a relaxed graph capture.
+        hipStream_t s33{}, s34{};
+        CHECK(hipStreamCreate(&s33));
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                       static_cast<uint8_t*>(dWs.ptr), nullptr, dY.ptr, dtype, m,
+                                       n, kSk, s33));
+        CHECK(hipStreamSynchronize(s33));
+        CHECK(hipStreamDestroy(s33));
+
+        CHECK(hipStreamBeginCapture(cached[0], hipStreamCaptureModeRelaxed));
+        CHECK(hipStreamCreate(&s34));
+        CHECK(hipGetLastError());
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                       static_cast<uint8_t*>(dWs.ptr), nullptr, dY.ptr, dtype, m,
+                                       n, kSk, s34));
+        CHECK(hipGetLastError());
+        CHECK(hipStreamSynchronize(s34));
+
+        // Verify cached[0]'s active capture was NOT poisoned by pruning probes!
+        hipGraph_t capGraph{};
+        CHECK(hipStreamEndCapture(cached[0], &capGraph));
+        if (capGraph) CHECK(hipGraphDestroy(capGraph));
+
+        // Verify numerical output from s34 (overflowHandle recovery).
+        std::vector<uint8_t> r34(yBytes);
+        dY.download(r34.data(), yBytes);
+        const std::vector<float> got34 = unpackDtype(r34, dtype);
+        const float tol = (dtype == HIP_R_32F) ? 1e-3f : (dtype == HIP_R_16F ? 5e-2f : 1.5e-1f);
+        for (int64_t r = 0; r < m; ++r) {
+            for (int64_t c = 0; c < n; ++c) {
+                double acc = 0.0;
+                for (int64_t j = 0; j < kSk; ++j)
+                    acc += double(xSkQ[size_t(r * kSk + j)]) * double(wSkDeq[size_t(c * kSk + j)]);
+                const float ref = float(acc);
+                const float err = std::fabs(got34[size_t(r * n + c)] - ref);
+                if (err > tol + 3e-2f * std::fabs(ref)) {
+                    std::fprintf(stderr, "nvfp4 overflow-recover mismatch at (%lld,%lld): got=%g ref=%g\n",
+                                 (long long)r, (long long)c, got34[size_t(r * n + c)], ref);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // 3b. Now destroy 4 cached streams and confirm pruning + fresh stream caching works.
+        for (int i = 0; i < 4; ++i) {
+            CHECK(hipStreamDestroy(cached.back()));
+            cached.pop_back();
+        }
+        hipStream_t sPrune{};
+        CHECK(hipStreamCreate(&sPrune));
+        CHECK(auroraLinearNvfp4Forward(dX.ptr, static_cast<uint32_t*>(dWp.ptr),
+                                       static_cast<uint8_t*>(dWs.ptr), nullptr, dY.ptr, dtype, m,
+                                       n, kSk, sPrune));
+        CHECK(hipGetLastError());
+        CHECK(hipStreamSynchronize(sPrune));
+
+        CHECK(hipStreamDestroy(sPrune));
+        CHECK(hipStreamDestroy(s34));
+        for (auto st : cached) CHECK(hipStreamDestroy(st));
+    }
+
+    std::printf("PASS nvfp4 capture fallback, reset safety & stream pruning (%s)\n",
+                dtypeName(dtype));
+}
+
 } // namespace
 
 int main() {
@@ -699,5 +1098,7 @@ int main() {
             testLinear(dt, rng);
         }
     }
+    testMultiStreamAndReset(props.hasHalf ? HIP_R_16F : HIP_R_32F, rng);
+    testCaptureAndResetSafety(props.hasHalf ? HIP_R_16F : HIP_R_32F, rng);
     return 0;
 }

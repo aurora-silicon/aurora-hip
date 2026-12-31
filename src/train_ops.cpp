@@ -165,6 +165,31 @@ E auroraRmsNormBackward(const void* dy, const void* x, const void* w, const floa
                         float* dw, D d, I r, I n, S s) {
     return normBackward(dy, x, w, nullptr, inv, dx, dw, nullptr, d, r, n, s);
 }
+E auroraResidualRmsNormForward(const void* residual, const void* addend, const void* w,
+                               void* sumOut, void* normOut, float* inv, D d, I r, I n, float eps,
+                               S s) {
+    if (!fp(d) || !fits(r, n) || !(eps >= 0) ||
+        (r && (!n || !residual || !addend || !sumOut || !normOut || !inv)))
+        return invalid;
+    if (!r || !n)
+        return hipSuccess;
+    return launch(ResidualRmsNorm, d, r, s, residual, addend, w, sumOut, normOut, inv, r, n, eps);
+}
+E auroraResidualRmsNormBackward(const void* dnorm, const void* dsumNext, const void* sumIn,
+                                const void* w, const float* inv, void* dsumOut, float* dw, D d, I r,
+                                I n, S s) {
+    if (!fp(d) || !fits(r, n) || !fits(n) || (r && (!n || !dnorm || !sumIn || !inv || !dsumOut)))
+        return invalid;
+    if (dw) {
+        if (auto e = auroraFill(dw, HIP_R_32F, n, 0, s))
+            return e;
+    }
+    if (!r || !n)
+        return hipSuccess;
+    I grid = dw ? std::min<I>(256, r) : r;
+    return launch(ResidualRmsNormGrad, d, grid, s, dnorm, dsumNext, sumIn, w, inv, dsumOut, dw, r,
+                  n);
+}
 E auroraLayerNormBackward(const void* dy, const void* x, const void* w, const float* mu,
                           const float* inv, void* dx, float* dw, float* db, D d, I r, I n, S s) {
     if (r && !mu)
@@ -226,6 +251,114 @@ E auroraAdamWStep(void* p, const void* g, float* m, float* v, float* master, D d
         return invalid;
     return launch(Adam, d, vecGroups(n, 4), s, p, g, m, v, master, int(gt), n, lr, b1, b2, eps, wd,
                   bc1, bc2, scale);
+}
+E auroraAdamWMultiTensorStep(const AuroraAdamWTensorDesc* tensors, int count, D d, D gt, float lr,
+                             const float* lrDevice, float b1, float b2, float eps, float wd,
+                             float fallbackStep, float scale, S s) {
+    if (!fp(d) || !fp(gt) || count < 0 || count > AURORA_ADAMW_BATCH_MAX ||
+        (count && !tensors) ||
+        !((lrDevice || lr >= 0) && b1 >= 0 && b1 < 1 && b2 >= 0 && b2 < 1 && eps >= 0 && wd >= 0))
+        return invalid;
+    if (!count)
+        return hipSuccess;
+    AdamWBatch batch{};
+    I totalElems = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& t = tensors[i];
+        if (!fits(t.n))
+            return invalid;
+        if (!t.n)
+            continue;
+        if (!t.param || !t.grad || !t.expAvg || !t.expAvgSq || (!t.step && !(fallbackStep > 0)))
+            return invalid;
+        batch.items[batch.count++] = t;
+        if (totalElems <= INT64_MAX - t.n)
+            totalElems += t.n;
+        else
+            totalElems = INT64_MAX;
+    }
+    if (!batch.count)
+        return hipSuccess;
+    I chunkElems = 4 * I(block); // 1024 elements/chunk (multiple of 4 for Vec4 alignment).
+    while (totalElems / chunkElems > 16384 && chunkElems < 65536)
+        chunkElems *= 2;
+    batch.chunkElems = chunkElems;
+    I acc = 0;
+    for (int i = 0; i < batch.count; ++i) {
+        acc += (batch.items[i].n + chunkElems - 1) / chunkElems;
+        batch.chunkEnd[i] = acc;
+    }
+    return launch(AdamMulti, d, acc, s, batch, int(gt), lr, lrDevice, b1, b2, eps, wd, fallbackStep,
+                  scale);
+}
+E auroraMultiTensorNormSq(const AuroraMultiTensorItem* items, int count, D d, float* outSquares,
+                          S s) {
+    if (!fp(d) || count < 0 || count > AURORA_MULTI_TENSOR_MAX || (count && (!items || !outSquares)))
+        return invalid;
+    if (!count)
+        return hipSuccess;
+    MultiTensorBatch batch{};
+    I w = vecWidth128(d);
+    I baseChunk = I(block) * w;
+    I acc = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& it = items[i];
+        if (!fits(it.n) || it.outIndex < 0)
+            return invalid;
+        if (!it.n)
+            continue;
+        if (!it.ptr)
+            return invalid;
+        I chunks = (it.n + baseChunk - 1) / baseChunk;
+        I cElems = baseChunk;
+        if (chunks > 128) {
+            cElems = ((it.n + 127) / 128 + w - 1) / w * w;
+            chunks = (it.n + cElems - 1) / cElems;
+        }
+        int idx = batch.count++;
+        batch.items[idx] = it;
+        batch.chunkElems[idx] = cElems;
+        acc += chunks;
+        batch.chunkEnd[idx] = acc;
+    }
+    if (!batch.count)
+        return hipSuccess;
+    return launch(MultiNormSq, d, acc, s, batch, outSquares);
+}
+E auroraMultiTensorPointwise(const AuroraMultiTensorItem* items, int count, D d, int op,
+                             float hostScalar, const void* deviceScalar, D scalarDtype, S s) {
+    if (!fp(d) || count < 0 || count > AURORA_MULTI_TENSOR_MAX || (count && !items) ||
+        op < AURORA_MT_ZERO || op > AURORA_MT_MUL_SCALAR || (deviceScalar && !fp(scalarDtype)))
+        return invalid;
+    if (!count)
+        return hipSuccess;
+    MultiTensorBatch batch{};
+    I w = vecWidth128(d);
+    I baseChunk = I(block) * w;
+    I acc = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& it = items[i];
+        if (!fits(it.n))
+            return invalid;
+        if (!it.n)
+            continue;
+        if (!it.ptr)
+            return invalid;
+        I chunks = (it.n + baseChunk - 1) / baseChunk;
+        I cElems = baseChunk;
+        if (chunks > 512) {
+            cElems = ((it.n + 511) / 512 + w - 1) / w * w;
+            chunks = (it.n + cElems - 1) / cElems;
+        }
+        int idx = batch.count++;
+        batch.items[idx] = it;
+        batch.chunkElems[idx] = cElems;
+        acc += chunks;
+        batch.chunkEnd[idx] = acc;
+    }
+    if (!batch.count)
+        return hipSuccess;
+    return launch(MultiPointwise, d, acc, s, batch, op, hostScalar, deviceScalar, int(scalarDtype));
 }
 E auroraGradNormSq(const void* x, D d, I n, float* total, S s) {
     if (!fp(d) || !fits(n) || (n && (!x || !total)))

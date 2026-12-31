@@ -29,6 +29,7 @@ module method, modeling-module function, and merged QLoRA or FP8 linear layer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import sys
 import types
 from typing import Any, Sequence
@@ -41,6 +42,9 @@ import torch.nn.functional as F
 _RMS_NORM_CLASSES: frozenset[str] = frozenset(
     {"Qwen3RMSNorm", "Qwen2RMSNorm", "LlamaRMSNorm", "MistralRMSNorm",
      "Qwen3MoeRMSNorm", "MixtralRMSNorm"}
+)
+_DECODER_LAYER_CLASSES: frozenset[str] = frozenset(
+    {"Qwen3DecoderLayer", "Qwen2DecoderLayer", "LlamaDecoderLayer", "MistralDecoderLayer"}
 )
 _MLP_CLASSES: frozenset[str] = frozenset(
     {"Qwen3MLP", "Qwen2MLP", "LlamaMLP", "MistralMLP"}
@@ -97,6 +101,7 @@ class _ModelPatchRecord:
     moe_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     moe_blocks: int = 0
     rms_norm_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
+    residual_rms_norm_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     swiglu_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     rope_modules: list[types.ModuleType] = field(default_factory=list)
     causal_lm_restore: tuple[nn.Module, bool, Any] | None = None
@@ -198,6 +203,154 @@ def _patch_rms_norm_module(mod: nn.Module) -> tuple[nn.Module, bool, Any]:
         return orig_bound(hidden_states)
 
     mod.forward = types.MethodType(_aurora_rms_norm_forward, mod)
+    return (mod, had_instance_fwd, orig_fwd)
+
+
+def _detect_decoder_layer_returns_tuple(mod: nn.Module) -> bool | None:
+    """Detect whether a HuggingFace DecoderLayer.forward returns a tuple or bare Tensor."""
+    fwd = type(mod).forward
+    try:
+        src = inspect.getsource(fwd)
+    except (OSError, TypeError):
+        src = ""
+    if src:
+        has_tuple_out = "outputs = (hidden_states,)" in src
+        has_bare_ret = "return hidden_states" in src
+        if has_tuple_out and not has_bare_ret:
+            return True
+        if has_bare_ret and not has_tuple_out:
+            return False
+    try:
+        ann = inspect.signature(fwd).return_annotation
+    except (TypeError, ValueError):
+        return None
+    if ann is inspect.Signature.empty:
+        return None
+    ann_str = str(ann).lower()
+    if "tuple" in ann_str:
+        return True
+    if "tensor" in ann_str:
+        return False
+    return None
+
+
+def _patch_decoder_layer_residual_rms_norm(
+    mod: nn.Module, fused_res_rms_fn: Any
+) -> tuple[nn.Module, bool, Any] | None:
+    """Fuse ``residual + attn_out`` with ``post_attention_layernorm`` in a HF DecoderLayer."""
+    returns_tuple = _detect_decoder_layer_returns_tuple(mod)
+    if returns_tuple is None:
+        return None
+
+    had_instance_fwd = "forward" in mod.__dict__
+    orig_fwd = mod.__dict__.get("forward") if had_instance_fwd else None
+    orig_bound = mod.forward
+
+    # Pre-inspect layer & attention parameter names once so steady-state forward has
+    # zero inspect overhead across transformers 4.x and 5.x signatures.
+    pos_param_names: tuple[str, ...] = ()
+    attn_accepts_varkw = True
+    attn_param_names: frozenset[str] = frozenset()
+    try:
+        layer_params = list(inspect.signature(type(mod).forward).parameters.values())
+        # Skip `self` and `hidden_states`.
+        pos_param_names = tuple(
+            p.name
+            for p in layer_params[2:]
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        attn_params = list(inspect.signature(mod.self_attn.forward).parameters.values())
+        attn_accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in attn_params
+        )
+        attn_param_names = frozenset(p.name for p in attn_params)
+    except (TypeError, ValueError):
+        pass
+
+    def _aurora_decoder_layer_forward(
+        self: nn.Module,
+        hidden_states: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        post_norm = self.post_attention_layernorm
+        post_eps_val = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
+        try:
+            post_eps = float(post_eps_val)
+        except (TypeError, ValueError):
+            post_eps = -1.0
+        post_weight = post_norm.weight
+        can_fuse = (
+            hidden_states.device.type == "aurora"
+            and hidden_states.dtype in _FP_DTYPES
+            and hidden_states.dim() >= 1
+            and hidden_states.numel() > 0
+            and post_eps >= 0.0
+            and not kwargs.get("output_attentions", False)
+            and not kwargs.get("use_cache", False)
+            and not post_norm._forward_hooks
+            and not post_norm._forward_pre_hooks
+            and not getattr(post_norm, "_backward_hooks", None)
+            and not getattr(post_norm, "_full_backward_hooks", None)
+            and not getattr(post_norm, "_backward_pre_hooks", None)
+            and (
+                post_weight is None
+                or (
+                    post_weight.device.type == "aurora"
+                    and post_weight.dtype in _FP_DTYPES
+                    and post_weight.dim() == 1
+                    and post_weight.shape[0] == hidden_states.shape[-1]
+                )
+            )
+        )
+        if can_fuse and args:
+            # Map positional args onto parameter names; fall back if positional count
+            # exceeds known signature or requests output_attentions/use_cache.
+            if len(args) > len(pos_param_names):
+                can_fuse = False
+            else:
+                merged_kwargs = dict(kwargs)
+                for pname, pval in zip(pos_param_names, args):
+                    merged_kwargs[pname] = pval
+                if merged_kwargs.get("output_attentions", False) or merged_kwargs.get(
+                    "use_cache", False
+                ):
+                    can_fuse = False
+        else:
+            merged_kwargs = kwargs
+
+        if not can_fuse:
+            return orig_bound(hidden_states, *args, **kwargs)
+
+        residual = hidden_states
+        normed_in = self.input_layernorm(hidden_states)
+        if attn_accepts_varkw:
+            attn_kwargs = merged_kwargs
+        else:
+            attn_kwargs = {k: v for k, v in merged_kwargs.items() if k in attn_param_names}
+        attn_res = self.self_attn(hidden_states=normed_in, **attn_kwargs)
+        attn_out = attn_res[0] if isinstance(attn_res, tuple) else attn_res
+        if (
+            not isinstance(attn_out, torch.Tensor)
+            or attn_out.device.type != "aurora"
+            or attn_out.dtype not in _FP_DTYPES
+            or attn_out.shape != residual.shape
+        ):
+            hidden_states = residual + attn_out
+            residual = hidden_states
+            hidden_states = post_norm(hidden_states)
+        else:
+            hidden_states, residual = fused_res_rms_fn(
+                residual,
+                attn_out,
+                post_weight,
+                post_eps,
+            )
+        mlp_out = self.mlp(hidden_states)
+        hidden_states = residual + mlp_out
+        return (hidden_states,) if returns_tuple else hidden_states
+
+    mod.forward = types.MethodType(_aurora_decoder_layer_forward, mod)
     return (mod, had_instance_fwd, orig_fwd)
 
 
@@ -655,6 +808,7 @@ def patch_hf(
     swiglu: bool = True,
     chunked_ce: bool = True,
     ce_chunk_size: int = 1024,
+    residual_rms_norm: bool = True,
     qlora: bool = False,
     qlora_r: int = 16,
     qlora_alpha: float = 32.0,
@@ -805,6 +959,27 @@ def patch_hf(
             ):
                 record.rms_norm_restores.append(_patch_rms_norm_module(sub))
 
+    # 1a. Fused residual_add + post_attention_layernorm in dense DecoderLayers
+    fused_res_rms_fn = (
+        _get_torch_aurora_op("fused_residual_rms_norm") if residual_rms_norm else None
+    )
+    if residual_rms_norm and fused_res_rms_fn is not None:
+        for sub in causal_lm.modules():
+            if (
+                type(sub).__name__ in _DECODER_LAYER_CLASSES
+                and hasattr(sub, "input_layernorm")
+                and hasattr(sub, "self_attn")
+                and hasattr(sub, "post_attention_layernorm")
+                and hasattr(sub, "mlp")
+                and type(sub.post_attention_layernorm).__name__ in _RMS_NORM_CLASSES
+                and hasattr(sub.post_attention_layernorm, "weight")
+                and hasattr(sub.post_attention_layernorm, "variance_epsilon")
+                and type(sub.mlp).__name__ in _MLP_CLASSES
+            ):
+                restored = _patch_decoder_layer_residual_rms_norm(sub, fused_res_rms_fn)
+                if restored is not None:
+                    record.residual_rms_norm_restores.append(restored)
+
     # 1b. Optional Gated DeltaNet gated RMSNorm (inference-only fast path)
     gdn_gated_rmsnorm_fn = _get_torch_aurora_op("gdn_gated_rmsnorm") if gdn else None
     if gdn and gdn_gated_rmsnorm_fn is not None:
@@ -890,6 +1065,8 @@ def patch_hf(
         summary["gdn_norms"] = len(record.gdn_restores)
     if record.moe_blocks:
         summary["moe"] = record.moe_blocks
+    if record.residual_rms_norm_restores:
+        summary["residual_rms_norm"] = len(record.residual_rms_norm_restores)
     record.summary = summary
     setattr(causal_lm, _PATCH_RECORD_ATTR, record)
     return summary
@@ -916,6 +1093,9 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         }
 
     for mod, had_fwd, orig_fwd in record.rms_norm_restores:
+        _restore_forward(mod, had_fwd, orig_fwd)
+
+    for mod, had_fwd, orig_fwd in record.residual_rms_norm_restores:
         _restore_forward(mod, had_fwd, orig_fwd)
 
     for mod, had_fwd, orig_fwd in record.gdn_restores:
@@ -984,5 +1164,7 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         restored_summary["gdn_norms"] = len(record.gdn_restores)
     if record.moe_blocks:
         restored_summary["moe"] = record.moe_blocks
+    if "residual_rms_norm" in record.summary:
+        restored_summary["residual_rms_norm"] = len(record.residual_rms_norm_restores)
     delattr(causal_lm, _PATCH_RECORD_ATTR)
     return restored_summary

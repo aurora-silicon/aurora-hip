@@ -481,6 +481,7 @@ class TransformerBlock(nn.Module):
         weight_dtype: torch.dtype | None = None,
         fused_rope: FusedRopeAdapter | None = None,
         fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        fused_res_norm_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
     ):
         super().__init__()
         self.attn_norm = RMSNorm(cfg.d_model, eps=cfg.rms_norm_eps, dtype=weight_dtype)
@@ -496,6 +497,7 @@ class TransformerBlock(nn.Module):
             weight_dtype=weight_dtype,
             fused_swiglu_fn=fused_swiglu_fn,
         )
+        self.fused_res_norm_fn = fused_res_norm_fn
 
     def forward(
         self,
@@ -504,7 +506,26 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         cos_half: torch.Tensor | None = None,
         sin_half: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        residual: torch.Tensor | None = None,
+        return_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.fused_res_norm_fn is not None and x.device.type == "aurora":
+            if residual is not None:
+                normed_attn, x = self.fused_res_norm_fn(
+                    residual, x, self.attn_norm.weight, self.attn_norm.eps
+                )
+            else:
+                normed_attn = self.attn_norm(x)
+            attn_out = self.attn(normed_attn, cos, sin, cos_half, sin_half)
+            normed_mlp, x = self.fused_res_norm_fn(
+                x, attn_out, self.mlp_norm.weight, self.mlp_norm.eps
+            )
+            mlp_out = self.mlp(normed_mlp)
+            if return_residual:
+                return mlp_out, x
+            return x + mlp_out
+        if residual is not None:
+            x = residual + x
         x = x + self.attn(self.attn_norm(x), cos, sin, cos_half, sin_half)
         x = x + self.mlp(self.mlp_norm(x))
         return x
@@ -521,12 +542,14 @@ class AuroraLLM(nn.Module):
         weight_dtype: torch.dtype | None = None,
         fused_rope: FusedRopeAdapter | None = None,
         fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        fused_res_norm_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
     ):
         super().__init__()
         self.cfg = cfg
         self.grad_checkpoint = grad_checkpoint
         self.fused_rope = fused_rope
         self.fused_swiglu_fn = fused_swiglu_fn
+        self.fused_res_norm_fn = fused_res_norm_fn
 
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.d_model, dtype=weight_dtype)
         self.layers = nn.ModuleList(
@@ -537,6 +560,7 @@ class AuroraLLM(nn.Module):
                     weight_dtype=weight_dtype,
                     fused_rope=fused_rope,
                     fused_swiglu_fn=fused_swiglu_fn,
+                    fused_res_norm_fn=fused_res_norm_fn,
                 )
                 for _ in range(cfg.n_layers)
             ]
@@ -559,12 +583,15 @@ class AuroraLLM(nn.Module):
         self,
         fused_rope: FusedRopeAdapter | None,
         fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+        fused_res_norm_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         self.fused_rope = fused_rope
         self.fused_swiglu_fn = fused_swiglu_fn
+        self.fused_res_norm_fn = fused_res_norm_fn
         for layer in self.layers:
             layer.attn.fused_rope = fused_rope
             layer.mlp.fused_swiglu_fn = fused_swiglu_fn
+            layer.fused_res_norm_fn = fused_res_norm_fn
 
     def _init_weights(self) -> None:
         std = 0.02
@@ -588,6 +615,29 @@ class AuroraLLM(nn.Module):
         sin = self.rope_sin
         cos_half = self.rope_cos_half
         sin_half = self.rope_sin_half
+
+        if (
+            self.fused_res_norm_fn is not None
+            and x.device.type == "aurora"
+            and len(self.layers) > 0
+        ):
+            residual: torch.Tensor | None = None
+            for layer in self.layers:
+                if self.grad_checkpoint and self.training:
+                    x, residual = checkpoint(
+                        layer, x, cos, sin, cos_half, sin_half, residual, True,
+                        use_reentrant=False,
+                    )
+                else:
+                    x, residual = layer(
+                        x, cos, sin, cos_half, sin_half,
+                        residual=residual, return_residual=True,
+                    )
+            assert residual is not None
+            out, _ = self.fused_res_norm_fn(
+                residual, x, self.norm.weight, self.norm.eps
+            )
+            return out
 
         for layer in self.layers:
             if self.grad_checkpoint and self.training:
@@ -1006,24 +1056,17 @@ def run_train_step(
     chunked_ce: bool = False,
     ce_chunk_size: int = 1024,
 ) -> float:
-    """Execute one optimizer step (with optional gradient accumulation)."""
-    optimizer.zero_grad(set_to_none=True)
-    grad_accum = len(batches)
-    total_loss = 0.0
-
-    for input_ids, targets in batches:
-        with runtime.autocast_context(dtype_name):
-            loss = compute_step_loss(
-                model,
-                input_ids,
-                targets,
-                runtime=runtime,
-                chunked_ce=chunked_ce,
-                ce_chunk_size=ce_chunk_size,
-            )
-            scaled_loss = loss / grad_accum
-        scaled_loss.backward()
-        total_loss += float(loss.detach().cpu().item()) / grad_accum
+    """Execute one optimizer step (with optional gradient accumulation) with zero mid-step D2H sync."""
+    loss_acc = _fwd_bwd_device_loss(
+        model,
+        optimizer,
+        runtime,
+        batches,
+        dtype_name,
+        chunked_ce=chunked_ce,
+        ce_chunk_size=ce_chunk_size,
+        set_to_none=True,
+    )
 
     if max_grad_norm > 0.0:
         trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
@@ -1031,7 +1074,7 @@ def run_train_step(
             torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
 
     optimizer.step()
-    return total_loss
+    return float(loss_acc.detach().cpu().item())
 
 
 # ---------------------------------------------------------------------------
@@ -1508,18 +1551,24 @@ def run_benchmark(
             t1 = time.perf_counter()
             loss_val = float(static_loss.detach().cpu().item())
         else:
-            loss_val = run_train_step(
+            loss_t = _fwd_bwd_device_loss(
                 model,
                 optimizer,
                 runtime,
                 batches,
                 args.dtype,
-                args.max_grad_norm,
                 chunked_ce=args.chunked_ce,
                 ce_chunk_size=args.ce_chunk_size,
+                set_to_none=True,
             )
+            if args.max_grad_norm > 0.0:
+                trainable = [p for p in trainable_params if p.grad is not None]
+                if trainable:
+                    torch.nn.utils.clip_grad_norm_(trainable, args.max_grad_norm)
+            optimizer.step()
             runtime.synchronize()
             t1 = time.perf_counter()
+            loss_val = float(loss_t.detach().cpu().item())
         step_times_s.append(t1 - t0)
         losses.append(loss_val)
     total_time_s = time.perf_counter() - t_total_start
@@ -1565,6 +1614,9 @@ def run_benchmark(
 
     fused_rope_active = bool(model.fused_rope is not None and model.fused_rope.active)
     fused_swiglu_active = bool(model.fused_swiglu_fn is not None and runtime.device_name == "aurora")
+    fused_res_norm_active = bool(
+        model.fused_res_norm_fn is not None and runtime.device_name == "aurora"
+    )
     chunked_ce_native = bool(
         args.chunked_ce
         and runtime.device_name == "aurora"
@@ -1578,7 +1630,7 @@ def run_benchmark(
     print(
         f"  Options             : grad_ckpt={'ON' if args.grad_checkpoint else 'OFF'} | "
         f"chunked_ce={'native' if chunked_ce_native else ('python' if args.chunked_ce else 'OFF')} | "
-        f"fused_ops={'ON(rope=' + ('native' if fused_rope_active else 'fallback') + ',swiglu=' + ('native' if fused_swiglu_active else 'fallback') + ')' if args.fused_ops else 'OFF'} | "
+        f"fused_ops={'ON(rope=' + ('native' if fused_rope_active else 'fallback') + ',swiglu=' + ('native' if fused_swiglu_active else 'fallback') + ',res_norm=' + ('native' if fused_res_norm_active else 'fallback') + ')' if args.fused_ops else 'OFF'} | "
         f"graph={'ON' if args.graph else 'OFF'}"
     )
     print(f"  Loss (start -> end) : {losses[0]:.4f} -> {losses[-1]:.4f}")
@@ -1606,6 +1658,7 @@ def run_benchmark(
         "fused_ops": args.fused_ops,
         "fused_rope_active": fused_rope_active,
         "fused_swiglu_active": fused_swiglu_active,
+        "fused_res_norm_active": fused_res_norm_active,
         "graph": args.graph,
         "graph_parity": graph_parity,
         "warmup": warmup_steps,
@@ -1704,7 +1757,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--fused-ops",
         action="store_true",
-        help="Use torch_aurora.fused_rope / torch_aurora.fused_swiglu when available (fallback to standard PyTorch ops when absent).",
+        help="Use torch_aurora.fused_rope / torch_aurora.fused_swiglu / torch_aurora.fused_residual_rms_norm when available (fallback to standard PyTorch ops when absent).",
     )
     parser.add_argument(
         "--chunked-ce",
@@ -1820,6 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
 
     fused_rope_adapter: FusedRopeAdapter | None = None
     fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    fused_res_norm_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
     if args.fused_ops and runtime.device_name == "aurora":
         raw_rope = runtime._aurora_attr("fused_rope")
         if callable(raw_rope):
@@ -1827,6 +1881,9 @@ def main(argv: list[str] | None = None) -> int:
         raw_swiglu = runtime._aurora_attr("fused_swiglu")
         if callable(raw_swiglu):
             fused_swiglu_fn = raw_swiglu
+        raw_res_norm = runtime._aurora_attr("fused_residual_rms_norm")
+        if callable(raw_res_norm):
+            fused_res_norm_fn = raw_res_norm
 
     print(
         f"Aurora LLM Suite | preset={cfg.name} (L={cfg.n_layers}, d={cfg.d_model}, "
@@ -1863,7 +1920,7 @@ def main(argv: list[str] | None = None) -> int:
         cpu_twin = copy.deepcopy(model)
         target_model = model.to(runtime.device)
         if args.fused_ops:
-            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn)
+            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn, fused_res_norm_fn)
         runtime.synchronize()
         parity_res = run_parity_check(cpu_twin, target_model, runtime, args, cfg)
         results["parity"] = parity_res
@@ -1872,7 +1929,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         target_model = model.to(runtime.device)
         if args.fused_ops:
-            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn)
+            target_model.set_fused_ops(fused_rope_adapter, fused_swiglu_fn, fused_res_norm_fn)
         runtime.synchronize()
         bench_res = run_benchmark(target_model, runtime, stats, args, cfg)
         results["benchmark"] = bench_res

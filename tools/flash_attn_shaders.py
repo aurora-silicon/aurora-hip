@@ -153,8 +153,24 @@ bool locate(out uint first, out uint qHead, out uint kHead) {
 #else
     uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (index >= total) return false;
+#if BWD_OPT
+    uint head, tileIdx;
+    if (causal != 0u) {
+        // Schedule longest causal tiles first across all heads (LPT) so
+        // short tail tiles drain cleanly across all GPU cores.
+        uint numHeads = total / tiles;
+        tileIdx = index / numHeads;
+        head = index % numHeads;
+        if (KV == 0) tileIdx = tiles - 1u - tileIdx;
+    } else {
+        head = index / tiles;
+        tileIdx = index % tiles;
+    }
+    first = tileIdx * BQ;
+#else
     uint head = index / tiles;
     first = (index % tiles) * BQ;
+#endif
     qHead = (KV != 0 ? head * groupSize : head) * nq;
     kHead = (KV != 0 ? head : head / groupSize) * nk;
 #endif
@@ -496,9 +512,27 @@ void main() {
 
 
 BACKWARD = r"""
-// D=64 has just one subgroup, including during the reduction.
+#ifndef BWD_OPT
+#define BWD_OPT 0
+#endif
+// D=64 has just one subgroup per row-tile, including during the reduction.
 // Retain the original SG64 barriers for the staged control.
-#if SG && D == 64 && (DIRECT || SG == 32)
+// In BWD_OPT, dQ with D=64 (PARTS==1) keeps each row-tile subgroup-local
+// (even at BQ=32 / MTILES=2), needing zero cross-subgroup workgroup barriers.
+#if BWD_OPT
+#define MTILES (BQ / 16)
+#define KSTEPS (BK / 16)
+#define PARTS (D / 64)
+#define NT (SG * PARTS * MTILES)
+#define DS_STRIDE 24
+#define DS_BLOCK (16 * DS_STRIDE)
+#define STAT_ROWS (KV != 0 ? BK : BQ)
+#if PARTS == 1 && (MTILES == 1 || !KV)
+#define tileBarrier subgroupBarrier
+#else
+#define tileBarrier barrier
+#endif
+#elif SG && D == 64 && (DIRECT || SG == 32)
 #define tileBarrier subgroupBarrier
 #else
 #define tileBarrier barrier
@@ -508,21 +542,29 @@ BACKWARD = r"""
 // and dP is V*dO^T. For dQ they are Q*K^T and dO*V^T. This way the
 // gradient products can use the same row-major layout in both passes.
 #if SG
+#if !BWD_OPT
 // Split the two inner products over the same 64 columns as the output.
 // A 32-column split at D=128 pushed SG32 dKV past 16 KiB per group
 // and slowed the RX 7900 XTX wave32 control.
 #define PARTS (D/64)
 #define NT (SG * PARTS)
+#define STAT_ROWS BQ
+#endif
 // Offset adjacent rows by one vector to spread matrix loads across banks.
 #if !DIRECT
 #define PITCH (D/8 + 1)
 shared uvec4 x[BQ * PITCH], y[BQ * PITCH];
 #endif
+#if BWD_OPT
+shared float scores[MTILES * PARTS * KSTEPS * 256], dots[MTILES * PARTS * KSTEPS * 256];
+#else
 shared float scores[PARTS * 256], dots[PARTS * 256];
+#endif
 #define Weight T
 #else
 #define NT 64
 #define WIDTH (D/4)
+#define STAT_ROWS BQ
 #if BF
 // Pack the original BF16 bits in shared memory, including subnormals.
 #define Pack uvec2
@@ -539,20 +581,27 @@ vec4 expand(uvec2 v) {
 shared Pack x[BQ * WIDTH], y[BQ * WIDTH], fixedX[BQ * WIDTH], fixedY[BQ * WIDTH];
 #define Weight float
 #endif
+#if BWD_OPT
+shared Weight ds[MTILES * KSTEPS * DS_BLOCK];
+#if KV
+shared Weight prob[MTILES * KSTEPS * DS_BLOCK];
+#endif
+#else
 shared Weight ds[BQ * BQ];
 #if KV
 shared Weight prob[BQ * BQ];
 #endif
+#endif
 #if !FAST
 shared float partial[NT];
 #endif
-shared float delta[BQ], norm[BQ];
+shared float delta[STAT_ROWS], norm[STAT_ROWS];
 
 #if SG
 // One lane owns two (SG64) or four (SG32) eight-half vectors
 // in every tile. Keep the next tile in registers while its
 // predecessor uses the padded shared arrays in both orientations.
-#define LANES (NT/BQ)
+#define LANES (NT/STAT_ROWS)
 #define NVECS (D/8/LANES)
 struct Tile {
     uvec4 a[NVECS], b[NVECS];
@@ -676,6 +725,7 @@ void stage(uint base, uint count, bool query) {
 }
 #endif
 
+#if !BWD_OPT
 void weights(uint i, uint first, uint j, float score, float dp) {
 #if KV
     uint r = i % BQ;
@@ -684,7 +734,11 @@ void weights(uint i, uint first, uint j, float score, float dp) {
 #endif
     // The lower and upper bounds are monotone across the owned rows.
     bool edge = j < lower(first + BQ - 1) || j + BQ > upper(first + 1);
+#if SG
+    float p = exp2((score * scale - norm[r]) * 1.44269504089);
+#else
     float p = exp(score * scale - norm[r]);
+#endif
     if (edge) {
         uint owned = first + i / BQ, streamed = j + i % BQ;
         if (streamed < lower(owned) || streamed >= upper(owned + 1)) p = 0;
@@ -694,6 +748,7 @@ void weights(uint i, uint first, uint j, float score, float dp) {
     prob[i] = Weight(p);
 #endif
 }
+#endif
 
 void main() {
     uint t = gl_LocalInvocationIndex;
@@ -723,7 +778,131 @@ void main() {
     uint base = qHead + first * QSTEP, count = nq - first;
     uint src = kHead, groups = 1, stepIn = KSTEP, stepOut = QSTEP;
 #endif
-#if SG
+#if BWD_OPT
+#if !KV
+    rowStats(base, count);
+#endif
+    uint mTile = gl_SubgroupID / uint(PARTS);
+    uint pId = gl_SubgroupID % uint(PARTS);
+    uint col = pId * 64u;
+    uint mFirst = first + mTile * 16u;
+    uint mBase = base + mTile * 16u * stepOut;
+    uint mScoreBase = mTile * uint(PARTS * KSTEPS * 256);
+    uint slot = mScoreBase + pId * uint(KSTEPS * 256);
+    uint dsBase = mTile * uint(KSTEPS * DS_BLOCK);
+    A fixedX[4], fixedY[4];
+    C acc[4];
+#if KV
+    C val[4];
+#endif
+    for (int h = 0; h < 4; ++h) {
+        uint off = mBase * (D/8) + col/8 + uint(h * 2);
+        coopMatLoad(fixedX[h], FIXED_X, FIXED_X0 + off, D/8, ROW);
+        coopMatLoad(fixedY[h], FIXED_Y, FIXED_Y0 + off, D/8, ROW);
+        acc[h] = C(0.0);
+#if KV
+        val[h] = C(0.0);
+#endif
+    }
+    uint lt = pId * uint(SG) + gl_SubgroupInvocationID;
+    uint gnt = uint(PARTS * SG);
+    for (uint g = 0u; g < groups; ++g) {
+        if (begin >= end) break;
+        uint start = src + g * HSTEP;
+        for (uint j = begin; j < end; j += uint(BK)) {
+            uint streamRow = start + j * stepIn;
+            int kCount = (KSTEPS > 1 && (j + 16u < end)) ? KSTEPS : 1;
+#if KV
+            rowStats(streamRow, end - j);
+#endif
+            for (int kb = 0; kb < kCount; ++kb) {
+                C s = C(0.0), dp = C(0.0);
+                uint kRow = streamRow + uint(kb * 16) * stepIn;
+                for (int h = 0; h < 4; ++h) {
+                    B u, w;
+                    uint off = kRow * (D/8) + col/8 + uint(h * 2);
+                    coopMatLoad(u, STREAM_X, STREAM_X0 + off, D/8, COL);
+                    coopMatLoad(w, STREAM_Y, STREAM_Y0 + off, D/8, COL);
+                    s = coopMatMulAdd(fixedX[h], u, s);
+                    dp = coopMatMulAdd(fixedY[h], w, dp);
+                }
+                coopMatStore(s, scores, slot + uint(kb * 256), 16, ROW);
+                coopMatStore(dp, dots, slot + uint(kb * 256), 16, ROW);
+            }
+            tileBarrier();
+            for (int kb = 0; kb < kCount; ++kb) {
+                uint jSub = j + uint(kb * 16);
+                bool edge = jSub < lower(mFirst + 15u) || jSub + 16u > upper(mFirst + 1u);
+                uint outOff = dsBase + uint(kb * DS_BLOCK);
+                uint kbOff = uint(kb * 256);
+                for (uint i = lt; i < 256u; i += gnt) {
+                    float score = 0.0, dotp = 0.0;
+                    for (int b = 0; b < PARTS; ++b) {
+                        uint sIdx = mScoreBase + uint(b * KSTEPS * 256) + kbOff + i;
+                        score += scores[sIdx];
+                        dotp += dots[sIdx];
+                    }
+                    uint rLoc = i >> 4u;
+                    uint cLoc = i & 15u;
+#if KV
+                    uint statR = uint(kb * 16) + cLoc;
+#else
+                    uint statR = mTile * 16u + rLoc;
+#endif
+                    float p = exp2((score * scale - norm[statR]) * 1.44269504089);
+                    if (edge) {
+                        uint owned = mFirst + rLoc, streamed = jSub + cLoc;
+                        if (streamed < lower(owned) || streamed >= upper(owned + 1u)) p = 0.0;
+                    }
+                    uint dst = outOff + rLoc * uint(DS_STRIDE) + cLoc;
+                    ds[dst] = Weight(p * (dotp - delta[statR]));
+#if KV
+                    prob[dst] = Weight(p);
+#endif
+                }
+            }
+            tileBarrier();
+            for (int kb = 0; kb < kCount; ++kb) {
+                A deriv;
+                coopMatLoad(deriv, ds, dsBase + uint(kb * DS_BLOCK), DS_STRIDE, ROW);
+#if KV
+                A pMat;
+                coopMatLoad(pMat, prob, dsBase + uint(kb * DS_BLOCK), DS_STRIDE, ROW);
+#endif
+                uint kRow = streamRow + uint(kb * 16) * stepIn;
+                for (int h = 0; h < 4; ++h) {
+                    B u;
+                    uint off = kRow * (D/8) + col/8 + uint(h * 2);
+                    coopMatLoad(u, STREAM_X, STREAM_X0 + off, D/8, ROW);
+                    acc[h] = coopMatMulAdd(deriv, u, acc[h]);
+#if KV
+                    B w;
+                    coopMatLoad(w, STREAM_Y, STREAM_Y0 + off, D/8, ROW);
+                    val[h] = coopMatMulAdd(pMat, w, val[h]);
+#endif
+                }
+            }
+        }
+    }
+    tileBarrier();
+    for (int h = 0; h < 4; ++h) {
+        coopMatStore(acc[h], scores, slot, 16, ROW);
+#if KV
+        coopMatStore(val[h], dots, slot, 16, ROW);
+#endif
+        subgroupBarrier();
+        for (uint i = gl_SubgroupInvocationID; i < 256u; i += SG) {
+            uint rLoc = i >> 4u, cLoc = i & 15u;
+            if (mTile * 16u + rLoc >= count) continue;
+            uint pos = (mBase + rLoc * stepOut) * D + col + uint(h * 16) + cLoc;
+            grad[grad0 + pos] = WRITE(scores[slot + i] * scale);
+#if KV
+            dv[dv0 + pos] = WRITE(dots[slot + i]);
+#endif
+        }
+        subgroupBarrier();
+    }
+#elif SG
 #if DIRECT
 #if !KV
     rowStats(base, count);
@@ -734,7 +913,10 @@ void main() {
     uint col = gl_SubgroupID * 64;
     uint slot = gl_SubgroupID * 256;
     A fixedX[4], fixedY[4];
-    C acc[4], val[4];
+    C acc[4];
+#if KV
+    C val[4];
+#endif
     for (int h = 0; h < 4; ++h) {
 #if DIRECT
         uint off = base*(D/8) + col/8 + h*2;
@@ -745,7 +927,9 @@ void main() {
         coopMatLoad(fixedY[h], y, col/8 + h*2, PITCH, ROW);
 #endif
         acc[h] = C(0.0);
+#if KV
         val[h] = C(0.0);
+#endif
     }
 #else
     stage(base, count, KV == 0);
@@ -760,6 +944,7 @@ void main() {
         val[h] = vec4(0);
     }
 #endif
+#if !BWD_OPT
     for (uint g = 0; g < groups; ++g) {
 #if SG
         if (begin >= end) break;
@@ -884,6 +1069,7 @@ void main() {
 #endif
         }
     }
+#endif
 #endif
 }
 """
@@ -1248,6 +1434,47 @@ def main():
                     lines.append('};')
                     entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
         tables += [f'static constexpr Shader {prefix}{mode}[] = {{', *entries, '};']
+
+    # Dedicated direct-load backward kernels for SG32 + CoopMat2 (Apple M5 NAX):
+    # - Tier 0: BQ=16, BK=32 (always valid for nq%16==0 && nk%16==0, high WG count for small S)
+    # - Tier 1: BQ=32, BK=32 (D=64) or BQ=32, BK=16 (D=128/256) (2x L1/L2 reuse & 0.5x rowStats)
+    # Keeps existing RADV wave32/wave64 staged/direct tables untouched.
+    for mode in ('dkv', 'dq'):
+        m5_entries = []
+        kv = int(mode == 'dkv')
+        for bf in (0, 1):
+            for d in (64, 128, 256):
+                tiers = ((16, 32), (32, 32 if d == 64 else 16))
+                for bq, bk in tiers:
+                    sg = 32
+                    mtiles = bq // 16
+                    ksteps = bk // 16
+                    parts = d // 64
+                    threads = sg * parts * mtiles
+                    stat_rows = bk if kv else bq
+                    ds_block = 16 * 24
+                    shared = (2 * mtiles * parts * ksteps * 256 * 4 +
+                              (1 + kv) * mtiles * ksteps * ds_block * 2 +
+                              2 * stat_rows * 4)
+                    name = f'{mode}_m5_bf{bf}_d{d}_q{bq}_k{bk}'
+                    if shared > 32768:
+                        sys.exit(f"{name} uses {shared} bytes of shared memory")
+                    cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.2', '-O',
+                           f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
+                           '-DBACKWARD=1', f'-DKV={kv}', '-DDIRECT=1', '-DFAST=1',
+                           '-DVARLEN=0', '-DBWD_OPT=1', '-o', '-', '-']
+                    binary = subprocess.check_output(cmd, input=(HEADER + BACKWARD).encode())
+                    subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                    reflected = workgroup_bytes(binary)
+                    if reflected != shared:
+                        sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
+                    words = [f'0x{x:08x}' for x, in struct.iter_unpack('<I', binary)]
+                    lines.append(f'static constexpr uint32_t {name}[] = {{')
+                    for start in range(0, len(words), 8):
+                        lines.append('    ' + ', '.join(words[start:start+8]) + ',')
+                    lines.append('};')
+                    m5_entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
+        tables += [f'static constexpr Shader {mode}_m5[] = {{', *m5_entries, '};']
 
     swa_entries = []
     for bf in (0, 1):

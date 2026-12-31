@@ -363,6 +363,32 @@ hipError_t AneRuntimeProgram::finishMulti(void* const* yDevs, hipDataType dtype,
     return rc;
 }
 
+hipError_t AneRuntimeProgram::abortPending() {
+    if (!hasPendingKick_) {
+        return hipSuccess;
+    }
+    hasPendingKick_ = false;
+    activeM_ = 0;
+    if (!useDmaBuf_) {
+        // Mmap kick already executed synchronously via execInPlace().
+        return hipSuccess;
+    }
+    SemSlot& slot = semRing_[activeSlot_];
+    if (slot.inFlightFence.valid()) {
+        hipError_t waitRc = hipSuccess;
+        if (!aneFaulted_) {
+            waitRc = syncFileWait(slot.inFlightFence.get(), kSyncWaitTimeoutMs);
+        }
+        slot.inFlightFence.reset();
+        if (waitRc != hipSuccess) {
+            aneFaulted_ = true;
+            faulted_ = true;
+            return waitRc;
+        }
+    }
+    return faulted_ ? hipErrorLaunchFailure : hipSuccess;
+}
+
 hipError_t AneRuntimeProgram::initDmaBuf(const SurfaceDescRecord& inDesc,
                                          const std::vector<SurfaceDescRecord>& outDescs) {
     OwnedFd inFd;
