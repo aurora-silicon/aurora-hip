@@ -199,20 +199,21 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
         const uint32_t tilesN = uint32_t((n + int(bn) - 1) / int(bn));
         if (tilesM == 0 || tilesN == 0 || tilesM > 65535 || tilesN > 65535) return false;
         const uint64_t baseTiles = uint64_t(batchCount) * tilesM * tilesN;
-        if (baseTiles >= 160) return false;
         // Pad scratch column stride to 4 floats (16 bytes) so every column and slice
         // is 16-byte aligned for direct cooperative-matrix stores.
         const uint32_t lds = (uint32_t(m) + 3u) & ~3u;
         const uint64_t sliceElems = uint64_t(lds) * uint64_t(n);
         constexpr uint64_t kMaxScratchBytes = 64u << 20;
         if (sliceElems == 0 || sliceElems * sizeof(float) > kMaxScratchBytes / 2) return false;
+        const bool skinnySlice = uint64_t(batchCount) * sliceElems * sizeof(float) <= (2u << 20);
+        // Allow Split-K up to 256 base tiles on skinny LoRA/MLP shapes (e.g. M=16, N=11264..16384)
+        // where the scratch footprint is tiny (<= 2 MiB) and K is large.
+        const uint64_t maxBaseTiles = (k >= 2048 && skinnySlice) ? 256u : 160u;
+        if (baseTiles >= maxBaseTiles) return false;
         const uint32_t sliceStride = uint32_t(sliceElems);
-        const uint64_t targetWGs =
-            (k >= 4096 && uint64_t(batchCount) * sliceElems * sizeof(float) <= (2u << 20))
-                ? 512u
-                : 256u;
+        const uint64_t targetWGs = (k >= 4096 && skinnySlice) ? 512u : 256u;
         uint32_t splitK = 1;
-        for (uint32_t s : {2u, 4u, 8u, 16u}) {
+        for (uint32_t s : {2u, 4u, 8u, 16u, 32u}) {
             if (uint32_t(k) / s < 256u) break;
             if (uint64_t(batchCount) * s > 65535u) break;
             const uint64_t bytes = uint64_t(batchCount) * s * sliceElems * sizeof(float);
@@ -286,8 +287,21 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
         // Preserve the barrier-free swizzled kernels for complete, aligned tiles.
         // Skip shared-memory coop_sm on CoopMat2 devices where tensor views stay barrier-free.
         if (!fp32) {
+            const char* tnOptEnv = std::getenv("AURORA_HIP_GEMM_TN_OPT");
+            const bool tnOpt = hasCm2 && sg == 32 && mode == 2 &&
+                               (!tnOptEnv || std::strcmp(tnOptEnv, "0") != 0);
             if (m % 64 == 0 && n % 64 == 0 && k % 16 == 0 && caps.maxInvocations >= 64) {
                 if (sg == 32) {
+                    // Use 4-subgroup 2x2_4sg_k4 only for tiny-K (e.g. LoRA rank r=16/32/64 up-proj)
+                    // where 128 threads/WG beat 64 threads (+20% at k=16); large-K 64x64 TN stays on
+                    // 4x2_2sg (~61.9 TFLOP/s on M5 Max vs ~49.3 TFLOP/s with 4x K-unroll).
+                    if (tnOpt && k <= 64 && alignedC && caps.maxInvocations >= 128) {
+                        const Shader& dir = bfb ? bfb_coop_dir_2x2_4sg_k4_tn
+                                          : bf ? bf_coop_dir_2x2_4sg_k4_tn
+                                          : isHalfOut ? h_coop_dir_2x2_4sg_k4_tn
+                                                      : hf_coop_dir_2x2_4sg_k4_tn;
+                        return launchTile(dir, 64, 64, dim3(128), bfb ? 8192 : 0);
+                    }
                     bool launched = false;
                     hipError_t err = hipSuccess;
                     const auto* sk = bf ? bf_coop_dir_4x2_2sg_splitk : hf_coop_dir_4x2_2sg_splitk;
@@ -312,28 +326,42 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
             }
             if (k % 16 == 0 && sg <= caps.maxInvocations) {
                 const bool use2sg = (sg == 32 && caps.maxInvocations >= 64);
+                auto launchDirOne = [&](unsigned bm, unsigned bn,
+                                        const Shader& skHf, const Shader& skBf,
+                                        const Shader& dirH, const Shader& dirHf,
+                                        const Shader& dirBf, const Shader& dirBfb,
+                                        dim3 blk, size_t bfbShared, hipError_t& errOut) -> bool {
+                    bool launched = false;
+                    if (trySplitK(bf ? skBf : skHf, bm, bn, 16, blk, 0, launched, errOut))
+                        return true;
+                    if (alignedC) {
+                        const Shader& dir = bfb ? dirBfb : bf ? dirBf : isHalfOut ? dirH : dirHf;
+                        errOut = launchTile(dir, bm, bn, blk, bfb ? bfbShared : 0);
+                        return true;
+                    }
+                    return false;
+                };
                 auto launchDir = [&](unsigned bm, unsigned bn,
                                      const Shader* skHf, const Shader* skBf,
                                      const Shader* dirH, const Shader* dirHf,
                                      const Shader* dirBf, const Shader* dirBfb,
                                      dim3 blk, size_t bfbShared, hipError_t& errOut) -> bool {
-                    bool launched = false;
-                    const auto* sk = bf ? skBf : skHf;
-                    if (trySplitK(sk[mode], bm, bn, 16, blk, 0, launched, errOut)) return true;
-                    if (alignedC) {
-                        const auto* dir = bfb ? dirBfb : bf ? dirBf : isHalfOut ? dirH : dirHf;
-                        errOut = launchTile(dir[mode], bm, bn, blk, bfb ? bfbShared : 0);
-                        return true;
-                    }
-                    return false;
+                    return launchDirOne(bm, bn, skHf[mode], skBf[mode],
+                                        dirH[mode], dirHf[mode], dirBf[mode], dirBfb[mode],
+                                        blk, bfbShared, errOut);
                 };
                 hipError_t err = hipSuccess;
                 if (m % 64 == 0 && n % 32 == 0) {
-                    if (use2sg ? launchDir(64, 32,
-                                           hf_coop_dir_2x2_2sg_m_splitk, bf_coop_dir_2x2_2sg_m_splitk,
-                                           h_coop_dir_2x2_2sg_m, hf_coop_dir_2x2_2sg_m,
-                                           bf_coop_dir_2x2_2sg_m, bfb_coop_dir_2x2_2sg_m,
-                                           dim3(64), 4096, err)
+                    if (use2sg ? (tnOpt ? launchDirOne(64, 32,
+                                                       hf_coop_dir_2x2_2sg_m_k4_splitk_tn, bf_coop_dir_2x2_2sg_m_k4_splitk_tn,
+                                                       h_coop_dir_2x2_2sg_m_k4_tn, hf_coop_dir_2x2_2sg_m_k4_tn,
+                                                       bf_coop_dir_2x2_2sg_m_k4_tn, bfb_coop_dir_2x2_2sg_m_k4_tn,
+                                                       dim3(64), 4096, err)
+                                        : launchDir(64, 32,
+                                                    hf_coop_dir_2x2_2sg_m_splitk, bf_coop_dir_2x2_2sg_m_splitk,
+                                                    h_coop_dir_2x2_2sg_m, hf_coop_dir_2x2_2sg_m,
+                                                    bf_coop_dir_2x2_2sg_m, bfb_coop_dir_2x2_2sg_m,
+                                                    dim3(64), 4096, err))
                                : launchDir(64, 32,
                                            hf_coop_dir_4x2_1sg_splitk, bf_coop_dir_4x2_1sg_splitk,
                                            h_coop_dir_4x2_1sg, hf_coop_dir_4x2_1sg,
@@ -341,11 +369,16 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                                            dim3(sg), 4096, err))
                         return err;
                 } else if (m % 64 == 0 && n % 16 == 0) {
-                    if (use2sg ? launchDir(64, 16,
-                                           hf_coop_dir_2x1_2sg_splitk, bf_coop_dir_2x1_2sg_splitk,
-                                           h_coop_dir_2x1_2sg, hf_coop_dir_2x1_2sg,
-                                           bf_coop_dir_2x1_2sg, bfb_coop_dir_2x1_2sg,
-                                           dim3(64), 4096, err)
+                    if (use2sg ? (tnOpt ? launchDirOne(64, 16,
+                                                       hf_coop_dir_2x1_2sg_k4_splitk_tn, bf_coop_dir_2x1_2sg_k4_splitk_tn,
+                                                       h_coop_dir_2x1_2sg_k4_tn, hf_coop_dir_2x1_2sg_k4_tn,
+                                                       bf_coop_dir_2x1_2sg_k4_tn, bfb_coop_dir_2x1_2sg_k4_tn,
+                                                       dim3(64), 4096, err)
+                                        : launchDir(64, 16,
+                                                    hf_coop_dir_2x1_2sg_splitk, bf_coop_dir_2x1_2sg_splitk,
+                                                    h_coop_dir_2x1_2sg, hf_coop_dir_2x1_2sg,
+                                                    bf_coop_dir_2x1_2sg, bfb_coop_dir_2x1_2sg,
+                                                    dim3(64), 4096, err))
                                : launchDir(64, 16,
                                            hf_coop_dir_4x1_1sg_splitk, bf_coop_dir_4x1_1sg_splitk,
                                            h_coop_dir_4x1_1sg, hf_coop_dir_4x1_1sg,
@@ -353,11 +386,16 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                                            dim3(sg), 4096, err))
                         return err;
                 } else if (m % 32 == 0 && n % 64 == 0) {
-                    if (use2sg ? launchDir(32, 64,
-                                           hf_coop_dir_2x2_2sg_n_splitk, bf_coop_dir_2x2_2sg_n_splitk,
-                                           h_coop_dir_2x2_2sg_n, hf_coop_dir_2x2_2sg_n,
-                                           bf_coop_dir_2x2_2sg_n, bfb_coop_dir_2x2_2sg_n,
-                                           dim3(64), 4096, err)
+                    if (use2sg ? (tnOpt ? launchDirOne(32, 64,
+                                                       hf_coop_dir_2x2_2sg_n_k4_splitk_tn, bf_coop_dir_2x2_2sg_n_k4_splitk_tn,
+                                                       h_coop_dir_2x2_2sg_n_k4_tn, hf_coop_dir_2x2_2sg_n_k4_tn,
+                                                       bf_coop_dir_2x2_2sg_n_k4_tn, bfb_coop_dir_2x2_2sg_n_k4_tn,
+                                                       dim3(64), 4096, err)
+                                        : launchDir(32, 64,
+                                                    hf_coop_dir_2x2_2sg_n_splitk, bf_coop_dir_2x2_2sg_n_splitk,
+                                                    h_coop_dir_2x2_2sg_n, hf_coop_dir_2x2_2sg_n,
+                                                    bf_coop_dir_2x2_2sg_n, bfb_coop_dir_2x2_2sg_n,
+                                                    dim3(64), 4096, err))
                                : launchDir(32, 64,
                                            hf_coop_dir_2x4_1sg_splitk, bf_coop_dir_2x4_1sg_splitk,
                                            h_coop_dir_2x4_1sg, hf_coop_dir_2x4_1sg,
@@ -365,11 +403,16 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                                            dim3(sg), 2048, err))
                         return err;
                 } else if (m % 16 == 0 && n % 64 == 0) {
-                    if (use2sg ? launchDir(16, 64,
-                                           hf_coop_dir_1x2_2sg_splitk, bf_coop_dir_1x2_2sg_splitk,
-                                           h_coop_dir_1x2_2sg, hf_coop_dir_1x2_2sg,
-                                           bf_coop_dir_1x2_2sg, bfb_coop_dir_1x2_2sg,
-                                           dim3(64), 2048, err)
+                    if (use2sg ? (tnOpt ? launchDirOne(16, 64,
+                                                       hf_coop_dir_1x2_2sg_k4_splitk_tn, bf_coop_dir_1x2_2sg_k4_splitk_tn,
+                                                       h_coop_dir_1x2_2sg_k4_tn, hf_coop_dir_1x2_2sg_k4_tn,
+                                                       bf_coop_dir_1x2_2sg_k4_tn, bfb_coop_dir_1x2_2sg_k4_tn,
+                                                       dim3(64), 2048, err)
+                                        : launchDir(16, 64,
+                                                    hf_coop_dir_1x2_2sg_splitk, bf_coop_dir_1x2_2sg_splitk,
+                                                    h_coop_dir_1x2_2sg, hf_coop_dir_1x2_2sg,
+                                                    bf_coop_dir_1x2_2sg, bfb_coop_dir_1x2_2sg,
+                                                    dim3(64), 2048, err))
                                : launchDir(16, 64,
                                            hf_coop_dir_1x4_1sg_splitk, bf_coop_dir_1x4_1sg_splitk,
                                            h_coop_dir_1x4_1sg, hf_coop_dir_1x4_1sg,
@@ -430,7 +473,7 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     if (coop8 && k >= 1 && m >= 1 && n >= 1) {
         const char* smallM8Env = std::getenv("AURORA_HIP_COOP_M8_SMALL");
         const bool smallM8Enabled = (!smallM8Env || std::strcmp(smallM8Env, "0") != 0) &&
-                                    k >= 64;
+                                    k >= 16;
         if (smallM8Enabled && m <= 16) {
             const auto* m8s = bfb ? bfb_coop_m8_s16 : bf ? bf_coop_m8_s16 :
                               isHalfOut ? h_coop_m8_s16 : hf_coop_m8_s16;

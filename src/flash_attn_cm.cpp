@@ -123,7 +123,30 @@ struct Attention {
         const char* legacy = std::getenv("AURORA_FA2_LEGACY_COOP");
         const bool fast = props.hasShuffle && (!legacy || std::strcmp(legacy, "1")) &&
                           (packed || (nq % 16 == 0 && nk % (forward ? 32 : 16) == 0));
-        const Shader& cm = variants[(sg == 32 ? 1 : 2) + (fast ? 2 : 0)];
+        const Shader* cmPtr = &variants[(sg == 32 ? 1 : 2) + (fast ? 2 : 0)];
+        // On Apple M5 (SG32 + CoopMat2), use direct-load backward kernels with
+        // BQ=32/BK=16 (or 32x32 at D=64) for 2x L1/L2 reuse & 0.5x rowStats,
+        // and BQ=16/BK=32 for smaller grids or odd-16 lengths. RADV (!CoopMat2)
+        // keeps the existing staged/direct wave32/64 table unchanged.
+        if (!packed && !forward && fast && sg == 32 && (caps.mask & aurora::CoopMat2)) {
+            const char* bwdOptEnv = std::getenv("AURORA_HIP_FA2_BWD_OPT");
+            if (!bwdOptEnv || std::strcmp(bwdOptEnv, "0") != 0) {
+                const Shader* m5Table = kv ? dkv_m5 : dq_m5;
+                const int ownedLen = kv ? nk : nq;
+                const uint64_t grid32 = (ownedLen % 32 == 0)
+                    ? uint64_t(ownedLen / 32) * uint64_t(kv ? kvHeads : heads) * uint64_t(batch)
+                    : 0u;
+                const bool force16x32 = bwdOptEnv && std::strcmp(bwdOptEnv, "16x32") == 0;
+                const bool force32 = bwdOptEnv && (std::strcmp(bwdOptEnv, "32") == 0 ||
+                                                   std::strcmp(bwdOptEnv, "32x16") == 0 ||
+                                                   std::strcmp(bwdOptEnv, "32x32") == 0);
+                const bool use32 = !force16x32 && ownedLen % 32 == 0 && (force32 || grid32 >= 80u);
+                const Shader& opt = m5Table[shape * 2 + (use32 ? 1 : 0)];
+                if (opt.threads <= caps.maxInvocations && opt.shared <= props.sharedMemPerBlock)
+                    cmPtr = &opt;
+            }
+        }
+        const Shader& cm = *cmPtr;
         const bool coop = (caps.mask & bit) && (sg == 32 || sg == 64) &&
                           (!forward || props.hasShuffle) && cm.threads <= caps.maxInvocations &&
                           cm.shared <= props.sharedMemPerBlock;
