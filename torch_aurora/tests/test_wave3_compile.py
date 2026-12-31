@@ -94,3 +94,38 @@ def test_swiglu_dispatch_and_gradients(case):
     calls = sum(e.count for e in prof.key_averages() if e.key == "torch_aurora::fused_swiglu")
     assert calls == int(case in ("activation", "mlp"))
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("case", ["fp32", "bf16", "scaled", "disabled", "shared", "broadcast", "other_input"])
+def test_plain_lora_dispatch_and_gradients(case):
+    def model(x, w, a, b):
+        base = F.linear(x, w)
+        mid = F.linear(x + 1 if case == "other_input" else x, a)
+        if case == "scaled":
+            mid = mid * 2.0
+        y = base + F.linear(mid, b)
+        return (y, mid) if case == "shared" else y
+
+    torch.manual_seed(111)
+    dtype = torch.bfloat16 if case == "bf16" else torch.float32
+    inputs = tuple(_input(*shape, dtype=dtype) for shape in (
+        (64, 128), (128, 128), (16, 128), (1 if case == "broadcast" else 128, 16)
+    ))
+    dy = _input(64, 128, dtype=dtype).detach()
+    if case == "shared":
+        dy = (dy, _input(64, 16).detach())
+    compiled = torch.compile(
+        model, backend="aurora", fullgraph=True, dynamic=False,
+        options={"native_lora": case != "disabled"},
+    )
+    expected = _run(model, inputs, dy)
+    _run(compiled, inputs, dy)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        actual = _run(compiled, inputs, dy)
+    calls = sum(e.count for e in prof.key_averages() if e.key == "aurora::lora_linear")
+    assert calls == int(case in ("fp32", "bf16", "scaled"))
+    if dtype == torch.bfloat16:
+        for got, ref in zip(actual, expected):
+            assert (got.float() - ref.float()).norm() <= 0.008 * ref.float().norm()
+    else:
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)

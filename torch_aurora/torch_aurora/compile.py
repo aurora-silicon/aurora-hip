@@ -161,6 +161,76 @@ def _native_boundaries():
         trace_rules.get_torch_obj_rule_map().setdefault(tracing, PackingCheck)
 
 
+def _native_lora(gm):
+    """Recognize an isolated bias-free linear plus a low-rank update.
+
+    The native kernel rounds the base before accumulating the update in
+    FP32. Leave the choice explicit, especially for BF16 training.
+    """
+    op = getattr(torch.ops.aurora, "lora_linear", None)
+    nodes = [n for n in gm.graph.nodes if n.op not in ("placeholder", "output")]
+    if op is None or len(nodes) not in (4, 5) or any(n.op != "call_function" for n in nodes):
+        return False
+
+    def binary(node, *targets):
+        return (
+            isinstance(node, fx.Node) and node.target in targets
+            and len(node.args) == 2 and not node.kwargs
+        )
+
+    def linear(node):
+        return (
+            isinstance(node, fx.Node) and node.target == torch.nn.functional.linear
+            and (len(node.args) == 2 or (len(node.args) == 3 and node.args[2] is None))
+            and not node.kwargs and len(node.users) == 1
+        )
+
+    add = nodes[-1]
+    if not binary(add, operator.add, torch.add):
+        return False
+    base, update = add.args
+    if not linear(base) or not linear(update):
+        return False
+    x, w = base.args[:2]
+    mid, b = update.args[:2]
+    scale = 1.0
+    scaled = binary(mid, operator.mul, torch.mul)
+    if len(nodes) != 4 + int(scaled):
+        return False
+    if scaled:
+        if len(mid.users) != 1:
+            return False
+        mid, scale = mid.args
+        if type(scale) not in (float, int) or not math.isfinite(scale) or not scale:
+            return False
+    if not linear(mid) or mid.args[0] is not x:
+        return False
+    a = mid.args[1]
+    inputs = (x, w, a, b)
+    if any(not isinstance(n, fx.Node) or n.op != "placeholder" for n in inputs):
+        return False
+    tx, tw, ta, tb, out = values = [n.meta.get("example_value") for n in (*inputs, add)]
+    if any(
+        not isinstance(t, torch.Tensor) or t.device.type != "aurora"
+        or t.dtype not in (torch.float32, torch.bfloat16)
+        or t.dtype != tx.dtype or t.device != tx.device or t.layout != torch.strided
+        or any(isinstance(d, torch.SymInt) for d in t.shape) or not t.numel()
+        for t in values
+    ):
+        return False
+    # In particular, reject broadcast residuals and preserve all users
+    # of an intermediate projection (including auxiliary losses).
+    if (not out.requires_grad or tx.ndim < 1 or any(t.ndim != 2 for t in (tw, ta, tb))
+            or tb.shape != (tw.shape[0], ta.shape[0]) or tw.shape[1] != ta.shape[1]):
+        return False
+    add.target = op.default
+    add.args = (x, w, None, a, b, float(scale))
+    for n in reversed(nodes[:-1]):
+        gm.graph.erase_node(n)
+    gm.recompile()
+    return True
+
+
 def _native_swiglu(gm):
     """Keep an isolated SwiGLU or linear projection MLP on native autograd.
 
@@ -220,6 +290,8 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     config = sys.modules.get("torch._inductor.config")
     default = mode == "reduce-overhead" or getattr(getattr(config, "triton", None), "cudagraphs", False)
     capture = options.get("cudagraphs", options.get("triton.cudagraphs", default))
+    if options.get("native_lora", False) and not capture and _native_lora(gm):
+        return gm.forward
     if options.get("native_swiglu", False) and not capture and _native_swiglu(gm):
         return gm.forward
     # A separate low-rank projection can share its input with a native
