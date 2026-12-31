@@ -93,7 +93,8 @@ struct Attention {
                 if (dst->overlaps(*prev)) return hipErrorInvalidValue;
         }
         if (auto err = hipGetDeviceProperties(&props, 0)) return err;
-        if (aligned) caps = aurora::coopMatrixCaps();
+        const auto devCaps = aurora::coopMatrixCaps();
+        caps = aligned ? devCaps : aurora::CoopMatrixCaps{0, devCaps.subgroupSize, devCaps.maxInvocations};
         return hipSuccess;
     }
 
@@ -126,10 +127,35 @@ struct Attention {
         const bool coop = (caps.mask & bit) && (sg == 32 || sg == 64) &&
                           (!forward || props.hasShuffle) && cm.threads <= caps.maxInvocations &&
                           cm.shared <= props.sharedMemPerBlock;
+        const char* forceSwaEnv = std::getenv("AURORA_HIP_FORCE_NON_NAX_SWA");
+        const bool forceSwa = forceSwaEnv && std::strcmp(forceSwaEnv, "1") == 0;
+        const bool save = buffers[4] != nullptr;
+        if (packed && forward && windowLeft >= 0 && (!coop || forceSwa) &&
+            (sg == 32 || sg == 64) && props.hasHalf) {
+            const Shader& swa = var_swa[shape * 2 + (sg == 64 ? 1 : 0)];
+            if (swa.threads <= caps.maxInvocations) {
+                const uint32_t swaTiles = (uint32_t(nq) + swa.rows - 1) / swa.rows;
+                dim3 swaGrid(swaTiles, batch, heads);
+                std::vector<uint32_t> swaParams{
+                    uint32_t(nq), uint32_t(nk), uint32_t(heads / kvHeads),
+                    uint32_t(causal), aurora::bits(scale),
+                    uint32_t(heads), uint32_t(kvHeads), save, uint32_t(windowLeft),
+                };
+                std::vector<const void*> swaBufs = buffers;
+                if (!save) swaBufs[4] = swaBufs[0];
+                const uint32_t swaHalves = 15u | (save ? 0u : 16u);
+                swaBufs.insert(swaBufs.end(), {cuQ, cuKV});
+                auto rc = aurora::launch(swaGrid, dim3(swa.threads), 0, stream,
+                                         swa.words, swa.bytes, swaBufs, std::move(swaParams),
+                                         0, /*dynamic=*/false, /*subviews=*/true, swaHalves,
+                                         /*needsHalf=*/true, /*subgroupOps=*/0x05u,
+                                         /*minWarpSize=*/sg);
+                if (rc != hipErrorNotSupported) return rc;
+            }
+        }
         const Shader& shader = coop ? cm : variants[0];
         const uint32_t tiles = ((kv ? nk : nq) + shader.rows - 1) / shader.rows;
         dim3 grid(tiles, batch, kv ? kvHeads : heads);
-        const bool save = buffers[4] != nullptr;
         std::vector<uint32_t> params{uint32_t(nq), uint32_t(nk), uint32_t(heads / kvHeads),
                                      uint32_t(causal), aurora::bits(scale)};
         if (packed) {

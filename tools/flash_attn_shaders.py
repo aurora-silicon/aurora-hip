@@ -889,6 +889,266 @@ void main() {
 """
 
 
+SWA_ROW_OWN = r"""#version 460
+// Non-NAX row-own sliding-window attention (SWA) forward kernel ported from
+// Aurora Lily's attention_swa_non_nax.comp. Zero cooperative matrices, zero
+// GL_EXT_bfloat16 arithmetic, zero shared memory, and zero barriers.
+// Each subgroup owns 2 consecutive query rows of one head `hq` and reuses
+// every K and V load across both rows in registers with 4-key unrolled
+// online softmax. Supports FP16 & BF16, causal & bidirectional sliding
+// windows, GQA, D = 64/128/256, SG = 32/64, and optional FP32 LSE output.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#if BF
+#define Storage uint16_t
+#define READ(x) uintBitsToFloat(uint(x) << 16u)
+uint narrow(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16u) | 0x40u;
+    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+}
+#define WRITE(x) uint16_t(narrow(x))
+#else
+#define Storage float16_t
+#define READ(x) float(x)
+#define WRITE(x) float16_t(x)
+#endif
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(push_constant) uniform Params {
+    uint maxQ, maxKV, groupSize, causal;
+    float scale;
+    uint heads, kvHeads, saveLse, window;
+    uint q0, k0, v0, o0, l0;
+    uint cq0, ck0;
+};
+
+layout(binding=0) readonly buffer Queries { Storage q[]; };
+layout(binding=1) readonly buffer Keys { Storage k[]; };
+layout(binding=2) readonly buffer Values { Storage v[]; };
+layout(binding=3) writeonly buffer Output { Storage o[]; };
+layout(binding=4) writeonly buffer Norm { float lse[]; };
+layout(binding=5) readonly buffer QOffsets { uint cuQ[]; };
+layout(binding=6) readonly buffer KVOffsets { uint cuKV[]; };
+
+#define ELEMS (D / SG)
+#define LOG2E 1.4426950408889634
+#define SWA_NEG_INF (-3.40282346e38)
+
+uint swa_lower(uint pos) {
+    return pos - min(pos, window);
+}
+uint swa_upper(uint pos, uint nk) {
+    return min(nk, pos + (causal != 0u ? 0u : min(window, nk)));
+}
+
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint hq = gl_WorkGroupID.z;
+    uint qs = cuQ[cq0 + b], qe = cuQ[cq0 + b + 1u];
+    uint ks = cuKV[ck0 + b], ke = cuKV[ck0 + b + 1u];
+    if (qs > qe || ks > ke) return;
+    uint nq = qe - qs;
+    uint nk = ke - ks;
+    if (nq > maxQ || nk > maxKV) return;
+    if (qe > (q.length() - q0) / D / heads ||
+        ke > (k.length() - k0) / D / kvHeads ||
+        ke > (v.length() - v0) / D / kvHeads ||
+        qe > (o.length() - o0) / D / heads ||
+        (saveLse != 0u && qe > (lse.length() - l0) / heads)) return;
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.x * BQ + sg * 2u;
+    if (r0 >= nq) return;
+    bool has_r1 = (r0 + 1u) < nq;
+    uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    uint hk = hq / groupSize;
+    uint d0 = lane * ELEMS;
+    uint qHead = qs * heads + hq;
+    uint kHead = ks * kvHeads + hk;
+
+    uint qStride = heads * D;
+    uint kStride = kvHeads * D;
+    uint qbase0 = q0 + (qHead + r0 * heads) * D + d0;
+    uint qbase1 = q0 + (qHead + r1 * heads) * D + d0;
+    uint kbase = k0 + kHead * D + d0;
+    uint vbase = v0 + kHead * D + d0;
+
+    float qv0[ELEMS], qv1[ELEMS];
+    float acc0[ELEMS], acc1[ELEMS];
+    for (uint e = 0u; e < ELEMS; ++e) {
+        qv0[e] = READ(q[qbase0 + e]);
+        qv1[e] = has_r1 ? READ(q[qbase1 + e]) : 0.0;
+        acc0[e] = 0.0;
+        acc1[e] = 0.0;
+    }
+
+    uint left0 = swa_lower(r0), limit0 = swa_upper(r0 + 1u, nk);
+    uint left1 = swa_lower(r1), limit1 = swa_upper(r1 + 1u, nk);
+    float m0 = SWA_NEG_INF, l0_sum = 0.0;
+    float m1 = SWA_NEG_INF, l1_sum = 0.0;
+
+    uint shared_lo = max(left0, left1);
+    uint shared_hi = min(limit0, limit1);
+
+    if (has_r1 && shared_lo < shared_hi) {
+        // Optional leading keys visible to r0 only.
+        for (uint j = left0; j < shared_lo; ++j) {
+            uint ko = kbase + j * kStride;
+            uint vo = vbase + j * kStride;
+            float dp = 0.0;
+            for (uint e = 0u; e < ELEMS; ++e) dp = fma(qv0[e], READ(k[ko + e]), dp);
+            float s = subgroupAdd(dp) * scale;
+            float mn = max(m0, s);
+            float a = (l0_sum > 0.0) ? exp2((m0 - mn) * LOG2E) : 0.0;
+            float w = exp2((s - mn) * LOG2E);
+            l0_sum = l0_sum * a + w;
+            m0 = mn;
+            for (uint e = 0u; e < ELEMS; ++e) acc0[e] = fma(w, READ(v[vo + e]), acc0[e] * a);
+        }
+
+        // Shared range [shared_lo, shared_hi): reuse every K and V load across r0 and r1.
+        uint cur = shared_lo;
+        for (; cur + 4u <= shared_hi; cur += 4u) {
+            float sc0[4], sc1[4];
+            for (uint j = 0u; j < 4u; ++j) {
+                uint ko = kbase + (cur + j) * kStride;
+                float d_0 = 0.0, d_1 = 0.0;
+                for (uint e = 0u; e < ELEMS; ++e) {
+                    float kv = READ(k[ko + e]);
+                    d_0 = fma(qv0[e], kv, d_0);
+                    d_1 = fma(qv1[e], kv, d_1);
+                }
+                sc0[j] = subgroupAdd(d_0) * scale;
+                sc1[j] = subgroupAdd(d_1) * scale;
+            }
+            float bmax0 = max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3]));
+            float mn0 = max(m0, bmax0);
+            float a0 = (l0_sum > 0.0) ? exp2((m0 - mn0) * LOG2E) : 0.0;
+            float w0[4];
+            for (uint j = 0u; j < 4u; ++j) w0[j] = exp2((sc0[j] - mn0) * LOG2E);
+            l0_sum = l0_sum * a0 + ((w0[0] + w0[1]) + (w0[2] + w0[3]));
+            m0 = mn0;
+
+            float bmax1 = max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3]));
+            float mn1 = max(m1, bmax1);
+            float a1 = (l1_sum > 0.0) ? exp2((m1 - mn1) * LOG2E) : 0.0;
+            float w1[4];
+            for (uint j = 0u; j < 4u; ++j) w1[j] = exp2((sc1[j] - mn1) * LOG2E);
+            l1_sum = l1_sum * a1 + ((w1[0] + w1[1]) + (w1[2] + w1[3]));
+            m1 = mn1;
+
+            for (uint e = 0u; e < ELEMS; ++e) {
+                acc0[e] *= a0;
+                acc1[e] *= a1;
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                uint vo = vbase + (cur + j) * kStride;
+                for (uint e = 0u; e < ELEMS; ++e) {
+                    float vv = READ(v[vo + e]);
+                    acc0[e] = fma(w0[j], vv, acc0[e]);
+                    acc1[e] = fma(w1[j], vv, acc1[e]);
+                }
+            }
+        }
+        for (; cur < shared_hi; ++cur) {
+            uint ko = kbase + cur * kStride;
+            uint vo = vbase + cur * kStride;
+            float d_0 = 0.0, d_1 = 0.0;
+            for (uint e = 0u; e < ELEMS; ++e) {
+                float kv = READ(k[ko + e]);
+                d_0 = fma(qv0[e], kv, d_0);
+                d_1 = fma(qv1[e], kv, d_1);
+            }
+            float s0 = subgroupAdd(d_0) * scale;
+            float s1 = subgroupAdd(d_1) * scale;
+            float mn0 = max(m0, s0);
+            float a0 = (l0_sum > 0.0) ? exp2((m0 - mn0) * LOG2E) : 0.0;
+            float w0 = exp2((s0 - mn0) * LOG2E);
+            l0_sum = l0_sum * a0 + w0;
+            m0 = mn0;
+
+            float mn1 = max(m1, s1);
+            float a1 = (l1_sum > 0.0) ? exp2((m1 - mn1) * LOG2E) : 0.0;
+            float w1 = exp2((s1 - mn1) * LOG2E);
+            l1_sum = l1_sum * a1 + w1;
+            m1 = mn1;
+
+            for (uint e = 0u; e < ELEMS; ++e) {
+                float vv = READ(v[vo + e]);
+                acc0[e] = fma(w0, vv, acc0[e] * a0);
+                acc1[e] = fma(w1, vv, acc1[e] * a1);
+            }
+        }
+
+        // Optional trailing keys visible to r1 only.
+        for (uint j = shared_hi; j < limit1; ++j) {
+            uint ko = kbase + j * kStride;
+            uint vo = vbase + j * kStride;
+            float dp = 0.0;
+            for (uint e = 0u; e < ELEMS; ++e) dp = fma(qv1[e], READ(k[ko + e]), dp);
+            float s = subgroupAdd(dp) * scale;
+            float mn = max(m1, s);
+            float a = (l1_sum > 0.0) ? exp2((m1 - mn) * LOG2E) : 0.0;
+            float w = exp2((s - mn) * LOG2E);
+            l1_sum = l1_sum * a + w;
+            m1 = mn;
+            for (uint e = 0u; e < ELEMS; ++e) acc1[e] = fma(w, READ(v[vo + e]), acc1[e] * a);
+        }
+    } else {
+        // Single row or disjoint windows (e.g. window == 0).
+        for (uint j = left0; j < limit0; ++j) {
+            uint ko = kbase + j * kStride;
+            uint vo = vbase + j * kStride;
+            float dp = 0.0;
+            for (uint e = 0u; e < ELEMS; ++e) dp = fma(qv0[e], READ(k[ko + e]), dp);
+            float s = subgroupAdd(dp) * scale;
+            float mn = max(m0, s);
+            float a = (l0_sum > 0.0) ? exp2((m0 - mn) * LOG2E) : 0.0;
+            float w = exp2((s - mn) * LOG2E);
+            l0_sum = l0_sum * a + w;
+            m0 = mn;
+            for (uint e = 0u; e < ELEMS; ++e) acc0[e] = fma(w, READ(v[vo + e]), acc0[e] * a);
+        }
+        if (has_r1) {
+            for (uint j = left1; j < limit1; ++j) {
+                uint ko = kbase + j * kStride;
+                uint vo = vbase + j * kStride;
+                float dp = 0.0;
+                for (uint e = 0u; e < ELEMS; ++e) dp = fma(qv1[e], READ(k[ko + e]), dp);
+                float s = subgroupAdd(dp) * scale;
+                float mn = max(m1, s);
+                float a = (l1_sum > 0.0) ? exp2((m1 - mn) * LOG2E) : 0.0;
+                float w = exp2((s - mn) * LOG2E);
+                l1_sum = l1_sum * a + w;
+                m1 = mn;
+                for (uint e = 0u; e < ELEMS; ++e) acc1[e] = fma(w, READ(v[vo + e]), acc1[e] * a);
+            }
+        }
+    }
+
+    uint obase0 = o0 + (qHead + r0 * heads) * D + d0;
+    float inv0 = (l0_sum > 0.0) ? (1.0 / l0_sum) : 0.0;
+    for (uint e = 0u; e < ELEMS; ++e) o[obase0 + e] = WRITE(acc0[e] * inv0);
+    if (saveLse != 0u && lane == 0u)
+        lse[l0 + qHead + r0 * heads] = (l0_sum > 0.0) ? (m0 + log(l0_sum)) : 0.0;
+
+    if (has_r1) {
+        uint obase1 = o0 + (qHead + r1 * heads) * D + d0;
+        float inv1 = (l1_sum > 0.0) ? (1.0 / l1_sum) : 0.0;
+        for (uint e = 0u; e < ELEMS; ++e) o[obase1 + e] = WRITE(acc1[e] * inv1);
+        if (saveLse != 0u && lane == 0u)
+            lse[l0 + qHead + r1 * heads] = (l1_sum > 0.0) ? (m1 + log(l1_sum)) : 0.0;
+    }
+}
+"""
+
+
 def shader(d, sg, bf, mode, fast, direct):
     if direct:
         if mode == 'fwd':
@@ -988,6 +1248,30 @@ def main():
                     lines.append('};')
                     entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
         tables += [f'static constexpr Shader {prefix}{mode}[] = {{', *entries, '};']
+
+    swa_entries = []
+    for bf in (0, 1):
+        for d in (64, 128, 256):
+            for sg in (32, 64):
+                bq = 8 if sg == 32 else 4
+                threads = 128
+                name = f'var_swa_bf{bf}_d{d}_sg{sg}'
+                cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.1', '-O',
+                       f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBF={bf}', '-o', '-', '-']
+                binary = subprocess.check_output(cmd, input=SWA_ROW_OWN.encode())
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', '-'], input=binary, check=True)
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                reflected = workgroup_bytes(binary)
+                if reflected != 0:
+                    sys.exit(f"{name} uses {reflected} bytes of shared memory, expected 0")
+                words = [f'0x{x:08x}' for x, in struct.iter_unpack('<I', binary)]
+                lines.append(f'static constexpr uint32_t {name}[] = {{')
+                for start in range(0, len(words), 8):
+                    lines.append('    ' + ', '.join(words[start:start+8]) + ',')
+                lines.append('};')
+                swa_entries.append(f'    {{{name}, sizeof({name}), 0, {bq}, {threads}}},')
+    tables += ['static constexpr Shader var_swa[] = {', *swa_entries, '};']
+
     lines.extend(tables)
     lines.append('} // namespace aurora::flash_spv\n')
     text = '\n'.join(lines)

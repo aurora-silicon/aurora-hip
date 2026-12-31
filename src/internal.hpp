@@ -1,4 +1,5 @@
 #pragma once
+#include <aurora/interop.h>
 #include <hip/hip_runtime.h>
 #include <memory>
 #include <vector>
@@ -54,6 +55,67 @@ hipError_t synchronize(VkDevice device);
 hipError_t query(VkDevice device);
 void clearPipelines(VkDevice device);
 void abandonQueueAfterFork();
+
+// Queue health, accepted serial, and external interop hooks (dispatch.cpp).
+uint64_t acceptedSerial();
+uint64_t completedAtomic();
+void recordDeviceFault(const char* message);
+bool isDeviceFaulted();
+hipError_t deviceFaultStatus(char* msgBuf, size_t msgCap);
+hipError_t waitExternalSemaphore(VkDevice device, VkQueue queue, uint32_t family,
+                                 VkSemaphore sem, std::shared_ptr<void> lifetime = {});
+hipError_t signalExternalSemaphore(VkDevice device, VkQueue queue, uint32_t family,
+                                   VkSemaphore sem, std::shared_ptr<void> lifetime = {});
+hipError_t recordForeignBufferBarrier(VkDevice device, VkQueue queue, uint32_t family,
+                                      VkBuffer buffer, VkDeviceSize size, bool release);
+
+// External interop runtime accessors (runtime.cpp -> interop.cpp).
+struct ExternalRuntimeView {
+    VkInstance instance{};
+    VkPhysicalDevice physical{};
+    VkDevice device{};
+    VkQueue queue{};
+    uint32_t family{};
+    const VkPhysicalDeviceMemoryProperties* memory{};
+    bool hasBda{};
+    bool dmaBufImportable{};
+    bool dmaBufExportable{};
+    bool dmaBufDedicatedOnly{};
+    PFN_vkGetBufferDeviceAddress getAddress{};
+    AuroraExternalInteropCaps caps{};
+    void* owner{}; // Opaque Runtime* valid only during withExternalRuntime.
+};
+struct ExternalBufferInfo {
+    VkBuffer buffer{};
+    VkDeviceMemory memory{};
+    VkDeviceAddress deviceAddress{};
+    void* data{};
+    size_t size{};
+    uint32_t heap{};
+    VkDeviceSize reserved{};
+    bool readOnly{};
+    bool unmapOnDestroy{};
+    bool hostMemory{};
+    bool dmaBuf{};
+    bool externalOwned{};
+};
+hipError_t recordExternalError(hipError_t error);
+hipError_t withExternalRuntime(hipError_t (*fn)(ExternalRuntimeView&, void*), void* arg);
+template <class F> hipError_t withExternalRuntime(F&& fn) {
+    return withExternalRuntime(
+        [](ExternalRuntimeView& view, void* ptr) -> hipError_t {
+            return (*static_cast<std::decay_t<F>*>(ptr))(view);
+        },
+        &fn);
+}
+hipError_t registerExternalBuffer(ExternalRuntimeView& view, const ExternalBufferInfo& info,
+                                  void** outDevPtr);
+hipError_t lookupExternalBuffer(ExternalRuntimeView& view, const void* devPtr,
+                                ExternalBufferInfo& outInfo, bool exactBase = false);
+hipError_t freeExternalBufferLocked(ExternalRuntimeView& view, void* devPtr,
+                                    bool isHostMemory, bool quarantine);
+hipError_t validateExternalStream(ExternalRuntimeView& view, hipStream_t stream);
+void markExternalStream(ExternalRuntimeView& view, hipStream_t stream);
 
 // Only record on queue families with timestampValidBits != 0. Release the
 // event's shared ownership before destroying the runtime device.
