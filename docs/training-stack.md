@@ -338,6 +338,21 @@ losses back to the host. It keeps one detached loss scalar per microbatch
 until then. The timed step includes those reads and reports the same
 per-microbatch average. The CPU parity loop still reads each loss after backward.
 
+For synthetic BF16 pretraining on Aurora, `--master-adamw` keeps FP32
+weights and moments alongside BF16 model parameters. The model computes
+gradients in BF16, including accumulation into tied weights. The benchmark
+computes the global gradient norm in FP32, reads one scalar for clipping,
+then applies the scale in FP32 inside AdamW as it refreshes the BF16 copy.
+Use one microbatch per update. Expect numerical differences from the
+default FP32 model with autocast. This experimental path requires a matching
+torch_aurora extension with libaurora_train.
+
+Use `--fresh-batches` for a distinct seeded batch per update, allocated
+before timing. On synthetic Qwen3 with Transformers 5.27.1 and SDPA,
+`--dense-causal` passes a full-attention mask mapping for unpacked sequences
+and skips automatic segment detection. Causal masking remains active inside
+SDPA. All three flags are benchmark-only and off by default.
+
 For reproducibility checks, compare two runs of the same model on fixed
 tokens before comparing training paths. A one-bit difference in the FP32
 clipping scale can change later BF16 updates. Aurora limits each FP32

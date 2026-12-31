@@ -2559,7 +2559,46 @@ static std::tuple<Tensor, Tensor> fused_residual_rms_norm(Tensor residual, Tenso
     return {outs[0], outs[1]};
 }
 
+// The full-training example owns distinct dense tensors and a single step
+// counter. Keep moments and master weights in FP32 across BF16 model updates.
+static void master_adamw(at::TensorList params, at::TensorList grads, at::TensorList masters,
+                         at::TensorList first, at::TensorList second, int64_t step,
+                         double lr, double wd, double scale) {
+    const auto n = params.size();
+    TORCH_CHECK(n && grads.size() == n && masters.size() == n && first.size() == n &&
+                    second.size() == n && step > 0 && lr >= 0 && wd >= 0,
+                "Invalid master AdamW state");
+    // Validate the entire list before any batch writes parameters.
+    std::vector<AuroraAdamWTensorDesc> items;
+    items.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &p = params[i];
+        auto validate = [&](const Tensor &x, ScalarType dtype) {
+            TORCH_CHECK(x.device().type() == key && x.device() == p.device() &&
+                            x.scalar_type() == dtype && x.is_contiguous() && x.sizes() == p.sizes(),
+                        "Expected matching contiguous Aurora AdamW tensors at index ", i);
+        };
+        validate(p, at::kBFloat16);
+        validate(grads[i], at::kBFloat16);
+        validate(masters[i], at::kFloat);
+        validate(first[i], at::kFloat);
+        validate(second[i], at::kFloat);
+        items.push_back({p.data_ptr(), grads[i].data_ptr(), first[i].data_ptr<float>(),
+                         second[i].data_ptr<float>(), masters[i].data_ptr<float>(), nullptr,
+                         p.numel()});
+    }
+    for (size_t i = 0; i < n; i += AURORA_ADAMW_BATCH_MAX) {
+        int count = int(std::min<size_t>(n - i, AURORA_ADAMW_BATCH_MAX));
+        check(auroraAdamWMultiTensorStep(items.data() + i, count, HIP_R_16BF, HIP_R_16BF,
+                                         float(lr), nullptr, .9f, .95f, 1.e-8f, float(wd),
+                                         float(step), float(scale), stream()));
+    }
+}
+
 TORCH_LIBRARY(torch_aurora, m) {
+    m.def("_master_adamw_(Tensor(a!)[] params, Tensor[] grads, Tensor(b!)[] masters, "
+          "Tensor(c!)[] first, Tensor(d!)[] second, int step, float lr, float wd, float scale) -> ()",
+          master_adamw);
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
     m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor",
