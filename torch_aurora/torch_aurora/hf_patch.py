@@ -65,6 +65,20 @@ _CAUSAL_LM_CLASSES: frozenset[str] = frozenset(
         "MistralForCausalLM",
     }
 )
+_GDN_BLOCK_CLASSES: frozenset[str] = frozenset(
+    {
+        "Qwen3_5GatedDeltaNet",
+        "Qwen3NextGatedDeltaNet",
+        "GatedDeltaNet",
+    }
+)
+_GDN_NORM_CLASSES: frozenset[str] = frozenset(
+    {
+        "Qwen3_5RMSNormGated",
+        "Qwen3NextRMSNormGated",
+        "GatedRMSNorm",
+    }
+)
 
 _FP_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _PATCH_RECORD_ATTR = "_torch_aurora_hf_patch_record"
@@ -91,6 +105,7 @@ class _ModelPatchRecord:
     fp8_grad_flags: dict[str, bool] = field(default_factory=dict)
     ane_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
     ane_grad_flags: dict[str, bool] = field(default_factory=dict)
+    gdn_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
 
 
@@ -183,6 +198,84 @@ def _patch_rms_norm_module(mod: nn.Module) -> tuple[nn.Module, bool, Any]:
         return orig_bound(hidden_states)
 
     mod.forward = types.MethodType(_aurora_rms_norm_forward, mod)
+    return (mod, had_instance_fwd, orig_fwd)
+
+
+_MISSING = object()
+
+
+def _is_supported_gdn_norm(norm_mod: nn.Module) -> bool:
+    if not (
+        hasattr(norm_mod, "weight")
+        and (hasattr(norm_mod, "eps") or hasattr(norm_mod, "variance_epsilon"))
+    ):
+        return False
+    if getattr(norm_mod, "bias", None) is not None:
+        return False
+    if getattr(norm_mod, "norm_before_gate", True) is False:
+        return False
+    act = getattr(norm_mod, "activation", None)
+    if act is not None:
+        if isinstance(act, str):
+            if act.lower() not in ("silu", "swish"):
+                return False
+        elif not _is_silu_activation(act):
+            return False
+    return True
+
+
+def _patch_gdn_norm_module(
+    mod: nn.Module, gdn_gated_rmsnorm_fn: Any
+) -> tuple[nn.Module, bool, Any]:
+    had_instance_fwd = "forward" in mod.__dict__
+    orig_fwd = mod.__dict__.get("forward") if had_instance_fwd else None
+    orig_unbound = (
+        orig_fwd.__func__
+        if (had_instance_fwd and isinstance(orig_fwd, types.MethodType) and orig_fwd.__self__ is mod)
+        else (None if had_instance_fwd else type(mod).forward)
+    )
+
+    def _call_orig(self: nn.Module, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if orig_unbound is not None:
+            return orig_unbound(self, *args, **kwargs)
+        return orig_fwd(*args, **kwargs)
+
+    def _aurora_gdn_gated_rmsnorm_forward(
+        self: nn.Module,
+        hidden_states: torch.Tensor,
+        gate: Any = _MISSING,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if gate is _MISSING:
+            return _call_orig(self, hidden_states, *args, **kwargs)
+        w = getattr(self, "weight", None)
+        if (
+            not args
+            and not kwargs
+            and isinstance(gate, torch.Tensor)
+            and w is not None
+            and hidden_states.device.type == "aurora"
+            and gate.device.type == "aurora"
+            and w.device.type == "aurora"
+            and hidden_states.dtype in _FP_DTYPES
+            and gate.dtype == hidden_states.dtype
+            and hidden_states.shape == gate.shape
+            and hidden_states.numel() > 0
+            and hidden_states.dim() >= 1
+            and w.dim() == 1
+            and w.shape[0] == hidden_states.shape[-1]
+            and not (
+                torch.is_grad_enabled()
+                and (hidden_states.requires_grad or gate.requires_grad or w.requires_grad)
+            )
+        ):
+            eps = float(getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6)))
+            w_f32 = w if w.dtype == torch.float32 else w.float()
+            return gdn_gated_rmsnorm_fn(hidden_states, gate, w_f32, eps=eps)
+        return _call_orig(self, hidden_states, gate, *args, **kwargs)
+
+    mod.forward = types.MethodType(_aurora_gdn_gated_rmsnorm_forward, mod)
     return (mod, had_instance_fwd, orig_fwd)
 
 
@@ -584,6 +677,8 @@ def patch_hf(
     ane_mode: str = "inference",
     ane_lora_r: int = 16,
     ane_lora_alpha: float = 32.0,
+    ane_shared_surfaces: bool = True,
+    gdn: bool = False,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
@@ -697,6 +792,7 @@ def patch_hf(
             lora_r=ane_lora_r,
             lora_alpha=ane_lora_alpha,
             skip_modules=skip_modules,
+            shared_surfaces=ane_shared_surfaces,
         )
 
     # 1. Fused RMSNorm
@@ -708,6 +804,35 @@ def patch_hf(
                 and hasattr(sub, "variance_epsilon")
             ):
                 record.rms_norm_restores.append(_patch_rms_norm_module(sub))
+
+    # 1b. Optional Gated DeltaNet gated RMSNorm (inference-only fast path)
+    gdn_gated_rmsnorm_fn = _get_torch_aurora_op("gdn_gated_rmsnorm") if gdn else None
+    if gdn and gdn_gated_rmsnorm_fn is not None:
+        patched_gdn_ids: set[int] = set()
+        for sub in causal_lm.modules():
+            cls_name = type(sub).__name__
+            norm_candidates: list[nn.Module] = []
+            if cls_name in _GDN_NORM_CLASSES:
+                norm_candidates.append(sub)
+            elif cls_name in _GDN_BLOCK_CLASSES or (
+                hasattr(sub, "conv1d") and hasattr(sub, "out_proj") and hasattr(sub, "norm")
+            ):
+                norm_mod = getattr(sub, "norm", None)
+                if (
+                    isinstance(norm_mod, nn.Module)
+                    and type(norm_mod).__name__ not in _RMS_NORM_CLASSES
+                    and type(norm_mod) is not nn.RMSNorm
+                    and type(norm_mod) is not nn.LayerNorm
+                ):
+                    norm_candidates.append(norm_mod)
+            for norm_mod in norm_candidates:
+                if id(norm_mod) in patched_gdn_ids:
+                    continue
+                if _is_supported_gdn_norm(norm_mod):
+                    patched_gdn_ids.add(id(norm_mod))
+                    record.gdn_restores.append(
+                        _patch_gdn_norm_module(norm_mod, gdn_gated_rmsnorm_fn)
+                    )
 
     # 2. Fused SwiGLU MLP
     fused_swiglu_fn = _get_torch_aurora_op("fused_swiglu") if swiglu else None
@@ -761,6 +886,8 @@ def patch_hf(
         summary["fp8"] = len(record.fp8_restores)
     if ane:
         summary["ane"] = len(record.ane_restores)
+    if gdn:
+        summary["gdn_norms"] = len(record.gdn_restores)
     if record.moe_blocks:
         summary["moe"] = record.moe_blocks
     record.summary = summary
@@ -789,6 +916,9 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         }
 
     for mod, had_fwd, orig_fwd in record.rms_norm_restores:
+        _restore_forward(mod, had_fwd, orig_fwd)
+
+    for mod, had_fwd, orig_fwd in record.gdn_restores:
         _restore_forward(mod, had_fwd, orig_fwd)
 
     for mod, had_fwd, orig_fwd in record.swiglu_restores:
@@ -850,6 +980,8 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         restored_summary["fp8"] = fp8_restored
     if "ane" in record.summary:
         restored_summary["ane"] = ane_restored
+    if "gdn_norms" in record.summary:
+        restored_summary["gdn_norms"] = len(record.gdn_restores)
     if record.moe_blocks:
         restored_summary["moe"] = record.moe_blocks
     delattr(causal_lm, _PATCH_RECORD_ATTR)

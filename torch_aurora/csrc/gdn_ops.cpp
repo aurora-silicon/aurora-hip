@@ -3,6 +3,7 @@
 // Follows jit_launch.cpp's pattern: unpack tensors via THPVariable_Unpack and
 // allocate outputs via Python torch.empty so _C needs no libtorch_python linkage.
 #include <ATen/ATen.h>
+#include <cstdint>
 #include <hip/hip_runtime.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -16,6 +17,7 @@
 #include <aurora/gdn.h>
 #endif
 #ifdef AURORA_HAS_QUANT
+#include <aurora/nvfp4.h>
 #include <aurora/quant_nax.h>
 #endif
 
@@ -35,6 +37,7 @@ struct TensorRuntime {
     py::object dtype_f32;
     py::object dtype_bf16;
     py::object dtype_i8;
+    py::object dtype_u8;
     py::object dtype_u16;
     py::object dtype_u32;
     py::object aurora_device;
@@ -56,8 +59,12 @@ TensorRuntime &get_rt() {
         fresh->dtype_f32 = torch.attr("float32");
         fresh->dtype_bf16 = torch.attr("bfloat16");
         fresh->dtype_i8 = torch.attr("int8");
-        fresh->dtype_u16 = py::hasattr(torch, "uint16") ? torch.attr("uint16") : torch.attr("int16");
-        fresh->dtype_u32 = py::hasattr(torch, "uint32") ? torch.attr("uint32") : torch.attr("int32");
+        fresh->dtype_u8 = torch.attr("uint8");
+        // Allocate int16/int32 so returned bit-packed tensors work with all
+        // torch_aurora PrivateUse1 ATen ops (e.g. torch.stack, copy_); inputs
+        // still accept both signed and unsigned 16/32-bit integer dtypes.
+        fresh->dtype_u16 = torch.attr("int16");
+        fresh->dtype_u32 = torch.attr("int32");
         fresh->aurora_device = torch.attr("device")("aurora");
         rt = fresh.release();
     }
@@ -667,6 +674,171 @@ py::object moe_affine_grouped_gemm_op(const py::object &a_obj, const py::object 
     return c_obj;
 }
 
+void check_u8(const at::Tensor &t, const char *name) {
+    check_aurora(t, name);
+    TORCH_CHECK(t.scalar_type() == at::kByte, name, " must be uint8");
+    if (t.numel() > 0) {
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(t.data_ptr()) & 3u) == 0u, name,
+                    " must be 4-byte aligned");
+    }
+}
+
+py::tuple nvfp4_quantize_op(const py::object &src_obj, py::object packed_obj,
+                            py::object scales_obj) {
+    const auto &src = unpack_tensor(src_obj, "src");
+    check_aurora_fp(src, "src");
+    TORCH_CHECK(src.dim() == 2, "src must be 2D [rows, cols]");
+    const int64_t rows = src.size(0);
+    const int64_t cols = src.size(1);
+    TORCH_CHECK(cols > 0 && cols % 16 == 0, "src cols (", cols,
+                ") must be positive and divisible by 16");
+    auto &rt = get_rt();
+    if (packed_obj.is_none())
+        packed_obj = alloc_aurora(py::make_tuple(rows, cols / 8), rt.dtype_u32);
+    if (scales_obj.is_none())
+        scales_obj = alloc_aurora(py::make_tuple(rows, cols / 16), rt.dtype_u8);
+    const auto &packed = unpack_tensor(packed_obj, "packed");
+    const auto &scales = unpack_tensor(scales_obj, "scales");
+    check_packed_u32(packed, "packed");
+    check_u8(scales, "scales");
+    TORCH_CHECK(packed.sizes().equals({rows, cols / 8}) &&
+                    scales.sizes().equals({rows, cols / 16}),
+                "nvfp4_quantize output shape mismatch");
+    check(auroraNvfp4Quantize(src.data_ptr(), static_cast<uint32_t *>(packed.data_ptr()),
+                              scales.data_ptr<uint8_t>(), to_hip_dtype(src.scalar_type()), rows,
+                              cols, stream()));
+    return py::make_tuple(packed_obj, scales_obj);
+}
+
+py::object nvfp4_dequantize_op(const py::object &packed_obj, const py::object &scales_obj,
+                               py::object dtype_obj, py::object out_obj) {
+    const auto &packed = unpack_tensor(packed_obj, "packed");
+    const auto &scales = unpack_tensor(scales_obj, "scales");
+    check_packed_u32(packed, "packed");
+    check_u8(scales, "scales");
+    TORCH_CHECK(packed.dim() == 2 && scales.dim() == 2, "packed and scales must be 2D");
+    const int64_t rows = packed.size(0);
+    const int64_t packed_cols = packed.size(1);
+    TORCH_CHECK(packed_cols > 0 && packed_cols % 2 == 0,
+                "packed cols (", packed_cols, ") must be positive and divisible by 2");
+    TORCH_CHECK(packed_cols <= INT32_MAX / 8,
+                "packed cols (", packed_cols, ") exceeds maximum supported size");
+    const int64_t cols = packed_cols * 8;
+    TORCH_CHECK(scales.sizes().equals({rows, cols / 16}),
+                "scales must have shape [rows, cols // 16]");
+    if (out_obj.is_none()) {
+        if (dtype_obj.is_none())
+            dtype_obj = get_rt().dtype_f32;
+        out_obj = alloc_aurora(py::make_tuple(rows, cols), dtype_obj);
+    }
+    const auto &out = unpack_tensor(out_obj, "out");
+    check_aurora_fp(out, "out");
+    TORCH_CHECK(out.sizes().equals({rows, cols}), "out shape mismatch");
+    check(auroraNvfp4Dequantize(static_cast<const uint32_t *>(packed.data_ptr()),
+                                scales.data_ptr<uint8_t>(), out.data_ptr(),
+                                to_hip_dtype(out.scalar_type()), rows, cols, stream()));
+    return out_obj;
+}
+
+py::object linear_nvfp4_op(const py::object &x_obj, const py::object &w_packed_obj,
+                           const py::object &w_scales_obj, const py::object &bias_obj,
+                           py::object out_obj) {
+    const auto &x = unpack_tensor(x_obj, "x");
+    const auto &wp = unpack_tensor(w_packed_obj, "w_packed");
+    const auto &ws = unpack_tensor(w_scales_obj, "w_scales");
+    check_aurora_fp(x, "x");
+    check_packed_u32(wp, "w_packed");
+    check_u8(ws, "w_scales");
+    TORCH_CHECK(x.dim() == 2 && wp.dim() == 2 && ws.dim() == 2,
+                "x, w_packed, and w_scales must be 2D");
+    const int64_t m = x.size(0);
+    const int64_t k = x.size(1);
+    const int64_t n = wp.size(0);
+    TORCH_CHECK(k > 0 && k % 16 == 0, "x K dim (", k, ") must be positive and divisible by 16");
+    const int64_t packed_cols = wp.size(1);
+    TORCH_CHECK(packed_cols > 0 && packed_cols % 2 == 0,
+                "w_packed cols (", packed_cols, ") must be positive and divisible by 2");
+    TORCH_CHECK(packed_cols <= INT32_MAX / 8,
+                "w_packed cols (", packed_cols, ") exceeds maximum supported size");
+    TORCH_CHECK(packed_cols == k / 8 && ws.sizes().equals({n, k / 16}),
+                "linear_nvfp4 weight shape mismatch");
+    const void *bias_ptr = nullptr;
+    if (!bias_obj.is_none()) {
+        const auto &b = unpack_tensor(bias_obj, "bias");
+        check_aurora_fp(b, "bias");
+        TORCH_CHECK(b.scalar_type() == x.scalar_type() && b.dim() == 1 && b.size(0) == n,
+                    "bias shape or dtype mismatch");
+        bias_ptr = b.data_ptr();
+    }
+    if (out_obj.is_none())
+        out_obj = alloc_aurora(py::make_tuple(m, n), py_dtype_for(x.scalar_type()));
+    const auto &out = unpack_tensor(out_obj, "out");
+    check_aurora_fp(out, "out");
+    TORCH_CHECK(out.scalar_type() == x.scalar_type() && out.sizes().equals({m, n}),
+                "out shape or dtype mismatch");
+    check(auroraLinearNvfp4Forward(x.data_ptr(), static_cast<const uint32_t *>(wp.data_ptr()),
+                                   ws.data_ptr<uint8_t>(), bias_ptr, out.data_ptr(),
+                                   to_hip_dtype(x.scalar_type()), m, n, k, stream()));
+    return out_obj;
+}
+
+py::tuple nvfp4_wht_quantize_op(const py::object &src_obj, py::object packed_obj,
+                                py::object scales_obj) {
+    const auto &src = unpack_tensor(src_obj, "src");
+    check_aurora_fp(src, "src");
+    TORCH_CHECK(src.dim() == 2, "src must be 2D [rows, cols]");
+    const int64_t rows = src.size(0);
+    const int64_t cols = src.size(1);
+    TORCH_CHECK(cols > 0 && cols % 256 == 0, "src cols (", cols,
+                ") must be positive and divisible by 256");
+    auto &rt = get_rt();
+    if (packed_obj.is_none())
+        packed_obj = alloc_aurora(py::make_tuple(rows, cols / 8), rt.dtype_u32);
+    if (scales_obj.is_none())
+        scales_obj = alloc_aurora(py::make_tuple(rows, cols / 16), rt.dtype_u8);
+    const auto &packed = unpack_tensor(packed_obj, "packed");
+    const auto &scales = unpack_tensor(scales_obj, "scales");
+    check_packed_u32(packed, "packed");
+    check_u8(scales, "scales");
+    TORCH_CHECK(packed.sizes().equals({rows, cols / 8}) &&
+                    scales.sizes().equals({rows, cols / 16}),
+                "nvfp4_wht_quantize output shape mismatch");
+    check(auroraNvfp4WhtQuantize(src.data_ptr(), static_cast<uint32_t *>(packed.data_ptr()),
+                                 scales.data_ptr<uint8_t>(), to_hip_dtype(src.scalar_type()), rows,
+                                 cols, stream()));
+    return py::make_tuple(packed_obj, scales_obj);
+}
+
+py::object nvfp4_wht_dequantize_op(const py::object &packed_obj, const py::object &scales_obj,
+                                   py::object dtype_obj, py::object out_obj) {
+    const auto &packed = unpack_tensor(packed_obj, "packed");
+    const auto &scales = unpack_tensor(scales_obj, "scales");
+    check_packed_u32(packed, "packed");
+    check_u8(scales, "scales");
+    TORCH_CHECK(packed.dim() == 2 && scales.dim() == 2, "packed and scales must be 2D");
+    const int64_t rows = packed.size(0);
+    const int64_t packed_cols = packed.size(1);
+    TORCH_CHECK(packed_cols > 0 && packed_cols % 32 == 0,
+                "packed cols (", packed_cols, ") must be positive and divisible by 32");
+    TORCH_CHECK(packed_cols <= INT32_MAX / 8,
+                "packed cols (", packed_cols, ") exceeds maximum supported size");
+    const int64_t cols = packed_cols * 8;
+    TORCH_CHECK(scales.sizes().equals({rows, cols / 16}),
+                "scales must have shape [rows, cols // 16]");
+    if (out_obj.is_none()) {
+        if (dtype_obj.is_none())
+            dtype_obj = get_rt().dtype_f32;
+        out_obj = alloc_aurora(py::make_tuple(rows, cols), dtype_obj);
+    }
+    const auto &out = unpack_tensor(out_obj, "out");
+    check_aurora_fp(out, "out");
+    TORCH_CHECK(out.sizes().equals({rows, cols}), "out shape mismatch");
+    check(auroraNvfp4WhtDequantize(static_cast<const uint32_t *>(packed.data_ptr()),
+                                   scales.data_ptr<uint8_t>(), out.data_ptr(),
+                                   to_hip_dtype(out.scalar_type()), rows, cols, stream()));
+    return out_obj;
+}
+
 #endif // AURORA_HAS_QUANT
 
 } // namespace
@@ -721,6 +893,16 @@ void register_gdn_module(py::module_ &m) {
     m.def("moe_affine_grouped_gemm", &moe_affine_grouped_gemm_op, py::arg("a"), py::arg("w_packed"),
           py::arg("w_scales"), py::arg("w_biases"), py::arg("expert_offsets"), py::arg("bits") = 4,
           py::arg("group_size") = 64, py::arg("c") = py::none());
+    m.def("nvfp4_quantize", &nvfp4_quantize_op, py::arg("src"), py::arg("packed") = py::none(),
+          py::arg("scales") = py::none());
+    m.def("nvfp4_dequantize", &nvfp4_dequantize_op, py::arg("packed"), py::arg("scales"),
+          py::arg("dtype") = py::none(), py::arg("out") = py::none());
+    m.def("linear_nvfp4", &linear_nvfp4_op, py::arg("x"), py::arg("w_packed"), py::arg("w_scales"),
+          py::arg("bias") = py::none(), py::arg("out") = py::none());
+    m.def("nvfp4_wht_quantize", &nvfp4_wht_quantize_op, py::arg("src"),
+          py::arg("packed") = py::none(), py::arg("scales") = py::none());
+    m.def("nvfp4_wht_dequantize", &nvfp4_wht_dequantize_op, py::arg("packed"), py::arg("scales"),
+          py::arg("dtype") = py::none(), py::arg("out") = py::none());
 #endif
 }
 

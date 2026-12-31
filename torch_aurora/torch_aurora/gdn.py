@@ -286,3 +286,62 @@ def moe_affine_grouped_gemm(
         int(group_size),
         c,
     )
+
+
+def nvfp4_quantize(
+    src: torch.Tensor,
+    packed: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor into NVFP4 block-16 (E2M1 packed words + E4M3FN scales)."""
+    return _require_op("nvfp4_quantize")(src.contiguous(), packed, scales)
+
+
+def nvfp4_dequantize(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dequantize NVFP4 block-16 packed words + E4M3FN scales into ``dtype``."""
+    return _require_op("nvfp4_dequantize")(
+        packed.contiguous(), scales.contiguous(), dtype, out
+    )
+
+
+def linear_nvfp4(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """NVFP4 block-16 quantized linear projection ``X @ dequant_nvfp4(W)^T (+ bias)``."""
+    return _require_op("linear_nvfp4")(
+        x.contiguous(),
+        w_packed.contiguous(),
+        w_scales.contiguous(),
+        bias.contiguous() if bias is not None else None,
+        out,
+    )
+
+
+def nvfp4_wht_quantize(
+    src: torch.Tensor,
+    packed: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply 256-point orthonormal WHT followed by NVFP4 block-16 quantization."""
+    return _require_op("nvfp4_wht_quantize")(src.contiguous(), packed, scales)
+
+
+def nvfp4_wht_dequantize(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dequantize NVFP4 block-16 and apply inverse 256-point orthonormal WHT."""
+    return _require_op("nvfp4_wht_dequantize")(
+        packed.contiguous(), scales.contiguous(), dtype, out
+    )
