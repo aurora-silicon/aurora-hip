@@ -373,8 +373,12 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
    generation or RL logprob scoring), full logits are returned normally.
    With 2-D CPU int64 labels, the patch skips the common ignored prompt
    prefix, keeping the last prompt state and allowing up to 63 extra rows
-   for full projection tiles. Device labels stay on the device and take
-   the full shifted path. Explicit `shift_labels` bypasses trimming.
+   for full projection tiles. Device labels stay on the device. For a
+   frozen head with int64 device labels, sequence length at least 256
+   and both sequence length and width divisible by 64, the patch keeps
+   the last hidden row of each sequence with an ignored target. This
+   preserves full projection tiles without counting a cross-sequence
+   prediction. Explicit `shift_labels` bypasses both adjustments.
 5. **PEFT LoRA.** Call `patch_hf` after `get_peft_model` to route eligible
    stock linear layers through `torch.ops.aurora.lora_linear`. The
    `peft_lora` count reports installed wrappers. Each call rechecks the
