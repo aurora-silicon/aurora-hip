@@ -275,7 +275,7 @@ def test_grouped_scores_and_prompt_gradients(grpo, arch, completion):
         lambda _, args: shapes.append(tuple(args[0].shape))
     )
     got = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32", 3)
-    assert shapes == [(2, 3)] + ([(6, completion - 1)] if completion > 1 else [])
+    assert shapes == [(2, 3)] + ([(6, completion)] if completion > 1 else [])
     torch.testing.assert_close(got, expected, atol=2e-6, rtol=1e-5)
     params = tuple(model.parameters())
     for actual, ref in zip(torch.autograd.grad(got, params, weights),
@@ -303,3 +303,58 @@ def test_grouped_scoring_rejects_dynamic_positions_and_sft(grpo):
         grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
     with pytest.raises(ValueError, match="--task grpo"):
         grpo.main(["--task", "sft", "--share-prompt-scores"])
+
+
+def test_fp32_scores_preserve_unclipped_ratio(grpo):
+    class Head(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.logits = nn.Parameter(torch.zeros(1, 2, 4096, dtype=torch.bfloat16))
+
+        def forward(self, input_ids, **kwargs):
+            return SimpleNamespace(logits=self.logits)
+
+    head = Head()
+    ids = torch.zeros(1, 2, dtype=torch.long)
+    rt = grpo.DeviceRuntime("cpu")
+
+    def score(precise):
+        return grpo.compute_per_token_logps(head, ids, 1, rt, "fp32", fp32_logps=precise)
+
+    old = score(True).detach()
+    rounded_old = score(False).detach()
+    with torch.no_grad():
+        head.logits[0, 0, 0] = 0.18
+    current = score(True)
+    # Rounding the two scores independently moves this ratio past 1.2.
+    assert (score(False) - rounded_old).exp().item() > 1.2
+    assert 1.19 < (current - old).exp().item() < 1.2
+    loss, _ = grpo.grpo_surrogate_loss(current, old, old, torch.ones_like(old), 0.2, 0.0)
+    loss.backward()
+    assert head.logits.grad[0, 0, 0] < -1
+
+
+def test_suffix_attention_uses_only_its_own_mask(grpo):
+    torch.manual_seed(116)
+    q = torch.randn(2, 4, 3, 64, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(2, 4, 8, 64, dtype=q.dtype, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    pos = torch.arange(8)
+    mask = (pos[5:, None] >= pos[None, :])[None, None]
+    other = mask.clone()
+    other[..., 0] = False
+    expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    ordinary = F.scaled_dot_product_attention(q, k, v, attn_mask=other)
+    mode = grpo._SuffixAttention(5, mask)
+    with mode:
+        actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        sliced = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[..., :8])
+        unchanged = F.scaled_dot_product_attention(q, k, v, attn_mask=other)
+    assert mode.calls == 2
+    torch.testing.assert_close(sliced, expected)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(unchanged, ordinary, rtol=0, atol=0)
+    grad = torch.randn_like(actual)
+    for got, ref in zip(torch.autograd.grad(actual, (q, k, v), grad),
+                        torch.autograd.grad(expected, (q, k, v), grad), strict=True):
+        torch.testing.assert_close(got, ref)

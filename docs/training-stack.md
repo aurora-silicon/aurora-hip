@@ -580,12 +580,22 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     once per group in the reference pass and again in each policy epoch.
     The policy builds a fresh differentiable KV cache so every completion
     contributes to the prompt gradient. The last prompt logit predicts
-    the first token, then each branch consumes all but its last token.
-    For four 16-token completions of a 256-token prompt this scores 316
-    positions per pass instead of 1,088. Short prompts may not offset the
-    extra model call. Use Llama or Qwen3 with fixed position scaling,
+    the first token. Each branch processes its own completion and drops
+    the unused last prediction. For four 16-token completions of a 256-token
+    prompt this sends 320 positions through the MLPs instead of 1,088.
+    Aurora pads suffix queries on the left to keep causal FlashAttention
+    and its reduction order. This repeats some attention work. Short prompts
+    may not offset the extra call. Use full-attention Llama or Qwen3 with
+    fixed position scaling, SDPA, head dimension 64, 128 or 256 on Aurora,
     at least two completions, a cache supporting batch repetition, and
-    gradient checkpointing off. BF16 rounding can change later rollouts.
+    gradient checkpointing off. This option implies `--fp32-logps`.
+  - Use `--fp32-logps` alone for a full-sequence scoring control. Both
+    options convert completion logits to FP32 before cross-entropy. Near
+    a log-probability of −10, BF16 rounds in increments of 0.0625. This
+    can move a ratio across the 1.2 clipping threshold, changing which
+    tokens contribute policy gradients. FP32 scores cost extra workspace
+    proportional to completion length and vocabulary size. Differences
+    in BF16 model arithmetic can still change later rollouts.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused

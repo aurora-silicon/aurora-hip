@@ -954,6 +954,7 @@ def compute_per_token_logps(
     runtime: DeviceRuntime,
     dtype_name: str,
     score_group_size: int = 1,
+    fp32_logps: bool = False,
 ) -> torch.Tensor:
     """Compute per-token log-probabilities for completion tokens.
 
@@ -975,6 +976,11 @@ def compute_per_token_logps(
             pred_logits = out.logits[:, -(comp_len + 1) : -1, :].contiguous()
     targets = full_ids[:, prompt_len:].contiguous()
     vocab = pred_logits.shape[-1]
+    # Near log p = -10, rounding to BF16 quantizes log ratios in steps
+    # of 0.0625. A single step can flip PPO clipping at log(1.2).
+    # Preserve the loss precision before taking the policy difference.
+    if fp32_logps or score_group_size > 1:
+        pred_logits = pred_logits.float()
     nll = F.cross_entropy(
         pred_logits.reshape(-1, vocab),
         targets.reshape(-1),
@@ -991,6 +997,48 @@ def _rollout_cache(output: Any) -> tuple[str, Any]:
     if state is None:
         raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
     return "past_key_values", state
+
+
+class _SuffixAttention(torch.overrides.TorchFunctionMode):
+    """Keep the grouped suffix on Aurora's causal FlashAttention path.
+
+    Aurora's causal SDPA aligns Q and K at the upper left. Empty query
+    rows align the suffix with its absolute positions, preserving the
+    original dot-product reduction without repeating any prompt MLPs.
+    This mode is scoped to the unpadded, full-attention GRPO suffix.
+    """
+
+    def __init__(self, prompt_len: int, mask: torch.Tensor):
+        super().__init__()
+        self.prompt_len = prompt_len
+        self.mask = mask
+        self.calls = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is F.scaled_dot_product_attention and len(args) == 3:
+            q, k, v = args
+            mask = kwargs.get("attn_mask")
+            # Transformers 4.x takes a full-length slice of the mask. Only
+            # accept views of our own storage with identical element mapping.
+            same_mask = mask is self.mask or (
+                isinstance(mask, torch.Tensor) and mask.device == self.mask.device
+                and mask.dtype == self.mask.dtype and mask.shape == self.mask.shape
+                and mask.stride() == self.mask.stride() and mask.data_ptr() == self.mask.data_ptr()
+            )
+            if (
+                same_mask
+                and q.shape[-2] == self.mask.shape[-2] and k.shape[-2] == self.mask.shape[-1]
+                and not kwargs.get("dropout_p", 0)
+                and q.shape[-1] in (64, 128, 256)
+                and q.dtype in (torch.float16, torch.bfloat16)
+            ):
+                self.calls += 1
+                padding = q.new_zeros((*q.shape[:-2], self.prompt_len, q.size(-1)))
+                padded = torch.cat((padding, q), dim=-2)
+                out = func(padded, k, v, **dict(kwargs, attn_mask=None, is_causal=True))
+                return out[..., self.prompt_len:, :]
+        return func(*args, **kwargs)
 
 
 def _grouped_logits(
@@ -1011,10 +1059,24 @@ def _grouped_logits(
     if not callable(repeat):
         raise ValueError("Grouped scoring requires a cache with batch_repeat_interleave")
     repeat(group_size)
-    # Each branch has its own causal history. The final token is a target
-    # only. Let Transformers build the offset causal mask for the suffix.
-    tail = model(input_ids=full_ids[:, prompt_len:-1].contiguous(), use_cache=True, **{key: cache})
-    return torch.cat((first, tail.logits), dim=1)
+    # Process the complete tail to keep the normal projection tile shape.
+    # The last output has no target and is discarded.
+    tail_ids = full_ids[:, prompt_len:].contiguous()
+    mode = nullcontext()
+    options = {}
+    if full_ids.device.type == "aurora":
+        # Use a unique mask so the mode can only replace this exact causal
+        # pattern. Other masks stay on SDPA.
+        pos = torch.arange(full_ids.shape[1], device=full_ids.device)
+        mask = (pos[prompt_len:, None] >= pos[None, :])[None, None]
+        mode = _SuffixAttention(prompt_len, mask)
+        options = {"attention_mask": mask}
+    with mode:
+        tail = model(input_ids=tail_ids, use_cache=True, **{key: cache}, **options)
+    if isinstance(mode, _SuffixAttention) and first.dtype in (torch.bfloat16, torch.float16):
+        if mode.calls != model.config.num_hidden_layers:
+            raise ValueError("Grouped scoring needs causal SDPA in every layer on Aurora")
+    return torch.cat((first, tail.logits[:, :-1]), dim=1)
 
 
 @contextmanager
@@ -1143,16 +1205,20 @@ def compute_reference_logps(
     runtime: DeviceRuntime,
     dtype_name: str,
     score_group_size: int = 1,
+    fp32_logps: bool = False,
 ) -> torch.Tensor:
     with torch.no_grad():
+        def score(policy):
+            return compute_per_token_logps(
+                policy, full_ids, prompt_len, runtime, dtype_name, score_group_size, fp32_logps
+            )
+
         if ref_model is not None:
-            return compute_per_token_logps(ref_model, full_ids, prompt_len, runtime, dtype_name, score_group_size)
-        # PEFT LoRA: temporarily disable adapter to evaluate frozen base model (0 extra VRAM).
+            return score(ref_model)
+        # PEFT LoRA: evaluate the frozen base without copying its weights.
         disable_ctx = getattr(model, "disable_adapter", None)
-        if callable(disable_ctx):
-            with disable_ctx():
-                return compute_per_token_logps(model, full_ids, prompt_len, runtime, dtype_name, score_group_size)
-        return compute_per_token_logps(model, full_ids, prompt_len, runtime, dtype_name, score_group_size)
+        with disable_ctx() if callable(disable_ctx) else nullcontext():
+            return score(model)
 
 
 def grpo_surrogate_loss(
@@ -1187,6 +1253,10 @@ def _prepare_grpo_policy(
         config = getattr(model, "config", None)
         if getattr(config, "model_type", None) not in ("llama", "qwen3"):
             raise ValueError("--share-prompt-scores supports Llama and Qwen3")
+        if getattr(config, "use_sliding_window", False) or "sliding_attention" in (
+            getattr(config, "layer_types", None) or ()
+        ):
+            raise ValueError("--share-prompt-scores requires full causal attention")
         # Sequence-dependent RoPE can rotate the same prompt differently
         # when scored alone and when followed by the complete suffix.
         rope = getattr(config, "rope_parameters", None)
@@ -1228,6 +1298,7 @@ def run_grpo_parity(
     cpu_ref = None if args.mode == "lora" else copy.deepcopy(cpu_model).eval()
     tgt_ref, patch_summary = _prepare_grpo_policy(target_model, runtime, args)
     score_group = args.group_size if args.share_prompt_scores else 1
+    fp32_logps = args.share_prompt_scores or args.fp32_logps
 
     cpu_params = [(n, p) for n, p in cpu_model.named_parameters() if p.requires_grad]
     tgt_params = [(n, p) for n, p in target_model.named_parameters() if p.requires_grad]
@@ -1300,19 +1371,19 @@ def run_grpo_parity(
 
         with torch.no_grad():
             old_logps_cpu = compute_per_token_logps(
-                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
+                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
             )
             # Keep an independent old-policy pass on the CPU oracle.
             old_logps_tgt = None
             if not args.rollout_cache:
                 old_logps_tgt = compute_per_token_logps(
-                    target_model, full_tgt, args.prompt_len, runtime, args.dtype
+                    target_model, full_tgt, args.prompt_len, runtime, args.dtype, fp32_logps=fp32_logps
                 )
         ref_logps_cpu = compute_reference_logps(
-            cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype
+            cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
         )
         ref_logps_tgt = compute_reference_logps(
-            target_model, tgt_ref, full_tgt, args.prompt_len, runtime, args.dtype, score_group
+            target_model, tgt_ref, full_tgt, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
         )
 
         for epoch in range(args.grpo_epochs):
@@ -1320,7 +1391,7 @@ def run_grpo_parity(
             tgt_opt.zero_grad(set_to_none=True)
 
             logps_c = compute_per_token_logps(
-                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
+                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
             )
             loss_c, kl_c = grpo_surrogate_loss(
                 logps_c, old_logps_cpu, ref_logps_cpu, adv_cpu, args.clip_eps, args.kl_beta
@@ -1328,7 +1399,7 @@ def run_grpo_parity(
             loss_c.backward()
 
             logps_t = compute_per_token_logps(
-                target_model, full_tgt, args.prompt_len, runtime, args.dtype, score_group
+                target_model, full_tgt, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
             )
             if old_logps_tgt is None:
                 old_logps_tgt = logps_t.detach()
@@ -1433,6 +1504,7 @@ def run_grpo_train(
 ) -> dict[str, Any]:
     ref_model, patch_summary = _prepare_grpo_policy(model, runtime, args)
     score_group = args.group_size if args.share_prompt_scores else 1
+    fp32_logps = args.share_prompt_scores or args.fp32_logps
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(trainable, args.optimizer, args.lr, args.weight_decay, runtime.device_name)
 
@@ -1481,9 +1553,11 @@ def run_grpo_train(
         old_logps = None
         if not args.rollout_cache:
             with torch.no_grad():
-                old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+                old_logps = compute_per_token_logps(
+                    model, full_ids, args.prompt_len, runtime, args.dtype, fp32_logps=fp32_logps
+                )
         ref_logps = compute_reference_logps(
-            model, ref_model, full_ids, args.prompt_len, runtime, args.dtype, score_group
+            model, ref_model, full_ids, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
         )
 
         last_loss = 0.0
@@ -1491,7 +1565,7 @@ def run_grpo_train(
         for epoch in range(args.grpo_epochs):
             optimizer.zero_grad(set_to_none=True)
             logps = compute_per_token_logps(
-                model, full_ids, args.prompt_len, runtime, args.dtype, score_group
+                model, full_ids, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
             )
             # Cached rollouts require dropout off. Before the first update
             # these are also the old policy's scores. Freeze them once so
@@ -1539,6 +1613,7 @@ def run_grpo_train(
     return {
         "task": "grpo",
         "share_prompt_scores": args.share_prompt_scores,
+        "fp32_logps": fp32_logps,
         "patch_hf": patch_summary,
         "mean_step_ms": mean_ms,
         "history": history,
@@ -1607,6 +1682,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Reuse the KV cache within each GRPO rollout. Use with dropout disabled.",
     )
     parser.add_argument(
+        "--fp32-logps", action="store_true",
+        help="Compute GRPO token log-probabilities in FP32 before PPO clipping. Implied by --share-prompt-scores.",
+    )
+    parser.add_argument(
         "--share-prompt-scores", action="store_true",
         help="Score the prompt once per group in each policy and reference pass. Requires --rollout-cache.",
     )
@@ -1625,8 +1704,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.share_prompt_scores and args.task != "grpo":
-        raise ValueError("--share-prompt-scores requires --task grpo")
+    if (args.share_prompt_scores or args.fp32_logps) and args.task != "grpo":
+        raise ValueError("--share-prompt-scores and --fp32-logps require --task grpo")
     if args.task == "grpo" and args.rollout_cache and args.mode == "lora" and args.lora_dropout:
         raise ValueError("--rollout-cache requires --lora-dropout 0")
     if args.batch_size is None:
