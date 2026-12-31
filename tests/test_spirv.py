@@ -1,4 +1,5 @@
 """Validate the emitted binaries independently of the local Vulkan driver."""
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -38,6 +39,21 @@ def check(path):
                 raise AssertionError(f'{path.name}/{name} has unguarded subgroup capability {capability}')
         count += 1
 
+    # The native Clang bundle path validates every primary and spill
+    # shader for Vulkan 1.2. The legacy Vulkan 1.1 parser cannot compile
+    # the device templates used by these translation units.
+    if path.suffix == '.cu' and (path.resolve().parent == root / 'src' or path.name == 'cub_compat.cu'):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / 'native.bin'
+            subprocess.run([sys.executable, '-B', root / 'tools/hip_clang_spv.py',
+                            path, bundle, '--native-bundle', '-O3', '--clang-arg=-fPIC'],
+                           env=dict(os.environ, AURORA_HIP_SPIRV_VAL=sys.argv[1]), check=True)
+            with bundle.open('rb') as stream:
+                magic, kernels = struct.unpack('<4sI', stream.read(8))
+            if magic != b'AUR2' or not kernels:
+                raise ValueError(f'expected native kernels in {path}')
+            return kernels
+
     if path.name == 'compiler_guard.hip':
         # Only the driver can select the active branch. Validate the
         # resulting module with the same capability checks as raw kernels.
@@ -70,4 +86,4 @@ if __name__ == '__main__':
     count = sum(check(source) for source in sorted(sources))
     if not count:
         raise RuntimeError('expected at least one shader')
-    print(f'Validated {count} Vulkan 1.1 shaders from {len(sources)} files')
+    print(f'Validated {count} Vulkan shaders from {len(sources)} files')
