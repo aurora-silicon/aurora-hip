@@ -260,6 +260,12 @@ E rotate(const void* x, const void* c, const void* sn, void* y, D d, I batch, I 
         hints.read(c, tableBytes);
         hints.read(sn, tableBytes);
     }
+    // In BHSD order a power-of-two sequence wraps with a mask, avoiding
+    // 64-bit division for each vector in both forward and backward.
+    if (d == HIP_R_16BF && !pairs && !bshd && rot == dim && (dim == 64 || dim == 128) &&
+        !(seq & (seq - 1)) && !((uintptr_t(x) | uintptr_t(c) | uintptr_t(sn) | uintptr_t(y)) & 15))
+        return launchHinted(hints, dim == 64 ? RopeFull64 : RopeFull128, d, grid, s, x, c, sn, y,
+                            n, seq, sign);
     return launchHinted(hints, Rope, d, grid, s, x, c, sn, y, n, heads, seq, dim, halfRot, pairs,
                         bshd, sign);
 }

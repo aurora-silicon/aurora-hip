@@ -398,6 +398,19 @@ __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb,
                                      hot_op(t, a.z, b.z, c.z), hot_op(t, a.w, b.w, c.w)});
     }
 }
+// Residual and gradient sums need just two BF16 vector loads. Keep the
+// accumulation and round-to-nearest-even conversion identical to hot_op.
+__global__ void add8_bf16_kernel(void *dst, const void *pa, const void *pb, I n) {
+    EACH(n) {
+        auto a = read8_16(pa, BF16, i);
+        auto b = read8_16(pb, BF16, i);
+        write8_16(dst, BF16, i,
+                  Float8{Float4{a.lo.x + b.lo.x, a.lo.y + b.lo.y,
+                                a.lo.z + b.lo.z, a.lo.w + b.lo.w},
+                         Float4{a.hi.x + b.hi.x, a.hi.y + b.hi.y,
+                                a.hi.z + b.hi.z, a.hi.w + b.hi.w}});
+    }
+}
 __global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -1410,7 +1423,11 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
         I done = (t.n / 8) * 8;
         {
             ArmedHints armed(point_hints(t, d, a, b, c, done));
-            point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
+            if (t.op == Add && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
+                t.width == 0 && t.z == 1.f)
+                add8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
+            else
+                point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
         }
         if (done == t.n)
             return;
