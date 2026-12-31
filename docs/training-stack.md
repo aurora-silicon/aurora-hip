@@ -378,7 +378,11 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
    and both sequence length and width divisible by 64, the patch keeps
    the last hidden row of each sequence with an ignored target. This
    preserves full projection tiles without counting a cross-sequence
-   prediction. Explicit `shift_labels` bypasses both adjustments.
+   prediction. Trainable heads use the same padding at widths of at
+   least 256. They zero the discarded rows in a private copy first so
+   nonfinite values there cannot enter the weight gradient. Changing
+   chunk boundaries can affect the last bits of the gradient.
+   Explicit `shift_labels` bypasses both adjustments.
 5. **PEFT LoRA.** Call `patch_hf` after `get_peft_model` to route eligible
    stock linear layers through `torch.ops.aurora.lora_linear`. The
    `peft_lora` count reports installed wrappers. Each call rechecks the
