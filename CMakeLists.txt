@@ -599,6 +599,9 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   endif()
 endif()
 include(cmake/AuroraSubsystems.cmake)
+if(TARGET test_dispatch_barriers)
+  target_link_libraries(test_dispatch_barriers PRIVATE aurora_hipblas)
+endif()
 install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hipsparse
         aurora_rocprim aurora_miopen aurora_hipsolver aurora_train aurora_qlora aurora_moe aurora_fp8
         ${AURORA_SUBSYSTEM_TARGETS}

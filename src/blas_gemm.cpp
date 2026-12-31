@@ -1,5 +1,6 @@
 // Cooperative matrices for dense GEMM, portable shared-memory tiles for
 // other devices, and parallel reductions for narrow projections and GEMV.
+#include <aurora/dispatch_hints.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include "gemm_shaders.hpp"
@@ -12,11 +13,64 @@
 
 namespace aurora {
 
+namespace {
+// Compute an exact sub-slab byte span for a column-major (possibly strided-batched)
+// matrix starting at base + off * elemSize. Falls back conservatively to {base, 0}
+// (remainder of underlying allocation) on zero dimensions or any arithmetic overflow,
+// and to {nullptr, 0} (opaque) on negative batch strides which can address memory
+// before base.
+AuroraAccessHint makeMatrixHint(const void* base, unsigned off, int rows, int cols, int ld,
+                                int batchCount, long long batchStride, size_t elemSize,
+                                bool write) {
+    const uint8_t w = static_cast<uint8_t>(write ? 1u : 0u);
+    if (!base || rows <= 0 || cols <= 0 || ld <= 0 || batchCount <= 0 || elemSize == 0)
+        return {base, 0, w};
+    if (batchCount > 1 && batchStride < 0)
+        return {nullptr, 0, w};
+    if (uint64_t(off) > UINT64_MAX / elemSize)
+        return {base, 0, w};
+    const uint64_t offBytes = uint64_t(off) * elemSize;
+    if (offBytes > SIZE_MAX)
+        return {base, 0, w};
+
+    const uint64_t colSpan = uint64_t(cols - 1);
+    if (colSpan > 0 && uint64_t(ld) > (UINT64_MAX - uint64_t(rows)) / colSpan)
+        return {base, 0, w};
+    uint64_t elems = colSpan * uint64_t(ld) + uint64_t(rows);
+    if (batchCount > 1) {
+        const uint64_t batches = uint64_t(batchCount - 1);
+        const uint64_t stride = static_cast<uint64_t>(batchStride);
+        if (stride > (UINT64_MAX - elems) / batches)
+            return {base, 0, w};
+        elems += batches * stride;
+    }
+    if (elems > SIZE_MAX / elemSize)
+        return {base, 0, w};
+    const void* ptr = static_cast<const uint8_t*>(base) + static_cast<size_t>(offBytes);
+    return {ptr, static_cast<size_t>(elems * elemSize), w};
+}
+
+AuroraAccessHint makeVectorHint(const void* base, unsigned off, int count, size_t elemSize,
+                                bool write) {
+    return makeMatrixHint(base, off, count, 1, count > 0 ? count : 1, 1, 0, elemSize, write);
+}
+} // namespace
+
 hipError_t syrkTiles(bool trans, bool upper, unsigned count, unsigned k, float alpha,
                      const float* a, unsigned offA, unsigned lda,
                      float beta, float* c, unsigned offC, unsigned ldc, hipStream_t stream) {
     const auto& shader = trans ? gemm_spv::s_syrk_1 : gemm_spv::s_syrk_0;
     dim3 grid(count + (count % 2 == 0), (count + 1) / 2);
+    const auto toInt = [](unsigned v) { return v <= uint32_t(INT32_MAX) ? int(v) : 0; };
+    const int n = (count <= UINT32_MAX / 64u) ? toInt(count * 64u) : 0;
+    const int ik = toInt(k);
+    const int rowsA = trans ? ik : n;
+    const int colsA = trans ? n : ik;
+    const AuroraAccessHint hints[2] = {
+        makeMatrixHint(a, offA, rowsA, colsA, toInt(lda), 1, 0, sizeof(float), false),
+        makeMatrixHint(c, offC, n, n, toInt(ldc), 1, 0, sizeof(float), true),
+    };
+    ScopedLaunchAccessHints scope(hints, 2);
     return launch(grid, dim3(16, 16), 0, stream, shader.words, shader.bytes,
                   {a, a, c}, {k, lda, lda, ldc, offA, offA, offC, 0, 0, 0,
                               bits(alpha), bits(beta), count, count, upper}, 9472);
@@ -32,6 +86,18 @@ hipError_t blockUpdate(bool ta, bool tb, unsigned m, unsigned n, unsigned k,
                        bool solve, bool scaleC, hipStream_t stream) {
     const auto& shader = gemm_spv::s_block[2 * ta + tb];
     dim3 grid((m + 63) / 64, (n + 31) / 32);
+    const auto toInt = [](unsigned v) { return v <= uint32_t(INT32_MAX) ? int(v) : 0; };
+    const int im = toInt(m);
+    const int in = toInt(n);
+    const int ik = toInt(k);
+    const AuroraAccessHint hints[5] = {
+        makeMatrixHint(a, offA, ta ? ik : im, ta ? im : ik, toInt(lda), 1, 0, sizeof(float), false),
+        makeMatrixHint(b, offB, tb ? in : ik, tb ? ik : in, toInt(ldb), 1, 0, sizeof(float), false),
+        makeMatrixHint(c, offC, im, in, toInt(ldc), 1, 0, sizeof(float), true),
+        makeVectorHint(alpha, offAlpha, 1, sizeof(float), false),
+        makeVectorHint(beta, offBeta, 1, sizeof(float), false),
+    };
+    ScopedLaunchAccessHints scope(hints, 5);
     return launch(grid, dim3(16, 8), 0, stream, shader.words, shader.bytes,
                   {a, b, c, alpha, beta},
                   {k, lda, ldb, ldc, offA, offB, offC, 0, 0, 0, 0, 0, grid.x, grid.y, m, n,
@@ -58,6 +124,8 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
     const bool bf = input == HIP_R_16BF;
     const bool bfb = bf && isHalfOut;
     const bool fp32 = input == HIP_R_32F;
+    const size_t elemIn = integer ? 1u : fp32 ? 4u : 2u;
+    const size_t elemOut = isHalfOut ? 2u : 4u;
     const auto feature = integer ? CoopMatINT8_16x16x16_I32 :
                          fp32 ? CoopMatFP32_8x8x8_F32 :
                          bf ? CoopMatBF16_16x16x16_F32 : CoopMatFP16_16x16x16_F32;
@@ -99,6 +167,20 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
             scalars.push_back(lastB);
         }
         handled = true;
+        const int rowsC = transC ? n : m;
+        const int colsC = transC ? m : n;
+        AuroraAccessHint hints[4];
+        size_t hintCount = 3;
+        hints[0] = makeMatrixHint(baseA, offA, ta ? k : m, ta ? m : k, lda, batchCount, strideA,
+                                  elemIn, false);
+        hints[1] = makeMatrixHint(baseB, offB, tb ? n : k, tb ? k : n, ldb, batchCount, strideB,
+                                  elemIn, false);
+        hints[2] = makeMatrixHint(baseC, offC, rowsC, colsC, ldc, batchCount, strideC, elemOut,
+                                  true);
+        if (fused && bias) {
+            hints[hintCount++] = makeVectorHint(bias, offBias, rowsC, sizeof(float), false);
+        }
+        ScopedLaunchAccessHints scope(hints, hintCount);
         return launch(grid, block, 0, stream, shader.words, shader.bytes,
                       buffers, std::move(scalars), shared,
                       /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, !fp32 && !integer);
@@ -259,9 +341,19 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
         };
         handled = true;
         launched = true;
-        errOut = launch(grid1, block, 0, stream, stage1.words, stage1.bytes,
-                        {baseA, baseB, scratch}, std::move(scalars1), shared,
-                        /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, !fp32);
+        {
+            const AuroraAccessHint hints1[3] = {
+                makeMatrixHint(baseA, offA, ta ? k : m, ta ? m : k, lda, batchCount, strideA,
+                               elemIn, false),
+                makeMatrixHint(baseB, offB, tb ? n : k, tb ? k : n, ldb, batchCount, strideB,
+                               elemIn, false),
+                {scratch, neededBytes, 1u},
+            };
+            ScopedLaunchAccessHints scope1(hints1, 3);
+            errOut = launch(grid1, block, 0, stream, stage1.words, stage1.bytes,
+                            {baseA, baseB, scratch}, std::move(scalars1), shared,
+                            /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, !fp32);
+        }
         if (errOut != hipSuccess) return true;
 
         const bool vec2Bf16 = bfb &&
@@ -277,9 +369,16 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
             uint32_t(m), uint32_t(n), uint32_t(ldc), offC, stride(strideC),
             lds, sliceStride, splitK, uint32_t(batchCount), alpha, beta,
         };
-        errOut = launch(grid2, dim3(128), 0, stream, stage2.words, stage2.bytes,
-                        {scratch, baseC}, std::move(scalars2), 0,
-                        /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, stage2Half);
+        {
+            const AuroraAccessHint hints2[2] = {
+                {scratch, neededBytes, 0u},
+                makeMatrixHint(baseC, offC, m, n, ldc, batchCount, strideC, elemOut, true),
+            };
+            ScopedLaunchAccessHints scope2(hints2, 2);
+            errOut = launch(grid2, dim3(128), 0, stream, stage2.words, stage2.bytes,
+                            {scratch, baseC}, std::move(scalars2), 0,
+                            /*dynamic=*/false, /*subviews=*/false, /*halfMask=*/0, stage2Half);
+        }
         return true;
     };
 

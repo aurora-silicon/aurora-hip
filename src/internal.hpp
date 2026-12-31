@@ -1,4 +1,5 @@
 #pragma once
+#include <aurora/dispatch_hints.h>
 #include <aurora/interop.h>
 #include <hip/hip_runtime.h>
 #include <initializer_list>
@@ -132,10 +133,15 @@ hipError_t elapsed(float* ms, const std::shared_ptr<Timestamp>& start,
 struct CompiledGraph;
 hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentBytes,
                               uint32_t descriptorSets, uint32_t descriptorBuffers,
-                              std::shared_ptr<CompiledGraph>& out);
+                              std::shared_ptr<CompiledGraph>& out,
+                              bool dagBarriers = false);
 // Compiled dispatches and transfers leave synchronization to the DAG planner.
+void graphAdvanceLevel(CompiledGraph& graph);
 void graphBarrier(CompiledGraph& graph);
 uint64_t recordedGraphBarriers();
+uint64_t elidedGraphBarriers();
+uint64_t emittedGraphBarriers();
+void resetGraphBarrierStats();
 hipError_t endCompiledGraph(CompiledGraph& graph);
 hipError_t submitCompiledGraph(VkQueue queue, const std::shared_ptr<CompiledGraph>& graph);
 
@@ -197,9 +203,9 @@ public:
 
 private:
     static constexpr size_t kInlineCapacity = 16;
-    AccessHint inlineHints_[kInlineCapacity]{};
+    AuroraAccessHint prevInline_[kInlineCapacity]{};
     std::vector<AccessHint> overflow_;
-    const AccessHint* prevHints_{};
+    const AccessHint* prevExternal_{};
     size_t prevCount_{};
     bool prevActive_{};
 };
@@ -217,7 +223,8 @@ struct CopyRegion {
     bool dstExternal{}, srcExternal{};
 };
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
-                     const CopyRegion* regions, size_t count);
+                     const CopyRegion* regions, size_t count,
+                     CompiledGraph* graph = nullptr);
 
 // The caller checks usage, range and alignment. Null source selects fill.
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
@@ -276,11 +283,14 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
                     const std::vector<uint32_t>& scalars, uint32_t dynamicWords,
                     CompiledGraph* graph = nullptr, uint64_t externalMask = 0,
-                    bool anyHighExternal = false);
+                    bool anyHighExternal = false, const AccessList* access = nullptr);
 } // namespace aurora
 
 extern "C" {
 uint64_t auroraElidedEagerBarriers();
 uint64_t auroraEmittedEagerBarriers();
 void auroraResetEagerBarrierStats();
+uint64_t auroraElidedGraphBarriers();
+uint64_t auroraEmittedGraphBarriers();
+void auroraResetGraphBarrierStats();
 }

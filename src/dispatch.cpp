@@ -26,6 +26,9 @@ std::atomic<uint64_t> gAcceptedSerial{0};
 std::atomic<uint64_t> gCompletedSerial{0};
 std::atomic<uint64_t> gEagerBarriersEmitted{0};
 std::atomic<uint64_t> gEagerBarriersElided{0};
+std::atomic<uint64_t> gGraphBarriersEmitted{0};
+std::atomic<uint64_t> gGraphBarriersElided{0};
+VkBuffer gNullStorageBuffer = VK_NULL_HANDLE;
 std::mutex gFaultMutex;
 std::string gFaultMessage;
 
@@ -310,6 +313,150 @@ struct TrackedSpan {
     VkPipelineStageFlags stage{};
 };
 
+bool spansOverlap(const TrackedSpan& a, const BufferAccess& b) {
+    if (a.buffer != b.buffer)
+        return false;
+    if (a.size == VK_WHOLE_SIZE || b.size == VK_WHOLE_SIZE)
+        return true;
+    if (a.size == 0 || b.size == 0)
+        return false;
+    if (a.offset < b.offset)
+        return (b.offset - a.offset) < a.size;
+    return (a.offset - b.offset) < b.size;
+}
+
+// Zero-allocation buffer hazard tracker shared by eager Batches and CompiledGraphs.
+struct HazardTracker {
+    TrackedSpan spans[kMaxTrackedSpans]{};
+    uint32_t spanCount{};
+    bool hasTrackedRead{};
+    bool hasTrackedWrite{};
+    bool hasOpaqueRead{};
+    bool hasOpaqueWrite{};
+
+    bool empty() const {
+        return spanCount == 0 && !hasOpaqueRead && !hasOpaqueWrite;
+    }
+
+    void reset() {
+        spanCount = 0;
+        hasTrackedRead = false;
+        hasTrackedWrite = false;
+        hasOpaqueRead = false;
+        hasOpaqueWrite = false;
+    }
+
+    bool hasHazard(const AccessList& incoming, bool lastWasTimestamp = false) const {
+        if (lastWasTimestamp)
+            return true;
+        if (incoming.count == 0 && !incoming.opaqueRead && !incoming.opaqueWrite)
+            return true;
+
+        bool inHasRead = incoming.opaqueRead;
+        bool inHasWrite = incoming.opaqueWrite;
+        for (uint32_t i = 0; i < incoming.count; ++i) {
+            if (incoming.spans[i].isWrite)
+                inHasWrite = true;
+            else
+                inHasRead = true;
+        }
+
+        const bool trackedHasRead = hasOpaqueRead || hasTrackedRead;
+        const bool trackedHasWrite = hasOpaqueWrite || hasTrackedWrite;
+
+        // Conservative opaque hazard checks (RAW, WAR, WAW).
+        if (hasOpaqueWrite && (inHasRead || inHasWrite))
+            return true;
+        if (hasOpaqueRead && inHasWrite)
+            return true;
+        if (incoming.opaqueRead && trackedHasWrite)
+            return true;
+        if (incoming.opaqueWrite && (trackedHasRead || trackedHasWrite))
+            return true;
+
+        // Exact span-vs-span RAW, WAR, WAW checks (RAR is permitted without barrier).
+        for (uint32_t i = 0; i < incoming.count; ++i) {
+            const auto& inSpan = incoming.spans[i];
+            for (uint32_t j = 0; j < spanCount; ++j) {
+                const auto& prev = spans[j];
+                if (!inSpan.isWrite && !prev.isWrite)
+                    continue; // RAR: no hazard.
+                if (spansOverlap(prev, inSpan))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void record(const AccessList& incoming, VkPipelineStageFlags stage) {
+        if (incoming.opaqueRead)
+            hasOpaqueRead = true;
+        if (incoming.opaqueWrite)
+            hasOpaqueWrite = true;
+        for (uint32_t i = 0; i < incoming.count; ++i) {
+            const auto& s = incoming.spans[i];
+            bool duplicate = false;
+            for (uint32_t j = 0; j < spanCount; ++j) {
+                auto& existing = spans[j];
+                if (existing.buffer == s.buffer && existing.offset == s.offset &&
+                    existing.size == s.size && existing.isWrite == s.isWrite) {
+                    existing.stage |= stage;
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            if (spanCount < kMaxTrackedSpans) {
+                spans[spanCount++] = {s.buffer, s.offset, s.size, s.isWrite, stage};
+                if (s.isWrite)
+                    hasTrackedWrite = true;
+                else
+                    hasTrackedRead = true;
+            } else {
+                if (s.isWrite)
+                    hasOpaqueWrite = true;
+                else
+                    hasOpaqueRead = true;
+            }
+        }
+    }
+
+    void mergeFrom(const HazardTracker& other) {
+        if (other.hasOpaqueRead)
+            hasOpaqueRead = true;
+        if (other.hasOpaqueWrite)
+            hasOpaqueWrite = true;
+        for (uint32_t i = 0; i < other.spanCount; ++i) {
+            const auto& s = other.spans[i];
+            bool duplicate = false;
+            for (uint32_t j = 0; j < spanCount; ++j) {
+                auto& existing = spans[j];
+                if (existing.buffer == s.buffer && existing.offset == s.offset &&
+                    existing.size == s.size && existing.isWrite == s.isWrite) {
+                    existing.stage |= s.stage;
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            if (spanCount < kMaxTrackedSpans) {
+                spans[spanCount++] = s;
+                if (s.isWrite)
+                    hasTrackedWrite = true;
+                else
+                    hasTrackedRead = true;
+            } else {
+                if (s.isWrite)
+                    hasOpaqueWrite = true;
+                else
+                    hasOpaqueRead = true;
+            }
+        }
+    }
+};
+
 constexpr size_t max_pipelines = 1024;
 constexpr size_t max_outstanding = 32;
 constexpr size_t max_idle_batches = 8;
@@ -346,13 +493,8 @@ struct Batch {
     bool needsHostBarrier{};
     VkAccessFlags pendingWrites{};
     bool lastWasTimestamp{};
-    // Live eager hazard tracking since the last intra-batch barrier.
-    TrackedSpan trackedSpans[kMaxTrackedSpans]{};
-    uint32_t trackedSpanCount{};
-    bool hasTrackedRead{};
-    bool hasTrackedWrite{};
-    bool hasOpaqueRead{};
-    bool hasOpaqueWrite{};
+    // Live hazard tracking since the last intra-batch barrier.
+    HazardTracker tracker;
     // A cache eviction must leave pipelines alive until the batch fence signals.
     std::vector<std::shared_ptr<Pipeline>> pipelines;
     std::vector<std::shared_ptr<Timestamp>> timestamps;
@@ -365,11 +507,7 @@ struct Batch {
     std::future<VkResult> deferred;
 
     void clearHazardTracking() {
-        trackedSpanCount = 0;
-        hasTrackedRead = false;
-        hasTrackedWrite = false;
-        hasOpaqueRead = false;
-        hasOpaqueWrite = false;
+        tracker.reset();
     }
 
     void resetMetadata() {
@@ -955,100 +1093,12 @@ bool eagerDagBarriersEnabled() {
     return !env || std::strcmp(env, "0") != 0;
 }
 
-bool spansOverlap(const TrackedSpan& a, const BufferAccess& b) {
-    if (a.buffer != b.buffer)
-        return false;
-    if (a.size == VK_WHOLE_SIZE || b.size == VK_WHOLE_SIZE)
-        return true;
-    if (a.size == 0 || b.size == 0)
-        return false;
-    if (a.offset < b.offset)
-        return (b.offset - a.offset) < a.size;
-    return (a.offset - b.offset) < b.size;
-}
-
-bool hasHazard(const Batch& batch, const AccessList& incoming) {
-    if (batch.lastWasTimestamp)
-        return true;
-    if (incoming.count == 0 && !incoming.opaqueRead && !incoming.opaqueWrite)
-        return true;
-
-    bool inHasRead = incoming.opaqueRead;
-    bool inHasWrite = incoming.opaqueWrite;
-    for (uint32_t i = 0; i < incoming.count; ++i) {
-        if (incoming.spans[i].isWrite)
-            inHasWrite = true;
-        else
-            inHasRead = true;
-    }
-
-    const bool batchHasRead = batch.hasOpaqueRead || batch.hasTrackedRead;
-    const bool batchHasWrite = batch.hasOpaqueWrite || batch.hasTrackedWrite;
-
-    // Conservative opaque hazard checks (RAW, WAR, WAW).
-    if (batch.hasOpaqueWrite && (inHasRead || inHasWrite))
-        return true;
-    if (batch.hasOpaqueRead && inHasWrite)
-        return true;
-    if (incoming.opaqueRead && batchHasWrite)
-        return true;
-    if (incoming.opaqueWrite && (batchHasRead || batchHasWrite))
-        return true;
-
-    // Exact span-vs-span RAW, WAR, WAW checks (RAR is permitted without barrier).
-    for (uint32_t i = 0; i < incoming.count; ++i) {
-        const auto& inSpan = incoming.spans[i];
-        for (uint32_t j = 0; j < batch.trackedSpanCount; ++j) {
-            const auto& prev = batch.trackedSpans[j];
-            if (!inSpan.isWrite && !prev.isWrite)
-                continue; // RAR: no hazard.
-            if (spansOverlap(prev, inSpan))
-                return true;
-        }
-    }
-    return false;
-}
-
-void recordBatchAccesses(Batch& batch, const AccessList& incoming, VkPipelineStageFlags stage) {
-    if (incoming.opaqueRead)
-        batch.hasOpaqueRead = true;
-    if (incoming.opaqueWrite)
-        batch.hasOpaqueWrite = true;
-    for (uint32_t i = 0; i < incoming.count; ++i) {
-        const auto& s = incoming.spans[i];
-        bool duplicate = false;
-        for (uint32_t j = 0; j < batch.trackedSpanCount; ++j) {
-            auto& existing = batch.trackedSpans[j];
-            if (existing.buffer == s.buffer && existing.offset == s.offset &&
-                existing.size == s.size && existing.isWrite == s.isWrite) {
-                existing.stage |= stage;
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate)
-            continue;
-        if (batch.trackedSpanCount < kMaxTrackedSpans) {
-            batch.trackedSpans[batch.trackedSpanCount++] = {
-                s.buffer, s.offset, s.size, s.isWrite, stage};
-            if (s.isWrite)
-                batch.hasTrackedWrite = true;
-            else
-                batch.hasTrackedRead = true;
-        } else {
-            if (s.isWrite)
-                batch.hasOpaqueWrite = true;
-            else
-                batch.hasOpaqueRead = true;
-        }
-    }
-}
-
 void prepareEagerBarrier(Batch& batch, const AccessList& incoming, VkPipelineStageFlags stage) {
     const bool wouldHaveBarried =
         batch.ops > 0 && (batch.lastWasTimestamp || batch.pendingWrites != 0);
     if (wouldHaveBarried) {
-        const bool needBarrier = !eagerDagBarriersEnabled() || hasHazard(batch, incoming);
+        const bool needBarrier =
+            !eagerDagBarriersEnabled() || batch.tracker.hasHazard(incoming, batch.lastWasTimestamp);
         if (needBarrier) {
             if (emitIntraBarrier(batch))
                 gEagerBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
@@ -1056,7 +1106,200 @@ void prepareEagerBarrier(Batch& batch, const AccessList& incoming, VkPipelineSta
             gEagerBarriersElided.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    recordBatchAccesses(batch, incoming, stage);
+    batch.tracker.record(incoming, stage);
+}
+
+bool spanMatchesDescriptor(const BufferAccess& h, const VkDescriptorBufferInfo& d) {
+    if (h.buffer != d.buffer || h.size == 0)
+        return false;
+    // Case 1: h is a narrowed sub-span contained inside d (sub-slab precision).
+    if (h.offset >= d.offset) {
+        if (d.range == VK_WHOLE_SIZE)
+            return true;
+        if (h.size != VK_WHOLE_SIZE) {
+            const VkDeviceSize rel = h.offset - d.offset;
+            if (rel <= d.range && h.size <= d.range - rel)
+                return true;
+        }
+    }
+    // Case 2: h contains d (caller hinted the full allocation for a subview).
+    if (h.offset <= d.offset) {
+        if (h.size == VK_WHOLE_SIZE)
+            return true;
+        if (d.range != VK_WHOLE_SIZE) {
+            const VkDeviceSize rel = d.offset - h.offset;
+            if (rel <= h.size && d.range <= h.size - rel)
+                return true;
+        }
+    }
+    return false;
+}
+
+AccessList buildDescriptorAccess(const SpirvAccessInfo& spirv,
+                                 const std::vector<VkDescriptorBufferInfo>& buffers,
+                                 uint64_t externalMask, bool anyHighExternal,
+                                 const AccessList* explicitAccess) {
+    if (buffers.empty())
+        return explicitAccess ? *explicitAccess : AccessList::opaque();
+    if (!spirv.valid || spirv.usesBda)
+        return AccessList::opaque();
+
+    auto isNullStorage = [](VkBuffer buf) {
+        return gNullStorageBuffer != VK_NULL_HANDLE && buf == gNullStorageBuffer;
+    };
+
+    auto fullDescriptorAccess = [&]() {
+        AccessList full{};
+        for (uint32_t i = 0; i < buffers.size(); ++i) {
+            if (isNullStorage(buffers[i].buffer))
+                continue;
+            const bool readOnly = (i < 32u) && (((spirv.readOnlyBindingMask >> i) & 1u) != 0u);
+            const bool isWrite = !readOnly;
+            const bool isExternal =
+                (i < 64u) ? (((externalMask >> i) & 1ull) != 0ull) : anyHighExternal;
+            if (isExternal) {
+                if (isWrite) full.opaqueWrite = true;
+                else full.opaqueRead = true;
+            } else {
+                full.add(buffers[i].buffer, buffers[i].offset, buffers[i].range, isWrite);
+            }
+        }
+        return full;
+    };
+
+    if (!explicitAccess)
+        return fullDescriptorAccess();
+    if (explicitAccess->opaqueRead && explicitAccess->opaqueWrite)
+        return *explicitAccess;
+
+    AccessList validated = *explicitAccess;
+    const uint32_t spanCount = validated.count;
+
+    // Match non-external, non-nullStorage descriptor bindings against hint spans
+    // without replacement so one span on a shared slab cannot satisfy multiple
+    // distinct or writable bindings:
+    // - Every writable binding requires its own distinct isWrite span (never deduplicated).
+    // - A read-only binding with identical (buffer, offset, range) to an earlier
+    //   non-external, non-nullStorage binding shares that earlier binding's coverage
+    //   (preserving syrkTiles {a, a, c}, fused !bias {baseA, baseB, baseC, baseC},
+    //   and FA2 duplicate/unused RO slots).
+    uint32_t reqBindings[kMaxTrackedSpans];
+    bool reqIsWrite[kMaxTrackedSpans];
+    bool reqAllowRoUpgrade[kMaxTrackedSpans];
+    uint32_t reqCount = 0;
+
+    for (uint32_t i = 0; i < buffers.size(); ++i) {
+        if (isNullStorage(buffers[i].buffer))
+            continue;
+        const bool readOnly = (i < 32u) && (((spirv.readOnlyBindingMask >> i) & 1u) != 0u);
+        const bool isWrite = !readOnly;
+        const bool isExternal =
+            (i < 64u) ? (((externalMask >> i) & 1ull) != 0ull) : anyHighExternal;
+        if (isExternal) {
+            if (isWrite) validated.opaqueWrite = true;
+            else validated.opaqueRead = true;
+            continue;
+        }
+        if (!isWrite) {
+            bool duplicateOfEarlier = false;
+            for (uint32_t k = 0; k < i; ++k) {
+                if (isNullStorage(buffers[k].buffer))
+                    continue;
+                const bool kExternal =
+                    (k < 64u) ? (((externalMask >> k) & 1ull) != 0ull) : anyHighExternal;
+                if (kExternal)
+                    continue;
+                if (buffers[k].buffer == buffers[i].buffer &&
+                    buffers[k].offset == buffers[i].offset &&
+                    buffers[k].range == buffers[i].range) {
+                    duplicateOfEarlier = true;
+                    break;
+                }
+            }
+            if (duplicateOfEarlier)
+                continue;
+        }
+
+        if (reqCount >= spanCount)
+            return fullDescriptorAccess();
+
+        bool allowRoUpgrade = false;
+        if (isWrite) {
+            bool hasWriteSpan = false;
+            for (uint32_t j = 0; j < spanCount; ++j) {
+                if (validated.spans[j].isWrite &&
+                    spanMatchesDescriptor(validated.spans[j], buffers[i])) {
+                    hasWriteSpan = true;
+                    break;
+                }
+            }
+            if (!hasWriteSpan) {
+                // On a shared VkBuffer (e.g., 2 MiB slab), a missing write hint
+                // could mean this writable binding's sub-span was omitted or marked
+                // read-only; fall back conservatively. For a unique VkBuffer binding,
+                // upgrade its matching narrowed span(s) to write.
+                uint32_t sameBufCount = 0;
+                for (uint32_t k = 0; k < buffers.size(); ++k) {
+                    if (!isNullStorage(buffers[k].buffer) &&
+                        buffers[k].buffer == buffers[i].buffer)
+                        ++sameBufCount;
+                }
+                if (sameBufCount > 1)
+                    return fullDescriptorAccess();
+                allowRoUpgrade = true;
+            }
+        }
+
+        reqBindings[reqCount] = i;
+        reqIsWrite[reqCount] = isWrite;
+        reqAllowRoUpgrade[reqCount] = allowRoUpgrade;
+        ++reqCount;
+    }
+
+    int8_t spanOwner[kMaxTrackedSpans];
+    if (spanCount)
+        std::memset(spanOwner, -1, spanCount);
+
+    auto canMatch = [&](uint32_t u, uint32_t j) -> bool {
+        if (!spanMatchesDescriptor(validated.spans[j], buffers[reqBindings[u]]))
+            return false;
+        if (reqIsWrite[u] && !reqAllowRoUpgrade[u] && !validated.spans[j].isWrite)
+            return false;
+        return true;
+    };
+
+    // Exact bipartite matching without replacement (reqCount <= spanCount <= 64, stack-only).
+    auto tryAssign = [&](auto&& self, uint32_t u, uint64_t& visited) -> bool {
+        for (uint32_t j = 0; j < spanCount; ++j) {
+            if ((visited >> j) & 1ull)
+                continue;
+            if (!canMatch(u, j))
+                continue;
+            visited |= (1ull << j);
+            if (spanOwner[j] < 0 || self(self, static_cast<uint32_t>(spanOwner[j]), visited)) {
+                spanOwner[j] = static_cast<int8_t>(u);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (uint32_t u = 0; u < reqCount; ++u) {
+        uint64_t visited = 0;
+        if (!tryAssign(tryAssign, u, visited))
+            return fullDescriptorAccess();
+    }
+
+    for (uint32_t u = 0; u < reqCount; ++u) {
+        if (reqAllowRoUpgrade[u]) {
+            const auto& d = buffers[reqBindings[u]];
+            for (uint32_t j = 0; j < spanCount; ++j) {
+                if (spanMatchesDescriptor(validated.spans[j], d))
+                    validated.spans[j].isWrite = true;
+            }
+        }
+    }
+    return validated;
 }
 
 VkDeviceSize transferSpanSize(VkDeviceSize bytes, size_t rows, size_t pitch,
@@ -1095,15 +1338,45 @@ void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
 } // namespace
 
 struct CompiledGraph {
-    explicit CompiledGraph(VkDevice device) : recording(device) {}
+    explicit CompiledGraph(VkDevice device, bool dagBarriers = false)
+        : recording(device), dagBarriers(dagBarriers) {}
     Batch recording;
+    HazardTracker priorTracker;
+    bool dagBarriers{};
+    bool levelBoundaryPending{};
 };
+
+namespace {
+void prepareGraphBarrier(CompiledGraph& graph, const AccessList& incoming,
+                         VkPipelineStageFlags stage) {
+    auto& batch = graph.recording;
+    if (!graph.dagBarriers) {
+        batch.tracker.record(incoming, stage);
+        return;
+    }
+    const bool hasPrior =
+        batch.ops > 0 && batch.pendingWrites != 0 && !graph.priorTracker.empty();
+    if (hasPrior) {
+        if (graph.priorTracker.hasHazard(incoming, batch.lastWasTimestamp)) {
+            if (emitIntraBarrier(batch)) {
+                ++state->graphBarriers;
+                gGraphBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
+                graph.levelBoundaryPending = false;
+            }
+            graph.priorTracker.reset();
+        }
+    }
+    batch.tracker.record(incoming, stage);
+}
+} // namespace
+
+void setNullStorageBuffer(VkBuffer buffer) { gNullStorageBuffer = buffer; }
 
 hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentBytes,
                               uint32_t descriptorSets, uint32_t descriptorBuffers,
-                              std::shared_ptr<CompiledGraph>& out) {
+                              std::shared_ptr<CompiledGraph>& out, bool dagBarriers) {
     if (!state) state = new QueueState;
-    auto graph = std::make_shared<CompiledGraph>(device);
+    auto graph = std::make_shared<CompiledGraph>(device, dagBarriers);
     auto& batch = graph->recording;
     if (auto rc = createCommands(batch, family, 0)) return rc;
     if (argumentBytes) {
@@ -1123,12 +1396,39 @@ hipError_t beginCompiledGraph(VkDevice device, uint32_t family, size_t argumentB
     return hipSuccess;
 }
 
+void graphAdvanceLevel(CompiledGraph& graph) {
+    if (graph.levelBoundaryPending) {
+        gGraphBarriersElided.fetch_add(1, std::memory_order_relaxed);
+        graph.levelBoundaryPending = false;
+    }
+    graph.priorTracker.mergeFrom(graph.recording.tracker);
+    graph.recording.tracker.reset();
+    if (graph.recording.ops > 0 && graph.recording.pendingWrites != 0 &&
+        !graph.priorTracker.empty()) {
+        graph.levelBoundaryPending = true;
+    }
+}
+
 void graphBarrier(CompiledGraph& graph) {
-    emitIntraBarrier(graph.recording);
-    ++state->graphBarriers;
+    const bool emitted = emitIntraBarrier(graph.recording);
+    graph.priorTracker.reset();
+    if (emitted) {
+        graph.levelBoundaryPending = false;
+        ++state->graphBarriers;
+        gGraphBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 uint64_t recordedGraphBarriers() { return state ? state->graphBarriers : 0; }
+
+uint64_t elidedGraphBarriers() { return gGraphBarriersElided.load(std::memory_order_relaxed); }
+
+uint64_t emittedGraphBarriers() { return gGraphBarriersEmitted.load(std::memory_order_relaxed); }
+
+void resetGraphBarrierStats() {
+    gGraphBarriersElided.store(0, std::memory_order_relaxed);
+    gGraphBarriersEmitted.store(0, std::memory_order_relaxed);
+}
 
 uint64_t elidedEagerBarriers() { return gEagerBarriersElided.load(std::memory_order_relaxed); }
 
@@ -1140,6 +1440,10 @@ void resetEagerBarrierStats() {
 }
 
 hipError_t endCompiledGraph(CompiledGraph& graph) {
+    if (graph.levelBoundaryPending) {
+        gGraphBarriersElided.fetch_add(1, std::memory_order_relaxed);
+        graph.levelBoundaryPending = false;
+    }
     return finishRecording(graph.recording);
 }
 
@@ -1372,6 +1676,7 @@ hipError_t query(VkDevice device) { return queryThrough(device, submitted()); }
 
 void abandonQueueAfterFork() {
     state = nullptr;
+    gNullStorageBuffer = VK_NULL_HANDLE;
     gFaulted.store(false, std::memory_order_release);
     gAcceptedSerial.store(0, std::memory_order_release);
     gCompletedSerial.store(0, std::memory_order_release);
@@ -1380,6 +1685,7 @@ void abandonQueueAfterFork() {
 }
 
 void clearPipelines(VkDevice device) {
+    gNullStorageBuffer = VK_NULL_HANDLE;
     if (isDeviceFaulted()) {
         // Quarantine queue resources on a faulted device to avoid hanging on lost fences.
         if (state) state->host.stop();
@@ -1504,9 +1810,12 @@ static hipError_t recordCopies(Batch& batch, const CopyRegion* regions, size_t c
 }
 
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
-                     const CopyRegion* regions, size_t count) {
+                     const CopyRegion* regions, size_t count, CompiledGraph* graph) {
     if (!count) return hipSuccess;
-    if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
+    if (!graph) {
+        if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
+    }
+    auto& batch = graph ? graph->recording : state->open.front();
     AccessList access{};
     for (size_t i = 0; i < count; ++i) {
         const auto& r = regions[i];
@@ -1521,8 +1830,11 @@ hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
         else
             access.add(r.src, r.srcOffset, srcSpan, false);
     }
-    prepareEagerBarrier(state->open.front(), access, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    return recordCopies(state->open.front(), regions, count);
+    if (graph)
+        prepareGraphBarrier(*graph, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    else
+        prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    return recordCopies(batch, regions, count);
 }
 
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
@@ -1534,7 +1846,7 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
         if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
     }
     auto& batch = graph ? graph->recording : state->open.front();
-    if (!graph) {
+    {
         AccessList access{};
         const VkDeviceSize dstSpan = transferSpanSize(bytes, rows, dpitch, depth, dslice);
         if (dstExternal || !dstSpan)
@@ -1548,7 +1860,10 @@ hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer ds
             else
                 access.add(src, srcOffset, srcSpan, false);
         }
-        prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (graph)
+            prepareGraphBarrier(*graph, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        else
+            prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
     if (src) {
         const CopyRegion region{dst, src, dstOffset, srcOffset, bytes, rows, depth,
@@ -1665,30 +1980,13 @@ static hipError_t recordDispatch(VkDevice device, VkQueue queue, uint32_t family
     if (batch.boundPipeline != entry.pipeline)
         batch.pipelines.reserve(batch.pipelines.size() + 1);
 
-    if (!graph) {
-        AccessList access{};
-        if (explicitAccess) {
-            access = *explicitAccess;
-        } else if (!buffers.empty() && entry.access.valid && !entry.access.usesBda) {
-            for (uint32_t i = 0; i < count; ++i) {
-                const bool readOnly =
-                    (i < 32u) && (((entry.access.readOnlyBindingMask >> i) & 1u) != 0u);
-                const bool isWrite = !readOnly;
-                const bool isExternal =
-                    (i < 64u) ? (((externalMask >> i) & 1ull) != 0ull) : anyHighExternal;
-                if (isExternal) {
-                    if (isWrite)
-                        access.opaqueWrite = true;
-                    else
-                        access.opaqueRead = true;
-                } else {
-                    access.add(buffers[i].buffer, buffers[i].offset, buffers[i].range, isWrite);
-                }
-            }
-        } else {
-            access = AccessList::opaque();
-        }
-        prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    {
+        const AccessList access =
+            buildDescriptorAccess(entry.access, buffers, externalMask, anyHighExternal, explicitAccess);
+        if (graph)
+            prepareGraphBarrier(*graph, access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        else
+            prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     if (batch.boundPipeline != entry.pipeline) {
@@ -1713,11 +2011,12 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
                     const std::vector<uint32_t>& scalars, uint32_t dynamicWords,
-                    CompiledGraph* graph, uint64_t externalMask, bool anyHighExternal) {
+                    CompiledGraph* graph, uint64_t externalMask, bool anyHighExternal,
+                    const AccessList* access) {
     if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
         return e;
     return recordDispatch(device, queue, family, grid, block, code, bytes, buffers, scalars.data(),
-                          scalars.size() * sizeof(uint32_t), false, dynamicWords, graph, nullptr,
+                          scalars.size() * sizeof(uint32_t), false, dynamicWords, graph, access,
                           externalMask, anyHighExternal);
 }
 
@@ -1810,4 +2109,7 @@ extern "C" {
 uint64_t auroraElidedEagerBarriers() { return aurora::elidedEagerBarriers(); }
 uint64_t auroraEmittedEagerBarriers() { return aurora::emittedEagerBarriers(); }
 void auroraResetEagerBarrierStats() { aurora::resetEagerBarrierStats(); }
+uint64_t auroraElidedGraphBarriers() { return aurora::elidedGraphBarriers(); }
+uint64_t auroraEmittedGraphBarriers() { return aurora::emittedGraphBarriers(); }
+void auroraResetGraphBarrierStats() { aurora::resetGraphBarrierStats(); }
 }
