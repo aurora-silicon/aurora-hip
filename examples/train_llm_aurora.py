@@ -1061,16 +1061,16 @@ def compute_chunked_cross_entropy(
     if hidden.device.type == "aurora":
         native_fn = runtime._aurora_attr("chunked_cross_entropy")
         if callable(native_fn):
-            try:
-                return native_fn(hidden, lm_head_weight, targets)
-            except (TypeError, RuntimeError):
-                if hidden.dim() > 2:
-                    return native_fn(
-                        hidden.reshape(-1, hidden.shape[-1]),
-                        lm_head_weight,
-                        targets.reshape(-1),
-                    )
-                raise
+            # The native op takes token rows. Flatten once instead of
+            # throwing and retrying the 3-D case on every microbatch.
+            return native_fn(
+                hidden.reshape(-1, hidden.shape[-1]),
+                lm_head_weight,
+                targets.reshape(-1),
+                ignore_index,
+                0.0,
+                chunk_size,
+            )
     return _chunked_ce_fallback(
         hidden,
         lm_head_weight,
@@ -1957,7 +1957,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ce-chunk-size",
         type=int,
         default=1024,
-        help="Token chunk size for Python --chunked-ce fallback (default: 1024).",
+        help="Token chunk size for --chunked-ce (default: 1024).",
     )
     parser.add_argument(
         "--graph",

@@ -500,6 +500,8 @@ def make_sft_chat_batch(
     seed: int,
     device: torch.device,
     prompt_fraction: float = 0.4,
+    *,
+    host_labels: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Create a chat-formatted SFT batch ``(input_ids, labels)``.
 
@@ -539,7 +541,8 @@ def make_sft_chat_batch(
     labels = labels.contiguous()
     if device.type != "cpu":
         input_ids = input_ids.to(device=device)
-        labels = labels.to(device=device)
+        if not host_labels:
+            labels = labels.to(device=device)
     return input_ids, labels
 
 
@@ -689,7 +692,8 @@ def run_sft_parity(
             args.batch_size, meta["seq_len"], meta["vocab_size"], args.seed + 500 + step, torch.device("cpu")
         )
         x_t = x_c.to(runtime.device) if runtime.device.type != "cpu" else x_c.clone()
-        y_t = y_c.to(runtime.device) if runtime.device.type != "cpu" else y_c.clone()
+        host_labels = patch_summary and patch_summary.get("chunked_ce")
+        y_t = y_c.clone() if host_labels else y_c.to(runtime.device)
 
         cpu_opt.zero_grad(set_to_none=True)
         tgt_opt.zero_grad(set_to_none=True)
@@ -840,6 +844,9 @@ def run_sft_benchmark(
             meta["vocab_size"],
             args.seed + 100 + idx,
             runtime.device,
+            # Keep the prompt mask visible to the loss. The label transfer
+            # and prefix selection are both included in each timed step.
+            host_labels=bool(patch_summary and patch_summary.get("chunked_ce")),
         )
         for idx in range(args.grad_accum)
     ]

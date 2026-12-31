@@ -760,6 +760,29 @@ def _is_plain_unbiased_linear(mod: nn.Module) -> bool:
     )
 
 
+def _causal_loss_rows(hidden, labels, ignore_index):
+    """Drop the common masked SFT prefix when the collator supplies host labels."""
+    targets = labels[..., 1:]
+    rows = hidden[..., :-1, :]
+    if (
+        labels.device.type == "cpu" and labels.ndim == 2
+        and labels.dtype == torch.long and labels.shape == hidden.shape[:2]
+        and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+    ):
+        # No GPU readback. The first supervised label still needs the final
+        # prompt state. Keep the all-ignored case on the usual loss path.
+        active = targets.ne(ignore_index).any(dim=0).nonzero()
+        if active.numel():
+            start = int(active[0, 0])
+            # Keep a few ignored tokens if that gives the vocabulary
+            # projection full 64-row tiles without adding any padding.
+            if targets.shape[1] >= 64:
+                start = max(0, start - (-(targets.shape[1] - start) % 64))
+            rows = rows[:, start:]
+            targets = targets[:, start:]
+    return rows.contiguous().view(-1, hidden.shape[-1]), targets.contiguous().view(-1)
+
+
 def _patch_causal_lm_forward(
     causal_lm: nn.Module,
     chunked_ce_fn: Any,
@@ -857,8 +880,7 @@ def _patch_causal_lm_forward(
             return _build_causal_lm_output(loss, outputs, return_dict)
 
         if shift_labels_arg is None:
-            shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
-            shift_labels = labels[..., 1:].contiguous().reshape(-1)
+            shift_hidden, shift_labels = _causal_loss_rows(hidden_states, labels, ignore_index)
         else:
             shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
             shift_labels = shift_labels_arg.contiguous().reshape(-1)

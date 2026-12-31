@@ -1987,8 +1987,9 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
 
 // A frozen head needs only dX. Consume each chunk's softmax residual while
 // it is live, saving the sum gradient in place of the input activation.
-// A trainable head would also have to retain a full [V,D] weight gradient.
-struct FrozenChunkedCE : torch::autograd::Function<FrozenChunkedCE> {
+// For a small trainable head the caller can also retain dW, limited to
+// one chunk of logits. Larger trainable heads continue to recompute.
+struct PrecomputedCE : torch::autograd::Function<PrecomputedCE> {
     // Counts nonempty forward dispatches, including graph capture but not replay.
     static inline std::atomic<int64_t> count{0};
 
@@ -1999,10 +2000,11 @@ struct FrozenChunkedCE : torch::autograd::Function<FrozenChunkedCE> {
         auto dt = x.scalar_type();
         // An unnormalized dX can overflow FP16 even when the final result fits.
         auto dx = make(x.sizes(), dt == at::kHalf ? at::kFloat : dt);
-        auto losses = ChunkedCE::run(x, w, ids, ignore, smoothing, chunk, {}, dx, {});
+        auto dw = w.requires_grad() ? at::empty_like(w) : Tensor();
+        auto losses = ChunkedCE::run(x, w, ids, ignore, smoothing, chunk, {}, dx, dw);
         if (x.size(0))
             count.fetch_add(1, std::memory_order_relaxed);
-        ctx->save_for_backward({dx, valid, mask});
+        ctx->save_for_backward({dx, valid, mask, dw});
         ctx->saved_data["dtype"] = dt;
         return losses.sum() / valid;
     }
@@ -2013,17 +2015,23 @@ struct FrozenChunkedCE : torch::autograd::Function<FrozenChunkedCE> {
         at::NoGradGuard guard;
         // Mask the scale before multiplying so ignored rows stay zero even
         // for a NaN upstream gradient (e.g. a function of an all-ignored loss).
-        auto scale = at::where(saved[2], grads[0].to(at::kFloat) / saved[1],
-                               at::zeros_like(saved[2], at::kFloat));
+        auto mean = grads[0].to(at::kFloat) / saved[1];
+        auto scale = at::where(saved[2], mean, at::zeros_like(saved[2], at::kFloat));
         auto dx = make(saved[0].sizes(), ctx->saved_data["dtype"].toScalarType());
         at::mul_out(dx, saved[0], scale.unsqueeze(1));
-        return {dx, Tensor(), Tensor(), Tensor(), Tensor(), Tensor()};
+        Tensor dw;
+        if (saved[3].defined()) {
+            dw = at::empty_like(saved[3]);
+            auto factor = at::where(saved[1].gt(0), mean, at::zeros_like(mean));
+            at::mul_out(dw, saved[3], factor);
+        }
+        return {dx, dw, Tensor(), Tensor(), Tensor(), Tensor()};
     }
 };
 
 TORCH_LIBRARY_FRAGMENT(aurora, m) {
     m.def("_ce_precompute_count() -> int", [] {
-        return FrozenChunkedCE::count.load(std::memory_order_relaxed);
+        return PrecomputedCE::count.load(std::memory_order_relaxed);
     });
 }
 
@@ -2045,10 +2053,16 @@ static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets
     weight = weight.to(dt).contiguous();
     targets = targets.contiguous();
     // Check grad mode here because custom Function::forward runs under no_grad.
-    if (at::GradMode::is_enabled() && hidden.requires_grad() && !weight.requires_grad()) {
+    if (at::GradMode::is_enabled() && hidden.requires_grad()) {
+        if (weight.requires_grad()) {
+            const char *cache = std::getenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE");
+            if (dt != at::kBFloat16 || weight.size(1) > std::min(chunk, hidden.size(0)) ||
+                !cache || std::strcmp(cache, "1") != 0)
+                return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+        }
         const char *disable = std::getenv("AURORA_HIP_DISABLE_CE_PRECOMPUTE");
         if (!disable || std::strcmp(disable, "1") != 0)
-            return FrozenChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+            return PrecomputedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
     }
     return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
 }

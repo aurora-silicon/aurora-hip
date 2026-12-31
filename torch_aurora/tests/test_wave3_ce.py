@@ -179,3 +179,65 @@ def test_frozen_graph_reloads_mask_and_scale(dtype):
         actual = [t.cpu() for t in captured]
         for got, want in zip(actual, step()):
             torch.testing.assert_close(got, want.cpu(), rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("chunk,hit", [(32, True), (16, False)])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_pretrain_workspace_bound_and_scaling(monkeypatch, chunk, hit, ignored):
+    torch.manual_seed(440)
+    h = torch.randn(80, 32, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(128, 32, device="aurora", dtype=h.dtype, requires_grad=True)
+    ids = torch.arange(80)
+    ids[::1 if ignored else 5] = -100
+    targets = ids.to("aurora")
+    count = torch.ops.aurora._ce_precompute_count
+    before = count()
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", enabled)
+        loss = au.chunked_cross_entropy(h, w, targets, chunk_size=chunk)
+        actual = [loss.detach().cpu()]
+        for scale in (-1.5, 0.0, 2.0):
+            grads = torch.autograd.grad(loss, (h, w), torch.full_like(loss, scale), retain_graph=True)
+            actual.extend(g.cpu().float() for g in grads)
+        if enabled == "0":
+            reference = actual
+        else:
+            torch.testing.assert_close(actual[0], reference[0], equal_nan=True)
+            for got, ref in zip(actual[1:], reference[1:], strict=True):
+                assert (got - ref).norm() <= 0.015 * ref.norm()
+    assert count() - before == int(hit)
+
+
+@pytest.mark.parametrize("prefix,kept", [((5, 7), 4), ((0, 0), 8), ((9, 9), 8)])
+def test_sft_host_labels_preserve_next_token_boundary(prefix, kept):
+    from torch_aurora.hf_patch import _causal_loss_rows
+
+    torch.manual_seed(734)
+    x = torch.randn(2, 9, 32, device="aurora", requires_grad=True)
+    w = torch.randn(64, 32, device="aurora")
+    labels = torch.randint(0, 64, (2, 9))
+    for row, skip in enumerate(prefix):
+        labels[row, :skip] = -17
+
+    def compute(ids, rows):
+        h, targets = _causal_loss_rows(x, ids, -17)
+        assert h.shape == (2 * rows, 32)
+        loss = au.chunked_cross_entropy(h, w, targets.to("aurora"), -17, 0.0, 5)
+        return loss.detach().cpu(), torch.autograd.grad(loss, x)[0].cpu()
+
+    actual = compute(labels, kept)
+    reference = compute(labels.to("aurora"), 8)
+    torch.testing.assert_close(actual, reference, equal_nan=True)
+
+
+def test_prompt_trim_keeps_full_gemm_tiles():
+    from torch_aurora.hf_patch import _causal_loss_rows
+
+    x = torch.randn(2, 256, 8)
+    labels = torch.arange(512).view(2, 256)
+    labels[0, :140] = -100
+    labels[1, :150] = -100
+    h, ids = _causal_loss_rows(x, labels, -100)
+    assert h.shape == (256, 8)
+    assert torch.equal(h.view(2, 128, 8), x[:, 127:255])
+    assert torch.equal(ids.view(2, 128), labels[:, 128:])
