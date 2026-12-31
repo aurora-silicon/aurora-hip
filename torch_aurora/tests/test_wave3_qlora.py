@@ -48,3 +48,43 @@ def test_qlora_wide_gradients(monkeypatch, fmt):
             expected = expected.detach().float()
             assert torch.isfinite(actual).all()
             assert (actual - expected).norm() <= 0.012 * expected.norm()
+
+
+@pytest.mark.parametrize("shape", [(32, 128), (2, 16, 128), (2, 2, 8, 128)])
+def test_wide_adapter_updates_matrix_without_copy_slices(monkeypatch, shape):
+    from torch_aurora.qlora import QloraLinear
+
+    monkeypatch.setenv("AURORA_HIP_QLORA_WIDE", "1")
+    torch.manual_seed(151)
+    mod = QloraLinear.from_empty(128, 256, bias=True, seed=127)
+    with torch.no_grad():
+        mod.lora_B.copy_(torch.randn(256, mod.r) * 0.01)
+    # Include a non-contiguous input with a nonzero storage offset.
+    x = torch.randn(*shape[:-1], 144, dtype=torch.bfloat16).to("aurora")[..., 16:]
+    x.requires_grad_()
+    dy = torch.randn(*shape[:-1], 256, dtype=x.dtype).to("aurora")
+    before = au.cpu_fallback_count()
+    y = mod(x)
+    assert y.shape == dy.shape
+    assert y.is_contiguous()
+    inputs = (x, mod.lora_A, mod.lora_B)
+    calls = au.memory_stats()["alloc_calls"]
+    grads = torch.autograd.grad(y, inputs, dy)
+    backward_calls = au.memory_stats()["alloc_calls"] - calls
+
+    # Reproduce the original view update with the same BF16 rounding.
+    base = au.qlora_linear(
+        x, mod.weight_packed, mod.weight_scales, mod.bias, 256, 128,
+        mod.block_size, mod.qlora_format,
+    )
+    mid = F.linear(x, mod.lora_A.bfloat16())
+    base.view(-1, 256).addmm_(
+        mid.reshape(-1, mod.r), mod.lora_B.bfloat16().t(), alpha=mod.scaling
+    )
+    calls = au.memory_stats()["alloc_calls"]
+    ref_grads = torch.autograd.grad(base, inputs, dy)
+    ref_calls = au.memory_stats()["alloc_calls"] - calls
+    assert au.cpu_fallback_count() == before
+    for actual, expected in zip((y, *grads), (base, *ref_grads), strict=True):
+        assert torch.equal(actual.detach().cpu(), expected.detach().cpu())
+    assert backward_calls < ref_calls
