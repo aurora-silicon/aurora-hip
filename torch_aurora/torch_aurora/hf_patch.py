@@ -89,6 +89,8 @@ class _ModelPatchRecord:
     qlora_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
     fp8_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
     fp8_grad_flags: dict[str, bool] = field(default_factory=dict)
+    ane_restores: list[tuple[nn.Module, str, nn.Module]] = field(default_factory=list)
+    ane_grad_flags: dict[str, bool] = field(default_factory=dict)
     summary: dict[str, Any] = field(default_factory=dict)
 
 
@@ -574,6 +576,14 @@ def patch_hf(
     fp8_r: int = 16,
     fp8_alpha: float = 32.0,
     fp8_block_size: int = 128,
+    ane: bool = False,
+    ane_quant: str = "int8",
+    ane_split: str = "auto",
+    ane_chunk_m: int = 512,
+    ane_min_tokens: int = 32,
+    ane_mode: str = "inference",
+    ane_lora_r: int = 16,
+    ane_lora_alpha: float = 32.0,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
@@ -594,11 +604,22 @@ def patch_hf(
     """
     if qlora and fp8:
         raise ValueError("qlora and fp8 are mutually exclusive")
+    if ane and (qlora or fp8):
+        raise ValueError("ane cannot be combined with qlora or fp8")
     if fp8:
         try:
             from .fp8 import FP8Linear, convert_model_fp8
         except ImportError as exc:
             raise ImportError("patch_hf(fp8=True) requires torch_aurora.fp8") from exc
+    if ane:
+        if ane_mode not in ("inference", "lora"):
+            raise ValueError(
+                f"Unsupported ane_mode {ane_mode!r}; expected 'inference' or 'lora'"
+            )
+        try:
+            from .ane import patch_model_ane
+        except ImportError as exc:
+            raise ImportError("patch_hf(ane=True) requires torch_aurora.ane") from exc
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
 
@@ -652,6 +673,31 @@ def patch_hf(
             if isinstance(child, FP8Linear):
                 child.train(training)
                 record.fp8_restores.append((parent, name, child))
+
+    if ane:
+        record.ane_grad_flags = {
+            name: p.requires_grad for name, p in causal_lm.named_parameters()
+        }
+        skip_modules: list[nn.Module] = []
+        for sub in causal_lm.modules():
+            cls_name = type(sub).__name__
+            experts = getattr(sub, "_modules", {}).get("experts")
+            if cls_name in ("Qwen3MoeSparseMoeBlock", "MixtralSparseMoeBlock"):
+                if isinstance(experts, nn.Module):
+                    skip_modules.append(experts)
+            elif moe and isinstance(experts, nn.ModuleList):
+                skip_modules.append(experts)
+        _, record.ane_restores = patch_model_ane(
+            causal_lm,
+            mode=ane_mode,
+            quant=ane_quant,
+            split=ane_split,
+            chunk_m=ane_chunk_m,
+            min_tokens=ane_min_tokens,
+            lora_r=ane_lora_r,
+            lora_alpha=ane_lora_alpha,
+            skip_modules=skip_modules,
+        )
 
     # 1. Fused RMSNorm
     if rms_norm and hasattr(F, "rms_norm"):
@@ -713,6 +759,8 @@ def patch_hf(
     }
     if fp8:
         summary["fp8"] = len(record.fp8_restores)
+    if ane:
+        summary["ane"] = len(record.ane_restores)
     if record.moe_blocks:
         summary["moe"] = record.moe_blocks
     record.summary = summary
@@ -781,6 +829,16 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
             if name in record.fp8_grad_flags:
                 param.requires_grad_(record.fp8_grad_flags[name])
 
+    ane_restored = 0
+    if record.ane_restores:
+        from .ane import unpatch_model_ane
+
+        ane_restored = unpatch_model_ane(record.ane_restores)
+    if record.ane_grad_flags:
+        for name, param in causal_lm.named_parameters():
+            if name in record.ane_grad_flags:
+                param.requires_grad_(record.ane_grad_flags[name])
+
     restored_summary = {
         "rms_norm": len(record.rms_norm_restores),
         "swiglu": len(record.swiglu_restores),
@@ -790,6 +848,8 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
     }
     if "fp8" in record.summary:
         restored_summary["fp8"] = fp8_restored
+    if "ane" in record.summary:
+        restored_summary["ane"] = ane_restored
     if record.moe_blocks:
         restored_summary["moe"] = record.moe_blocks
     delattr(causal_lm, _PATCH_RECORD_ATTR)

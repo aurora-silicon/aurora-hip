@@ -414,6 +414,42 @@ except ImportError:
     pass
 
 try:
+    from .ane import (
+        AneFrozenLoraLinear,
+        AneGeGLU,
+        AneGeluMLP,
+        AneLinear,
+        AneSwiGLU,
+        ane_available,
+        ane_device_info,
+        interop_caps,
+        patch_model_ane,
+        unpatch_model_ane,
+    )
+except ImportError:
+    pass
+
+try:
+    from .gdn import (
+        affine_dequantize,
+        affine_quantize,
+        gdn_causal_conv1d,
+        gdn_gated_rmsnorm,
+        gdn_prefill,
+        gdn_step,
+        linear_affine,
+        linear_int8_act,
+        lora_add,
+        moe_affine_grouped_gemm,
+        moe_sorted_grouped_gemm,
+        quantize_int8_symmetric,
+        state_codec_decode,
+        state_codec_encode,
+    )
+except ImportError:
+    pass
+
+try:
     from .compile import compile, compile_stats, register_compile_backend
     register_compile_backend()
 except ImportError:

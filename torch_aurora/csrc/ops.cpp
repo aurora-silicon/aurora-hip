@@ -620,6 +620,11 @@ struct Blas {
     Blas() { blas_check(hipblasCreate(&handle)); }
     ~Blas() { hipblasDestroy(handle); }
 };
+hipblasHandle_t shared_blas_handle(hipStream_t s) {
+    static thread_local Blas blas;
+    blas_check(hipblasSetStream(blas.handle, s));
+    return blas.handle;
+}
 struct Matrix {
     Tensor x;
     hipblasOperation_t op;
@@ -653,12 +658,11 @@ static void gemm_into(const Tensor &a, const Tensor &b, Tensor out, float alpha 
         Matrix A(a), B(b);
         int64_t m = a.size(-2), n = b.size(-1), k = a.size(-1), batches = batched ? a.size(0) : 1;
         TORCH_CHECK(std::max({m, n, k, batches}) <= INT_MAX, "GEMM dimension too large");
-        static thread_local Blas blas;
-        blas_check(hipblasSetStream(blas.handle, stream()));
+        hipblasHandle_t blas = shared_blas_handle(stream());
         auto dt = blas_type(a);
         // Column-major BLAS sees C^T = B^T A^T. Both common backward
         // transposes are expressible by leading dimension and operation alone.
-        blas_check(hipblasGemmStridedBatchedEx(blas.handle, B.op, A.op, n, m, k, &alpha, B.x.data_ptr(),
+        blas_check(hipblasGemmStridedBatchedEx(blas, B.op, A.op, n, m, k, &alpha, B.x.data_ptr(),
                                                dt, B.ld, B.batch, A.x.data_ptr(), dt, A.ld, A.batch,
                                                &beta, out.data_ptr(), dt, n, m * n, batches,
                                                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
@@ -1360,15 +1364,14 @@ static Tensor fp8_product(const Tensor &x, const Tensor &packed, const Tensor &s
     size_t bytes = tokens > 8 ? auroraFp8RecommendedScratchBytes(rows, cols, dt) : 0;
     auto scratch = bytes ? make({int64_t(bytes)}, at::kByte) : Tensor();
     void *ptr = bytes ? scratch.data_ptr() : nullptr;
-    static thread_local Blas blas;
-    blas_check(hipblasSetStream(blas.handle, stream()));
+    hipblasHandle_t blas = shared_blas_handle(stream());
     if (backward)
         check(auroraFp8LinearBackwardInput(
-            blas.handle, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            blas, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
             out.data_ptr(), dt, tokens, rows, cols, block, ptr, bytes, stream()));
     else
         check(auroraFp8LinearForward(
-            blas.handle, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            blas, x.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
             bias.defined() ? bias.data_ptr() : nullptr, out.data_ptr(), dt, tokens, rows, cols,
             block, ptr, bytes, stream()));
     return out;
@@ -1651,10 +1654,9 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         auto out_shape = xc.sizes().vec();
         out_shape.back() = out_features;
         auto y = make(out_shape, xc.scalar_type());
-        static thread_local Blas blas;
-        blas_check(hipblasSetStream(blas.handle, stream()));
+        hipblasHandle_t blas = shared_blas_handle(stream());
         check(auroraQloraLinearForward(
-            blas.handle, xc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+            blas, xc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
             bc.defined() ? bc.data_ptr() : nullptr, y.data_ptr(), blas_type(xc), tokens,
             out_features, in_features, int(block_size), int(fmt), nullptr, 0, stream()));
         ctx->save_for_backward({packed, scales});
@@ -1682,10 +1684,9 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         Tensor dx;
         if (ctx->needs_input_grad(0)) {
             dx = make(x_shape, dt);
-            static thread_local Blas blas;
-            blas_check(hipblasSetStream(blas.handle, stream()));
+            hipblasHandle_t blas = shared_blas_handle(stream());
             check(auroraQloraLinearBackwardInput(
-                blas.handle, dy.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+                blas, dy.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
                 dx.data_ptr(), blas_type(dy), tokens, out_features, in_features, int(block_size),
                 int(fmt), nullptr, 0, stream()));
         }

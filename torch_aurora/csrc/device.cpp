@@ -335,5 +335,9 @@ PYBIND11_MODULE(_C, m) {
         .def("replay", &Graph::replay);
     extern void register_jit_module(py::module_ &);
     register_jit_module(m);
+    extern void register_ane_module(py::module_ &);
+    register_ane_module(m);
+    extern void register_gdn_module(py::module_ &);
+    register_gdn_module(m);
 }
 } // namespace ta

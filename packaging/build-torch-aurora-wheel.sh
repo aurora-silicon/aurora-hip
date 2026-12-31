@@ -176,6 +176,13 @@ if [[ "${BUNDLE_LIBS}" -eq 1 ]]; then
     exit 1
   fi
   cp -a "${AURORA_SOS[@]}" "${STAGE_DIR}/torch_aurora/"
+  shopt -s nullglob
+  LILY_ANE_SOS=("${AURORA_HIP_PREFIX}/lib"/liblily_ane.so*)
+  shopt -u nullglob
+  if [[ ${#LILY_ANE_SOS[@]} -gt 0 ]]; then
+    echo "==> Bundling liblily_ane.so from ${AURORA_HIP_PREFIX}/lib into wheel"
+    cp -a "${LILY_ANE_SOS[@]}" "${STAGE_DIR}/torch_aurora/"
+  fi
 fi
 
 # Emit a staging-only setup.py so setuptools produces a platform/ABI-tagged

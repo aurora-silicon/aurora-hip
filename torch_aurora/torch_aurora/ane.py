@@ -1,0 +1,915 @@
+"""Apple Neural Engine (ANE) modules & Vulkan interop helpers for ``torch_aurora``.
+
+Wraps ``libaurora_ane`` (powered by Aurora Lily's pure-Rust H16/H17 HWX compiler
+and Linux ``accel/ane`` ABI v3 DMA-BUF + SYNC_FILE runtime) and ``aurora_hip``'s
+external interop capability introspection.
+
+When ``libaurora_ane`` or ``/dev/accel/accel*`` is unavailable, every module
+transparently falls back to standard GPU ``F.linear`` execution so model code
+stays portable across M4 (H16), M5 (H17), M1–M3, and AMD RADV systems.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import _C
+
+DEFAULT_ANE_TARGET_MODULES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+_FP_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_VALID_QUANTS = ("fp16", "int8", "int4")
+_VALID_SPLIT_POLICIES = ("auto", "full_ane", "gpu_only", "explicit")
+
+
+def _require_ane_binding(name: str):
+    fn = getattr(_C, name, None)
+    if fn is None:
+        raise RuntimeError(
+            f"torch_aurora was built without libaurora_ane (missing _C.{name})"
+        )
+    return fn
+
+
+def interop_caps() -> dict[str, Any]:
+    """Return Vulkan DMA-BUF, SYNC_FILE, host-memory, and CoopMat capability flags."""
+    fn = getattr(_C, "interop_caps", None)
+    if fn is None:
+        return {}
+    return dict(fn())
+
+
+def ane_available() -> bool:
+    """Return ``True`` if ``libaurora_ane`` is linked and an ANE device is usable."""
+    fn = getattr(_C, "ane_available", None)
+    return bool(fn()) if fn is not None else False
+
+
+def ane_device_info() -> dict[str, Any]:
+    """Return ANE device metadata and ABI v3 capability flags."""
+    fn = getattr(_C, "ane_device_info", None)
+    if fn is None:
+        return {
+            "available": False,
+            "compiled_with_lily_ane": False,
+            "device_path": "",
+            "abi_version": 0,
+            "chip_family": 0,
+            "tile_count": 0,
+            "supports_dma_buf_sync": False,
+            "supports_external_surfaces": False,
+            "drops_replay_snapshot": False,
+        }
+    return dict(fn())
+
+
+def ane_default_channel_share(
+    chip_family: int = 17, has_gpu_matrix_units: bool = True
+) -> float:
+    """Return the analytical default ANE channel split share for ``chip_family``."""
+    return float(
+        _require_ane_binding("ane_default_channel_share")(
+            int(chip_family), bool(has_gpu_matrix_units)
+        )
+    )
+
+
+def ane_default_token_share(
+    chip_family: int = 17, has_gpu_matrix_units: bool = True
+) -> float:
+    """Return the analytical default ANE token split share for ``chip_family``."""
+    return float(
+        _require_ane_binding("ane_default_token_share")(
+            int(chip_family), bool(has_gpu_matrix_units)
+        )
+    )
+
+
+def ane_solve_two_point_split(
+    gpu_only_ns: float,
+    low_point: dict[str, float],
+    high_point: dict[str, float],
+    min_gain: float = 1.0,
+) -> dict[str, Any]:
+    """Solve the two-point GPU+ANE memory-contention split model."""
+    return dict(
+        _require_ane_binding("ane_solve_two_point_split")(
+            float(gpu_only_ns), low_point, high_point, float(min_gain)
+        )
+    )
+
+
+def ane_pack_surface(
+    src: torch.Tensor,
+    dst: torch.Tensor | None = None,
+    row_stride_bytes: int = 0,
+) -> torch.Tensor:
+    """Pack row-major ``[M, C]`` activations into an ANE ``[1, C, 1, chunkM]`` FP16 surface."""
+    return _require_ane_binding("ane_pack_surface")(
+        src.contiguous(), dst, int(row_stride_bytes)
+    )
+
+
+def ane_unpack_surface(
+    src: torch.Tensor,
+    dst: torch.Tensor | None = None,
+    m: int = 0,
+    channels: int = 0,
+    row_stride_bytes: int = 0,
+    accumulate: bool = False,
+) -> torch.Tensor:
+    """Unpack an ANE ``[1, C, 1, chunkM]`` FP16 surface into row-major ``[M, C]`` output."""
+    return _require_ane_binding("ane_unpack_surface")(
+        src.contiguous(), dst, int(m), int(channels), int(row_stride_bytes), bool(accumulate)
+    )
+
+
+def _parse_quant(quant: str) -> str:
+    q = quant.strip().lower()
+    if q not in _VALID_QUANTS:
+        raise ValueError(f"Unsupported ANE quant {quant!r}; expected one of {_VALID_QUANTS}")
+    return q
+
+
+def _parse_split(split: str | float) -> tuple[str, float]:
+    if isinstance(split, (int, float)) and not isinstance(split, bool):
+        share = float(split)
+        if not (0.0 <= share <= 1.0):
+            raise ValueError(f"Explicit ANE share must be in [0, 1], got {share}")
+        return ("explicit", share)
+    p = str(split).strip().lower()
+    if p == "ane":
+        p = "full_ane"
+    elif p == "gpu":
+        p = "gpu_only"
+    if p not in _VALID_SPLIT_POLICIES:
+        raise ValueError(
+            f"Unsupported ANE split {split!r}; expected one of {_VALID_SPLIT_POLICIES} or float"
+        )
+    return (p, 0.0)
+
+
+def _try_compile_linear(
+    chunk_m: int,
+    weight_cpu: torch.Tensor,
+    bias_cpu: torch.Tensor | None,
+    quant: str,
+):
+    if not ane_available() or not hasattr(_C, "AneLinear"):
+        return None
+    try:
+        return _C.AneLinear(int(chunk_m), weight_cpu, bias_cpu, quant)
+    except RuntimeError:
+        return None
+
+
+def _try_compile_frozen(
+    chunk_m: int,
+    weight_cpu: torch.Tensor,
+    bias_cpu: torch.Tensor | None,
+    quant: str,
+    compile_backward_transpose: bool,
+    min_ane_tokens: int,
+):
+    if not ane_available() or not hasattr(_C, "AneFrozenLinear"):
+        return None
+    try:
+        return _C.AneFrozenLinear(
+            int(chunk_m),
+            weight_cpu,
+            bias_cpu,
+            quant,
+            bool(compile_backward_transpose),
+            int(min_ane_tokens),
+        )
+    except RuntimeError:
+        return None
+
+
+def _try_compile_subgraph(
+    kind: str,
+    chunk_m: int,
+    weights_cpu: Sequence[torch.Tensor],
+    quant: str,
+):
+    if not ane_available() or not hasattr(_C, "AneSubgraph"):
+        return None
+    try:
+        factory = getattr(_C.AneSubgraph, kind)
+        return factory(int(chunk_m), *weights_cpu, quant)
+    except RuntimeError:
+        return None
+
+
+class AneLinear(nn.Module):
+    """Frozen linear projection accelerated on ANE with transparent GPU fallback."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        quant: str = "int8",
+        split: str | float = "auto",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weight: bool = True,
+        compile_now: bool = True,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.quant = _parse_quant(quant)
+        self.split_policy, self.explicit_ane_share = _parse_split(split)
+        self.chunk_m = int(chunk_m)
+        self.min_tokens = int(min_tokens)
+        self.keep_gpu_weight = bool(keep_gpu_weight)
+        self._handle = None
+
+        w_detach = weight.detach()
+        b_detach = bias.detach() if bias is not None else None
+        if compile_now:
+            w_cpu = w_detach.to(device="cpu").contiguous()
+            b_cpu = b_detach.to(device="cpu").contiguous() if b_detach is not None else None
+            self._handle = _try_compile_linear(self.chunk_m, w_cpu, b_cpu, self.quant)
+
+        if keep_gpu_weight or self._handle is None:
+            self.register_buffer("weight", w_detach.clone())
+            self.register_buffer("bias", b_detach.clone() if b_detach is not None else None)
+        else:
+            self.register_buffer("weight", None)
+            self.register_buffer("bias", None)
+
+    @property
+    def uses_ane(self) -> bool:
+        return self._handle is not None
+
+    @property
+    def resident_bytes(self) -> int:
+        return int(self._handle.resident_bytes) if self._handle is not None else 0
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        quant: str = "int8",
+        split: str | float = "auto",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weight: bool = True,
+    ) -> "AneLinear":
+        return cls(
+            linear.in_features,
+            linear.out_features,
+            linear.weight,
+            linear.bias,
+            quant=quant,
+            split=split,
+            chunk_m=chunk_m,
+            min_tokens=min_tokens,
+            keep_gpu_weight=keep_gpu_weight,
+        )
+
+    def to_linear(self) -> nn.Linear:
+        if self.weight is None:
+            raise RuntimeError(
+                "Cannot convert AneLinear back to nn.Linear when keep_gpu_weight=False"
+            )
+        has_bias = self.bias is not None
+        lin = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=has_bias,
+            device=self.weight.device,
+            dtype=self.weight.dtype,
+        )
+        with torch.no_grad():
+            lin.weight.copy_(self.weight)
+            if has_bias:
+                lin.bias.copy_(self.bias)
+        return lin
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() < 1 or x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"AneLinear expected input with >=1 dims and last dim {self.in_features}, "
+                f"got shape {tuple(x.shape)}"
+            )
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.in_features).contiguous()
+        tokens = x2d.shape[0]
+        use_ane = (
+            self._handle is not None
+            and x2d.device.type == "aurora"
+            and x2d.dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= self.min_tokens or self.weight is None)
+        )
+        if not use_ane:
+            if self.weight is None:
+                raise RuntimeError(
+                    "AneLinear requires keep_gpu_weight=True for CPU/non-ANE fallback"
+                )
+            w = self.weight.to(x.dtype) if self.weight.dtype != x.dtype else self.weight
+            b = (
+                self.bias.to(x.dtype)
+                if (self.bias is not None and self.bias.dtype != x.dtype)
+                else self.bias
+            )
+            return F.linear(x, w, b)
+
+        gw = None
+        gb = None
+        if self.weight is not None and self.weight.device == x2d.device:
+            gw = self.weight.to(x2d.dtype) if self.weight.dtype != x2d.dtype else self.weight
+            if self.bias is not None and self.bias.device == x2d.device:
+                gb = self.bias.to(x2d.dtype) if self.bias.dtype != x2d.dtype else self.bias
+        out2d = self._handle.forward(
+            x2d,
+            gpu_weights=gw,
+            gpu_bias=gb,
+            out=None,
+            policy=self.split_policy,
+            explicit_ane_share=self.explicit_ane_share,
+        )
+        return out2d.reshape(*orig_shape[:-1], self.out_features)
+
+
+class _AneSubgraphMLPBase(nn.Module):
+    _kind: str = ""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        gate: torch.Tensor | None,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        quant: str = "int8",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weights: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.quant = _parse_quant(quant)
+        self.chunk_m = int(chunk_m)
+        self.min_tokens = int(min_tokens)
+
+        tensors = (gate, up, down) if gate is not None else (up, down)
+        cpu_tensors = tuple(t.detach().to(device="cpu").contiguous() for t in tensors)
+        self._handle = _try_compile_subgraph(self._kind, self.chunk_m, cpu_tensors, self.quant)
+
+        if keep_gpu_weights or self._handle is None:
+            self.register_buffer("gate_weight", gate.detach().clone() if gate is not None else None)
+            self.register_buffer("up_weight", up.detach().clone())
+            self.register_buffer("down_weight", down.detach().clone())
+        else:
+            self.register_buffer("gate_weight", None)
+            self.register_buffer("up_weight", None)
+            self.register_buffer("down_weight", None)
+
+    @property
+    def uses_ane(self) -> bool:
+        return self._handle is not None
+
+    def kick(self, x: torch.Tensor) -> None:
+        if self._handle is None:
+            raise RuntimeError("ANE subgraph handle is not available")
+        if x.dim() < 1 or x.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"{type(self).__name__}.kick expected input with >=1 dims and last dim "
+                f"{self.hidden_size}, got shape {tuple(x.shape)}"
+            )
+        x2d = x.reshape(-1, self.hidden_size).contiguous()
+        self._handle.kick(x2d)
+
+    def finish(self, y: torch.Tensor, accumulate: bool = False) -> torch.Tensor:
+        if self._handle is None:
+            raise RuntimeError("ANE subgraph handle is not available")
+        if y.dim() < 1 or y.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"{type(self).__name__}.finish expected output with >=1 dims and last dim "
+                f"{self.hidden_size}, got shape {tuple(y.shape)}"
+            )
+        y2d = y.reshape(-1, self.hidden_size)
+        if not y2d.is_contiguous():
+            raise ValueError("finish() requires a contiguous output tensor")
+        return self._handle.finish(y2d, accumulate=accumulate).reshape_as(y)
+
+    def _gpu_fallback(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() < 1 or x.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"{type(self).__name__} expected input with >=1 dims and last dim "
+                f"{self.hidden_size}, got shape {tuple(x.shape)}"
+            )
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.hidden_size).contiguous()
+        tokens = x2d.shape[0]
+        use_ane = (
+            self._handle is not None
+            and x2d.device.type == "aurora"
+            and x2d.dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= self.min_tokens or self.up_weight is None)
+        )
+        if not use_ane:
+            return self._gpu_fallback(x)
+        out2d = torch.empty(
+            (tokens, self.hidden_size), device=x2d.device, dtype=x2d.dtype
+        )
+        self._handle.kick(x2d)
+        self._handle.finish(out2d, accumulate=False)
+        return out2d.reshape(*orig_shape[:-1], self.hidden_size)
+
+
+class AneSwiGLU(_AneSubgraphMLPBase):
+    """Fused L2-chained ANE SwiGLU MLP: ``silu(x @ W_gate^T) * (x @ W_up^T) @ W_down^T``."""
+
+    _kind = "swiglu"
+
+    def __init__(
+        self,
+        gate_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        *,
+        quant: str = "int8",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weights: bool = True,
+    ) -> None:
+        super().__init__(
+            hidden_size=gate_weight.shape[1],
+            intermediate_size=gate_weight.shape[0],
+            gate=gate_weight,
+            up=up_weight,
+            down=down_weight,
+            quant=quant,
+            chunk_m=chunk_m,
+            min_tokens=min_tokens,
+            keep_gpu_weights=keep_gpu_weights,
+        )
+
+    def _gpu_fallback(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gate_weight is None or self.up_weight is None or self.down_weight is None:
+            raise RuntimeError("GPU fallback weights were discarded (keep_gpu_weights=False)")
+        gw = self.gate_weight.to(x.dtype) if self.gate_weight.dtype != x.dtype else self.gate_weight
+        uw = self.up_weight.to(x.dtype) if self.up_weight.dtype != x.dtype else self.up_weight
+        dw = self.down_weight.to(x.dtype) if self.down_weight.dtype != x.dtype else self.down_weight
+        gate = F.linear(x, gw)
+        up = F.linear(x, uw)
+        return F.linear(F.silu(gate) * up, dw)
+
+
+class AneGeGLU(_AneSubgraphMLPBase):
+    """Fused L2-chained ANE GeGLU MLP: ``gelu(x @ W_gate^T) * (x @ W_up^T) @ W_down^T``."""
+
+    _kind = "geglu"
+
+    def __init__(
+        self,
+        gate_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        *,
+        quant: str = "int8",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weights: bool = True,
+    ) -> None:
+        super().__init__(
+            hidden_size=gate_weight.shape[1],
+            intermediate_size=gate_weight.shape[0],
+            gate=gate_weight,
+            up=up_weight,
+            down=down_weight,
+            quant=quant,
+            chunk_m=chunk_m,
+            min_tokens=min_tokens,
+            keep_gpu_weights=keep_gpu_weights,
+        )
+
+    def _gpu_fallback(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gate_weight is None or self.up_weight is None or self.down_weight is None:
+            raise RuntimeError("GPU fallback weights were discarded (keep_gpu_weights=False)")
+        gw = self.gate_weight.to(x.dtype) if self.gate_weight.dtype != x.dtype else self.gate_weight
+        uw = self.up_weight.to(x.dtype) if self.up_weight.dtype != x.dtype else self.up_weight
+        dw = self.down_weight.to(x.dtype) if self.down_weight.dtype != x.dtype else self.down_weight
+        gate = F.linear(x, gw)
+        up = F.linear(x, uw)
+        return F.linear(F.gelu(gate) * up, dw)
+
+
+class AneGeluMLP(_AneSubgraphMLPBase):
+    """Fused L2-chained ANE GELU MLP: ``gelu(x @ W_up^T) @ W_down^T``."""
+
+    _kind = "gelu_mlp"
+
+    def __init__(
+        self,
+        up_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        *,
+        quant: str = "int8",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        keep_gpu_weights: bool = True,
+    ) -> None:
+        super().__init__(
+            hidden_size=up_weight.shape[1],
+            intermediate_size=up_weight.shape[0],
+            gate=None,
+            up=up_weight,
+            down=down_weight,
+            quant=quant,
+            chunk_m=chunk_m,
+            min_tokens=min_tokens,
+            keep_gpu_weights=keep_gpu_weights,
+        )
+
+    def _gpu_fallback(self, x: torch.Tensor) -> torch.Tensor:
+        if self.up_weight is None or self.down_weight is None:
+            raise RuntimeError("GPU fallback weights were discarded (keep_gpu_weights=False)")
+        uw = self.up_weight.to(x.dtype) if self.up_weight.dtype != x.dtype else self.up_weight
+        dw = self.down_weight.to(x.dtype) if self.down_weight.dtype != x.dtype else self.down_weight
+        return F.linear(F.gelu(F.linear(x, uw)), dw)
+
+
+class _AneFrozenLinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        frozen_handle: Any,
+        gpu_weight: torch.Tensor | None,
+        gpu_bias: torch.Tensor | None,
+        split_policy: str,
+        explicit_ane_share: float,
+        min_tokens: int,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        tokens = x2d.shape[0]
+        use_ane = (
+            frozen_handle is not None
+            and x2d.device.type == "aurora"
+            and x2d.dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= min_tokens or gpu_weight is None)
+        )
+        ctx.frozen_handle = frozen_handle
+        ctx.split_policy = split_policy
+        ctx.explicit_ane_share = explicit_ane_share
+        ctx.min_tokens = min_tokens
+        ctx.orig_shape = orig_shape
+        if gpu_weight is not None:
+            ctx.save_for_backward(gpu_weight)
+            ctx.has_gpu_weight = True
+        else:
+            ctx.has_gpu_weight = False
+
+        if use_ane:
+            gw = None
+            gb = None
+            if gpu_weight is not None and gpu_weight.device == x2d.device:
+                gw = (
+                    gpu_weight.to(x2d.dtype)
+                    if gpu_weight.dtype != x2d.dtype
+                    else gpu_weight
+                )
+                if gpu_bias is not None and gpu_bias.device == x2d.device:
+                    gb = (
+                        gpu_bias.to(x2d.dtype)
+                        if gpu_bias.dtype != x2d.dtype
+                        else gpu_bias
+                    )
+            out2d = frozen_handle.forward(
+                x2d,
+                gpu_weights=gw,
+                gpu_bias=gb,
+                out=None,
+                policy=split_policy,
+                explicit_ane_share=explicit_ane_share,
+            )
+            return out2d.reshape(*orig_shape[:-1], frozen_handle.out_features)
+
+        if gpu_weight is None:
+            raise RuntimeError(
+                "AneFrozenLoraLinear requires keep_gpu_weight=True for CPU/non-ANE fallback"
+            )
+        w = gpu_weight.to(x.dtype) if gpu_weight.dtype != x.dtype else gpu_weight
+        b = (
+            gpu_bias.to(x.dtype)
+            if (gpu_bias is not None and gpu_bias.dtype != x.dtype)
+            else gpu_bias
+        )
+        return F.linear(x, w, b)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return (None, None, None, None, None, None, None)
+
+        gpu_weight = ctx.saved_tensors[0] if ctx.has_gpu_weight else None
+        dy2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
+        tokens = dy2d.shape[0]
+        frozen_handle = ctx.frozen_handle
+        use_ane = (
+            frozen_handle is not None
+            and dy2d.device.type == "aurora"
+            and dy2d.dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= ctx.min_tokens or gpu_weight is None)
+        )
+        if use_ane:
+            gw = None
+            if gpu_weight is not None and gpu_weight.device == dy2d.device:
+                gw = (
+                    gpu_weight.to(dy2d.dtype)
+                    if gpu_weight.dtype != dy2d.dtype
+                    else gpu_weight
+                )
+            dx2d = frozen_handle.backward_input(
+                dy2d,
+                gpu_weights=gw,
+                out=None,
+                policy=ctx.split_policy,
+                explicit_ane_share=ctx.explicit_ane_share,
+            )
+            return (dx2d.reshape(ctx.orig_shape), None, None, None, None, None, None)
+
+        if gpu_weight is None:
+            raise RuntimeError(
+                "AneFrozenLoraLinear backward requires keep_gpu_weight=True for fallback"
+            )
+        dx2d = torch.matmul(dy2d, gpu_weight.to(dy2d.dtype))
+        return (dx2d.reshape(ctx.orig_shape), None, None, None, None, None, None)
+
+
+class AneFrozenLoraLinear(nn.Module):
+    """Frozen base projection on ANE paired with trainable GPU LoRA adapters.
+
+    Forward runs the frozen base via ANE (with optional concurrent GPU split)
+    and adds the trainable GPU ``lora_A`` / ``lora_B`` side branch. Backward
+    computes ``dX`` through ANE (when ``compile_backward_transpose=True``)
+    while computing ``dA`` / ``dB`` on the GPU.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        r: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.0,
+        quant: str = "int8",
+        split: str | float = "auto",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        compile_backward_transpose: bool = True,
+        keep_gpu_weight: bool = True,
+    ) -> None:
+        super().__init__()
+        if r <= 0:
+            raise ValueError(f"LoRA rank r must be positive, got {r}")
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.r = int(r)
+        self.lora_alpha = float(lora_alpha)
+        self.scaling = self.lora_alpha / self.r
+        self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
+        self.quant = _parse_quant(quant)
+        self.split_policy, self.explicit_ane_share = _parse_split(split)
+        self.chunk_m = int(chunk_m)
+        self.min_tokens = int(min_tokens)
+        self.compile_backward_transpose = bool(compile_backward_transpose)
+
+        w_detach = weight.detach()
+        b_detach = bias.detach() if bias is not None else None
+        w_cpu = w_detach.to(device="cpu").contiguous()
+        b_cpu = b_detach.to(device="cpu").contiguous() if b_detach is not None else None
+        self._handle = _try_compile_frozen(
+            self.chunk_m,
+            w_cpu,
+            b_cpu,
+            self.quant,
+            self.compile_backward_transpose,
+            self.min_tokens,
+        )
+
+        if keep_gpu_weight or self._handle is None:
+            self.register_buffer("weight", w_detach.clone())
+            self.register_buffer("bias", b_detach.clone() if b_detach is not None else None)
+        else:
+            self.register_buffer("weight", None)
+            self.register_buffer("bias", None)
+
+        adapter_dtype = w_detach.dtype if w_detach.dtype in _FP_DTYPES else torch.float32
+        self.lora_A = nn.Parameter(
+            torch.empty((self.r, self.in_features), device=w_detach.device, dtype=adapter_dtype)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros((self.out_features, self.r), device=w_detach.device, dtype=adapter_dtype)
+        )
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    @property
+    def uses_ane(self) -> bool:
+        return self._handle is not None
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        r: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.0,
+        quant: str = "int8",
+        split: str | float = "auto",
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        compile_backward_transpose: bool = True,
+        keep_gpu_weight: bool = True,
+    ) -> "AneFrozenLoraLinear":
+        return cls(
+            linear.in_features,
+            linear.out_features,
+            linear.weight,
+            linear.bias,
+            r=r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            quant=quant,
+            split=split,
+            chunk_m=chunk_m,
+            min_tokens=min_tokens,
+            compile_backward_transpose=compile_backward_transpose,
+            keep_gpu_weight=keep_gpu_weight,
+        )
+
+    def merge_to_linear(self) -> nn.Linear:
+        if self.weight is None:
+            raise RuntimeError(
+                "Cannot merge AneFrozenLoraLinear when keep_gpu_weight=False"
+            )
+        has_bias = self.bias is not None
+        lin = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=has_bias,
+            device=self.weight.device,
+            dtype=self.weight.dtype,
+        )
+        with torch.no_grad():
+            delta = (self.lora_B.float() @ self.lora_A.float()) * self.scaling
+            lin.weight.copy_((self.weight.float() + delta).to(self.weight.dtype))
+            if has_bias:
+                lin.bias.copy_(self.bias)
+        return lin
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() < 1 or x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"AneFrozenLoraLinear expected input with >=1 dims and last dim "
+                f"{self.in_features}, got shape {tuple(x.shape)}"
+            )
+        base = _AneFrozenLinearFn.apply(
+            x,
+            self._handle,
+            self.weight,
+            self.bias,
+            self.split_policy,
+            self.explicit_ane_share,
+            self.min_tokens,
+        )
+        lx = self.lora_dropout(x)
+        if lx.dtype != self.lora_A.dtype:
+            lx = lx.to(self.lora_A.dtype)
+        lora_out = F.linear(F.linear(lx, self.lora_A), self.lora_B) * self.scaling
+        if lora_out.dtype != base.dtype:
+            lora_out = lora_out.to(base.dtype)
+        return base + lora_out
+
+
+def patch_model_ane(
+    model: nn.Module,
+    *,
+    target_modules: Sequence[str] | None = None,
+    mode: str = "auto",
+    quant: str = "int8",
+    split: str | float = "auto",
+    chunk_m: int = 512,
+    min_tokens: int = 32,
+    lora_r: int = 16,
+    lora_alpha: float = 32.0,
+    lora_dropout: float = 0.0,
+    keep_gpu_weight: bool = True,
+    skip_modules: Sequence[nn.Module] | None = None,
+    exclude_predicate: Callable[[nn.Module, str, nn.Module], bool] | None = None,
+) -> tuple[dict[str, Any], list[tuple[nn.Module, str, nn.Module]]]:
+    """Replace matching ``nn.Linear`` layers with ``AneLinear`` or ``AneFrozenLoraLinear``.
+
+    Returns ``(summary, restores)`` where ``restores`` can be passed directly to
+    :func:`unpatch_model_ane`.
+    """
+    if mode not in ("auto", "inference", "lora"):
+        raise ValueError(f"Unsupported ANE patch mode {mode!r} (expected auto, inference, or lora)")
+    targets = set(DEFAULT_ANE_TARGET_MODULES if target_modules is None else target_modules)
+    skipped_ids: set[int] = set()
+    if skip_modules is not None:
+        for skipped in skip_modules:
+            for sub in skipped.modules():
+                skipped_ids.add(id(sub))
+    restores: list[tuple[nn.Module, str, nn.Module]] = []
+    compiled_count = 0
+
+    for parent in list(model.modules()):
+        if id(parent) in skipped_ids:
+            continue
+        for name, child in list(parent.named_children()):
+            if name not in targets or type(child) is not nn.Linear:
+                continue
+            if id(child) in skipped_ids:
+                continue
+            if exclude_predicate is not None and exclude_predicate(parent, name, child):
+                continue
+            use_lora = mode == "lora" or (
+                mode == "auto" and (child.training and child.weight.requires_grad)
+            )
+            if use_lora:
+                new_mod: nn.Module = AneFrozenLoraLinear.from_linear(
+                    child,
+                    r=lora_r,
+                    lora_alpha=lora_alpha,
+                    lora_dropout=lora_dropout,
+                    quant=quant,
+                    split=split,
+                    chunk_m=chunk_m,
+                    min_tokens=min_tokens,
+                    keep_gpu_weight=keep_gpu_weight,
+                )
+            else:
+                new_mod = AneLinear.from_linear(
+                    child,
+                    quant=quant,
+                    split=split,
+                    chunk_m=chunk_m,
+                    min_tokens=min_tokens,
+                    keep_gpu_weight=keep_gpu_weight,
+                )
+            new_mod.train(child.training)
+            setattr(parent, name, new_mod)
+            restores.append((parent, name, new_mod))
+            if getattr(new_mod, "uses_ane", False):
+                compiled_count += 1
+
+    summary = {
+        "replaced": len(restores),
+        "compiled": compiled_count,
+        "quant": _parse_quant(quant),
+        "ane_available": ane_available(),
+    }
+    return summary, restores
+
+
+def unpatch_model_ane(restores: Sequence[tuple[nn.Module, str, nn.Module]]) -> int:
+    """Restore ``nn.Linear`` layers previously replaced by :func:`patch_model_ane`."""
+    restored = 0
+    for parent, name, mod in restores:
+        if getattr(parent, name, None) is not mod:
+            continue
+        if isinstance(mod, AneFrozenLoraLinear):
+            lin = mod.merge_to_linear().train(mod.training)
+            setattr(parent, name, lin)
+            restored += 1
+        elif isinstance(mod, AneLinear):
+            lin = mod.to_linear().train(mod.training)
+            setattr(parent, name, lin)
+            restored += 1
+    return restored
