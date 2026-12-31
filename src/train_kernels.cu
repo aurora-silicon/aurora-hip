@@ -321,6 +321,7 @@ __global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows,
 
 __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
                              I rows) {
+#pragma clang fp contract(off) reassociate(off)
     I col = (threadIdx.x & 15) * 8;
     float weight[8];
     Vec128<BF>::load(w + col, weight);
@@ -331,12 +332,9 @@ __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float
         Vec128<BF>::load(dy + off, g);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            {
-#pragma clang fp contract(off) reassociate(off)
-                v[k] *= inv;
-            }
+            v[k] *= inv;
             g[k] *= weight[k];
-            dot += g[k] * v[k];
+            dot = fmaf(g[k], v[k], dot);
         }
 #pragma unroll
         for (int i = 8; i; i >>= 1)
@@ -344,7 +342,7 @@ __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float
         float a = dot / 128.f;
 #pragma unroll
         for (int k = 0; k < 8; ++k)
-            g[k] = (g[k] - v[k] * a) * inv;
+            g[k] = fmaf(-v[k], a, g[k]) * inv;
         Vec128<BF>::store(dx + off, g);
     }
 }
