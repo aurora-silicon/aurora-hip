@@ -224,8 +224,13 @@ def apply_rope(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    cos_t = cos[:, :, : q.shape[2], :].to(dtype=q.dtype)
-    sin_t = sin[:, :, : q.shape[2], :].to(dtype=q.dtype)
+    seq_len = q.shape[2]
+    cos_t = cos if cos.shape[2] == seq_len else cos[:, :, :seq_len, :]
+    sin_t = sin if sin.shape[2] == seq_len else sin[:, :, :seq_len, :]
+    if cos_t.dtype != q.dtype:
+        cos_t = cos_t.to(dtype=q.dtype)
+    if sin_t.dtype != q.dtype:
+        sin_t = sin_t.to(dtype=q.dtype)
     q_rot = (q * cos_t) + (rotate_half(q) * sin_t)
     k_rot = (k * cos_t) + (rotate_half(k) * sin_t)
     return q_rot, k_rot
@@ -250,6 +255,20 @@ class FusedRopeAdapter:
     def active(self) -> bool:
         return self._mode not in (None, "fallback")
 
+    @staticmethod
+    def _prep_half(t: torch.Tensor, seq_len: int, dtype: torch.dtype) -> torch.Tensor:
+        out = t if t.shape[0] == seq_len else t[:seq_len]
+        if out.dtype != dtype:
+            out = out.to(dtype=dtype)
+        return out
+
+    @staticmethod
+    def _prep_full(t: torch.Tensor, seq_len: int, dtype: torch.dtype) -> torch.Tensor:
+        out = t if t.shape[2] == seq_len else t[:, :, :seq_len, :]
+        if out.dtype != dtype:
+            out = out.to(dtype=dtype)
+        return out
+
     def __call__(
         self,
         q: torch.Tensor,
@@ -264,27 +283,27 @@ class FusedRopeAdapter:
 
         seq_len = q.shape[2]
         if self._mode == "pair_half":
-            c = cos_half[:seq_len].to(dtype=q.dtype)
-            s = sin_half[:seq_len].to(dtype=q.dtype)
+            c = self._prep_half(cos_half, seq_len, q.dtype)
+            s = self._prep_half(sin_half, seq_len, q.dtype)
             return self.fn(q, k, c, s)
         if self._mode == "pair_full":
-            c = cos[:, :, :seq_len, :].to(dtype=q.dtype)
-            s = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+            c = self._prep_full(cos, seq_len, q.dtype)
+            s = self._prep_full(sin, seq_len, q.dtype)
             return self.fn(q, k, c, s)
         if self._mode == "single_half":
-            c = cos_half[:seq_len].to(dtype=q.dtype)
-            s = sin_half[:seq_len].to(dtype=q.dtype)
+            c = self._prep_half(cos_half, seq_len, q.dtype)
+            s = self._prep_half(sin_half, seq_len, q.dtype)
             return self.fn(q, c, s), self.fn(k, c, s)
         if self._mode == "single_full":
-            c = cos[:, :, :seq_len, :].to(dtype=q.dtype)
-            s = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+            c = self._prep_full(cos, seq_len, q.dtype)
+            s = self._prep_full(sin, seq_len, q.dtype)
             return self.fn(q, c, s), self.fn(k, c, s)
 
         # First call: probe signature once eagerly.
-        c_half = cos_half[:seq_len].to(dtype=q.dtype)
-        s_half = sin_half[:seq_len].to(dtype=q.dtype)
-        c_full = cos[:, :, :seq_len, :].to(dtype=q.dtype)
-        s_full = sin[:, :, :seq_len, :].to(dtype=q.dtype)
+        c_half = self._prep_half(cos_half, seq_len, q.dtype)
+        s_half = self._prep_half(sin_half, seq_len, q.dtype)
+        c_full = self._prep_full(cos, seq_len, q.dtype)
+        s_full = self._prep_full(sin, seq_len, q.dtype)
 
         candidates: list[str]
         try:
@@ -340,6 +359,9 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     )
 
 
+_AURORA_LORA_LINEAR_OP: Any = None
+
+
 class LoRALinear(nn.Module):
     """Low-Rank Adaptation wrapper over a frozen ``nn.Linear`` projection.
 
@@ -381,15 +403,39 @@ class LoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "aurora" and self.dropout is None:
+            global _AURORA_LORA_LINEAR_OP
+            op = _AURORA_LORA_LINEAR_OP
+            if op is None:
+                aurora_ns = getattr(torch.ops, "aurora", None)
+                op = getattr(aurora_ns, "lora_linear", None) if aurora_ns is not None else None
+                if op is not None:
+                    _AURORA_LORA_LINEAR_OP = op
+            if op is not None:
+                return op(
+                    x,
+                    self.base.weight,
+                    self.base.bias,
+                    self.lora_a,
+                    self.lora_b,
+                    float(self.scaling),
+                )
+
         base_out = self.base(x)
         h = self.dropout(x) if self.dropout is not None else x
         if torch.is_autocast_enabled():
-            lora_out = F.linear(F.linear(h, self.lora_a), self.lora_b)
+            mid = F.linear(h, self.lora_a)
+            if self.scaling != 1.0:
+                mid = mid * self.scaling
+            lora_out = F.linear(mid, self.lora_b)
         else:
             a_w = self.lora_a if self.lora_a.dtype == h.dtype else self.lora_a.to(h.dtype)
             b_w = self.lora_b if self.lora_b.dtype == h.dtype else self.lora_b.to(h.dtype)
-            lora_out = F.linear(F.linear(h, a_w), b_w)
-        return base_out + lora_out * self.scaling
+            mid = F.linear(h, a_w)
+            if self.scaling != 1.0:
+                mid = mid * self.scaling
+            lora_out = F.linear(mid, b_w)
+        return base_out + lora_out
 
 
 class GroupedQueryAttention(nn.Module):
@@ -611,10 +657,23 @@ class AuroraLLM(nn.Module):
 
     def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
-        cos = self.rope_cos
-        sin = self.rope_sin
-        cos_half = self.rope_cos_half
-        sin_half = self.rope_sin_half
+        seq_len = input_ids.shape[1]
+        rope_dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if torch.is_autocast_enabled(x.device.type)
+            else x.dtype
+        )
+        cos = self.rope_cos if self.rope_cos.shape[2] == seq_len else self.rope_cos[:, :, :seq_len, :]
+        sin = self.rope_sin if self.rope_sin.shape[2] == seq_len else self.rope_sin[:, :, :seq_len, :]
+        cos_half = self.rope_cos_half if self.rope_cos_half.shape[0] == seq_len else self.rope_cos_half[:seq_len]
+        sin_half = self.rope_sin_half if self.rope_sin_half.shape[0] == seq_len else self.rope_sin_half[:seq_len]
+        rope_mode = self.fused_rope._mode if self.fused_rope is not None else "fallback"
+        if rope_mode in (None, "fallback", "pair_full", "single_full") and cos.dtype != rope_dtype:
+            cos = cos.to(dtype=rope_dtype)
+            sin = sin.to(dtype=rope_dtype)
+        if rope_mode in (None, "pair_half", "single_half") and cos_half.dtype != rope_dtype:
+            cos_half = cos_half.to(dtype=rope_dtype)
+            sin_half = sin_half.to(dtype=rope_dtype)
 
         if (
             self.fused_res_norm_fn is not None
@@ -1341,6 +1400,63 @@ def run_parity_check(
 # Benchmark loop & telemetry reporting
 # ---------------------------------------------------------------------------
 
+def _clip_grad_norm_device(
+    params: list[torch.nn.Parameter],
+    max_norm: float,
+) -> None:
+    """Zero-sync L2 gradient clipping safe for both eager execution and graph capture."""
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return
+    norms = torch._foreach_norm(grads, 2.0)
+    if len(norms) == 1:
+        total_norm = norms[0] if norms[0].dtype == torch.float32 else norms[0].to(torch.float32)
+    else:
+        norms_f32 = [n if n.dtype == torch.float32 else n.to(torch.float32) for n in norms]
+        total_norm = torch.linalg.vector_norm(torch.stack(norms_f32), 2.0)
+    clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+    torch._foreach_mul_(grads, clip_coef)
+
+
+def _snapshot_training_state(
+    params: list[torch.nn.Parameter],
+    optimizer: torch.optim.Optimizer,
+) -> tuple[list[torch.Tensor], dict[int, dict[str, Any]]]:
+    """Snapshot trainable parameters and optimizer state tensors on CPU for graph parity."""
+    saved_params = [p.detach().cpu().clone() for p in params]
+    saved_opt: dict[int, dict[str, Any]] = {}
+    for idx, p in enumerate(params):
+        st = optimizer.state.get(p)
+        if st:
+            saved_opt[idx] = {
+                k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+                for k, v in st.items()
+            }
+    return saved_params, saved_opt
+
+
+def _restore_training_state_inplace(
+    params: list[torch.nn.Parameter],
+    optimizer: torch.optim.Optimizer,
+    saved_params: list[torch.Tensor],
+    saved_opt: dict[int, dict[str, Any]],
+) -> None:
+    """Restore trainable parameters and optimizer state in-place without changing GPU addresses."""
+    with torch.no_grad():
+        for p, sp in zip(params, saved_params):
+            p.copy_(sp)
+        for idx, p in enumerate(params):
+            st_saved = saved_opt.get(idx)
+            st_live = optimizer.state.get(p)
+            if st_saved is not None and st_live is not None:
+                for k, sv in st_saved.items():
+                    lv = st_live.get(k)
+                    if isinstance(lv, torch.Tensor) and isinstance(sv, torch.Tensor):
+                        lv.copy_(sv)
+                    else:
+                        st_live[k] = copy.deepcopy(sv)
+
+
 def _fwd_bwd_device_loss(
     model: AuroraLLM,
     optimizer: torch.optim.Optimizer,
@@ -1382,6 +1498,9 @@ def run_benchmark(
 ) -> dict[str, Any]:
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     use_fused = runtime.device_name in ("aurora", "cuda")
+    use_capturable = bool(
+        args.graph and use_fused and not getattr(args, "no_graph_full_step", False)
+    )
     optimizer = torch.optim.AdamW(
         trainable_params,
         lr=args.lr,
@@ -1389,6 +1508,7 @@ def run_benchmark(
         eps=1e-8,
         weight_decay=args.weight_decay,
         fused=use_fused,
+        capturable=use_capturable,
     )
 
     if args.strict:
@@ -1423,6 +1543,7 @@ def run_benchmark(
     runtime.synchronize()
 
     graph_obj: Any | None = None
+    graph_full_step = False
     static_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
     static_loss: torch.Tensor | None = None
     static_grads: list[torch.Tensor] = []
@@ -1447,6 +1568,7 @@ def run_benchmark(
             if p.grad is None:
                 p.grad = torch.zeros_like(p)
         static_grads = [p.grad for p in trainable_params]
+        graph_full_step = bool(use_fused and not args.no_graph_full_step)
         runtime.synchronize()
 
         graph_obj = graph_cls()
@@ -1461,10 +1583,14 @@ def run_benchmark(
                 ce_chunk_size=args.ce_chunk_size,
                 set_to_none=False,
             )
+            if graph_full_step:
+                if args.max_grad_norm > 0.0:
+                    _clip_grad_norm_device(trainable_params, args.max_grad_norm)
+                optimizer.step()
         runtime.synchronize()
 
-        # Verify exact loss & gradient match between captured graph replay and eager
-        # on a fresh batch (without modifying model weights).
+        # Verify exact loss, gradient, and (for full-step graphs) updated parameter
+        # parity between captured graph replay and eager on a fresh batch.
         verify_batches = [
             make_synthetic_batch(
                 args.batch_size,
@@ -1480,11 +1606,24 @@ def run_benchmark(
             sy.copy_(vy)
         runtime.synchronize()
 
+        saved_state = (
+            _snapshot_training_state(trainable_params, optimizer) if graph_full_step else None
+        )
+
         graph_obj.replay()
         runtime.synchronize()
         assert static_loss is not None
         graph_loss_val = float(static_loss.detach().cpu().item())
         graph_grads_cpu = [g.detach().cpu().clone() for g in static_grads]
+        graph_params_cpu = (
+            [p.detach().cpu().clone() for p in trainable_params] if graph_full_step else []
+        )
+
+        if saved_state is not None:
+            _restore_training_state_inplace(
+                trainable_params, optimizer, saved_state[0], saved_state[1]
+            )
+            runtime.synchronize()
 
         eager_loss_t = _fwd_bwd_device_loss(
             model,
@@ -1496,6 +1635,10 @@ def run_benchmark(
             ce_chunk_size=args.ce_chunk_size,
             set_to_none=False,
         )
+        if graph_full_step:
+            if args.max_grad_norm > 0.0:
+                _clip_grad_norm_device(trainable_params, args.max_grad_norm)
+            optimizer.step()
         runtime.synchronize()
         eager_loss_val = float(eager_loss_t.detach().cpu().item())
 
@@ -1503,26 +1646,71 @@ def run_benchmark(
         max_grad_diff = 0.0
         for g_ref, p in zip(graph_grads_cpu, trainable_params):
             assert p.grad is not None
-            diff = float((g_ref.float() - p.grad.detach().cpu().float()).abs().max().item())
+            g_cur = p.grad.detach().cpu().float()
+            g_ref_f = g_ref.float()
+            if not (torch.isfinite(g_ref_f).all() and torch.isfinite(g_cur).all()):
+                raise AssertionError(
+                    "--graph parity failed: non-finite gradient detected"
+                )
+            diff = float((g_ref_f - g_cur).abs().max().item())
+            if not math.isfinite(diff):
+                raise AssertionError(
+                    f"--graph parity failed: non-finite grad diff ({diff})"
+                )
             max_grad_diff = max(max_grad_diff, diff)
 
-        tol = 1e-4 if args.dtype == "fp32" else 1e-2
-        if not (math.isfinite(graph_loss_val) and loss_diff <= tol):
+        max_param_diff = 0.0
+        if graph_full_step:
+            for p_ref, p in zip(graph_params_cpu, trainable_params):
+                p_cur = p.detach().cpu().float()
+                p_ref_f = p_ref.float()
+                if not (torch.isfinite(p_ref_f).all() and torch.isfinite(p_cur).all()):
+                    raise AssertionError(
+                        "--graph full-step parity failed: non-finite parameter detected"
+                    )
+                diff = float((p_ref_f - p_cur).abs().max().item())
+                if not math.isfinite(diff):
+                    raise AssertionError(
+                        f"--graph full-step parity failed: non-finite param diff ({diff})"
+                    )
+                max_param_diff = max(max_param_diff, diff)
+
+        loss_tol = 1e-4 if args.dtype == "fp32" else 1e-2
+        grad_tol = 1e-3 if args.dtype == "fp32" else 5e-2
+        param_tol = 1e-4 if args.dtype == "fp32" else 1e-3
+        if not (
+            math.isfinite(graph_loss_val)
+            and math.isfinite(eager_loss_val)
+            and loss_diff <= loss_tol
+        ):
             raise AssertionError(
                 f"--graph parity failed: graph_loss={graph_loss_val:.6f} vs "
-                f"eager_loss={eager_loss_val:.6f} (diff={loss_diff:.3e})"
+                f"eager_loss={eager_loss_val:.6f} (diff={loss_diff:.3e} > {loss_tol:.1e})"
+            )
+        if not (math.isfinite(max_grad_diff) and max_grad_diff <= grad_tol):
+            raise AssertionError(
+                f"--graph grad parity failed: max_grad_diff={max_grad_diff:.3e} > {grad_tol:.1e}"
+            )
+        if graph_full_step and not (
+            math.isfinite(max_param_diff) and max_param_diff <= param_tol
+        ):
+            raise AssertionError(
+                f"--graph full-step param parity failed: max_param_diff={max_param_diff:.3e} > {param_tol:.1e}"
             )
         graph_parity = {
             "passed": True,
+            "full_step": graph_full_step,
             "graph_loss": graph_loss_val,
             "eager_loss": eager_loss_val,
             "loss_abs_diff": loss_diff,
             "max_grad_abs_diff": max_grad_diff,
+            "max_param_abs_diff": max_param_diff,
         }
+        scope = "full step (fwd+bwd+clip+AdamW)" if graph_full_step else "forward+backward"
         print(
-            f"[graph] Captured forward+backward & verified parity vs eager: "
+            f"[graph] Captured {scope} & verified parity vs eager: "
             f"graph_loss={graph_loss_val:.6f}, eager_loss={eager_loss_val:.6f} "
-            f"(Δ={loss_diff:.2e}, max_grad_Δ={max_grad_diff:.2e})"
+            f"(Δ={loss_diff:.2e}, max_grad_Δ={max_grad_diff:.2e}, max_param_Δ={max_param_diff:.2e})"
         )
 
         # Restore original benchmark batches into static buffers for timed replay.
@@ -1544,9 +1732,10 @@ def run_benchmark(
         if graph_obj is not None:
             assert static_loss is not None
             graph_obj.replay()
-            if args.max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
-            optimizer.step()
+            if not graph_full_step:
+                if args.max_grad_norm > 0.0:
+                    _clip_grad_norm_device(trainable_params, args.max_grad_norm)
+                optimizer.step()
             runtime.synchronize()
             t1 = time.perf_counter()
             loss_val = float(static_loss.detach().cpu().item())
@@ -1773,7 +1962,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--graph",
         action="store_true",
-        help="Capture and replay steady-state forward+backward using torch.aurora.Graph with static buffers and verify exact parity vs eager.",
+        help="Capture and replay steady-state training step (fwd+bwd+clip+AdamW) using torch.aurora.Graph with static buffers and verify exact parity vs eager.",
+    )
+    parser.add_argument(
+        "--no-graph-full-step",
+        action="store_true",
+        help="When --graph is enabled, capture forward+backward only and run grad clipping + optimizer.step() eagerly.",
     )
     tie_group = parser.add_mutually_exclusive_group()
     tie_group.add_argument("--tie-embeddings", dest="tie_embeddings", action="store_true", default=None)

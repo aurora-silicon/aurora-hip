@@ -14,21 +14,26 @@ struct Slab {
     void *base;
     size_t bytes, offset = 0, live = 0;
 };
+struct CapturePool;
 struct Block {
     Slab *slab;
     void *ptr;
     size_t capacity, requested;
     hipStream_t owner;
     unsigned refs = 0;
+    CapturePool *active_capture = nullptr;
     std::vector<hipStream_t> users;
 };
-using Pins = std::vector<Block *>;
+struct CapturePool {
+    std::vector<Block *> pinned;
+    std::unordered_map<size_t, std::vector<Block *>> free_bins;
+};
 // Accelerate routes cache management through torch.accelerator, which
 // requires this interface even for backends registered via PrivateUse1.
 struct AuroraCachingAllocator final : c10::DeviceAllocator {
     std::mutex mutex;
-    std::unordered_map<hipStream_t, std::unordered_map<size_t, Pins>> bins;
-    std::unordered_map<hipStream_t, Pins *> captures;
+    std::unordered_map<hipStream_t, std::unordered_map<size_t, std::vector<Block *>>> bins;
+    std::unordered_map<hipStream_t, CapturePool *> captures;
     std::unordered_map<hipStream_t, std::vector<std::unique_ptr<Slab>>> slabs;
     c10::CachingDeviceAllocator::DeviceStats counters;
     size_t calls = 0, mallocs = 0;
@@ -147,8 +152,11 @@ struct AuroraCachingAllocator final : c10::DeviceAllocator {
     }
     static void release(void *);
     void unref(Block *b) {
-        if (--b->refs)
+        if (--b->refs) {
+            if (b->refs == 1 && b->active_capture && b->users.empty())
+                b->active_capture->free_bins[b->capacity].push_back(b);
             return;
+        }
         // A tensor explicitly recorded on a second stream must finish there
         // before its original stream can reuse the block.
         for (auto s : b->users) {
@@ -169,20 +177,44 @@ struct AuroraCachingAllocator final : c10::DeviceAllocator {
         auto s = stream();
         auto cap = round(n);
         std::lock_guard lock(mutex);
-        auto &list = bins[s][cap];
-        Block *b;
-        if (!list.empty()) {
-            b = list.back();
-            list.pop_back();
-        } else {
-            b = carve(s, cap);
-        }
-        ++b->slab->live;
-        b->requested = n;
-        b->refs = 1;
+        Block *b = nullptr;
         if (auto it = captures.find(s); it != captures.end()) {
-            it->second->push_back(b);
+            auto &cfree = it->second->free_bins[cap];
+            if (!cfree.empty()) {
+                b = cfree.back();
+                cfree.pop_back();
+                b->requested = n;
+                ++b->refs;
+                ++calls;
+                counters.allocated_bytes[0].increase(n);
+                counters.allocation[0].increase(1);
+                return {b->ptr, b, release, device};
+            }
+            auto &list = bins[s][cap];
+            if (!list.empty()) {
+                b = list.back();
+                list.pop_back();
+            } else {
+                b = carve(s, cap);
+            }
+            ++b->slab->live;
+            b->requested = n;
+            b->refs = 1;
+            it->second->pinned.push_back(b);
             ++b->refs;
+            b->active_capture = it->second;
+        } else {
+            auto &list = bins[s][cap];
+            if (!list.empty()) {
+                b = list.back();
+                list.pop_back();
+            } else {
+                b = carve(s, cap);
+            }
+            ++b->slab->live;
+            b->requested = n;
+            b->refs = 1;
+            b->active_capture = nullptr;
         }
         ++calls;
         counters.allocated_bytes[0].increase(n);
@@ -213,18 +245,25 @@ void record_stream(const c10::DataPtr &ptr, hipStream_t s) {
 void *begin_pool(hipStream_t s) {
     std::lock_guard lock(pool.mutex);
     TORCH_CHECK(!pool.captures.count(s), "Nested graph capture");
-    return pool.captures[s] = new Pins;
+    return pool.captures[s] = new CapturePool;
 }
 void end_pool(hipStream_t s) {
     std::lock_guard lock(pool.mutex);
-    pool.captures.erase(s);
+    if (auto it = pool.captures.find(s); it != pool.captures.end()) {
+        for (auto b : it->second->pinned)
+            b->active_capture = nullptr;
+        it->second->free_bins.clear();
+        pool.captures.erase(it);
+    }
 }
 void drop_pool(void *p) {
-    auto pins = static_cast<Pins *>(p);
+    auto cp = static_cast<CapturePool *>(p);
     std::lock_guard lock(pool.mutex);
-    for (auto b : *pins)
+    for (auto b : cp->pinned) {
+        b->active_capture = nullptr;
         pool.unref(b);
-    delete pins;
+    }
+    delete cp;
 }
 std::map<std::string, size_t> stats() {
     std::lock_guard lock(pool.mutex);
