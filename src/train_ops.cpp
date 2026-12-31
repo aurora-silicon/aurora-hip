@@ -159,6 +159,9 @@ E normForward(const void* x, const void* w, const void* b, void* y, float* mean,
     hints.write(y, bytesOf(rows * n, wd));
     hints.write(mean, bytesOf(rows, sizeof(float)));
     hints.write(inv, bytesOf(rows, sizeof(float)));
+    if (n == 64 && d == HIP_R_16BF && w && !mean && !b &&
+        !((uintptr_t(x) | uintptr_t(w) | uintptr_t(y)) & 7))
+        return launchHinted(hints, RmsHead64, d, groups(rows * 16), s, x, w, y, inv, rows, eps);
     if (n == 128 && d == HIP_R_16BF && w && !mean && !b &&
         !((uintptr_t(x) | uintptr_t(w) | uintptr_t(y)) & 7))
         return launchHinted(hints, RmsHead128, d, groups(rows * 32), s, x, w, y, inv, rows, eps);
