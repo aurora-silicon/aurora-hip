@@ -276,6 +276,17 @@ python3 examples/train_llm_aurora.py \
   in JSON, with `null` when disabled. Compare peak memory for your batch
   and sequence length before choosing an interval. Optimizer state can
   dominate peak memory even when fewer activations are saved.
+
+  For example, on both M5 Max and M5 Ultra the synthetic BF16
+  `7b-lora` preset peaked at 14.36 GiB with all layers checkpointed,
+  15.97 GiB with alternate layers and 17.81 GiB with none. Checkpointing
+  alternate layers raised throughput about 16% over checkpointing every
+  layer. Saving all activations was fastest. These runs used batch 1,
+  sequence length 1024, `--fused-ops --chunked-ce --strict` and
+  `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1`. We measured six steps after three
+  warmups per process in both orders, using `626911a` for full
+  checkpointing and `916be00` for the other two settings.
+
 - `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
   over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
   when present, or a checkpointed Python fallback when absent. Eliminates the
@@ -584,6 +595,12 @@ python3 examples/train_trl_sft_grpo_aurora.py \
   --task grpo --arch qwen3 --size tiny --mode lora --dtype bf16 \
   --patch-hf --device aurora --strict --steps 5 --group-size 4 \
   --prompt-len 32 --completion-len 16
+
+# Share the prompt across four completions on a dropout-free policy.
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task grpo --arch qwen3 --size 1b --mode lora --dtype bf16 \
+  --batch-size 1 --group-size 4 --prompt-len 256 --completion-len 16 \
+  --grpo-epochs 2 --steps 5 --rollout-cache --strict
 ```
 
 ### Advanced Training Stack Features (QLoRA, MoE, Varlen FlashAttention-2)
