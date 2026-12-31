@@ -341,7 +341,8 @@ void residualRmsNormMixedSuite() {
     hipDeviceProp_t props{};
     OK(hipGetDeviceProperties(&props, 0));
     const void* expected = nullptr;
-    if (props.warpSize == 32 && props.hasShuffle && !std::strncmp(props.name, "Apple ", 6))
+    if (props.multiProcessorCount > 8 && props.warpSize == 32 && props.hasShuffle &&
+        !std::strncmp(props.name, "Apple ", 6))
         expected = aurora::train::kernel(aurora::train::ResidualRmsWeight, HIP_R_16BF);
     residualRmsNormMixedCase<float, BF, float, BF>(2048, 768, true, true, true, true, false, false,
                                                    0, false, expected);
@@ -1203,7 +1204,8 @@ int main(int argc, char** argv) {
     std::setbuf(stdout, nullptr);
     hipDeviceProp_t prop{};
     OK(hipGetDeviceProperties(&prop, 0));
-    std::printf("device %s, wave %d\n", prop.name, prop.warpSize);
+    std::printf("device %s, wave %d, compute units %d\n", prop.name, prop.warpSize,
+                prop.multiProcessorCount);
     OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     bool benchOnly = false;
     for (int i = 1; i < argc; ++i)
@@ -1224,11 +1226,13 @@ int main(int argc, char** argv) {
         // frozen path on Apple GPUs, with a separate column reduction.
         const bool columns = prop.warpSize == 32 && prop.hasShuffle &&
                              !std::strncmp(prop.name, "Apple ", 6);
-        auto expected = [columns](hipDataType d) {
-            return columns ? aurora::train::kernel(aurora::train::RmsWeight, d) : nullptr;
+        auto expected = [&](hipDataType d, bool head = false) {
+            if (!columns || (!head && prop.multiProcessorCount <= 8))
+                return static_cast<const void*>(nullptr);
+            return aurora::train::kernel(aurora::train::RmsWeight, d);
         };
-        normsWithShape<BF>(8192, 64, false, true, 0, false, expected(HIP_R_16BF));
-        normsWithShape<BF>(1025, 128, false, true, 0, false, expected(HIP_R_16BF));
+        normsWithShape<BF>(8192, 64, false, true, 0, false, expected(HIP_R_16BF, true));
+        normsWithShape<BF>(1025, 128, false, true, 0, false, expected(HIP_R_16BF, true));
         normsWithShape<BF>(257, 64, false, true, 1);
         normsWithShape<BF>(255, 128, false, true);
         normsWithShape<float>(2048, 768, false, true, 0, false, expected(HIP_R_32F));

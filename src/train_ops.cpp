@@ -35,17 +35,20 @@ int width(int d) {
     }
 }
 
-// On Apple GPUs many blocks updating the same dWeight vector serialize.
-// On RADV the extra read costs more than the atomics. Cache for Aurora's
-// single device. The Asahi driver can advertise Mesa's Vulkan vendor ID.
-bool preferColumnRmsWeight() {
-    static const bool useColumns = [] {
+// Column reduction avoids contention on the same small dWeight vector.
+// On the eight-unit Air the extra read costs more than the atomics for
+// wide layers. Packed attention heads still win there. Cache for Aurora's
+// single device. Borealis can advertise Mesa's Vulkan vendor ID.
+bool preferColumnRmsWeight(bool head = false) {
+    static const int units = [] {
         hipDeviceProp_t props{};
         constexpr char apple[] = "Apple ";
-        return hipGetDeviceProperties(&props, 0) == hipSuccess && props.hasShuffle &&
-               props.warpSize == 32 && !std::strncmp(props.name, apple, sizeof(apple) - 1);
+        if (hipGetDeviceProperties(&props, 0) != hipSuccess || !props.hasShuffle ||
+            props.warpSize != 32 || std::strncmp(props.name, apple, sizeof(apple) - 1))
+            return 0;
+        return props.multiProcessorCount;
     }();
-    return useColumns;
+    return units > 8 || (head && units > 0);
 }
 
 bool flag(int v) { return v == 0 || v == 1; }
@@ -169,7 +172,7 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
                 !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(w) | uintptr_t(dx)) & 15);
     int splitWeight = 0;
     if (dw && !mean && !db && (d == HIP_R_32F || d == HIP_R_16BF) && rows >= 256 &&
-        (head || n >= 256) && n % 8 == 0 && preferColumnRmsWeight()) {
+        (head || n >= 256) && n % 8 == 0 && preferColumnRmsWeight(head)) {
         if (auto e = reduceRmsWeight(RmsWeight, d, dy, x, inv, dw, rows, n, s))
             return e;
         dw = nullptr;

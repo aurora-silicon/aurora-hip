@@ -422,11 +422,14 @@ This changes the FP32 summation order. Aligned BF16 attention heads
 of width 64 or 128 with a trainable affine weight also use column
 reduction at 256 rows or more. They compute the input gradient with
 eight or 16 lanes per row using the explicit fused multiply-adds above.
-LayerNorm retains its existing reduction.
+On GPUs reporting eight or fewer compute units, only these narrow heads
+use the column reduction. Wider standalone and fused residual layers
+retain the single-pass weight accumulation. LayerNorm is unchanged.
 
 For fused residual RMSNorm with an FP32 residual and BF16 output gradient,
-Apple GPUs with 32-lane shuffles reduce trainable weight gradients by
-column before computing the input gradients. This replaces a zero fill
+Apple GPUs with 32-lane shuffles and more than eight compute units
+reduce trainable weight gradients by column before computing the input
+gradients. This replaces a zero fill
 and contended atomic updates, and preserves the original gradient when
 the addend gradient reuses its storage. The weight gradient uses a
 different FP32 summation order. The input gradients use the same
