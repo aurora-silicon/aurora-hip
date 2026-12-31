@@ -534,10 +534,11 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
   - Evaluates per-token policy and frozen reference log-probabilities via fused
     unreduced cross-entropy (`-F.cross_entropy(..., reduction="none")`), reusing
     the frozen base weights via `model.disable_adapter()` in LoRA mode (zero
-    extra reference-model VRAM).
+    extra reference-model VRAM). Full-parameter GRPO creates a separate
+    frozen copy before applying the Hugging Face patches to each model.
   - Minimizes the clipped PPO/GRPO surrogate loss plus unbiased Schulman KL
     penalty across `--grpo-epochs` inner updates, with `--check-parity`
-    verifying exact CPU-vs-Aurora loss, KL, and gradient parity.
+    comparing CPU and Aurora loss, KL, and gradients within dtype tolerances.
 
 ```sh
 # SFT numerical parity (Qwen3 + PEFT LoRA + patch_hf + safetensors roundtrip)

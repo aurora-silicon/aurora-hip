@@ -105,3 +105,34 @@ def test_legacy_cache(grpo):
     assert lengths == [3, 4, 5]
     with pytest.raises(RuntimeError, match="KV cache"):
         grpo.generate_grpo_completions(FullHead(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
+
+
+@pytest.mark.parametrize("mode", ["pretrain", "lora"])
+def test_grpo_reference_before_hf_patch(grpo, mode):
+    au = pytest.importorskip("torch_aurora")
+    if not au.is_available():
+        pytest.skip("requires Aurora HIP")
+    pytest.importorskip("transformers")
+    if mode == "lora":
+        pytest.importorskip("peft")
+    args = grpo.parse_args(["--task", "grpo", "--mode", mode, "--size", "tiny", "--patch-hf"])
+    rt = grpo.DeviceRuntime("aurora")
+    model, _ = grpo.build_hf_model(
+        "qwen3", "tiny", None, mode, "bf16", 16, 32.0, 0.0, False, 42, None
+    )
+    model.to(rt.device)
+    ref, patch = grpo._prepare_grpo_policy(model, rt, args)
+    assert patch["rms_norm"] > 0
+    if mode == "lora":
+        assert ref is None
+        return
+    assert not ref.training
+    ids = torch.tensor([[4, 5, 6]], device=rt.device)
+    with torch.no_grad():
+        before = ref(input_ids=ids, use_cache=False).logits.detach().cpu()
+        model.get_output_embeddings().weight.zero_()
+        after = ref(input_ids=ids, use_cache=False).logits.detach().cpu()
+        policy = model(input_ids=ids, use_cache=False).logits.detach().cpu()
+    assert torch.count_nonzero(before) > 0
+    torch.testing.assert_close(after, before)
+    assert torch.count_nonzero(policy) == 0

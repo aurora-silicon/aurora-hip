@@ -1103,6 +1103,22 @@ def grpo_surrogate_loss(
     return loss, kl.mean().detach()
 
 
+def _prepare_grpo_policy(
+    model: nn.Module, runtime: DeviceRuntime, args: argparse.Namespace
+) -> tuple[nn.Module | None, dict[str, Any] | None]:
+    # The HF patch installs bound methods and module references. Copy the
+    # unpatched policy first so the frozen reference owns its own hooks.
+    ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
+    patch_summary = None
+    if args.patch_hf and runtime.device_name == "aurora":
+        import torch_aurora  # type: ignore[import-not-found]
+
+        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
+        if ref_model is not None:
+            torch_aurora.patch_hf(ref_model, ce_chunk_size=args.ce_chunk_size)
+    return ref_model, patch_summary
+
+
 def run_grpo_parity(
     cpu_model: nn.Module,
     target_model: nn.Module,
@@ -1113,14 +1129,8 @@ def run_grpo_parity(
     cpu_rt = DeviceRuntime("cpu")
     tols = parity_tolerances(args.dtype)
 
-    patch_summary = None
-    if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
-
-        patch_summary = torch_aurora.patch_hf(target_model, ce_chunk_size=args.ce_chunk_size)
-
     cpu_ref = None if args.mode == "lora" else copy.deepcopy(cpu_model).eval()
-    tgt_ref = None if args.mode == "lora" else copy.deepcopy(target_model).eval()
+    tgt_ref, patch_summary = _prepare_grpo_policy(target_model, runtime, args)
 
     cpu_params = [(n, p) for n, p in cpu_model.named_parameters() if p.requires_grad]
     tgt_params = [(n, p) for n, p in target_model.named_parameters() if p.requires_grad]
@@ -1318,13 +1328,7 @@ def run_grpo_train(
     args: argparse.Namespace,
     meta: dict[str, Any],
 ) -> dict[str, Any]:
-    patch_summary = None
-    if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
-
-        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
-
-    ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
+    ref_model, patch_summary = _prepare_grpo_policy(model, runtime, args)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(trainable, args.optimizer, args.lr, args.weight_decay, runtime.device_name)
 
