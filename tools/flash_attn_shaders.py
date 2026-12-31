@@ -577,7 +577,8 @@ BACKWARD = r"""
 #if BWD_OPT
 #define MTILES (BQ / 16)
 #define KSTEPS (BK / 16)
-#define PARTS (D / 64)
+#define PARTS (D / PART_COLS)
+#define FRAGMENTS (PART_COLS / 16)
 #define NT (SG * PARTS * MTILES)
 #define DS_STRIDE 24
 #define DS_BLOCK (16 * DS_STRIDE)
@@ -839,18 +840,18 @@ void main() {
 #endif
     uint mTile = gl_SubgroupID / uint(PARTS);
     uint pId = gl_SubgroupID % uint(PARTS);
-    uint col = pId * 64u;
+    uint col = pId * uint(PART_COLS);
     uint mFirst = first + mTile * 16u;
     uint mBase = base + mTile * 16u * stepOut;
     uint mScoreBase = mTile * uint(PARTS * KSTEPS * 256);
     uint slot = mScoreBase + pId * uint(KSTEPS * 256);
     uint dsBase = mTile * uint(KSTEPS * DS_BLOCK);
-    A fixedX[4], fixedY[4];
-    C acc[4];
+    A fixedX[FRAGMENTS], fixedY[FRAGMENTS];
+    C acc[FRAGMENTS];
 #if KV
-    C val[4];
+    C val[FRAGMENTS];
 #endif
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < FRAGMENTS; ++h) {
         uint off = mBase * (D/8) + col/8 + uint(h * 2);
         coopMatLoad(fixedX[h], FIXED_X, FIXED_X0 + off, D/8, ROW);
         coopMatLoad(fixedY[h], FIXED_Y, FIXED_Y0 + off, D/8, ROW);
@@ -873,7 +874,7 @@ void main() {
             for (int kb = 0; kb < kCount; ++kb) {
                 C s = C(0.0), dp = C(0.0);
                 uint kRow = streamRow + uint(kb * 16) * stepIn;
-                for (int h = 0; h < 4; ++h) {
+                for (int h = 0; h < FRAGMENTS; ++h) {
                     B u, w;
                     uint off = kRow * (D/8) + col/8 + uint(h * 2);
                     coopMatLoad(u, STREAM_X, STREAM_X0 + off, D/8, COL);
@@ -925,7 +926,7 @@ void main() {
                 coopMatLoad(pMat, prob, dsBase + uint(kb * DS_BLOCK), DS_STRIDE, ROW);
 #endif
                 uint kRow = streamRow + uint(kb * 16) * stepIn;
-                for (int h = 0; h < 4; ++h) {
+                for (int h = 0; h < FRAGMENTS; ++h) {
                     B u;
                     uint off = kRow * (D/8) + col/8 + uint(h * 2);
                     coopMatLoad(u, STREAM_X, STREAM_X0 + off, D/8, ROW);
@@ -940,7 +941,7 @@ void main() {
         }
     }
     tileBarrier();
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < FRAGMENTS; ++h) {
         coopMatStore(acc[h], scores, slot, 16, ROW);
 #if KV
         coopMatStore(val[h], dots, slot, 16, ROW);
@@ -1974,30 +1975,35 @@ def main():
     # - Tier 0: BQ=16, BK=32 (always valid for nq%16==0 && nk%16==0, high WG count for small S)
     # - Tier 1: BQ=32, BK=32 (D=64) or BQ=32, BK=16 (D=128/256) (2x L1/L2 reuse & 0.5x rowStats)
     # Keeps existing RADV wave32/wave64 staged/direct tables untouched.
+    # A GQA key/value tile processes multiple query heads serially. Split
+    # its columns across twice as many subgroups to shorten that loop.
+    gqa_entries = []
     for mode in ('dkv', 'dq'):
         m5_entries = []
         kv = int(mode == 'dkv')
         for bf in (0, 1):
             for d in (64, 128, 256):
-                tiers = ((16, 32), (32, 32 if d == 64 else 16))
-                for bq, bk in tiers:
+                tiers = [(16, 32, 64), (32, 32 if d == 64 else 16, 64)]
+                if kv and bf and d in (64, 128):
+                    tiers.append((32, 16, 32))
+                for bq, bk, cols in tiers:
                     sg = 32
                     mtiles = bq // 16
                     ksteps = bk // 16
-                    parts = d // 64
+                    parts = d // cols
                     threads = sg * parts * mtiles
                     stat_rows = bk if kv else bq
                     ds_block = 16 * 24
                     shared = (2 * mtiles * parts * ksteps * 256 * 4 +
                               (1 + kv) * mtiles * ksteps * ds_block * 2 +
                               2 * stat_rows * 4)
-                    name = f'{mode}_m5_bf{bf}_d{d}_q{bq}_k{bk}'
+                    name = f'{mode}_m5_bf{bf}_d{d}_q{bq}_k{bk}_c{cols}'
                     if shared > 32768:
                         sys.exit(f"{name} uses {shared} bytes of shared memory")
                     cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.2', '-O',
                            f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
                            '-DBACKWARD=1', f'-DKV={kv}', '-DDIRECT=1', '-DFAST=1',
-                           '-DVARLEN=0', '-DBWD_OPT=1', '-o', '-', '-']
+                           '-DVARLEN=0', '-DBWD_OPT=1', f'-DPART_COLS={cols}', '-o', '-', '-']
                     binary = subprocess.check_output(cmd, input=(HEADER + BACKWARD).encode())
                     subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
                     reflected = workgroup_bytes(binary)
@@ -2008,8 +2014,11 @@ def main():
                     for start in range(0, len(words), 8):
                         lines.append('    ' + ', '.join(words[start:start+8]) + ',')
                     lines.append('};')
-                    m5_entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
+                    target = gqa_entries if cols == 32 else m5_entries
+                    target.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
         tables += [f'static constexpr Shader {mode}_m5[] = {{', *m5_entries, '};']
+
+    tables += ['static constexpr Shader dkv_gqa_m5[] = {', *gqa_entries, '};']
 
     swa_entries = []
     for bf in (0, 1):

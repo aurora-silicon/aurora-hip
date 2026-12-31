@@ -256,7 +256,14 @@ struct Attention {
                                                    std::strcmp(bwdOptEnv, "32x16") == 0 ||
                                                    std::strcmp(bwdOptEnv, "32x32") == 0);
                 const bool use32 = !force16x32 && ownedLen % 32 == 0 && (force32 || grid32 >= 80u);
-                const Shader& opt = m5Table[shape * 2 + (use32 ? 1 : 0)];
+                // Each dKV tile loops over all its query heads. Narrower column
+                // slices reduce that serial cost while keeping one owner per
+                // gradient. Leave MHA and explicit tile overrides unchanged.
+                const bool narrow = kv && heads > kvHeads && causal && nq == nk &&
+                                    nk % 32 == 0 && dtype == HIP_R_16BF && dim <= 128 &&
+                                    !force16x32 && !force32;
+                const Shader& opt = narrow ? dkv_gqa_m5[dim == 128]
+                                           : m5Table[shape * 2 + (use32 ? 1 : 0)];
                 if (opt.threads <= caps.maxInvocations && opt.shared <= props.sharedMemPerBlock)
                     cmPtr = &opt;
             }

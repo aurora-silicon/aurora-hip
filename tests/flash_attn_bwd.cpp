@@ -347,7 +347,7 @@ Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0,
         lse.download(replay);
     };
     poison();
-    if (packed || nq == 137 || nq == 4096) {
+    if (packed || nq == 137 || nq == 4096 || (nq == 96 && nk == 96 && causal)) {
         hipGraph_t graph{};
         hipGraphExec_t exec{};
         CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
@@ -463,6 +463,12 @@ template<class T> void test(hipStream_t stream, bool bench) {
     {
         const Packing swaPack{{0, 64, 201, 337}, {0, 64, 201, 337}, 64};
         merge(worst, run<T>({3, 16, 4, 137, 137, 128, true, 0}, stream, false, 0, &swaPack));
+    }
+    // Exercise both BF16 GQA column splits with an odd group size, a
+    // nonzero vector offset and graph replay across batch boundaries.
+    if constexpr (std::is_same_v<T, hip_bfloat16>) {
+        for (int d : {64, 128})
+            merge(worst, run<T>({2, 12, 4, 96, 96, d, true, 0}, stream, false, 8));
     }
     // Explicit AURORA_HIP_FA2_FWD_OPT mode parity (0 vs 16x32 vs 64x32 vs 32x64 / 64x64 / 32x32).
     {

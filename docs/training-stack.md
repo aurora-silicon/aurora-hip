@@ -181,6 +181,13 @@ via `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`,
 | `7b-lora` | 32 | 4,096 | 32 / 8 | 11,264 | 151,936 | 2,048 | 7.05 B (37.22 M LoRA) | `lora` / `bf16` | 7B Qwen/Llama-scale LoRA on unified memory |
 | `32b-lora` | 64 | 5,120 | 40 / 8 | 25,600 | 151,936 | 2,048 | 30.88 B (127.93 M LoRA) | `lora` / `bf16` | 32B-class LoRA (128 GB M5 Max w/ `--grad-checkpoint --chunked-ce`) |
 
+On M5, dense causal BF16 grouped-query self-attention can split the key and
+value gradients into 32-column slices. Each workgroup still owns a complete
+tile, so backward needs no atomics or device workspace. This path covers
+64- and 128-wide heads with sequence lengths divisible by 32. The different
+FP32 reduction order can change BF16 rounding. To compare against the
+previous 32-row tile on large grids, set `AURORA_HIP_FA2_BWD_OPT=32`.
+
 ### Common commands
 
 #### 1. Numerical parity oracle (CPU twin vs Aurora, strict zero-fallback)
