@@ -7,9 +7,11 @@ idempotent.
 
 With ``libaurora_train``, ``fused_rope`` accepts BHSD or BSHD activations and
 ``[S, R/2]`` or ``[1, 1, S, D]`` tables, ``fused_swiglu`` computes
-``silu(gate) * up``, and ``chunked_cross_entropy`` computes mean FP32
-cross-entropy from ``[N, D]`` hidden states and ``[V, D]`` LM-head weights
-without materializing full ``[N, V]`` logits.
+``silu(gate) * up``, ``fused_residual_rms_norm`` computes
+``(rms_norm(residual + addend, weight, eps), residual + addend)`` in a single
+pass, and ``chunked_cross_entropy`` computes mean FP32 cross-entropy from
+``[N, D]`` hidden states and ``[V, D]`` LM-head weights without materializing
+full ``[N, V]`` logits.
 """
 
 from __future__ import annotations
@@ -109,6 +111,10 @@ if hasattr(_C, "fused_rope"):
     fused_rope = _C.fused_rope
     fused_swiglu = _C.fused_swiglu
     chunked_cross_entropy = _C.chunked_cross_entropy
+    if hasattr(torch.ops, "torch_aurora") and hasattr(
+        torch.ops.torch_aurora, "fused_residual_rms_norm"
+    ):
+        fused_residual_rms_norm = torch.ops.torch_aurora.fused_residual_rms_norm
 
 
 @dataclass(frozen=True)

@@ -24,6 +24,7 @@ constexpr size_t kDefaultMinSplitRows = 128;
 // (bestNs <= (1.0 - minGain) * gpuOnlyNs, i.e., ~2% faster than GPU-alone).
 constexpr double kAutoCalibMinGain = 0.02;
 constexpr int kCalibReps = 2;
+constexpr uint64_t kSplitStateMagic = 0x414E4553504C4954ULL; // "ANESPLIT"
 
 struct CalibCacheKey {
     uint64_t progId = 0;
@@ -123,16 +124,78 @@ hipError_t runAneOnlyChunks(AneRuntimeProgram* prog, const void* xDev, void* yDe
     return hipSuccess;
 }
 
-hipError_t runConcurrentSplit(AneRuntimeProgram* prog, bool transposeWeight,
-                              hipblasHandle_t blas,
-                              const void* xDev, const void* gpuWeightsDev,
-                              const void* gpuBiasDev, void* yDev,
-                              hipDataType dtype, size_t m, size_t aneRows,
-                              size_t inCols, size_t outCols, bool canSplit,
-                              hipStream_t stream) {
+hipError_t gpuLinearRowsEx(hipblasHandle_t blas, bool transposeWeight,
+                           const void* xDev, const void* gpuWeightsDev,
+                           const void* gpuBiasDev, void* yDev, hipDataType dtype,
+                           size_t m, size_t inCols, size_t outCols,
+                           bool accumulate, hipStream_t stream) {
+    if (m == 0 || inCols == 0 || outCols == 0) {
+        return hipSuccess;
+    }
+    if (!blas || !xDev || !gpuWeightsDev || !yDev || !isValidDtype(dtype)) {
+        return hipErrorInvalidValue;
+    }
+    if (m > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        inCols > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        outCols > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return hipErrorInvalidValue;
+    }
+
+    StreamRestoreGuard guard;
+    if (auto rc = guard.set(blas, stream)) {
+        return rc;
+    }
+
+    // Column-major view of row-major matrices:
+    //   forward:  Y^T[outCols, m] = W_row[outCols, inCols] @ X^T[inCols, m]
+    //             W_col is [inCols, outCols] (lda=inCols), op_A=T
+    //             X_col is [inCols, m] (ldb=inCols), op_B=N
+    //   backward: dX^T[outCols, m] = W_row^T[outCols, inCols] @ dY^T[inCols, m]
+    //             W_col is [outCols, inCols] (lda=outCols), op_A=N
+    //             dY_col is [inCols, m] (ldb=inCols), op_B=N
+    const hipblasOperation_t transA = transposeWeight ? HIPBLAS_OP_N : HIPBLAS_OP_T;
+    const int lda = static_cast<int>(transposeWeight ? outCols : inCols);
+    const int ldb = static_cast<int>(inCols);
+    const int ldc = static_cast<int>(outCols);
+    const float alpha = 1.0f;
+    const float beta = accumulate ? 1.0f : 0.0f;
+
+    if (gpuBiasDev && !transposeWeight && dtype == HIP_R_32F) {
+        return hipblasToHipError(auroraGemmFusedEx(
+            blas, transA, HIPBLAS_OP_N,
+            static_cast<int>(outCols), static_cast<int>(m), static_cast<int>(inCols),
+            &alpha, gpuWeightsDev, dtype, lda,
+            xDev, dtype, ldb,
+            &beta, yDev, dtype, ldc,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT,
+            AURORA_EPILOGUE_BIAS, static_cast<const float*>(gpuBiasDev)));
+    }
+
+    hipError_t rc = hipblasToHipError(hipblasGemmEx(
+        blas, transA, HIPBLAS_OP_N,
+        static_cast<int>(outCols), static_cast<int>(m), static_cast<int>(inCols),
+        &alpha, gpuWeightsDev, dtype, lda,
+        xDev, dtype, ldb,
+        &beta, yDev, dtype, ldc,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+    if (rc == hipSuccess && gpuBiasDev && !transposeWeight) {
+        rc = addBiasRows(yDev, gpuBiasDev, dtype, m, outCols, stream);
+    }
+    return rc;
+}
+
+hipError_t runConcurrentSplitEx(AneRuntimeProgram* prog, bool transposeWeight,
+                                hipblasHandle_t blas,
+                                const void* xDev, const void* gpuWeightsDev,
+                                const void* gpuBiasDev, void* yDev,
+                                hipDataType dtype, size_t m, size_t aneRows,
+                                size_t inCols, size_t outCols, bool canSplit,
+                                bool firstChunkAlreadyKicked, bool accumulate,
+                                hipStream_t stream) {
     const size_t elemBytes = dtypeBytes(dtype);
     const size_t chunkM = prog->chunkM();
     const size_t launchCount = (aneRows + chunkM - 1u) / chunkM;
+    const int accFlag = accumulate ? 1 : 0;
     size_t gpuCursor = aneRows;
 
     for (size_t idx = 0; idx < launchCount; ++idx) {
@@ -153,77 +216,98 @@ hipError_t runConcurrentSplit(AneRuntimeProgram* prog, bool transposeWeight,
         }
         const size_t gpuStart = gpuCursor;
 
-        // Phase 1: Kick ANE on [aneStart .. aneStart + aneLen).
-        hipError_t aneRc =
-            prog->kick(rowPtrConst(xDev, aneStart, inCols, elemBytes), dtype, aneLen, stream);
-        if (aneRc != hipSuccess) {
-            if (!canSplit) {
-                return aneRc;
+        // Phase 1: Kick ANE on [aneStart .. aneStart + aneLen), unless chunk 0
+        // was already kicked asynchronously by kickSplitLinear().
+        if (!(idx == 0 && firstChunkAlreadyKicked)) {
+            hipError_t aneRc =
+                prog->kick(rowPtrConst(xDev, aneStart, inCols, elemBytes), dtype, aneLen, stream);
+            if (aneRc != hipSuccess) {
+                if (!canSplit) {
+                    return aneRc;
+                }
+                if (auto rc = gpuLinearRowsEx(blas, transposeWeight,
+                                              rowPtrConst(xDev, aneStart, inCols, elemBytes),
+                                              gpuWeightsDev, gpuBiasDev,
+                                              rowPtrMut(yDev, aneStart, outCols, elemBytes),
+                                              dtype, aneRows - aneStart, inCols, outCols,
+                                              accumulate, stream)) {
+                    return rc;
+                }
+                if (gpuCursor < m) {
+                    return gpuLinearRowsEx(blas, transposeWeight,
+                                           rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
+                                           gpuWeightsDev, gpuBiasDev,
+                                           rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
+                                           dtype, m - gpuCursor, inCols, outCols,
+                                           accumulate, stream);
+                }
+                return hipSuccess;
             }
-            if (auto rc = gpuLinearRows(blas, transposeWeight,
-                                        rowPtrConst(xDev, aneStart, inCols, elemBytes),
-                                        gpuWeightsDev, gpuBiasDev,
-                                        rowPtrMut(yDev, aneStart, outCols, elemBytes),
-                                        dtype, aneRows - aneStart, inCols, outCols, stream)) {
-                return rc;
-            }
-            if (gpuCursor < m) {
-                return gpuLinearRows(blas, transposeWeight,
-                                     rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
-                                     gpuWeightsDev, gpuBiasDev,
-                                     rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
-                                     dtype, m - gpuCursor, inCols, outCols, stream);
-            }
-            return hipSuccess;
         }
 
         // Phase 2: Execute complementary GPU slice concurrently while ANE runs.
         if (gpuLen > 0) {
-            if (auto rc = gpuLinearRows(blas, transposeWeight,
-                                        rowPtrConst(xDev, gpuStart, inCols, elemBytes),
-                                        gpuWeightsDev, gpuBiasDev,
-                                        rowPtrMut(yDev, gpuStart, outCols, elemBytes),
-                                        dtype, gpuLen, inCols, outCols, stream)) {
-                (void)prog->finish(rowPtrMut(yDev, aneStart, outCols, elemBytes), dtype, aneLen, 0,
-                                   stream);
+            if (auto rc = gpuLinearRowsEx(blas, transposeWeight,
+                                          rowPtrConst(xDev, gpuStart, inCols, elemBytes),
+                                          gpuWeightsDev, gpuBiasDev,
+                                          rowPtrMut(yDev, gpuStart, outCols, elemBytes),
+                                          dtype, gpuLen, inCols, outCols,
+                                          accumulate, stream)) {
+                (void)prog->finish(rowPtrMut(yDev, aneStart, outCols, elemBytes), dtype, aneLen,
+                                   accFlag, stream);
                 return rc;
             }
             gpuCursor += gpuLen;
         }
 
         // Phase 3: Join ANE output directly into [aneStart .. aneStart + aneLen).
-        aneRc = prog->finish(rowPtrMut(yDev, aneStart, outCols, elemBytes), dtype, aneLen, 0,
-                             stream);
+        hipError_t aneRc = prog->finish(rowPtrMut(yDev, aneStart, outCols, elemBytes), dtype,
+                                        aneLen, accFlag, stream);
         if (aneRc != hipSuccess) {
             if (!canSplit) {
                 return aneRc;
             }
-            if (auto rc = gpuLinearRows(blas, transposeWeight,
-                                        rowPtrConst(xDev, aneStart, inCols, elemBytes),
-                                        gpuWeightsDev, gpuBiasDev,
-                                        rowPtrMut(yDev, aneStart, outCols, elemBytes),
-                                        dtype, aneRows - aneStart, inCols, outCols, stream)) {
+            if (auto rc = gpuLinearRowsEx(blas, transposeWeight,
+                                          rowPtrConst(xDev, aneStart, inCols, elemBytes),
+                                          gpuWeightsDev, gpuBiasDev,
+                                          rowPtrMut(yDev, aneStart, outCols, elemBytes),
+                                          dtype, aneRows - aneStart, inCols, outCols,
+                                          accumulate, stream)) {
                 return rc;
             }
             if (gpuCursor < m) {
-                return gpuLinearRows(blas, transposeWeight,
-                                     rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
-                                     gpuWeightsDev, gpuBiasDev,
-                                     rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
-                                     dtype, m - gpuCursor, inCols, outCols, stream);
+                return gpuLinearRowsEx(blas, transposeWeight,
+                                       rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
+                                       gpuWeightsDev, gpuBiasDev,
+                                       rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
+                                       dtype, m - gpuCursor, inCols, outCols,
+                                       accumulate, stream);
             }
             return hipSuccess;
         }
     }
 
     if (gpuCursor < m && canSplit) {
-        return gpuLinearRows(blas, transposeWeight,
-                             rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
-                             gpuWeightsDev, gpuBiasDev,
-                             rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
-                             dtype, m - gpuCursor, inCols, outCols, stream);
+        return gpuLinearRowsEx(blas, transposeWeight,
+                               rowPtrConst(xDev, gpuCursor, inCols, elemBytes),
+                               gpuWeightsDev, gpuBiasDev,
+                               rowPtrMut(yDev, gpuCursor, outCols, elemBytes),
+                               dtype, m - gpuCursor, inCols, outCols,
+                               accumulate, stream);
     }
     return hipSuccess;
+}
+
+hipError_t runConcurrentSplit(AneRuntimeProgram* prog, bool transposeWeight,
+                              hipblasHandle_t blas,
+                              const void* xDev, const void* gpuWeightsDev,
+                              const void* gpuBiasDev, void* yDev,
+                              hipDataType dtype, size_t m, size_t aneRows,
+                              size_t inCols, size_t outCols, bool canSplit,
+                              hipStream_t stream) {
+    return runConcurrentSplitEx(prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev, yDev,
+                                dtype, m, aneRows, inCols, outCols, canSplit,
+                                /*firstChunkAlreadyKicked=*/false, /*accumulate=*/false, stream);
 }
 
 struct CalibResources {
@@ -278,6 +362,18 @@ bool probeAndCacheSplitDecision(AneRuntimeProgram* prog, bool transposeWeight,
     } else if (m >= 3u * chunkM) {
         aneRowsLow = chunkM;
         aneRowsHigh = ((m - chunkM) / chunkM) * chunkM;
+    } else if (m >= kDefaultMinSplitRows) {
+        // Support live 2-point auto-calibration for large chunkM (e.g. 256 or
+        // 512 at seq=256/512) using tile-aligned sub-chunk probe points so both
+        // H16 split tuning and M5 Max NAX GPU-only protection work at any chunkM.
+        const size_t tile = (m >= 4u * kDefaultGpuTile) ? kDefaultGpuTile : 32u;
+        auto alignTile = [tile, m](double share) -> size_t {
+            const size_t target = static_cast<size_t>(std::floor(static_cast<double>(m) * share));
+            const size_t aligned = std::max<size_t>(tile, (target / tile) * tile);
+            return std::min(m - tile, aligned);
+        };
+        aneRowsLow = alignTile(0.25);
+        aneRowsHigh = alignTile(0.75);
     }
     if (!(aneRowsLow > 0 && aneRowsLow < aneRowsHigh && aneRowsHigh < m)) {
         return false;
@@ -340,7 +436,8 @@ bool probeAndCacheSplitDecision(AneRuntimeProgram* prog, bool transposeWeight,
                       res.yCalib, dtype, m, inCols, outCols, stream) != hipSuccess) {
         return false;
     }
-    if (runAneOnlyChunks(prog, xDev, res.yCalib, dtype, chunkM, inCols, outCols,
+    const size_t warmupAneRows = std::min(chunkM, m);
+    if (runAneOnlyChunks(prog, xDev, res.yCalib, dtype, warmupAneRows, inCols, outCols,
                          stream) != hipSuccess) {
         return false;
     }
@@ -394,13 +491,76 @@ bool probeAndCacheSplitDecision(AneRuntimeProgram* prog, bool transposeWeight,
     const hipError_t solveRc =
         auroraAneSolveTwoPointSplit(gpuOnlyNs, &lowPt, &highPt, kAutoCalibMinGain, &decision);
     if (solveRc != hipSuccess) {
-        // Store static heuristic fallback so noisy probes do not re-run on every forward call.
-        decision = AuroraAneSplitDecision{defaultShare, 0.0, 1.0, 1};
+        // Never force ANE when both measured split points were slower than GPU-only
+        // (protects fast matrix-unit GPUs such as M5 Max NAX against noisy probes).
+        if (lowPt.combinedNs > gpuOnlyNs && highPt.combinedNs > gpuOnlyNs) {
+            const double bestCombined = std::min(lowPt.combinedNs, highPt.combinedNs);
+            decision = AuroraAneSplitDecision{
+                0.0, 0.0, bestCombined > 0.0 ? (gpuOnlyNs / bestCombined) : 0.0, 0};
+        } else {
+            // Store static heuristic fallback so noisy probes do not re-run on every forward call.
+            decision = AuroraAneSplitDecision{defaultShare, 0.0, 1.0, 1};
+        }
     }
 
     storeCalibrationDecision(prog->id(), m, dtype, decision);
     outDecision = decision;
     return true;
+}
+
+size_t resolveSplitAneRows(AneRuntimeProgram* prog, bool transposeWeight,
+                           hipblasHandle_t blas,
+                           const void* xDev, const void* gpuWeightsDev,
+                           const void* gpuBiasDev, hipDataType dtype,
+                           size_t m, size_t inCols, size_t outCols,
+                           AuroraAneSplitPolicy policy, double explicitAneShare,
+                           bool canSplit, hipStream_t stream) {
+    size_t aneRows = m;
+    if (!canSplit || policy == AURORA_ANE_SPLIT_FULL_ANE) {
+        return aneRows;
+    }
+
+    AuroraExternalInteropCaps caps{};
+    const int hasGpuMatrixUnits =
+        (auroraGetExternalInteropCaps(&caps) == hipSuccess && caps.hasCoopMat16x16x16) ? 1 : 0;
+    const double defaultShare =
+        auroraAneDefaultTokenShare(prog->chipFamily(), hasGpuMatrixUnits);
+
+    if (policy == AURORA_ANE_SPLIT_AUTO &&
+        envFlagDefaultOn("AURORA_ANE_AUTOCALIB") &&
+        prog->usesDmaBuf() &&
+        m >= kDefaultMinSplitRows) {
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &capture) == hipSuccess &&
+            capture == hipStreamCaptureStatusNone) {
+            AuroraAneSplitDecision decision{};
+            int found = 0;
+            getCachedSplitDecision(prog->id(), m, dtype, decision, found);
+            if (!found) {
+                found = probeAndCacheSplitDecision(
+                            prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev,
+                            dtype, m, inCols, outCols, defaultShare, stream, decision)
+                            ? 1
+                            : 0;
+            }
+            if (prog->isFaulted()) {
+                return 0u;
+            }
+            if (found) {
+                return decision.useAne
+                           ? computeTokenSplitAneRows(prog->usesDmaBuf(),
+                                                      AURORA_ANE_SPLIT_EXPLICIT,
+                                                      defaultShare, decision.aneShare,
+                                                      prog->chunkM(), kDefaultGpuTile,
+                                                      kDefaultMinSplitRows, m)
+                           : 0u;
+            }
+        }
+    }
+
+    return computeTokenSplitAneRows(prog->usesDmaBuf(), policy, defaultShare,
+                                    explicitAneShare, prog->chunkM(),
+                                    kDefaultGpuTile, kDefaultMinSplitRows, m);
 }
 
 } // namespace
@@ -410,59 +570,8 @@ hipError_t gpuLinearRows(hipblasHandle_t blas, bool transposeWeight,
                          const void* gpuBiasDev, void* yDev, hipDataType dtype,
                          size_t m, size_t inCols, size_t outCols,
                          hipStream_t stream) {
-    if (m == 0 || inCols == 0 || outCols == 0) {
-        return hipSuccess;
-    }
-    if (!blas || !xDev || !gpuWeightsDev || !yDev || !isValidDtype(dtype)) {
-        return hipErrorInvalidValue;
-    }
-    if (m > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-        inCols > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-        outCols > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        return hipErrorInvalidValue;
-    }
-
-    StreamRestoreGuard guard;
-    if (auto rc = guard.set(blas, stream)) {
-        return rc;
-    }
-
-    // Column-major view of row-major matrices:
-    //   forward:  Y^T[outCols, m] = W_row[outCols, inCols] @ X^T[inCols, m]
-    //             W_col is [inCols, outCols] (lda=inCols), op_A=T
-    //             X_col is [inCols, m] (ldb=inCols), op_B=N
-    //   backward: dX^T[outCols, m] = W_row^T[outCols, inCols] @ dY^T[inCols, m]
-    //             W_col is [outCols, inCols] (lda=outCols), op_A=N
-    //             dY_col is [inCols, m] (ldb=inCols), op_B=N
-    const hipblasOperation_t transA = transposeWeight ? HIPBLAS_OP_N : HIPBLAS_OP_T;
-    const int lda = static_cast<int>(transposeWeight ? outCols : inCols);
-    const int ldb = static_cast<int>(inCols);
-    const int ldc = static_cast<int>(outCols);
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-
-    if (gpuBiasDev && !transposeWeight && dtype == HIP_R_32F) {
-        return hipblasToHipError(auroraGemmFusedEx(
-            blas, transA, HIPBLAS_OP_N,
-            static_cast<int>(outCols), static_cast<int>(m), static_cast<int>(inCols),
-            &alpha, gpuWeightsDev, dtype, lda,
-            xDev, dtype, ldb,
-            &beta, yDev, dtype, ldc,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT,
-            AURORA_EPILOGUE_BIAS, static_cast<const float*>(gpuBiasDev)));
-    }
-
-    hipError_t rc = hipblasToHipError(hipblasGemmEx(
-        blas, transA, HIPBLAS_OP_N,
-        static_cast<int>(outCols), static_cast<int>(m), static_cast<int>(inCols),
-        &alpha, gpuWeightsDev, dtype, lda,
-        xDev, dtype, ldb,
-        &beta, yDev, dtype, ldc,
-        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-    if (rc == hipSuccess && gpuBiasDev && !transposeWeight) {
-        rc = addBiasRows(yDev, gpuBiasDev, dtype, m, outCols, stream);
-    }
-    return rc;
+    return gpuLinearRowsEx(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev, yDev,
+                           dtype, m, inCols, outCols, /*accumulate=*/false, stream);
 }
 
 void invalidateCalibrationForProgram(uint64_t progId) {
@@ -516,73 +625,175 @@ hipError_t runSplitLinear(AneRuntimeProgram* prog, bool transposeWeight,
         if (!blas || !gpuWeightsDev) {
             return hipErrorNotSupported;
         }
-        return gpuLinearRows(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev, yDev,
-                             dtype, m, inCols, outCols, stream);
+        return gpuLinearRowsEx(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev, yDev,
+                               dtype, m, inCols, outCols, /*accumulate=*/false, stream);
     }
 
     const bool canSplit = blas != nullptr && gpuWeightsDev != nullptr;
-    size_t aneRows = m;
-    if (canSplit && policy != AURORA_ANE_SPLIT_FULL_ANE) {
-        AuroraExternalInteropCaps caps{};
-        const int hasGpuMatrixUnits =
-            (auroraGetExternalInteropCaps(&caps) == hipSuccess && caps.hasCoopMat16x16x16) ? 1 : 0;
-        const double defaultShare =
-            auroraAneDefaultTokenShare(prog->chipFamily(), hasGpuMatrixUnits);
+    const size_t aneRows = resolveSplitAneRows(
+        prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev, dtype, m,
+        inCols, outCols, policy, explicitAneShare, canSplit, stream);
 
-        if (policy == AURORA_ANE_SPLIT_AUTO &&
-            envFlagDefaultOn("AURORA_ANE_AUTOCALIB") &&
-            prog->usesDmaBuf() &&
-            m >= kDefaultMinSplitRows &&
-            m >= 3u * prog->chunkM()) {
-            hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-            if (hipStreamIsCapturing(stream, &capture) == hipSuccess &&
-                capture == hipStreamCaptureStatusNone) {
-                AuroraAneSplitDecision decision{};
-                int found = 0;
-                getCachedSplitDecision(prog->id(), m, dtype, decision, found);
-                if (!found) {
-                    found = probeAndCacheSplitDecision(
-                                prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev,
-                                dtype, m, inCols, outCols, defaultShare, stream, decision)
-                                ? 1
-                                : 0;
-                }
-                if (prog->isFaulted()) {
-                    return gpuLinearRows(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev,
-                                         yDev, dtype, m, inCols, outCols, stream);
-                }
-                if (found) {
-                    aneRows = decision.useAne
-                                  ? computeTokenSplitAneRows(prog->usesDmaBuf(),
-                                                             AURORA_ANE_SPLIT_EXPLICIT,
-                                                             defaultShare, decision.aneShare,
-                                                             prog->chunkM(), kDefaultGpuTile,
-                                                             kDefaultMinSplitRows, m)
-                                  : 0u;
-                } else {
-                    aneRows = computeTokenSplitAneRows(prog->usesDmaBuf(), policy, defaultShare,
-                                                       explicitAneShare, prog->chunkM(),
-                                                       kDefaultGpuTile, kDefaultMinSplitRows, m);
-                }
-            } else {
-                aneRows = computeTokenSplitAneRows(prog->usesDmaBuf(), policy, defaultShare,
-                                                   explicitAneShare, prog->chunkM(),
-                                                   kDefaultGpuTile, kDefaultMinSplitRows, m);
+    if (aneRows == 0) {
+        if (!canSplit) {
+            return hipErrorLaunchFailure;
+        }
+        return gpuLinearRowsEx(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev, yDev,
+                               dtype, m, inCols, outCols, /*accumulate=*/false, stream);
+    }
+
+    return runConcurrentSplitEx(prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev, yDev,
+                                dtype, m, aneRows, inCols, outCols, canSplit,
+                                /*firstChunkAlreadyKicked=*/false, /*accumulate=*/false, stream);
+}
+
+hipError_t kickSplitLinear(AneRuntimeProgram* prog, bool transposeWeight,
+                           hipblasHandle_t blas,
+                           const void* xDev, const void* gpuWeightsDev,
+                           const void* gpuBiasDev, hipDataType dtype, size_t m,
+                           size_t inCols, size_t outCols,
+                           AuroraAneSplitPolicy policy, double explicitAneShare,
+                           hipStream_t stream, AuroraAneSplitState* outState) {
+    if (!outState) {
+        return hipErrorInvalidValue;
+    }
+    *outState = AuroraAneSplitState{};
+    if (m == 0) {
+        outState->magic = kSplitStateMagic;
+        outState->tokens = 0;
+        outState->inCols = inCols;
+        outState->outCols = outCols;
+        outState->dtype = dtype;
+        outState->stream = stream;
+        outState->transposeWeight = transposeWeight ? 1 : 0;
+        outState->canSplit = (blas != nullptr && gpuWeightsDev != nullptr) ? 1 : 0;
+        outState->active = 1;
+        return hipSuccess;
+    }
+    if (!xDev || !isValidDtype(dtype)) {
+        return hipErrorInvalidValue;
+    }
+
+    const bool canSplit = blas != nullptr && gpuWeightsDev != nullptr;
+    const bool canUseAne = prog && !prog->isFaulted() && policy != AURORA_ANE_SPLIT_GPU_ONLY;
+    if (!canUseAne && !canSplit) {
+        return hipErrorNotSupported;
+    }
+
+    size_t aneRows = 0;
+    if (canUseAne) {
+        aneRows = resolveSplitAneRows(prog, transposeWeight, blas, xDev, gpuWeightsDev,
+                                      gpuBiasDev, dtype, m, inCols, outCols, policy,
+                                      explicitAneShare, canSplit, stream);
+    }
+    if (prog && prog->isFaulted()) {
+        if (!canSplit) {
+            return hipErrorLaunchFailure;
+        }
+        aneRows = 0;
+    }
+
+    size_t firstChunkRows = 0;
+    int kickedFirst = 0;
+    if (aneRows > 0) {
+        firstChunkRows = std::min(prog->chunkM(), aneRows);
+        const hipError_t aneRc = prog->kick(xDev, dtype, firstChunkRows, stream);
+        if (aneRc != hipSuccess) {
+            if (!canSplit) {
+                return aneRc;
             }
+            // Fall back cleanly to full GPU in finishSplitLinear().
+            aneRows = 0;
+            firstChunkRows = 0;
+            kickedFirst = 0;
         } else {
-            aneRows = computeTokenSplitAneRows(prog->usesDmaBuf(), policy, defaultShare,
-                                               explicitAneShare, prog->chunkM(),
-                                               kDefaultGpuTile, kDefaultMinSplitRows, m);
+            kickedFirst = 1;
         }
     }
 
-    if (aneRows == 0) {
-        return gpuLinearRows(blas, transposeWeight, xDev, gpuWeightsDev, gpuBiasDev, yDev,
-                             dtype, m, inCols, outCols, stream);
+    outState->magic = kSplitStateMagic;
+    outState->tokens = m;
+    outState->inCols = inCols;
+    outState->outCols = outCols;
+    outState->aneRows = aneRows;
+    outState->firstChunkRows = firstChunkRows;
+    outState->dtype = dtype;
+    outState->stream = stream;
+    outState->transposeWeight = transposeWeight ? 1 : 0;
+    outState->canSplit = canSplit ? 1 : 0;
+    outState->kickedFirst = kickedFirst;
+    outState->active = 1;
+    return hipSuccess;
+}
+
+hipError_t finishSplitLinear(AneRuntimeProgram* prog, AuroraAneSplitState* state,
+                             bool expectedTransposeWeight,
+                             hipblasHandle_t blas,
+                             const void* xDev, const void* gpuWeightsDev,
+                             const void* gpuBiasDev, void* yDev,
+                             int accumulate, hipStream_t stream) {
+    if (!state || state->magic != kSplitStateMagic || state->active == 0) {
+        return hipErrorInvalidValue;
+    }
+    if ((state->transposeWeight != 0) != expectedTransposeWeight) {
+        return hipErrorInvalidValue;
+    }
+    if (state->stream != stream) {
+        return hipErrorInvalidValue;
+    }
+    if (state->tokens == 0) {
+        state->active = 0;
+        state->stream = nullptr;
+        return hipSuccess;
+    }
+    if (!xDev || !yDev || !isValidDtype(state->dtype)) {
+        return hipErrorInvalidValue;
+    }
+    const bool canSplit = blas != nullptr && gpuWeightsDev != nullptr;
+    if (state->aneRows == 0 && !canSplit) {
+        return hipErrorNotSupported;
+    }
+    if (state->kickedFirst != 0 && !prog) {
+        return hipErrorInvalidValue;
     }
 
-    return runConcurrentSplit(prog, transposeWeight, blas, xDev, gpuWeightsDev, gpuBiasDev, yDev,
-                              dtype, m, aneRows, inCols, outCols, canSplit, stream);
+    const size_t m = state->tokens;
+    const size_t inCols = state->inCols;
+    const size_t outCols = state->outCols;
+    const size_t aneRows = state->aneRows;
+    const hipDataType dtype = state->dtype;
+    const bool kickedFirst = state->kickedFirst != 0;
+    const bool acc = accumulate != 0;
+    state->active = 0;
+    state->kickedFirst = 0;
+    state->stream = nullptr;
+
+    if (aneRows == 0) {
+        return gpuLinearRowsEx(blas, expectedTransposeWeight, xDev, gpuWeightsDev, gpuBiasDev,
+                               yDev, dtype, m, inCols, outCols, acc, stream);
+    }
+    return runConcurrentSplitEx(prog, expectedTransposeWeight, blas, xDev, gpuWeightsDev,
+                                gpuBiasDev, yDev, dtype, m, aneRows, inCols, outCols, canSplit,
+                                kickedFirst, acc, stream);
+}
+
+hipError_t abortSplitLinear(AneRuntimeProgram* prog, AuroraAneSplitState* state,
+                            hipStream_t /*stream*/) {
+    if (!state) {
+        return hipErrorInvalidValue;
+    }
+    if (state->magic != kSplitStateMagic || state->active == 0) {
+        return hipSuccess;
+    }
+    const bool kickedFirst = state->kickedFirst != 0;
+    state->active = 0;
+    state->kickedFirst = 0;
+    state->stream = nullptr;
+
+    if (!kickedFirst || !prog) {
+        return hipSuccess;
+    }
+    return prog->abortPending();
 }
 
 } // namespace aurora::ane

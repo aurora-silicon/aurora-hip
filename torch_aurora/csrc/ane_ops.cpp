@@ -785,7 +785,25 @@ class AneSubgraphWrapper {
     size_t ff_ = 0;
 };
 
-class AneFrozenLinearWrapper {
+class AneFrozenLinearWrapper;
+
+struct AneSplitToken {
+    std::shared_ptr<AneFrozenLinearWrapper> owner;
+    AuroraAneSplitState state{};
+    hipStream_t stream = nullptr;
+
+    ~AneSplitToken();
+    AneSplitToken() = default;
+    AneSplitToken(const AneSplitToken &) = delete;
+    AneSplitToken &operator=(const AneSplitToken &) = delete;
+
+    bool active() const { return state.active != 0; }
+    size_t ane_rows() const { return state.aneRows; }
+    size_t tokens() const { return state.tokens; }
+    bool kicked_ane() const { return state.kickedFirst != 0; }
+};
+
+class AneFrozenLinearWrapper : public std::enable_shared_from_this<AneFrozenLinearWrapper> {
   public:
     AneFrozenLinearWrapper(size_t chunk_m, const py::object &weights_obj,
                            const py::object &bias_obj, const std::string &quant_str,
@@ -828,10 +846,13 @@ class AneFrozenLinearWrapper {
     AneFrozenLinearWrapper(const AneFrozenLinearWrapper &) = delete;
     AneFrozenLinearWrapper &operator=(const AneFrozenLinearWrapper &) = delete;
 
+    auroraAneFrozenLinear_t raw_handle() const { return handle_; }
     size_t chunk_m() const { return chunk_m_; }
     size_t in_features() const { return in_features_; }
     size_t out_features() const { return out_features_; }
     size_t min_ane_tokens() const { return min_ane_tokens_; }
+    bool has_forward_ane() const { return auroraAneFrozenLinearHasForwardAne(handle_) != 0; }
+    bool has_backward_ane() const { return auroraAneFrozenLinearHasBackwardAne(handle_) != 0; }
 
     py::object forward(const py::object &x_obj, const py::object &gpu_w_obj,
                        const py::object &gpu_b_obj, py::object out_obj,
@@ -926,6 +947,207 @@ class AneFrozenLinearWrapper {
         return out_obj;
     }
 
+    std::shared_ptr<AneSplitToken> kick_forward(const py::object &x_obj,
+                                                const py::object &gpu_w_obj,
+                                                const py::object &gpu_b_obj,
+                                                const std::string &policy_str,
+                                                double explicit_ane_share) {
+        const auto &x = unpack_tensor(x_obj, "x");
+        check_aurora_tensor(x, "x");
+        TORCH_CHECK(x.dim() == 2 && static_cast<size_t>(x.size(1)) == in_features_,
+                    "x must have shape [tokens, ", in_features_, "]");
+        const size_t tokens = static_cast<size_t>(x.size(0));
+        const hipDataType dt = to_hip_dtype(x.scalar_type());
+        const void *gw_ptr = nullptr;
+        const void *gb_ptr = nullptr;
+        if (!gpu_w_obj.is_none()) {
+            const auto &gw = unpack_tensor(gpu_w_obj, "gpu_weights");
+            check_aurora_tensor(gw, "gpu_weights");
+            TORCH_CHECK(gw.scalar_type() == x.scalar_type() && gw.dim() == 2 &&
+                            static_cast<size_t>(gw.size(0)) == out_features_ &&
+                            static_cast<size_t>(gw.size(1)) == in_features_,
+                        "gpu_weights shape or dtype mismatch");
+            gw_ptr = gw.data_ptr();
+        }
+        if (!gpu_b_obj.is_none()) {
+            const auto &gb = unpack_tensor(gpu_b_obj, "gpu_bias");
+            check_aurora_tensor(gb, "gpu_bias");
+            TORCH_CHECK(gb.scalar_type() == x.scalar_type() && gb.dim() == 1 &&
+                            static_cast<size_t>(gb.size(0)) == out_features_,
+                        "gpu_bias shape or dtype mismatch");
+            gb_ptr = gb.data_ptr();
+        }
+        const AuroraAneSplitPolicy policy = parse_policy(policy_str);
+        const hipStream_t s = stream();
+        const hipblasHandle_t blas = gw_ptr ? shared_blas_handle(s) : nullptr;
+        auto token = std::make_shared<AneSplitToken>();
+        token->owner = shared_from_this();
+        token->stream = s;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneFrozenLinearKickForward(handle_, blas, x.data_ptr(), gw_ptr, gb_ptr, dt,
+                                                   tokens, policy, explicit_ane_share, s,
+                                                   &token->state));
+        }
+        return token;
+    }
+
+    py::object finish_forward(const std::shared_ptr<AneSplitToken> &token,
+                              const py::object &x_obj, const py::object &gpu_w_obj,
+                              const py::object &gpu_b_obj, py::object out_obj, bool accumulate) {
+        TORCH_CHECK(token && token->owner.get() == this,
+                    "AneSplitToken does not belong to this AneFrozenLinear");
+        TORCH_CHECK(token->state.active != 0, "AneSplitToken is already consumed or aborted");
+        const hipStream_t s = stream();
+        TORCH_CHECK(s == token->stream,
+                    "finish_forward must be called on the same stream as kick_forward");
+        const auto &x = unpack_tensor(x_obj, "x");
+        check_aurora_tensor(x, "x");
+        TORCH_CHECK(x.dim() == 2 && static_cast<size_t>(x.size(1)) == in_features_,
+                    "x must have shape [tokens, ", in_features_, "]");
+        const size_t tokens = static_cast<size_t>(x.size(0));
+        const hipDataType dt = to_hip_dtype(x.scalar_type());
+        TORCH_CHECK(tokens == token->state.tokens && dt == token->state.dtype,
+                    "finish_forward x shape/dtype must match kick_forward");
+        const void *gw_ptr = nullptr;
+        const void *gb_ptr = nullptr;
+        if (!gpu_w_obj.is_none()) {
+            const auto &gw = unpack_tensor(gpu_w_obj, "gpu_weights");
+            check_aurora_tensor(gw, "gpu_weights");
+            TORCH_CHECK(gw.scalar_type() == x.scalar_type() && gw.dim() == 2 &&
+                            static_cast<size_t>(gw.size(0)) == out_features_ &&
+                            static_cast<size_t>(gw.size(1)) == in_features_,
+                        "gpu_weights shape or dtype mismatch");
+            gw_ptr = gw.data_ptr();
+        }
+        if (!gpu_b_obj.is_none()) {
+            const auto &gb = unpack_tensor(gpu_b_obj, "gpu_bias");
+            check_aurora_tensor(gb, "gpu_bias");
+            TORCH_CHECK(gb.scalar_type() == x.scalar_type() && gb.dim() == 1 &&
+                            static_cast<size_t>(gb.size(0)) == out_features_,
+                        "gpu_bias shape or dtype mismatch");
+            gb_ptr = gb.data_ptr();
+        }
+        if (out_obj.is_none()) {
+            TORCH_CHECK(!accumulate, "finish_forward with accumulate=True requires an explicit out tensor");
+            out_obj = alloc_aurora(
+                py::make_tuple(static_cast<int64_t>(tokens), static_cast<int64_t>(out_features_)),
+                py_dtype_for(x.scalar_type()));
+        }
+        const auto &out = unpack_tensor(out_obj, "out");
+        check_aurora_tensor(out, "out");
+        TORCH_CHECK(out.scalar_type() == x.scalar_type() && out.dim() == 2 &&
+                        static_cast<size_t>(out.size(0)) == tokens &&
+                        static_cast<size_t>(out.size(1)) == out_features_,
+                    "out shape or dtype mismatch");
+        const hipblasHandle_t blas = gw_ptr ? shared_blas_handle(s) : nullptr;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneFrozenLinearFinishForward(handle_, &token->state, blas, x.data_ptr(),
+                                                     gw_ptr, gb_ptr, out.data_ptr(),
+                                                     accumulate ? 1 : 0, s));
+        }
+        return out_obj;
+    }
+
+    std::shared_ptr<AneSplitToken> kick_backward_input(const py::object &dy_obj,
+                                                       const py::object &gpu_w_obj,
+                                                       const std::string &policy_str,
+                                                       double explicit_ane_share) {
+        const auto &dy = unpack_tensor(dy_obj, "dy");
+        check_aurora_tensor(dy, "dy");
+        TORCH_CHECK(dy.dim() == 2 && static_cast<size_t>(dy.size(1)) == out_features_,
+                    "dy must have shape [tokens, ", out_features_, "]");
+        const size_t tokens = static_cast<size_t>(dy.size(0));
+        const hipDataType dt = to_hip_dtype(dy.scalar_type());
+        const void *gw_ptr = nullptr;
+        if (!gpu_w_obj.is_none()) {
+            const auto &gw = unpack_tensor(gpu_w_obj, "gpu_weights");
+            check_aurora_tensor(gw, "gpu_weights");
+            TORCH_CHECK(gw.scalar_type() == dy.scalar_type() && gw.dim() == 2 &&
+                            static_cast<size_t>(gw.size(0)) == out_features_ &&
+                            static_cast<size_t>(gw.size(1)) == in_features_,
+                        "gpu_weights shape or dtype mismatch");
+            gw_ptr = gw.data_ptr();
+        }
+        const AuroraAneSplitPolicy policy = parse_policy(policy_str);
+        const hipStream_t s = stream();
+        const hipblasHandle_t blas = gw_ptr ? shared_blas_handle(s) : nullptr;
+        auto token = std::make_shared<AneSplitToken>();
+        token->owner = shared_from_this();
+        token->stream = s;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneFrozenLinearKickBackwardInput(handle_, blas, dy.data_ptr(), gw_ptr, dt,
+                                                         tokens, policy, explicit_ane_share, s,
+                                                         &token->state));
+        }
+        return token;
+    }
+
+    py::object finish_backward_input(const std::shared_ptr<AneSplitToken> &token,
+                                     const py::object &dy_obj, const py::object &gpu_w_obj,
+                                     py::object out_obj, bool accumulate) {
+        TORCH_CHECK(token && token->owner.get() == this,
+                    "AneSplitToken does not belong to this AneFrozenLinear");
+        TORCH_CHECK(token->state.active != 0, "AneSplitToken is already consumed or aborted");
+        const hipStream_t s = stream();
+        TORCH_CHECK(
+            s == token->stream,
+            "finish_backward_input must be called on the same stream as kick_backward_input");
+        const auto &dy = unpack_tensor(dy_obj, "dy");
+        check_aurora_tensor(dy, "dy");
+        TORCH_CHECK(dy.dim() == 2 && static_cast<size_t>(dy.size(1)) == out_features_,
+                    "dy must have shape [tokens, ", out_features_, "]");
+        const size_t tokens = static_cast<size_t>(dy.size(0));
+        const hipDataType dt = to_hip_dtype(dy.scalar_type());
+        TORCH_CHECK(tokens == token->state.tokens && dt == token->state.dtype,
+                    "finish_backward_input dy shape/dtype must match kick_backward_input");
+        const void *gw_ptr = nullptr;
+        if (!gpu_w_obj.is_none()) {
+            const auto &gw = unpack_tensor(gpu_w_obj, "gpu_weights");
+            check_aurora_tensor(gw, "gpu_weights");
+            TORCH_CHECK(gw.scalar_type() == dy.scalar_type() && gw.dim() == 2 &&
+                            static_cast<size_t>(gw.size(0)) == out_features_ &&
+                            static_cast<size_t>(gw.size(1)) == in_features_,
+                        "gpu_weights shape or dtype mismatch");
+            gw_ptr = gw.data_ptr();
+        }
+        if (out_obj.is_none()) {
+            TORCH_CHECK(!accumulate,
+                        "finish_backward_input with accumulate=True requires an explicit out tensor");
+            out_obj = alloc_aurora(
+                py::make_tuple(static_cast<int64_t>(tokens), static_cast<int64_t>(in_features_)),
+                py_dtype_for(dy.scalar_type()));
+        }
+        const auto &dx = unpack_tensor(out_obj, "out");
+        check_aurora_tensor(dx, "out");
+        TORCH_CHECK(dx.scalar_type() == dy.scalar_type() && dx.dim() == 2 &&
+                        static_cast<size_t>(dx.size(0)) == tokens &&
+                        static_cast<size_t>(dx.size(1)) == in_features_,
+                    "out shape or dtype mismatch");
+        const hipblasHandle_t blas = gw_ptr ? shared_blas_handle(s) : nullptr;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneFrozenLinearFinishBackwardInput(handle_, &token->state, blas,
+                                                           dy.data_ptr(), gw_ptr, dx.data_ptr(),
+                                                           accumulate ? 1 : 0, s));
+        }
+        return out_obj;
+    }
+
+    void abort_split(const std::shared_ptr<AneSplitToken> &token) {
+        if (!token)
+            return;
+        TORCH_CHECK(token->owner.get() == this,
+                    "AneSplitToken does not belong to this AneFrozenLinear");
+        if (token->state.active == 0)
+            return;
+        const hipStream_t s = token->stream ? token->stream : stream();
+        py::gil_scoped_release release;
+        check(auroraAneFrozenLinearAbortSplit(handle_, &token->state, s));
+    }
+
   private:
     auroraAneFrozenLinear_t handle_ = nullptr;
     size_t chunk_m_ = 0;
@@ -933,6 +1155,16 @@ class AneFrozenLinearWrapper {
     size_t out_features_ = 0;
     size_t min_ane_tokens_ = 0;
 };
+
+AneSplitToken::~AneSplitToken() {
+    if (owner && state.active != 0) {
+        auroraAneFrozenLinear_t h = owner->raw_handle();
+        if (h) {
+            destroy_without_gil(
+                [this, h] { (void)auroraAneFrozenLinearAbortSplit(h, &state, stream); });
+        }
+    }
+}
 
 #endif // AURORA_HAS_ANE
 
@@ -1057,6 +1289,12 @@ void register_ane_module(py::module_ &m) {
         .def("kick", &AneSubgraphWrapper::kick, py::arg("x"))
         .def("finish", &AneSubgraphWrapper::finish, py::arg("y"), py::arg("accumulate") = false);
 
+    py::class_<AneSplitToken, std::shared_ptr<AneSplitToken>>(m, "AneSplitToken")
+        .def_property_readonly("active", &AneSplitToken::active)
+        .def_property_readonly("ane_rows", &AneSplitToken::ane_rows)
+        .def_property_readonly("tokens", &AneSplitToken::tokens)
+        .def_property_readonly("kicked_ane", &AneSplitToken::kicked_ane);
+
     py::class_<AneFrozenLinearWrapper, std::shared_ptr<AneFrozenLinearWrapper>>(m, "AneFrozenLinear")
         .def(py::init<size_t, const py::object &, const py::object &, const std::string &, bool,
                       size_t>(),
@@ -1067,13 +1305,28 @@ void register_ane_module(py::module_ &m) {
         .def_property_readonly("in_features", &AneFrozenLinearWrapper::in_features)
         .def_property_readonly("out_features", &AneFrozenLinearWrapper::out_features)
         .def_property_readonly("min_ane_tokens", &AneFrozenLinearWrapper::min_ane_tokens)
+        .def_property_readonly("has_forward_ane", &AneFrozenLinearWrapper::has_forward_ane)
+        .def_property_readonly("has_backward_ane", &AneFrozenLinearWrapper::has_backward_ane)
         .def("forward", &AneFrozenLinearWrapper::forward, py::arg("x"),
              py::arg("gpu_weights") = py::none(), py::arg("gpu_bias") = py::none(),
              py::arg("out") = py::none(), py::arg("policy") = "auto",
              py::arg("explicit_ane_share") = 0.0)
         .def("backward_input", &AneFrozenLinearWrapper::backward_input, py::arg("dy"),
              py::arg("gpu_weights") = py::none(), py::arg("out") = py::none(),
-             py::arg("policy") = "auto", py::arg("explicit_ane_share") = 0.0);
+             py::arg("policy") = "auto", py::arg("explicit_ane_share") = 0.0)
+        .def("kick_forward", &AneFrozenLinearWrapper::kick_forward, py::arg("x"),
+             py::arg("gpu_weights") = py::none(), py::arg("gpu_bias") = py::none(),
+             py::arg("policy") = "auto", py::arg("explicit_ane_share") = 0.0)
+        .def("finish_forward", &AneFrozenLinearWrapper::finish_forward, py::arg("token"),
+             py::arg("x"), py::arg("gpu_weights") = py::none(), py::arg("gpu_bias") = py::none(),
+             py::arg("out") = py::none(), py::arg("accumulate") = false)
+        .def("kick_backward_input", &AneFrozenLinearWrapper::kick_backward_input, py::arg("dy"),
+             py::arg("gpu_weights") = py::none(), py::arg("policy") = "auto",
+             py::arg("explicit_ane_share") = 0.0)
+        .def("finish_backward_input", &AneFrozenLinearWrapper::finish_backward_input,
+             py::arg("token"), py::arg("dy"), py::arg("gpu_weights") = py::none(),
+             py::arg("out") = py::none(), py::arg("accumulate") = false)
+        .def("abort_split", &AneFrozenLinearWrapper::abort_split, py::arg("token"));
 #else
     m.def("ane_available", [] { return false; });
     m.def("ane_device_info", [] {

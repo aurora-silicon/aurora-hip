@@ -633,6 +633,601 @@ class AneGdnQuantTest(unittest.TestCase):
         self.assertTrue(torch.allclose(mod.lora_A.grad.cpu(), a_cpu.grad, atol=1e-4, rtol=1e-4))
         self.assertTrue(torch.allclose(mod.lora_B.grad.cpu(), b_cpu.grad, atol=1e-4, rtol=1e-4))
 
+    def test_ane_frozen_lora_chunk_m_defaults(self):
+        in_f, out_f = 32, 48
+        w = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+        mod_default = au.AneFrozenLoraLinear(in_f, out_f, w, r=4)
+        self.assertEqual(mod_default.chunk_m, 256)
+
+        lin = nn.Linear(in_f, out_f, bias=False)
+        mod_from = au.AneFrozenLoraLinear.from_linear(lin, r=4)
+        self.assertEqual(mod_from.chunk_m, 256)
+
+        mod_512 = au.AneFrozenLoraLinear(in_f, out_f, w, r=4, chunk_m=512)
+        self.assertEqual(mod_512.chunk_m, 512)
+
+        mod_64 = au.AneFrozenLoraLinear(in_f, out_f, w, r=4, chunk_m=64)
+        self.assertEqual(mod_64.chunk_m, 64)
+
+        model = Qwen3ForCausalLM(hidden=32, ff=64, num_layers=1)
+        _, restores = au.patch_model_ane(model.model, mode="lora", lora_r=4)
+        self.assertEqual(model.model.layers[0].attn.q_proj.chunk_m, 256)
+        au.unpatch_model_ane(restores)
+
+        _, restores_512 = au.patch_model_ane(model.model, mode="lora", lora_r=4, chunk_m=512)
+        self.assertEqual(model.model.layers[0].attn.q_proj.chunk_m, 512)
+        au.unpatch_model_ane(restores_512)
+
+    def test_ane_frozen_lora_overlapped_spy_and_parity(self):
+        """Deterministic overlapped kick/finish parity across M vs chunk_m and split modes."""
+        in_f, out_f, r, chunk_m = 32, 48, 8, 64
+
+        class _SpyToken:
+            def __init__(self, direction: str, tokens: int, ane_rows: int):
+                self.direction = direction
+                self.tokens = tokens
+                self.ane_rows = ane_rows
+                self.active = True
+                self.kicked_ane = ane_rows > 0
+
+        class _SpyFrozenSplitHandle:
+            def __init__(self, w_ref: torch.Tensor, b_ref: torch.Tensor | None, chunk_m_: int):
+                self.w_ref = w_ref.detach().clone()
+                self.b_ref = b_ref.detach().clone() if b_ref is not None else None
+                self.chunk_m = chunk_m_
+                self.in_features = int(w_ref.shape[1])
+                self.out_features = int(w_ref.shape[0])
+                self.min_ane_tokens = 1
+                self.events: list[tuple[Any, ...]] = []
+                self.pending: _SpyToken | None = None
+
+            def _resolve_ane_rows(
+                self, tokens: int, policy: str, share: float, has_gpu_weights: bool
+            ) -> int:
+                if policy == "gpu_only":
+                    return 0
+                if not has_gpu_weights or policy == "full_ane":
+                    return tokens
+                eff = 0.75 if policy == "auto" else share
+                if eff <= 0.0:
+                    return 0
+                if eff >= 1.0:
+                    return tokens
+                if tokens >= 2 * self.chunk_m:
+                    chunks = max(1, int(tokens * eff) // self.chunk_m)
+                    return min(tokens, chunks * self.chunk_m)
+                return max(1, min(tokens - 1, int(tokens * eff)))
+
+            def kick_forward(self, x, gpu_weights=None, gpu_bias=None, policy="auto", explicit_ane_share=0.0):
+                assert self.pending is None, "overlapping kick without finish/abort"
+                tokens = int(x.shape[0])
+                ane_rows = self._resolve_ane_rows(tokens, policy, explicit_ane_share, gpu_weights is not None)
+                tok = _SpyToken("fwd", tokens, ane_rows)
+                self.pending = tok
+                self.events.append(("kick_fwd", tokens, ane_rows))
+                return tok
+
+            def finish_forward(self, token, x, gpu_weights=None, gpu_bias=None, out=None, accumulate=False):
+                assert token is self.pending and token.active
+                token.active = False
+                self.pending = None
+                tokens = int(x.shape[0])
+                ane_rows = token.ane_rows
+                self.events.append(("finish_fwd", tokens, ane_rows, bool(accumulate)))
+                w_use = (gpu_weights if gpu_weights is not None else self.w_ref.to(x.device)).to(x.dtype)
+                gpu_b = (
+                    gpu_bias.to(x.dtype)
+                    if gpu_bias is not None
+                    else (self.b_ref.to(device=x.device, dtype=x.dtype) if self.b_ref is not None else None)
+                )
+                baked_b = (
+                    self.b_ref.to(device=x.device, dtype=x.dtype) if self.b_ref is not None else None
+                )
+                if out is None:
+                    assert not accumulate
+                    out = torch.zeros((tokens, self.out_features), device=x.device, dtype=x.dtype)
+                else:
+                    assert out.dtype == x.dtype, f"finish_forward out dtype {out.dtype} != x dtype {x.dtype}"
+                # GPU slice [ane_rows..tokens) with beta=accumulate and live gpu_bias
+                if ane_rows < tokens:
+                    gpu_part = F.linear(x[ane_rows:], w_use, gpu_b)
+                    if accumulate:
+                        out[ane_rows:].add_(gpu_part)
+                    else:
+                        out[ane_rows:].copy_(gpu_part)
+                # ANE chunks [0..ane_rows) in chunk_m slices with statically baked-in bias
+                for start in range(0, ane_rows, self.chunk_m):
+                    end = min(start + self.chunk_m, ane_rows)
+                    ane_part = F.linear(x[start:end], self.w_ref.to(device=x.device, dtype=x.dtype), baked_b)
+                    if accumulate:
+                        out[start:end].add_(ane_part)
+                    else:
+                        out[start:end].copy_(ane_part)
+                return out
+
+            def kick_backward_input(self, dy, gpu_weights=None, policy="auto", explicit_ane_share=0.0):
+                assert self.pending is None, "overlapping kick without finish/abort"
+                tokens = int(dy.shape[0])
+                ane_rows = self._resolve_ane_rows(tokens, policy, explicit_ane_share, gpu_weights is not None)
+                tok = _SpyToken("bwd", tokens, ane_rows)
+                self.pending = tok
+                self.events.append(("kick_bwd", tokens, ane_rows))
+                return tok
+
+            def finish_backward_input(self, token, dy, gpu_weights=None, out=None, accumulate=False):
+                assert token is self.pending and token.active
+                token.active = False
+                self.pending = None
+                tokens = int(dy.shape[0])
+                ane_rows = token.ane_rows
+                self.events.append(("finish_bwd", tokens, ane_rows, bool(accumulate)))
+                w_use = (gpu_weights if gpu_weights is not None else self.w_ref.to(dy.device)).to(dy.dtype)
+                if out is None:
+                    assert not accumulate
+                    out = torch.zeros((tokens, self.in_features), device=dy.device, dtype=dy.dtype)
+                else:
+                    assert out.dtype == dy.dtype, f"finish_backward_input out dtype {out.dtype} != dy dtype {dy.dtype}"
+                if ane_rows < tokens:
+                    gpu_dx = torch.matmul(dy[ane_rows:], w_use)
+                    if accumulate:
+                        out[ane_rows:].add_(gpu_dx)
+                    else:
+                        out[ane_rows:].copy_(gpu_dx)
+                for start in range(0, ane_rows, self.chunk_m):
+                    end = min(start + self.chunk_m, ane_rows)
+                    ane_dx = torch.matmul(dy[start:end], self.w_ref.to(device=dy.device, dtype=dy.dtype))
+                    if accumulate:
+                        out[start:end].add_(ane_dx)
+                    else:
+                        out[start:end].copy_(ane_dx)
+                return out
+
+            def abort_split(self, token):
+                if token is not None and token.active:
+                    token.active = False
+                    if self.pending is token:
+                        self.pending = None
+                    self.events.append(("abort", token.direction, token.tokens, token.ane_rows))
+
+        # Matrix of (shape, split_spec, expected_ane_rows, with_bias) with frozen bias
+        # (requires_grad=False) exercising the overlapped ANE+GPU split path.
+        cases = [
+            ((40, in_f), "gpu_only", 0, True),     # M < chunk_m, aneRows == 0
+            ((40, in_f), "full_ane", 40, True),    # M < chunk_m, aneRows == m
+            ((40, in_f), 0.5, 20, False),          # M < chunk_m, mixed split, no bias
+            ((64, in_f), "gpu_only", 0, True),     # M == chunk_m, aneRows == 0
+            ((64, in_f), "full_ane", 64, True),    # M == chunk_m, aneRows == m
+            ((64, in_f), 0.5, 32, True),           # M == chunk_m, mixed split
+            ((160, in_f), "gpu_only", 0, True),    # M > chunk_m, aneRows == 0
+            ((160, in_f), "full_ane", 160, True),  # M > chunk_m, multi-chunk aneRows == m
+            ((160, in_f), 0.75, 64, True),         # M > chunk_m, mixed split
+            ((2, 80, in_f), "auto", 64, True),     # 3D [B, S, K] M > chunk_m, mixed split
+        ]
+        for shape, split_spec, exp_ane_rows, with_bias in cases:
+            w = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+            b = torch.randn((out_f,), dtype=torch.float32) * 0.1 if with_bias else None
+            mod = au.AneFrozenLoraLinear(
+                in_f, out_f, w, b, r=r, lora_alpha=16.0, split=split_spec,
+                chunk_m=chunk_m, min_tokens=1,
+            ).to("aurora")
+            with torch.no_grad():
+                mod.lora_B.copy_(torch.randn_like(mod.lora_B) * 0.15)
+            # Frozen bias (requires_grad=False) stays on the overlapped ANE+GPU split path.
+            if with_bias:
+                self.assertFalse(mod.bias.requires_grad)
+            spy = _SpyFrozenSplitHandle(w, b, chunk_m)
+            mod._handle = spy
+
+            a_cpu = mod.lora_A.detach().cpu().clone().requires_grad_(True)
+            b_cpu = mod.lora_B.detach().cpu().clone().requires_grad_(True)
+            bias_cpu = b.detach().clone() if with_bias else None
+            x_cpu = torch.randn(shape, dtype=torch.float32, requires_grad=True)
+            x_dev = x_cpu.detach().to("aurora").requires_grad_(True)
+
+            y_dev = mod(x_dev)
+            dy_cpu = torch.randn_like(y_dev.detach().cpu())
+            y_dev.backward(dy_cpu.to("aurora"))
+
+            scale = 16.0 / r
+            y_ref = F.linear(x_cpu, w, bias_cpu) + F.linear(F.linear(x_cpu, a_cpu), b_cpu) * scale
+            y_ref.backward(dy_cpu)
+
+            tokens = x_cpu.numel() // in_f
+            self.assertEqual(
+                spy.events,
+                [
+                    ("kick_fwd", tokens, exp_ane_rows),
+                    ("finish_fwd", tokens, exp_ane_rows, True),
+                    ("kick_bwd", tokens, exp_ane_rows),
+                    ("finish_bwd", tokens, exp_ane_rows, True),
+                ],
+                f"unexpected overlap timeline for shape={shape}, split={split_spec}",
+            )
+            self.assertTrue(torch.allclose(y_dev.detach().cpu(), y_ref.detach(), atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(x_dev.grad.cpu(), x_cpu.grad, atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(mod.lora_A.grad.cpu(), a_cpu.grad, atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(mod.lora_B.grad.cpu(), b_cpu.grad, atol=1e-4, rtol=1e-4))
+
+        # Verify trainable bias (requires_grad=True) forces GPU-only routing so ANE rows
+        # never serve stale baked bias while GPU rows serve updated bias after optimizer.step().
+        w_tb = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+        b_tb = torch.randn((out_f,), dtype=torch.float32) * 0.1
+        mod_tb = au.AneFrozenLoraLinear(
+            in_f, out_f, w_tb, b_tb, r=r, lora_alpha=16.0, split=0.5,
+            chunk_m=chunk_m, min_tokens=1,
+        ).to("aurora")
+        with torch.no_grad():
+            mod_tb.lora_B.copy_(torch.randn_like(mod_tb.lora_B) * 0.15)
+        mod_tb.bias = nn.Parameter(b_tb.detach().to("aurora").clone())
+        spy_tb = _SpyFrozenSplitHandle(w_tb, b_tb, chunk_m)
+        mod_tb._handle = spy_tb
+
+        a_tb_ref = nn.Parameter(mod_tb.lora_A.detach().cpu().clone())
+        b_tb_ref = nn.Parameter(mod_tb.lora_B.detach().cpu().clone())
+        bias_tb_ref = nn.Parameter(b_tb.detach().clone())
+        opt_dev = torch.optim.SGD([mod_tb.lora_A, mod_tb.lora_B, mod_tb.bias], lr=0.2)
+        opt_ref = torch.optim.SGD([a_tb_ref, b_tb_ref, bias_tb_ref], lr=0.2)
+        scale = 16.0 / r
+        for step in range(2):
+            opt_dev.zero_grad()
+            opt_ref.zero_grad()
+            spy_tb.events.clear()
+            x_tb_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=True)
+            x_tb_dev = x_tb_cpu.detach().to("aurora").requires_grad_(True)
+            y_tb_dev = mod_tb(x_tb_dev)
+            dy_tb = torch.randn_like(y_tb_dev.detach().cpu())
+            y_tb_dev.backward(dy_tb.to("aurora"))
+
+            y_tb_ref = (
+                F.linear(x_tb_cpu, w_tb, bias_tb_ref)
+                + F.linear(F.linear(x_tb_cpu, a_tb_ref), b_tb_ref) * scale
+            )
+            y_tb_ref.backward(dy_tb)
+
+            self.assertEqual(
+                spy_tb.events,
+                [
+                    ("kick_fwd", 64, 0),
+                    ("finish_fwd", 64, 0, True),
+                    ("kick_bwd", 64, 0),
+                    ("finish_bwd", 64, 0, True),
+                ],
+                f"trainable bias step {step} must force gpu_only (ane_rows=0)",
+            )
+            self.assertTrue(
+                torch.allclose(y_tb_dev.detach().cpu(), y_tb_ref.detach(), atol=1e-4, rtol=1e-4),
+                f"trainable bias step {step} forward mismatch",
+            )
+            self.assertTrue(torch.allclose(x_tb_dev.grad.cpu(), x_tb_cpu.grad, atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(mod_tb.lora_A.grad.cpu(), a_tb_ref.grad, atol=1e-4, rtol=1e-4))
+            self.assertTrue(torch.allclose(mod_tb.lora_B.grad.cpu(), b_tb_ref.grad, atol=1e-4, rtol=1e-4))
+            self.assertIsNotNone(mod_tb.bias.grad)
+            self.assertTrue(torch.allclose(mod_tb.bias.grad.cpu(), bias_tb_ref.grad, atol=1e-4, rtol=1e-4))
+            opt_dev.step()
+            opt_ref.step()
+
+        # Verify keep_gpu_weight=False still routes to ANE when tokens < min_tokens.
+        w_ngw = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+        b_ngw = torch.randn((out_f,), dtype=torch.float32) * 0.1
+        mod_ngw = au.AneFrozenLoraLinear(
+            in_f, out_f, w_ngw, b_ngw, r=r, lora_alpha=16.0, split="auto",
+            chunk_m=chunk_m, min_tokens=64, keep_gpu_weight=False,
+        ).to("aurora")
+        with torch.no_grad():
+            mod_ngw.lora_B.copy_(torch.randn_like(mod_ngw.lora_B) * 0.15)
+        mod_ngw.weight = None
+        mod_ngw.bias = None
+        spy_ngw = _SpyFrozenSplitHandle(w_ngw, b_ngw, chunk_m)
+        mod_ngw._handle = spy_ngw
+
+        a_ngw_cpu = mod_ngw.lora_A.detach().cpu().clone().requires_grad_(True)
+        b_ngw_cpu = mod_ngw.lora_B.detach().cpu().clone().requires_grad_(True)
+        x_ngw_cpu = torch.randn((16, in_f), dtype=torch.float32, requires_grad=True)
+        x_ngw_dev = x_ngw_cpu.detach().to("aurora").requires_grad_(True)
+        y_ngw_dev = mod_ngw(x_ngw_dev)
+        dy_ngw = torch.randn_like(y_ngw_dev.detach().cpu())
+        y_ngw_dev.backward(dy_ngw.to("aurora"))
+
+        y_ngw_ref = F.linear(x_ngw_cpu, w_ngw, b_ngw) + F.linear(F.linear(x_ngw_cpu, a_ngw_cpu), b_ngw_cpu) * scale
+        y_ngw_ref.backward(dy_ngw)
+        self.assertEqual(
+            spy_ngw.events,
+            [
+                ("kick_fwd", 16, 16),
+                ("finish_fwd", 16, 16, True),
+                ("kick_bwd", 16, 16),
+                ("finish_bwd", 16, 16, True),
+            ],
+        )
+        self.assertTrue(torch.allclose(y_ngw_dev.detach().cpu(), y_ngw_ref.detach(), atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(x_ngw_dev.grad.cpu(), x_ngw_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_ngw.lora_A.grad.cpu(), a_ngw_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_ngw.lora_B.grad.cpu(), b_ngw_cpu.grad, atol=1e-4, rtol=1e-4))
+
+        # Verify _AneFrozenLoraFn.backward stays safe and exact under a mismatched autocast context
+        # (forward in float32, backward inside autocast(bfloat16)).
+        w_ac = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+        b_ac = torch.randn((out_f,), dtype=torch.float32) * 0.1
+        mod_ac = au.AneFrozenLoraLinear(
+            in_f, out_f, w_ac, b_ac, r=r, lora_alpha=16.0, split=0.5,
+            chunk_m=chunk_m, min_tokens=1,
+        ).to("aurora")
+        with torch.no_grad():
+            mod_ac.lora_B.copy_(torch.randn_like(mod_ac.lora_B) * 0.15)
+        spy_ac = _SpyFrozenSplitHandle(w_ac, b_ac, chunk_m)
+        mod_ac._handle = spy_ac
+
+        a_ac_cpu = mod_ac.lora_A.detach().cpu().clone().requires_grad_(True)
+        b_ac_cpu = mod_ac.lora_B.detach().cpu().clone().requires_grad_(True)
+        x_ac_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=True)
+        x_ac_dev = x_ac_cpu.detach().to("aurora").requires_grad_(True)
+        y_ac_dev = mod_ac(x_ac_dev)
+        dy_ac = torch.randn_like(y_ac_dev.detach().cpu())
+        with au.amp.autocast(enabled=True, dtype=torch.bfloat16):
+            y_ac_dev.backward(dy_ac.to("aurora"))
+
+        y_ac_ref = F.linear(x_ac_cpu, w_ac, b_ac) + F.linear(F.linear(x_ac_cpu, a_ac_cpu), b_ac_cpu) * scale
+        y_ac_ref.backward(dy_ac)
+        self.assertEqual(x_ac_dev.grad.dtype, torch.float32)
+        self.assertEqual(mod_ac.lora_A.grad.dtype, torch.float32)
+        self.assertEqual(mod_ac.lora_B.grad.dtype, torch.float32)
+        self.assertTrue(torch.allclose(x_ac_dev.grad.cpu(), x_ac_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_ac.lora_A.grad.cpu(), a_ac_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_ac.lora_B.grad.cpu(), b_ac_cpu.grad, atol=1e-4, rtol=1e-4))
+
+        # Verify x.requires_grad=False skips ANE backward kick while computing dA/dB on split path.
+        w = torch.randn((out_f, in_f), dtype=torch.float32) * 0.2
+        b = torch.randn((out_f,), dtype=torch.float32) * 0.1
+        mod_nograd_x = au.AneFrozenLoraLinear(
+            in_f, out_f, w, b, r=r, lora_alpha=16.0, split=0.5, chunk_m=chunk_m, min_tokens=1
+        ).to("aurora")
+        with torch.no_grad():
+            mod_nograd_x.lora_B.copy_(torch.randn_like(mod_nograd_x.lora_B) * 0.15)
+        spy_ng = _SpyFrozenSplitHandle(w, b, chunk_m)
+        mod_nograd_x._handle = spy_ng
+
+        x_ng_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=False)
+        a_ng_cpu = mod_nograd_x.lora_A.detach().cpu().clone().requires_grad_(True)
+        b_ng_cpu = mod_nograd_x.lora_B.detach().cpu().clone().requires_grad_(True)
+        y_ng = mod_nograd_x(x_ng_cpu.to("aurora"))
+        dy_ng = torch.randn_like(y_ng.detach().cpu())
+        y_ng.backward(dy_ng.to("aurora"))
+
+        y_ng_ref = F.linear(x_ng_cpu, w, b) + F.linear(F.linear(x_ng_cpu, a_ng_cpu), b_ng_cpu) * (16.0 / r)
+        y_ng_ref.backward(dy_ng)
+        self.assertEqual(
+            spy_ng.events,
+            [("kick_fwd", 64, 32), ("finish_fwd", 64, 32, True)],
+        )
+        self.assertTrue(torch.allclose(mod_nograd_x.lora_A.grad.cpu(), a_ng_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_nograd_x.lora_B.grad.cpu(), b_ng_cpu.grad, atol=1e-4, rtol=1e-4))
+
+        # Verify lora_dropout > 0 keeps exact autograd with separate lx branch.
+        mod_drop = au.AneFrozenLoraLinear(
+            in_f, out_f, w, b, r=r, lora_alpha=16.0, lora_dropout=0.25,
+            split=0.5, chunk_m=chunk_m, min_tokens=1,
+        ).to("aurora").train()
+        with torch.no_grad():
+            mod_drop.lora_B.copy_(torch.randn_like(mod_drop.lora_B) * 0.15)
+        spy_drop = _SpyFrozenSplitHandle(w, b, chunk_m)
+        mod_drop._handle = spy_drop
+        # Deterministic mask via fixed dropout scaling surrogate so CPU & Aurora share mask.
+        class _MaskDrop(nn.Module):
+            def __init__(self, m: torch.Tensor):
+                super().__init__()
+                self.mask = m
+
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                return t * self.mask
+
+        mask_cpu = (torch.rand((64, in_f)) > 0.25).float() / 0.75
+        mask_dev = mask_cpu.to("aurora")
+        mod_drop.lora_dropout = _MaskDrop(mask_dev)
+
+        x_dr_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=True)
+        a_dr_cpu = mod_drop.lora_A.detach().cpu().clone().requires_grad_(True)
+        b_dr_cpu = mod_drop.lora_B.detach().cpu().clone().requires_grad_(True)
+        x_dr_dev = x_dr_cpu.detach().to("aurora").requires_grad_(True)
+        y_dr = mod_drop(x_dr_dev)
+        dy_dr = torch.randn_like(y_dr.detach().cpu())
+        y_dr.backward(dy_dr.to("aurora"))
+
+        y_dr_ref = F.linear(x_dr_cpu, w, b) + F.linear(F.linear(x_dr_cpu * mask_cpu, a_dr_cpu), b_dr_cpu) * (16.0 / r)
+        y_dr_ref.backward(dy_dr)
+        self.assertEqual(
+            spy_drop.events,
+            [
+                ("kick_fwd", 64, 32),
+                ("finish_fwd", 64, 32, True),
+                ("kick_bwd", 64, 32),
+                ("finish_bwd", 64, 32, False),
+            ],
+        )
+        self.assertTrue(torch.allclose(y_dr.detach().cpu(), y_dr_ref.detach(), atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(x_dr_dev.grad.cpu(), x_dr_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_drop.lora_A.grad.cpu(), a_dr_cpu.grad, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(mod_drop.lora_B.grad.cpu(), b_dr_cpu.grad, atol=1e-4, rtol=1e-4))
+
+        # Verify abort_split drains pending kick cleanly if an error happens mid-overlap.
+        mod_err = au.AneFrozenLoraLinear(
+            in_f, out_f, w, b, r=r, split=0.5, chunk_m=chunk_m, min_tokens=1
+        ).to("aurora")
+        spy_err = _SpyFrozenSplitHandle(w, b, chunk_m)
+        mod_err._handle = spy_err
+        with patch.object(F, "linear", side_effect=RuntimeError("injected LoRA failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected LoRA failure"):
+                _ = mod_err(torch.randn((64, in_f), device="aurora"))
+        self.assertIsNone(spy_err.pending)
+        self.assertEqual(
+            spy_err.events,
+            [("kick_fwd", 64, 32), ("abort", "fwd", 64, 32)],
+        )
+
+    def test_ane_frozen_lora_overlapped_real_handle_parity(self):
+        """End-to-end C++ AneFrozenLinear kick/finish overlapped parity on Aurora."""
+        if not _has_binding("AneFrozenLinear"):
+            self.skipTest("built without libaurora_ane")
+        in_f, out_f, r, chunk_m = 64, 64, 8, 64
+        for dtype, tol_gpu, tol_ane in (
+            (torch.float32, 2e-4, 0.08),
+            (torch.float16, 2e-2, 0.12),
+            (torch.bfloat16, 6e-2, 0.15),
+        ):
+            w_cpu = torch.randn((out_f, in_f), dtype=dtype) * 0.15
+            b_cpu = torch.randn((out_f,), dtype=dtype) * 0.05
+            for split_spec in ("gpu_only", "full_ane", 0.5, "auto"):
+                for tokens in (32, 64, 160):
+                    mod = au.AneFrozenLoraLinear(
+                        in_f, out_f, w_cpu, b_cpu, r=r, lora_alpha=16.0,
+                        quant="fp16", split=split_spec, chunk_m=chunk_m, min_tokens=32,
+                    ).to("aurora")
+                    # Ensure C++ AneFrozenLinear handle is exercised even on non-ANE hosts
+                    # (its C++ GPU fallback runs kick_forward/finish_forward with beta=1.0).
+                    if mod._handle is None:
+                        mod._handle = au._C.AneFrozenLinear(
+                            chunk_m, w_cpu.contiguous(), b_cpu.contiguous(), "fp16", True, 32
+                        )
+                    with torch.no_grad():
+                        mod.lora_B.copy_(torch.randn_like(mod.lora_B) * 0.1)
+
+                    # Frozen bias (requires_grad=False) exercises the overlapped ANE+GPU split path.
+                    a_ref = mod.lora_A.detach().cpu().float().clone().requires_grad_(True)
+                    b_ref = mod.lora_B.detach().cpu().float().clone().requires_grad_(True)
+                    x_cpu = torch.randn((tokens, in_f), dtype=dtype) * 0.5
+                    x_ref = x_cpu.float().clone().requires_grad_(True)
+                    x_dev = x_cpu.detach().to("aurora").requires_grad_(True)
+
+                    y_dev = mod(x_dev)
+                    dy_cpu = torch.randn((tokens, out_f), dtype=dtype) * 0.5
+                    y_dev.backward(dy_cpu.to("aurora"))
+
+                    scale = 16.0 / r
+                    y_ref = (
+                        F.linear(x_ref, w_cpu.float(), b_cpu.float())
+                        + F.linear(F.linear(x_ref, a_ref), b_ref) * scale
+                    )
+                    y_ref.backward(dy_cpu.float())
+
+                    use_ane_tol = mod._handle.has_forward_ane and split_spec != "gpu_only"
+                    tol = tol_ane if use_ane_tol else tol_gpu
+                    self.assertTrue(
+                        torch.allclose(y_dev.detach().cpu().float(), y_ref.detach(), atol=tol, rtol=tol),
+                        f"fwd mismatch dtype={dtype} split={split_spec} M={tokens}",
+                    )
+                    self.assertTrue(
+                        torch.allclose(x_dev.grad.cpu().float(), x_ref.grad, atol=tol, rtol=tol),
+                        f"dx mismatch dtype={dtype} split={split_spec} M={tokens}",
+                    )
+                    self.assertTrue(
+                        torch.allclose(mod.lora_A.grad.cpu().float(), a_ref.grad, atol=tol, rtol=tol),
+                        f"dA mismatch dtype={dtype} split={split_spec} M={tokens}",
+                    )
+                    self.assertTrue(
+                        torch.allclose(mod.lora_B.grad.cpu().float(), b_ref.grad, atol=tol, rtol=tol),
+                        f"dB mismatch dtype={dtype} split={split_spec} M={tokens}",
+                    )
+
+        # Real-handle trainable bias: must force GPU-only and stay consistent after optimizer.step().
+        w_cpu = torch.randn((out_f, in_f), dtype=torch.float32) * 0.15
+        b_cpu = torch.randn((out_f,), dtype=torch.float32) * 0.05
+        mod_tb = au.AneFrozenLoraLinear(
+            in_f, out_f, w_cpu, b_cpu, r=r, lora_alpha=16.0,
+            quant="fp16", split=0.5, chunk_m=chunk_m, min_tokens=32,
+        ).to("aurora")
+        if mod_tb._handle is None:
+            mod_tb._handle = au._C.AneFrozenLinear(
+                chunk_m, w_cpu.contiguous(), b_cpu.contiguous(), "fp16", True, 32
+            )
+        with torch.no_grad():
+            mod_tb.lora_B.copy_(torch.randn_like(mod_tb.lora_B) * 0.1)
+        mod_tb.bias = nn.Parameter(b_cpu.detach().to("aurora").clone())
+        a_ref = nn.Parameter(mod_tb.lora_A.detach().cpu().clone())
+        b_ref = nn.Parameter(mod_tb.lora_B.detach().cpu().clone())
+        bias_ref = nn.Parameter(b_cpu.detach().clone())
+        opt_dev = torch.optim.SGD([mod_tb.lora_A, mod_tb.lora_B, mod_tb.bias], lr=0.2)
+        opt_ref = torch.optim.SGD([a_ref, b_ref, bias_ref], lr=0.2)
+        scale = 16.0 / r
+        for step in range(2):
+            opt_dev.zero_grad()
+            opt_ref.zero_grad()
+            x_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=True)
+            x_dev = x_cpu.detach().to("aurora").requires_grad_(True)
+            y_dev = mod_tb(x_dev)
+            dy_cpu = torch.randn((64, out_f), dtype=torch.float32) * 0.5
+            y_dev.backward(dy_cpu.to("aurora"))
+            y_ref = F.linear(x_cpu, w_cpu, bias_ref) + F.linear(F.linear(x_cpu, a_ref), b_ref) * scale
+            y_ref.backward(dy_cpu)
+            self.assertTrue(
+                torch.allclose(y_dev.detach().cpu(), y_ref.detach(), atol=2e-4, rtol=2e-4),
+                f"real-handle trainable bias fwd mismatch on step {step}",
+            )
+            self.assertTrue(torch.allclose(mod_tb.bias.grad.cpu(), bias_ref.grad, atol=2e-4, rtol=2e-4))
+            opt_dev.step()
+            opt_ref.step()
+
+        # Real-handle backward under a mismatched autocast context (forward FP32, backward BF16).
+        mod_ac = au.AneFrozenLoraLinear(
+            in_f, out_f, w_cpu, b_cpu, r=r, lora_alpha=16.0,
+            quant="fp16", split=0.5, chunk_m=chunk_m, min_tokens=32,
+        ).to("aurora")
+        if mod_ac._handle is None:
+            mod_ac._handle = au._C.AneFrozenLinear(
+                chunk_m, w_cpu.contiguous(), b_cpu.contiguous(), "fp16", True, 32
+            )
+        with torch.no_grad():
+            mod_ac.lora_B.copy_(torch.randn_like(mod_ac.lora_B) * 0.1)
+        x_ac_cpu = torch.randn((64, in_f), dtype=torch.float32, requires_grad=True)
+        a_ac_ref = mod_ac.lora_A.detach().cpu().clone().requires_grad_(True)
+        b_ac_ref = mod_ac.lora_B.detach().cpu().clone().requires_grad_(True)
+        x_ac_dev = x_ac_cpu.detach().to("aurora").requires_grad_(True)
+        y_ac_dev = mod_ac(x_ac_dev)
+        dy_ac = torch.randn((64, out_f), dtype=torch.float32) * 0.5
+        with au.amp.autocast(enabled=True, dtype=torch.bfloat16):
+            y_ac_dev.backward(dy_ac.to("aurora"))
+        y_ac_ref = F.linear(x_ac_cpu, w_cpu, b_cpu) + F.linear(F.linear(x_ac_cpu, a_ac_ref), b_ac_ref) * scale
+        y_ac_ref.backward(dy_ac)
+        tol_ac = 0.08 if mod_ac._handle.has_forward_ane else 2e-4
+        self.assertEqual(x_ac_dev.grad.dtype, torch.float32)
+        self.assertTrue(torch.allclose(x_ac_dev.grad.cpu(), x_ac_cpu.grad, atol=tol_ac, rtol=tol_ac))
+        self.assertTrue(torch.allclose(mod_ac.lora_A.grad.cpu(), a_ac_ref.grad, atol=tol_ac, rtol=tol_ac))
+        self.assertTrue(torch.allclose(mod_ac.lora_B.grad.cpu(), b_ac_ref.grad, atol=tol_ac, rtol=tol_ac))
+
+        # Real-handle keep_gpu_weight=False with tokens < min_tokens (when ANE is available).
+        mod_ngw = au.AneFrozenLoraLinear(
+            in_f, out_f, w_cpu, b_cpu, r=r, lora_alpha=16.0,
+            quant="fp16", split="auto", chunk_m=chunk_m, min_tokens=64,
+            keep_gpu_weight=False,
+        ).to("aurora")
+        if mod_ngw._handle is not None and mod_ngw._handle.has_forward_ane:
+            self.assertIsNone(mod_ngw.weight)
+            with torch.no_grad():
+                mod_ngw.lora_B.copy_(torch.randn_like(mod_ngw.lora_B) * 0.1)
+            x_sm_cpu = torch.randn((16, in_f), dtype=torch.float32, requires_grad=True)
+            a_sm_ref = mod_ngw.lora_A.detach().cpu().clone().requires_grad_(True)
+            b_sm_ref = mod_ngw.lora_B.detach().cpu().clone().requires_grad_(True)
+            x_sm_dev = x_sm_cpu.detach().to("aurora").requires_grad_(True)
+            y_sm_dev = mod_ngw(x_sm_dev)
+            dy_sm = torch.randn((16, out_f), dtype=torch.float32) * 0.5
+            y_sm_dev.backward(dy_sm.to("aurora"))
+            y_sm_ref = F.linear(x_sm_cpu, w_cpu, b_cpu) + F.linear(F.linear(x_sm_cpu, a_sm_ref), b_sm_ref) * scale
+            y_sm_ref.backward(dy_sm)
+            self.assertTrue(torch.allclose(y_sm_dev.detach().cpu(), y_sm_ref.detach(), atol=0.08, rtol=0.08))
+            self.assertTrue(torch.allclose(x_sm_dev.grad.cpu(), x_sm_cpu.grad, atol=0.08, rtol=0.08))
+
+        # Direct C++ AneSplitToken lifecycle + abort_split check.
+        w_cpu = torch.randn((out_f, in_f), dtype=torch.float32) * 0.1
+        fl = au._C.AneFrozenLinear(chunk_m, w_cpu, None, "fp16", True, 32)
+        x_dev = torch.randn((64, in_f), device="aurora", dtype=torch.float32)
+        w_dev = w_cpu.to("aurora")
+        tok = fl.kick_forward(x_dev, gpu_weights=w_dev, policy="auto")
+        self.assertTrue(tok.active)
+        self.assertEqual(tok.tokens, 64)
+        fl.abort_split(tok)
+        self.assertFalse(tok.active)
+        # Re-using an aborted token must raise cleanly.
+        with self.assertRaises(RuntimeError):
+            fl.finish_forward(tok, x_dev, gpu_weights=w_dev)
+
     def test_patch_model_ane_and_hf_patch_ane(self):
         model = Qwen3ForCausalLM(hidden=32, ff=64, num_layers=2, with_moe=True).to("aurora")
         orig_grad_flags = {name: p.requires_grad for name, p in model.named_parameters()}

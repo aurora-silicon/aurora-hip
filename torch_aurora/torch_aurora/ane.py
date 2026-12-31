@@ -880,6 +880,7 @@ class _AneFrozenLinearFn(torch.autograd.Function):
         ctx.explicit_ane_share = explicit_ane_share
         ctx.min_tokens = min_tokens
         ctx.orig_shape = orig_shape
+        ctx.bias_dtype = gpu_bias.dtype if gpu_bias is not None else None
         if gpu_weight is not None:
             ctx.save_for_backward(gpu_weight)
             ctx.has_gpu_weight = True
@@ -925,11 +926,21 @@ class _AneFrozenLinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        if not ctx.needs_input_grad[0]:
+        needs_x = ctx.needs_input_grad[0]
+        needs_bias = ctx.needs_input_grad[3]
+        if not needs_x and not needs_bias:
             return (None, None, None, None, None, None, None)
 
-        gpu_weight = ctx.saved_tensors[0] if ctx.has_gpu_weight else None
         dy2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
+        grad_bias = None
+        if needs_bias:
+            db = dy2d.sum(dim=0)
+            grad_bias = db if db.dtype == ctx.bias_dtype else db.to(ctx.bias_dtype)
+
+        if not needs_x:
+            return (None, None, None, grad_bias, None, None, None)
+
+        gpu_weight = ctx.saved_tensors[0] if ctx.has_gpu_weight else None
         tokens = dy2d.shape[0]
         frozen_handle = ctx.frozen_handle
         use_ane = (
@@ -954,14 +965,249 @@ class _AneFrozenLinearFn(torch.autograd.Function):
                 policy=ctx.split_policy,
                 explicit_ane_share=ctx.explicit_ane_share,
             )
-            return (dx2d.reshape(ctx.orig_shape), None, None, None, None, None, None)
+            return (dx2d.reshape(ctx.orig_shape), None, None, grad_bias, None, None, None)
 
         if gpu_weight is None:
             raise RuntimeError(
                 "AneFrozenLoraLinear backward requires keep_gpu_weight=True for fallback"
             )
         dx2d = torch.matmul(dy2d, gpu_weight.to(dy2d.dtype))
-        return (dx2d.reshape(ctx.orig_shape), None, None, None, None, None, None)
+        return (dx2d.reshape(ctx.orig_shape), None, None, grad_bias, None, None, None)
+
+
+class _AneFrozenLoraFn(torch.autograd.Function):
+    """True ANE <-> GPU overlapped forward + backward for frozen-base LoRA.
+
+    Forward timeline:
+      1. ``kick_forward`` packs ANE rows ``[0..firstChunk)`` and kicks ANE asynchronously.
+      2. While ANE runs, GPU computes ``h = lx @ A^T``, folds ``scaling`` onto tiny
+         ``[M, r]`` ``h``, and writes ``y = h_scaled @ B^T`` (all ``M`` rows).
+      3. ``finish_forward(..., out=y, accumulate=True)`` runs the GPU base slice
+         ``[aneRows..M)`` with ``beta=1.0`` while ANE is still in flight, then joins
+         ANE output into ``y[0..aneRows)`` with ``accumulate=True`` — eliminating
+         separate tensor-addition and ``[M, N]`` scaling kernels.
+
+    Backward timeline:
+      1. ``kick_backward_input`` kicks ANE ``dX`` on ``dy[0..firstChunk)`` asynchronously.
+      2. While ANE runs, GPU computes all four LoRA backward GEMMs (``dB``, ``dh``,
+         ``dA``, ``dx_lora``) and optional ``dbias``, writing ``dx_lora`` into ``dx``.
+      3. ``finish_backward_input(..., out=dx, accumulate=True)`` runs the GPU base
+         ``dX`` slice ``[aneRows..M)`` with ``beta=1.0``, then joins ANE ``dX`` into
+         ``dx[0..aneRows)`` with ``accumulate=True``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        lx: torch.Tensor | None,
+        lora_A: torch.Tensor,
+        lora_B: torch.Tensor,
+        gpu_bias: torch.Tensor | None,
+        frozen_handle: Any,
+        gpu_weight: torch.Tensor | None,
+        scaling: float,
+        split_policy: str,
+        explicit_ane_share: float,
+        min_tokens: int,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        compute_dtype = _effective_compute_dtype(x2d)
+        x_in = x2d if x2d.dtype == compute_dtype else x2d.to(compute_dtype)
+
+        lx_is_separate = lx is not None
+        if lx_is_separate:
+            lx2d = lx.reshape(-1, orig_shape[-1]).contiguous()
+            lx_w = lx2d if lx2d.dtype == compute_dtype else lx2d.to(compute_dtype)
+        else:
+            lx_w = x_in
+
+        gw = None
+        gb = None
+        if gpu_weight is not None and gpu_weight.device == x_in.device:
+            gw = (
+                gpu_weight.to(compute_dtype)
+                if gpu_weight.dtype != compute_dtype
+                else gpu_weight
+            )
+            if gpu_bias is not None and gpu_bias.device == x_in.device:
+                gb = (
+                    gpu_bias.to(compute_dtype)
+                    if gpu_bias.dtype != compute_dtype
+                    else gpu_bias
+                )
+
+        # Phase 1: Kick ANE frozen base asynchronously (non-blocking).
+        token = frozen_handle.kick_forward(
+            x_in,
+            gpu_weights=gw,
+            gpu_bias=gb,
+            policy=split_policy,
+            explicit_ane_share=explicit_ane_share,
+        )
+
+        # Phase 2: Run GPU LoRA adapter GEMMs concurrently while ANE executes.
+        try:
+            a_w = lora_A if lora_A.dtype == compute_dtype else lora_A.to(compute_dtype)
+            b_w = lora_B if lora_B.dtype == compute_dtype else lora_B.to(compute_dtype)
+            h = F.linear(lx_w, a_w)
+            h_scaled = h if scaling == 1.0 else (h * scaling)
+            y = F.linear(h_scaled, b_w)
+            if not y.is_contiguous():
+                y = y.contiguous()
+        except BaseException:
+            frozen_handle.abort_split(token)
+            raise
+
+        # Phase 3: Run GPU base slice (beta=1.0) + unpack ANE output (accumulate=True) onto y.
+        try:
+            y = frozen_handle.finish_forward(
+                token,
+                x_in,
+                gpu_weights=gw,
+                gpu_bias=gb,
+                out=y,
+                accumulate=True,
+            )
+        except BaseException:
+            frozen_handle.abort_split(token)
+            raise
+
+        ctx.frozen_handle = frozen_handle
+        ctx.scaling = float(scaling)
+        ctx.split_policy = split_policy
+        ctx.explicit_ane_share = explicit_ane_share
+        ctx.min_tokens = min_tokens
+        ctx.orig_shape = orig_shape
+        ctx.compute_dtype = compute_dtype
+        ctx.x_dtype = x.dtype
+        ctx.lx_dtype = lx.dtype if lx is not None else x.dtype
+        ctx.a_dtype = lora_A.dtype
+        ctx.b_dtype = lora_B.dtype
+        ctx.bias_dtype = gpu_bias.dtype if gpu_bias is not None else None
+        ctx.lx_is_separate = lx_is_separate
+        ctx.save_for_backward(lx_w, h_scaled, lora_A, lora_B, gpu_weight)
+
+        return y.reshape(*orig_shape[:-1], frozen_handle.out_features)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        needs_x, needs_lx, needs_A, needs_B, needs_bias = ctx.needs_input_grad[:5]
+        if not (needs_x or needs_lx or needs_A or needs_B or needs_bias):
+            return (None,) * 11
+
+        lx_w, h_scaled, lora_A, lora_B, gpu_weight = ctx.saved_tensors
+        dy2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
+        tokens = dy2d.shape[0]
+        bwd_dtype = ctx.compute_dtype if ctx.compute_dtype in _FP_DTYPES else dy2d.dtype
+        dy_in = dy2d if dy2d.dtype == bwd_dtype else dy2d.to(bwd_dtype)
+        frozen_handle = ctx.frozen_handle
+        scaling = ctx.scaling
+        lx_is_separate = ctx.lx_is_separate
+
+        gw = None
+        if gpu_weight is not None and gpu_weight.device == dy_in.device:
+            gw = gpu_weight.to(bwd_dtype) if gpu_weight.dtype != bwd_dtype else gpu_weight
+
+        use_ane_bwd = (
+            needs_x
+            and frozen_handle is not None
+            and hasattr(frozen_handle, "kick_backward_input")
+            and hasattr(frozen_handle, "finish_backward_input")
+            and dy_in.device.type == "aurora"
+            and bwd_dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= ctx.min_tokens or gpu_weight is None)
+        )
+
+        # Phase 1: Kick ANE backward-dX asynchronously (non-blocking) when dX is needed.
+        token = None
+        if use_ane_bwd:
+            token = frozen_handle.kick_backward_input(
+                dy_in,
+                gpu_weights=gw,
+                policy=ctx.split_policy,
+                explicit_ane_share=ctx.explicit_ane_share,
+            )
+
+        # Phase 2: Compute all GPU LoRA backward GEMMs (dB, dh, dA, dx_lora) + dbias
+        # concurrently while ANE runs backward-dX. Disable Aurora autocast here so
+        # a mismatched outer autocast context during backward cannot downcast the
+        # LoRA GEMMs or cause dx_buf.dtype != dy_in.dtype in finish_backward_input.
+        grad_x = None
+        grad_lx = None
+        grad_A = None
+        grad_B = None
+        grad_bias = None
+        with torch.amp.autocast("aurora", enabled=False):
+            try:
+                if needs_B:
+                    h_s = h_scaled if h_scaled.dtype == bwd_dtype else h_scaled.to(bwd_dtype)
+                    dB = torch.matmul(dy_in.transpose(0, 1), h_s)
+                    grad_B = dB if dB.dtype == ctx.b_dtype else dB.to(ctx.b_dtype)
+
+                need_dh = needs_A or needs_lx or (needs_x and not lx_is_separate)
+                if need_dh:
+                    b_w = lora_B if lora_B.dtype == bwd_dtype else lora_B.to(bwd_dtype)
+                    dh = torch.matmul(dy_in, b_w)
+                    dh_scaled = dh if scaling == 1.0 else (dh * scaling)
+                    if needs_A:
+                        lx_m = lx_w if lx_w.dtype == bwd_dtype else lx_w.to(bwd_dtype)
+                        dA = torch.matmul(dh_scaled.transpose(0, 1), lx_m)
+                        grad_A = dA if dA.dtype == ctx.a_dtype else dA.to(ctx.a_dtype)
+                    if lx_is_separate:
+                        if needs_lx:
+                            a_w = lora_A if lora_A.dtype == bwd_dtype else lora_A.to(bwd_dtype)
+                            dlx = torch.matmul(dh_scaled, a_w)
+                            dlx_out = dlx if dlx.dtype == ctx.lx_dtype else dlx.to(ctx.lx_dtype)
+                            grad_lx = dlx_out.reshape(ctx.orig_shape)
+                    elif needs_x:
+                        a_w = lora_A if lora_A.dtype == bwd_dtype else lora_A.to(bwd_dtype)
+                        dx_buf = torch.matmul(dh_scaled, a_w)
+                        if not dx_buf.is_contiguous():
+                            dx_buf = dx_buf.contiguous()
+                        grad_x = dx_buf
+
+                if needs_bias:
+                    db = dy_in.sum(dim=0)
+                    grad_bias = db if db.dtype == ctx.bias_dtype else db.to(ctx.bias_dtype)
+            except BaseException:
+                if token is not None:
+                    frozen_handle.abort_split(token)
+                raise
+
+            # Phase 3: Finish ANE + GPU base backward-dX (accumulating onto dx_lora when fused).
+            if needs_x:
+                if token is not None:
+                    try:
+                        accumulate_dx = (not lx_is_separate) and (grad_x is not None)
+                        dx2d = frozen_handle.finish_backward_input(
+                            token,
+                            dy_in,
+                            gpu_weights=gw,
+                            out=grad_x if accumulate_dx else None,
+                            accumulate=accumulate_dx,
+                        )
+                    except BaseException:
+                        frozen_handle.abort_split(token)
+                        raise
+                else:
+                    if gpu_weight is None:
+                        raise RuntimeError(
+                            "AneFrozenLoraLinear backward requires keep_gpu_weight=True for fallback"
+                        )
+                    w_bwd = (
+                        gpu_weight.to(bwd_dtype)
+                        if gpu_weight.dtype != bwd_dtype
+                        else gpu_weight
+                    )
+                    dx_base = torch.matmul(dy_in, w_bwd)
+                    dx2d = dx_base if grad_x is None else (dx_base + grad_x)
+                dx_out = dx2d if dx2d.dtype == ctx.x_dtype else dx2d.to(ctx.x_dtype)
+                grad_x = dx_out.reshape(ctx.orig_shape)
+
+        return (grad_x, grad_lx, grad_A, grad_B, grad_bias, None, None, None, None, None, None)
 
 
 class AneFrozenLoraLinear(nn.Module):
@@ -985,7 +1231,7 @@ class AneFrozenLoraLinear(nn.Module):
         lora_dropout: float = 0.0,
         quant: str = "int8",
         split: str | float = "auto",
-        chunk_m: int = 512,
+        chunk_m: int = 256,
         min_tokens: int = 32,
         compile_backward_transpose: bool = True,
         keep_gpu_weight: bool = True,
@@ -1048,7 +1294,7 @@ class AneFrozenLoraLinear(nn.Module):
         lora_dropout: float = 0.0,
         quant: str = "int8",
         split: str | float = "auto",
-        chunk_m: int = 512,
+        chunk_m: int = 256,
         min_tokens: int = 32,
         compile_backward_transpose: bool = True,
         keep_gpu_weight: bool = True,
@@ -1095,12 +1341,50 @@ class AneFrozenLoraLinear(nn.Module):
                 f"AneFrozenLoraLinear expected input with >=1 dims and last dim "
                 f"{self.in_features}, got shape {tuple(x.shape)}"
             )
+        tokens = x.numel() // self.in_features if self.in_features > 0 else 0
+        compute_dtype = _effective_compute_dtype(x)
+        # ANE HWX programs bake the initial bias statically. If `self.bias` is
+        # trainable and GPU weights are available, force GPU-only execution so
+        # ANE rows never serve stale baked bias while GPU rows serve updated
+        # `self.bias` after an optimizer step.
+        eff_policy = (
+            "gpu_only"
+            if (self.bias is not None and self.bias.requires_grad and self.weight is not None)
+            else self.split_policy
+        )
+        can_overlap = (
+            self._handle is not None
+            and hasattr(self._handle, "kick_forward")
+            and hasattr(self._handle, "finish_forward")
+            and hasattr(self._handle, "abort_split")
+            and x.device.type == "aurora"
+            and compute_dtype in _FP_DTYPES
+            and tokens > 0
+            and (tokens >= self.min_tokens or self.weight is None)
+        )
+        if can_overlap:
+            lx = self.lora_dropout(x)
+            lx_arg = None if lx is x else lx
+            return _AneFrozenLoraFn.apply(
+                x,
+                lx_arg,
+                self.lora_A,
+                self.lora_B,
+                self.bias,
+                self._handle,
+                self.weight,
+                self.scaling,
+                eff_policy,
+                self.explicit_ane_share,
+                self.min_tokens,
+            )
+
         base = _AneFrozenLinearFn.apply(
             x,
             self._handle,
             self.weight,
             self.bias,
-            self.split_policy,
+            eff_policy,
             self.explicit_ane_share,
             self.min_tokens,
         )
@@ -1120,7 +1404,7 @@ def patch_model_ane(
     mode: str = "auto",
     quant: str = "int8",
     split: str | float = "auto",
-    chunk_m: int = 512,
+    chunk_m: int = 256,
     min_tokens: int = 32,
     lora_r: int = 16,
     lora_alpha: float = 32.0,

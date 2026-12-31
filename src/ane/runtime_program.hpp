@@ -80,6 +80,7 @@ public:
     hipError_t finish(void* yDev, hipDataType dtype, size_t m, int accumulate, hipStream_t stream);
     hipError_t finishMulti(void* const* yDevs, hipDataType dtype, size_t m, int accumulate,
                            hipStream_t stream);
+    hipError_t abortPending();
 
 private:
     struct SemSlot {

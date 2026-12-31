@@ -229,6 +229,24 @@ hipError_t auroraAneSubgraphFinish(auroraAneSubgraph_t sub, void* yDev, hipDataT
 // -------------------------------------------------------------------------
 // Frozen-base LoRA/QLoRA ANE accelerator
 // -------------------------------------------------------------------------
+// Opaque caller-owned state passed between auroraAneFrozenLinearKick* and
+// auroraAneFrozenLinearFinish* / auroraAneFrozenLinearAbortSplit so GPU work
+// (such as LoRA adapter GEMMs) overlaps with resident ANE execution.
+typedef struct AuroraAneSplitState {
+    uint64_t magic;
+    size_t tokens;
+    size_t inCols;
+    size_t outCols;
+    size_t aneRows;
+    size_t firstChunkRows;
+    hipDataType dtype;
+    hipStream_t stream;
+    int transposeWeight;
+    int canSplit;
+    int kickedFirst;
+    int active;
+} AuroraAneSplitState;
+
 // Compiles frozen base weight W[outFeatures, inFeatures] for forward X @ W^T
 // and optionally W^T[inFeatures, outFeatures] for backward dX = dY @ W.
 // Always falls back cleanly to GPU `hipBLAS` if ANE is unavailable, faulted,
@@ -239,6 +257,9 @@ hipError_t auroraAneFrozenLinearCreate(size_t chunkM, size_t inFeatures, size_t 
                                        int compileBackwardTranspose, size_t minAneTokens,
                                        auroraAneFrozenLinear_t* out);
 void auroraAneFrozenLinearDestroy(auroraAneFrozenLinear_t fl);
+size_t auroraAneFrozenLinearChunkM(const auroraAneFrozenLinear_t fl);
+int auroraAneFrozenLinearHasForwardAne(const auroraAneFrozenLinear_t fl);
+int auroraAneFrozenLinearHasBackwardAne(const auroraAneFrozenLinear_t fl);
 hipError_t auroraAneFrozenLinearForward(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
                                         const void* xDev, const void* gpuWeightsDev,
                                         const void* gpuBiasDev, void* yDev, hipDataType dtype,
@@ -249,6 +270,42 @@ hipError_t auroraAneFrozenLinearBackwardInput(auroraAneFrozenLinear_t fl, hipbla
                                               void* dxDev, hipDataType dtype, size_t tokens,
                                               AuroraAneSplitPolicy policy, double explicitAneShare,
                                               hipStream_t stream);
+
+// Non-blocking two-phase split execution for frozen-base LoRA/QLoRA:
+//   1. Kick resolves the ANE/GPU token split (including live 2-point
+//      auto-calibration under AURORA_ANE_SPLIT_AUTO) and, when aneRows > 0,
+//      packs and kicks the first ANE chunk [0..firstChunkRows) asynchronously.
+//   2. Caller enqueues concurrent GPU work on `stream` (e.g. LoRA adapter
+//      forward/backward GEMMs) while ANE runs in parallel.
+//   3. Finish runs the complementary GPU base slice [aneRows..tokens) (with
+//      beta = accumulate ? 1.0 : 0.0) while ANE is in flight, then waits on
+//      ANE outSem and unpacks ANE rows [0..aneRows) with `accumulate`.
+// If the caller aborts between Kick and Finish, it must call
+// auroraAneFrozenLinearAbortSplit to drain any in-flight ANE kick cleanly.
+hipError_t auroraAneFrozenLinearKickForward(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
+                                            const void* xDev, const void* gpuWeightsDev,
+                                            const void* gpuBiasDev, hipDataType dtype,
+                                            size_t tokens, AuroraAneSplitPolicy policy,
+                                            double explicitAneShare, hipStream_t stream,
+                                            AuroraAneSplitState* outState);
+hipError_t auroraAneFrozenLinearFinishForward(auroraAneFrozenLinear_t fl,
+                                              AuroraAneSplitState* state, hipblasHandle_t blas,
+                                              const void* xDev, const void* gpuWeightsDev,
+                                              const void* gpuBiasDev, void* yDev, int accumulate,
+                                              hipStream_t stream);
+hipError_t auroraAneFrozenLinearKickBackwardInput(auroraAneFrozenLinear_t fl, hipblasHandle_t blas,
+                                                  const void* dyDev, const void* gpuWeightsDev,
+                                                  hipDataType dtype, size_t tokens,
+                                                  AuroraAneSplitPolicy policy,
+                                                  double explicitAneShare, hipStream_t stream,
+                                                  AuroraAneSplitState* outState);
+hipError_t auroraAneFrozenLinearFinishBackwardInput(auroraAneFrozenLinear_t fl,
+                                                    AuroraAneSplitState* state,
+                                                    hipblasHandle_t blas, const void* dyDev,
+                                                    const void* gpuWeightsDev, void* dxDev,
+                                                    int accumulate, hipStream_t stream);
+hipError_t auroraAneFrozenLinearAbortSplit(auroraAneFrozenLinear_t fl, AuroraAneSplitState* state,
+                                           hipStream_t stream);
 
 #ifdef __cplusplus
 }

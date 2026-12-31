@@ -33,6 +33,18 @@ hipError_t auroraRmsNormForward(const void* x, const void* weight, void* y, floa
 hipError_t auroraRmsNormBackward(const void* dy, const void* x, const void* weight,
                                  const float* rstd, void* dx, float* dWeight, hipDataType dtype,
                                  int64_t rows, int64_t cols, hipStream_t stream);
+// Fused residual add + RMSNorm: sumOut = residual + addend, normOut = rms_norm(sumOut, weight, eps).
+// weight is optional (null means ones). sumOut may alias residual or addend.
+// Backward fuses dSumOut = dSumNext + d_rms_norm_dx(dNorm, sumIn, weight, rstd) and overwrites
+// dWeight when non-null. dSumNext may be null (zero) and dSumOut may alias dSumNext.
+hipError_t auroraResidualRmsNormForward(const void* residual, const void* addend,
+                                        const void* weight, void* sumOut, void* normOut,
+                                        float* rstd, hipDataType dtype, int64_t rows, int64_t cols,
+                                        float eps, hipStream_t stream);
+hipError_t auroraResidualRmsNormBackward(const void* dNorm, const void* dSumNext,
+                                         const void* sumIn, const void* weight, const float* rstd,
+                                         void* dSumOut, float* dWeight, hipDataType dtype,
+                                         int64_t rows, int64_t cols, hipStream_t stream);
 hipError_t auroraLayerNormForward(const void* x, const void* weight, const void* bias, void* y,
                                   float* mean, float* rstd, hipDataType dtype, int64_t rows,
                                   int64_t cols, float eps, hipStream_t stream);
@@ -84,6 +96,51 @@ hipError_t auroraAdamWStep(void* param, const void* grad, float* expAvg, float* 
                            int64_t n, float lr, float beta1, float beta2, float eps,
                            float weightDecay, float biasCorrection1, float biasCorrection2,
                            float gradScale, hipStream_t stream);
+
+// Multi-tensor device-step AdamW: up to AURORA_ADAMW_BATCH_MAX tensors sharing
+// (paramDtype, gradDtype) in a single graph-capture-safe launch with zero D2H sync.
+// When step is non-null, reads the FP32 scalar step directly on device; otherwise
+// uses fallbackStep. When lrDevice is non-null, reads FP32 lr on device.
+enum { AURORA_ADAMW_BATCH_MAX = 32 };
+struct AuroraAdamWTensorDesc {
+    void* param;
+    const void* grad;
+    float* expAvg;
+    float* expAvgSq;
+    float* masterParam;
+    const float* step;
+    int64_t n;
+};
+hipError_t auroraAdamWMultiTensorStep(const struct AuroraAdamWTensorDesc* tensors, int count,
+                                      hipDataType paramDtype, hipDataType gradDtype, float lr,
+                                      const float* lrDevice, float beta1, float beta2, float eps,
+                                      float weightDecay, float fallbackStep, float gradScale,
+                                      hipStream_t stream);
+
+// Multi-tensor foreach helpers (up to AURORA_MULTI_TENSOR_MAX contiguous FP32/FP16/BF16
+// tensors per launch, graph-capture safe with zero D2H sync or device allocation).
+enum { AURORA_MULTI_TENSOR_MAX = 64 };
+struct AuroraMultiTensorItem {
+    void* ptr;
+    int64_t n;
+    int32_t outIndex;
+    int32_t pad;
+};
+// Accumulates squared L2 norm of items[i] into outSquares[items[i].outIndex].
+hipError_t auroraMultiTensorNormSq(const struct AuroraMultiTensorItem* items, int count,
+                                   hipDataType dtype, float* outSquares, hipStream_t stream);
+enum auroraMultiPointwiseOp {
+    AURORA_MT_ZERO = 0,
+    AURORA_MT_ADD_SCALAR = 1,
+    AURORA_MT_SUB_SCALAR = 2,
+    AURORA_MT_MUL_SCALAR = 3
+};
+// Applies an in-place zero/add/sub/mul scalar operation across items[0..count-1].
+// When deviceScalar is non-null, reads element 0 of scalarDtype on device.
+hipError_t auroraMultiTensorPointwise(const struct AuroraMultiTensorItem* items, int count,
+                                      hipDataType dtype, int op, float hostScalar,
+                                      const void* deviceScalar, hipDataType scalarDtype,
+                                      hipStream_t stream);
 // Zero one device float once (auroraFill), accumulate all tensors into it,
 // then scale each tensor by min(1, maxNorm/(sqrt(totalNormSq)+1e-6)).
 hipError_t auroraGradNormSq(const void* tensor, hipDataType dtype, int64_t n, float* partialOut,
@@ -171,16 +228,35 @@ struct Layout {
     int64_t sizes[8], a[8], b[8];
     int ndim;
 };
+struct AdamWBatch {
+    AuroraAdamWTensorDesc items[AURORA_ADAMW_BATCH_MAX];
+    int64_t chunkEnd[AURORA_ADAMW_BATCH_MAX];
+    int64_t chunkElems;
+    int count;
+    int pad;
+};
+struct MultiTensorBatch {
+    AuroraMultiTensorItem items[AURORA_MULTI_TENSOR_MAX];
+    int64_t chunkEnd[AURORA_MULTI_TENSOR_MAX];
+    int64_t chunkElems[AURORA_MULTI_TENSOR_MAX];
+    int count;
+    int pad;
+};
 enum Kernel {
     CE,
     Norm,
     NormGrad,
     NormGradBias,
+    ResidualRmsNorm,
+    ResidualRmsNormGrad,
     Activation,
     Rope,
     Embed,
     Adam,
+    AdamMulti,
     NormSq,
+    MultiNormSq,
+    MultiPointwise,
     Scale,
     Convert,
     Copy,
