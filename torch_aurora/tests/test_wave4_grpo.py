@@ -250,3 +250,56 @@ def test_cache_error_restores_mixed_modes(grpo):
             rollout_cache=True, checkpointed=True,
         )
     assert [module.training for module in model.modules()] == states
+
+
+@pytest.mark.parametrize("arch", ["Llama", "Qwen3"])
+@pytest.mark.parametrize("completion", [1, 4])
+def test_grouped_scores_and_prompt_gradients(grpo, arch, completion):
+    hf = pytest.importorskip("transformers")
+    torch.manual_seed(107)
+    config = getattr(hf, arch + "Config")(
+        vocab_size=37, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    )
+    model = getattr(hf, arch + "ForCausalLM")(config).train()
+    runtime = grpo.DeviceRuntime("cpu")
+    # Distinct prompts, divergent branches, and nonuniform weights exercise
+    # the sum of gradients through the shared prefix K/V at each layer.
+    prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    tails = torch.randint(7, 37, (6, completion))
+    ids = torch.cat((prompts.repeat_interleave(3, dim=0), tails), dim=1)
+    weights = torch.randn(6, completion)
+    expected = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32")
+    shapes = []
+    model.get_input_embeddings().register_forward_pre_hook(
+        lambda _, args: shapes.append(tuple(args[0].shape))
+    )
+    got = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32", 3)
+    assert shapes == [(2, 3)] + ([(6, completion - 1)] if completion > 1 else [])
+    torch.testing.assert_close(got, expected, atol=2e-6, rtol=1e-5)
+    params = tuple(model.parameters())
+    for actual, ref in zip(torch.autograd.grad(got, params, weights),
+                           torch.autograd.grad(expected, params, weights)):
+        torch.testing.assert_close(actual, ref, atol=3e-6, rtol=1e-4)
+
+
+@pytest.mark.parametrize("extra,reason", [
+    ([], "--rollout-cache"),
+    (["--rollout-cache", "--group-size", "1"], "two completions"),
+    (["--rollout-cache", "--grad-checkpoint"], "checkpointing"),
+    (["--rollout-cache"], "Llama and Qwen3"),
+])
+def test_grouped_scoring_guards(grpo, extra, reason):
+    args = grpo.parse_args(["--task", "grpo", "--share-prompt-scores", *extra])
+    with pytest.raises(ValueError, match=reason):
+        grpo._prepare_grpo_policy(FullHead(), grpo.DeviceRuntime("cpu"), args)
+
+
+def test_grouped_scoring_rejects_dynamic_positions_and_sft(grpo):
+    args = grpo.parse_args(["--task", "grpo", "--share-prompt-scores", "--rollout-cache"])
+    model = FullHead()
+    model.config = SimpleNamespace(model_type="llama", rope_scaling={"rope_type": "dynamic"})
+    with pytest.raises(ValueError, match="position scaling"):
+        grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+    with pytest.raises(ValueError, match="--task grpo"):
+        grpo.main(["--task", "sft", "--share-prompt-scores"])

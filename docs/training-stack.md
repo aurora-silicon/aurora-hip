@@ -562,13 +562,23 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     returns a KV cache. With gradient checkpointing enabled, cached sampling
     temporarily uses evaluation mode so older Transformers versions keep
     their KV cache. Training mode is restored before scoring and backward.
-    Each rollout starts with a fresh cache. Policy and
+    Each rollout starts with a fresh cache. By default policy and
     reference scoring still use the full input. With dropout off, the
     first training pass also supplies the old policy's log-probabilities.
     These are detached before the first update and held fixed for all
     inner epochs of that rollout, saving one forward pass. Without
     `--rollout-cache`, the old policy is scored separately. Different
     matrix sizes can change BF16 rounding and the sampled completions.
+  - Add `--share-prompt-scores` to `--rollout-cache` to score each prompt
+    once per group in the reference pass and again in each policy epoch.
+    The policy builds a fresh differentiable KV cache so every completion
+    contributes to the prompt gradient. The last prompt logit predicts
+    the first token, then each branch consumes all but its last token.
+    For four 16-token completions of a 256-token prompt this scores 316
+    positions per pass instead of 1,088. Short prompts may not offset the
+    extra model call. Use Llama or Qwen3 with fixed position scaling,
+    at least two completions, a cache supporting batch repetition, and
+    gradient checkpointing off. BF16 rounding can change later rollouts.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused
