@@ -21,6 +21,8 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
    with the model's original parameters and optimizer state.
 7. Optional FP8 (``fp8=True``) -> E4M3 projections with frozen weights and LoRA
    adapters or trainable master weights (``fp8_mode="pretrain"``).
+8. Stock PEFT LoRA linear layers -> ``torch.ops.aurora.lora_linear`` for
+   a single active vanilla adapter and inactive dropout.
 
 Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
 module method, modeling-module function, and merged QLoRA or FP8 linear layer.
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import inspect
+import math
 import sys
 import types
 from typing import Any, Sequence
@@ -38,6 +41,7 @@ import weakref
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.modules import module as nn_module
 
 _RMS_NORM_CLASSES: frozenset[str] = frozenset(
     {"Qwen3RMSNorm", "Qwen2RMSNorm", "LlamaRMSNorm", "MistralRMSNorm",
@@ -85,6 +89,7 @@ _GDN_NORM_CLASSES: frozenset[str] = frozenset(
 )
 
 _FP_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_PEFT_DEVICE = "aurora"
 _PATCH_RECORD_ATTR = "_torch_aurora_hf_patch_record"
 
 
@@ -98,6 +103,7 @@ class _RopeModulePatch:
 
 @dataclass
 class _ModelPatchRecord:
+    peft_lora_restores: list[tuple[nn.Module, Any]] = field(default_factory=list)
     moe_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
     moe_blocks: int = 0
     rms_norm_restores: list[tuple[nn.Module, bool, Any]] = field(default_factory=list)
@@ -273,6 +279,11 @@ def _patch_decoder_layer_residual_rms_norm(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        # Transformers may implement checkpointing in the class forward
+        # wrapper. The instance patch must leave it in charge of replay,
+        # including when a trainer turns checkpointing on after patch_hf.
+        if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
+            return orig_bound(hidden_states, *args, **kwargs)
         post_norm = self.post_attention_layernorm
         post_eps_val = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
         try:
@@ -430,6 +441,110 @@ def _patch_gdn_norm_module(
 
     mod.forward = types.MethodType(_aurora_gdn_gated_rmsnorm_forward, mod)
     return (mod, had_instance_fwd, orig_fwd)
+
+
+def _can_bypass_child(child: nn.Module) -> bool:
+    # The PEFT wrapper still goes through Module.__call__, but its children
+    # don't. Hooks and Accelerate forward overrides can appear after patching.
+    return not (
+        child._forward_hooks or child._forward_pre_hooks
+        or child._backward_hooks or child._backward_pre_hooks
+        or "forward" in child.__dict__ or child._compiled_call_impl is not None
+    )
+
+
+def _peft_lora_args(layer: nn.Module, x: torch.Tensor) -> tuple | None:
+    # PEFT can switch, merge, disable, replace or rescale adapters between
+    # calls. Never cache a weight, adapter name or scale in the patch record.
+    if (
+        type(x) is not torch.Tensor or x.device.type != _PEFT_DEVICE
+        or x.dtype not in _FP_DTYPES or x.layout != torch.strided
+        or x.is_nested or x.ndim == 0 or not x.numel()
+        or layer.disable_adapters or layer.merged or layer.fan_in_fan_out
+        or nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks
+        or nn_module._global_backward_hooks or nn_module._global_backward_pre_hooks
+        # Native autograd needs real storage and implements first-order reverse AD.
+        or torch.compiler.is_compiling() or torch.jit.is_tracing()
+        or torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return None
+    active = layer.active_adapters
+    if len(active) != 1:
+        return None
+    name = active[0]
+    if name in getattr(layer, "lora_variant", ()) or getattr(layer, "use_dora", {}).get(name):
+        return None
+    scale = layer.scaling.get(name)
+    if type(scale) not in (float, int) or not math.isfinite(scale):
+        return None
+
+    children = layer._modules
+    base = children.get("base_layer")
+    adapters_a = children.get("lora_A")
+    adapters_b = children.get("lora_B")
+    dropouts = children.get("lora_dropout")
+    if (type(adapters_a) is not nn.ModuleDict or type(adapters_b) is not nn.ModuleDict
+            or type(dropouts) is not nn.ModuleDict):
+        return None
+    a = adapters_a._modules.get(name)
+    b = adapters_b._modules.get(name)
+    dropout = dropouts._modules.get(name)
+    if (
+        type(base) is not nn.Linear or type(a) is not nn.Linear or type(b) is not nn.Linear
+        or not (type(dropout) is nn.Identity or (
+            type(dropout) is nn.Dropout and (not dropout.training or dropout.p == 0)
+        ))
+        or not _can_bypass_child(base) or not _can_bypass_child(dropout)
+        or not _can_bypass_child(a) or not _can_bypass_child(b)
+        or a.bias is not None or b.bias is not None
+    ):
+        return None
+
+    w, bias, wa, wb = base.weight, base.bias, a.weight, b.weight
+    # Outside AMP, PEFT runs FP32 master adapters in FP32 even on BF16
+    # activations. The native op would silently downcast them to x.dtype.
+    device = x.device
+    if torch.is_autocast_enabled(device.type):
+        target = torch.get_autocast_dtype(device.type)
+        if target not in (torch.bfloat16, torch.float16) or x.dtype not in (target, torch.float32):
+            return None
+        allowed = (target, torch.float32)
+    else:
+        allowed = (x.dtype,)
+    params = (w, wa, wb) if bias is None else (w, wa, wb, bias)
+    for p in params:
+        if (type(p) is not nn.Parameter or p.device != device or p.dtype not in allowed
+                or p.layout != torch.strided or not p.numel()):
+            return None
+    if (w.ndim != 2 or wa.ndim != 2 or x.shape[-1] != w.shape[1]
+            or wa.shape[1] != w.shape[1] or wb.shape != (w.shape[0], wa.shape[0])
+            or (bias is not None and bias.shape != (w.shape[0],))):
+        return None
+    return w, bias, wa, wb, scale
+
+
+def _patch_peft_lora(model: nn.Module, record: _ModelPatchRecord) -> None:
+    # Only an already-loaded stock PEFT class qualifies. Do not import the
+    # optional dependency or match similarly named third-party wrappers.
+    linear = getattr(sys.modules.get("peft.tuners.lora.layer"), "Linear", None)
+    op = getattr(torch.ops.aurora, "lora_linear", None)
+    if linear is None or op is None or getattr(linear.forward, "__module__", None) != linear.__module__:
+        return
+    original = linear.forward
+
+    def forward(self, x, *args, **kwargs):
+        # Includes PEFT's per-example adapter_names and variant arguments.
+        if not args and not kwargs:
+            params = _peft_lora_args(self, x)
+            if params is not None:
+                return op(x, *params)
+        return original(self, x, *args, **kwargs)
+
+    for layer in model.modules():
+        if type(layer) is linear and "forward" not in layer.__dict__:
+            layer.forward = types.MethodType(forward, layer)
+            record.peft_lora_restores.append((layer, forward))
 
 
 def _patch_swiglu_module(mod: nn.Module, fused_swiglu_fn: Any) -> tuple[nn.Module, bool, Any]:
@@ -650,6 +765,39 @@ def _is_plain_unbiased_linear(mod: nn.Module) -> bool:
     )
 
 
+def _causal_loss_rows(hidden, labels, ignore_index, *, frozen=False):
+    """Drop the common masked SFT prefix when the collator supplies host labels."""
+    targets = labels[..., 1:]
+    if (
+        frozen and labels.device.type == "aurora" and labels.dtype == torch.long
+        and labels.shape == hidden.shape[:2] and labels.shape[1] >= 256
+        and labels.shape[1] % 64 == 0 and hidden.shape[-1] % 64 == 0
+    ):
+        # Use the final state as an ignored row. This keeps both vocabulary
+        # GEMMs tiled and avoids copying hidden states across batch boundaries.
+        last = torch.full_like(labels[..., :1], ignore_index)
+        ids = torch.cat((targets, last), dim=-1)
+        return hidden.reshape(-1, hidden.shape[-1]), ids.view(-1)
+    rows = hidden[..., :-1, :]
+    if (
+        labels.device.type == "cpu" and labels.ndim == 2
+        and labels.dtype == torch.long and labels.shape == hidden.shape[:2]
+        and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+    ):
+        # No GPU readback. The first supervised label still needs the final
+        # prompt state. Keep the all-ignored case on the usual loss path.
+        active = targets.ne(ignore_index).any(dim=0).nonzero()
+        if active.numel():
+            start = int(active[0, 0])
+            # Keep a few ignored tokens if that gives the vocabulary
+            # projection full 64-row tiles without adding any padding.
+            if targets.shape[1] >= 64:
+                start = max(0, start - (-(targets.shape[1] - start) % 64))
+            rows = rows[:, start:]
+            targets = targets[:, start:]
+    return rows.contiguous().view(-1, hidden.shape[-1]), targets.contiguous().view(-1)
+
+
 def _patch_causal_lm_forward(
     causal_lm: nn.Module,
     chunked_ce_fn: Any,
@@ -747,8 +895,9 @@ def _patch_causal_lm_forward(
             return _build_causal_lm_output(loss, outputs, return_dict)
 
         if shift_labels_arg is None:
-            shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
-            shift_labels = labels[..., 1:].contiguous().reshape(-1)
+            shift_hidden, shift_labels = _causal_loss_rows(
+                hidden_states, labels, ignore_index, frozen=not lm_head.weight.requires_grad
+            )
         else:
             shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
             shift_labels = shift_labels_arg.contiguous().reshape(-1)
@@ -833,11 +982,17 @@ def patch_hf(
     ane_lora_alpha: float = 32.0,
     ane_shared_surfaces: bool = True,
     gdn: bool = False,
+    peft_lora: bool = True,
 ) -> dict[str, Any]:
     """Patch a HuggingFace CausalLM (or ``peft.PeftModel``) to use Aurora fused kernels.
 
     Safe to call either before or after ``peft.get_peft_model(...)``. Idempotent
     on already-patched models (re-patching first unpatches cleanly).
+
+    Patch after adapter injection to accelerate existing stock PEFT LoRA
+    linears. The optional ``peft_lora`` count reports installed wrappers.
+    Each call checks eligibility again. Set ``peft_lora=False`` for stock
+    PEFT arithmetic or higher-order gradients.
 
     When ``qlora=True``, matching ``nn.Linear`` projections are quantized in-place
     to 4-bit :class:`torch_aurora.qlora.QloraLinear` layers with trainable LoRA
@@ -949,6 +1104,9 @@ def patch_hf(
             shared_surfaces=ane_shared_surfaces,
         )
 
+    if peft_lora:
+        _patch_peft_lora(causal_lm, record)
+
     # 1. Fused RMSNorm
     if rms_norm and hasattr(F, "rms_norm"):
         for sub in causal_lm.modules():
@@ -1057,6 +1215,8 @@ def patch_hf(
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": len(record.qlora_restores),
     }
+    if record.peft_lora_restores:
+        summary["peft_lora"] = len(record.peft_lora_restores)
     if fp8:
         summary["fp8"] = len(record.fp8_restores)
     if ane:
@@ -1091,6 +1251,10 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
             "chunked_ce": False,
             "qlora": 0,
         }
+
+    for mod, forward in record.peft_lora_restores:
+        if getattr(mod.__dict__.get("forward"), "__func__", None) is forward:
+            _restore_forward(mod, False, None)
 
     for mod, had_fwd, orig_fwd in record.rms_norm_restores:
         _restore_forward(mod, had_fwd, orig_fwd)
@@ -1156,6 +1320,8 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
         "chunked_ce": record.causal_lm_restore is not None,
         "qlora": qlora_restored,
     }
+    if record.peft_lora_restores:
+        restored_summary["peft_lora"] = len(record.peft_lora_restores)
     if "fp8" in record.summary:
         restored_summary["fp8"] = fp8_restored
     if "ane" in record.summary:

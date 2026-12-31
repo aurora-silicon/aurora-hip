@@ -976,6 +976,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="lora",
         help="Training mode: peft LoRA fine-tuning or full pretraining (default: lora).",
     )
+    parser.add_argument(
+        "--patch-hf",
+        action="store_true",
+        help="Apply Aurora training kernels after PEFT injection (default: stock HF).",
+    )
     parser.add_argument("--lora-rank", type=int, default=16, help="PEFT LoRA rank r (default: 16).")
     parser.add_argument("--lora-alpha", type=float, default=32.0, help="PEFT LoRA alpha (default: 32.0).")
     parser.add_argument("--lora-dropout", type=float, default=0.0, help="PEFT LoRA dropout (default: 0.0).")
@@ -1043,6 +1048,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.patch_hf and args.device != "aurora":
+        raise ValueError("--patch-hf requires --device aurora")
     if args.steps <= 0:
         raise ValueError("--steps must be >= 1")
     if args.warmup < 0:
@@ -1094,15 +1101,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_parity:
         cpu_twin = copy.deepcopy(model)
-        target_model = model.to(runtime.device)
-        runtime.synchronize()
+    target_model = model.to(runtime.device)
+    if args.patch_hf:
+        import torch_aurora
+
+        results["patch_hf"] = torch_aurora.patch_hf(target_model)
+        print(f"Applied patch_hf {results['patch_hf']}")
+    runtime.synchronize()
+
+    if args.check_parity:
         parity_res = run_parity_check(cpu_twin, target_model, runtime, args, meta)
         results["parity"] = parity_res
         if not parity_res["passed"]:
             exit_code = 1
     else:
-        target_model = model.to(runtime.device)
-        runtime.synchronize()
         bench_res = run_benchmark(target_model, runtime, stats, args, meta)
         results["benchmark"] = bench_res
 

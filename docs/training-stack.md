@@ -302,6 +302,10 @@ upstream HuggingFace `transformers` and `peft` models** directly on
   `--check-parity` (seeded CPU twin vs Aurora across loss, grads, and updated
   weights), `--strict`, and `--json`.
 
+The default runs stock HF. Add `--patch-hf` on Aurora to patch the target
+after PEFT injection. With `--check-parity`, the CPU twin stays unpatched.
+Both runs use all next-token labels. For masked prompts use the SFT example.
+
 ### Common commands
 
 ```sh
@@ -367,6 +371,28 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
    returning `CausalLMOutputWithPast(loss=loss, logits=None)` without ever
    materializing `[B * S, vocab_size]` logits. When `labels is None` (e.g.,
    generation or RL logprob scoring), full logits are returned normally.
+   With 2-D CPU int64 labels, the patch skips the common ignored prompt
+   prefix, keeping the last prompt state and allowing up to 63 extra rows
+   for full projection tiles. Device labels stay on the device. For a
+   frozen head with int64 device labels, sequence length at least 256
+   and both sequence length and width divisible by 64, the patch keeps
+   the last hidden row of each sequence with an ignored target. This
+   preserves full projection tiles without counting a cross-sequence
+   prediction. Explicit `shift_labels` bypasses both adjustments.
+5. **PEFT LoRA.** Call `patch_hf` after `get_peft_model` to route eligible
+   stock linear layers through `torch.ops.aurora.lora_linear`. The
+   `peft_lora` count reports installed wrappers. Each call rechecks the
+   active adapter, precision, hooks, dropout and merge state. Multiple
+   active adapters, DoRA and per-example adapter selection use PEFT.
+   Use `peft_lora=False` for higher-order gradients or stock rounding.
+   The native operator scales the low-rank intermediate and adds bias
+   after the update. Low-precision results can differ from PEFT.
+
+When training with activation checkpointing, the original Transformers
+decoder forward controls replay. This skips the decoder-level residual
+fusion while preserving the accelerated projections and normalization
+inside the layer. Check that backward revisits a projection before
+comparing memory with a non-checkpointed run.
 
 Call `torch_aurora.unpatch_hf(model)` to restore every patched method and
 modeling-module function cleanly. On `ewb-pc` (RX 7900 XTX, RADV), an
@@ -375,6 +401,30 @@ BF16, `V=32,000`) measured **1.24× speedup** (`1,665 -> 2,061 tok/s`) and
 **-25.0% peak VRAM** (`12.33 -> 9.25 GiB`, **3.08 GiB saved**) with **0 CPU
 fallbacks** and **0 steady-state `hipMalloc` calls** (larger vocabularies such
 as 151,936 on Qwen3-7B save even more VRAM and bandwidth).
+
+### Training kernel choices
+
+Chunked cross-entropy with a frozen head computes the input gradient
+while each chunk of logits is live. Backward applies the upstream scale
+and the valid-token count. This saves one vocabulary projection per
+chunk and changes the order of rounding. FP16 stores the unscaled input
+gradient in FP32. Set `AURORA_HIP_DISABLE_CE_PRECOMPUTE=1` to recompute.
+
+These experimental options are off by default. Compare each against the
+same inputs and check memory and training parity before enabling it.
+
+| Option | Effect |
+|---|---|
+| `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
+| `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
+| `AURORA_HIP_QLORA_WIDE=1` | Allow a full dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+
+For `torch.compile(fn, backend="aurora", options={"native_lora": True,
+"native_swiglu": True})`, the compiler recognizes isolated static
+training graphs for a bias-free linear plus a low-rank update (FP32 or
+BF16) and `F.silu(gate) * up` (FP32). These use first-order native
+autograd and skip the rewrite during graph capture. Explicit native
+LoRA calls require graph breaks, so leave `fullgraph=False` for them.
 
 ### Blockwise 8-Bit Optimizer (`torch_aurora.AdamW8bit`)
 
@@ -449,6 +499,13 @@ python3 examples/train_trl_sft_grpo_aurora.py \
 ```
 
 ### Advanced Training Stack Features (QLoRA, MoE, Varlen FlashAttention-2)
+
+In `examples/train_70b_qlora_aurora.py`, use `--grad-checkpoint` to
+recompute all decoder layers during backward. With Transformers that
+support `every_n_layers`, `--checkpoint-every 2` recomputes layers
+0, 2, 4 and so on. This trades more memory for less recomputation.
+Omit both flags to save every layer's activations.
+
 
 Beyond standard dense pretraining, LoRA SFT, and GRPO, the Aurora HIP training
 stack is structured around three additional large-model post-training primitives:

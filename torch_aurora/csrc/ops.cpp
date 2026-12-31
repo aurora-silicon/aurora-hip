@@ -15,6 +15,8 @@
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #define TA_C10D_GROUPS
 #endif
+#include <cstdlib>
+#include <cstring>
 #include <hipblas/hipblas.h>
 #define TORCH_AURORA_DECLARATIONS
 #include "aten_kernels.cu"
@@ -705,6 +707,32 @@ static void gemm(const Handle &h, Stack *stack) {
     s = {dst.defined() ? copy_to(out, dst) : out};
 }
 
+// Count accepted dispatches (including capture, not graph replays). The
+// opt-in is read per call so the same process can compare both paths.
+static std::atomic<int64_t> lora_fwd_count{0}, lora_dx_count{0};
+static bool lora_fusion_enabled(ScalarType dt, int64_t rank) {
+    if (dt != at::kBFloat16 || rank != 16)
+        return false;
+    const char *flag = std::getenv("AURORA_HIP_LORA_FUSED");
+    return flag && std::strcmp(flag, "1") == 0;
+}
+
+// All operands are contiguous here. Column-major BLAS sees the original
+// [out, in] and [out, rank] weights transposed for forward, and the
+// [out, in] and [rank, in] weights untransposed for dX.
+static bool lora_gemm(bool forward, const Tensor &x, const Tensor &weight, const Tensor &adapter,
+                      const Tensor &mid, Tensor &out) {
+    int64_t m = out.size(1), n = out.size(0), k = x.size(1);
+    TORCH_CHECK(std::max({m, n, k}) <= INT_MAX, "GEMM dimension too large");
+    bool launched = false;
+    check(auroraTryLoraGemmBF16(forward, m, n, k, weight.data_ptr(), x.data_ptr(),
+                                 adapter.data_ptr(), mid.data_ptr(), out.data_ptr(), stream(),
+                                 &launched));
+    if (launched)
+        (forward ? lora_fwd_count : lora_dx_count).fetch_add(1, std::memory_order_relaxed);
+    return launched;
+}
+
 struct LoraLinearFn : torch::autograd::Function<LoraLinearFn> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
@@ -723,13 +751,19 @@ struct LoraLinearFn : torch::autograd::Function<LoraLinearFn> {
         auto la = lora_a.contiguous();
         auto lb = lora_b.contiguous();
         auto base_out = make({tokens, out_f}, dt);
-        gemm_into(x2d, bw.t(), base_out, 1.f, 0.f);
+        const bool fuse = scaling != 0.0 && tokens && lora_fusion_enabled(dt, rank);
         auto mid = make({tokens, rank}, dt);
-        if (scaling != 0.0) {
+        if (fuse)
             gemm_into(x2d, la.t(), mid, float(scaling), 0.f);
-            gemm_into(mid, lb.t(), base_out, 1.f, 1.f);
-        } else {
-            mid.zero_();
+        if (!fuse || !lora_gemm(true, x2d, bw, lb, mid, base_out)) {
+            gemm_into(x2d, bw.t(), base_out, 1.f, 0.f);
+            if (scaling != 0.0) {
+                if (!fuse)
+                    gemm_into(x2d, la.t(), mid, float(scaling), 0.f);
+                gemm_into(mid, lb.t(), base_out, 1.f, 1.f);
+            } else {
+                mid.zero_();
+            }
         }
         bool has_bias = base_bias && base_bias->defined();
         if (has_bias && tokens)
@@ -775,9 +809,12 @@ struct LoraLinearFn : torch::autograd::Function<LoraLinearFn> {
         }
         if (ctx->needs_input_grad(0)) {
             auto dx2d = make({tokens, in_f}, dt);
-            gemm_into(dy2d, bw, dx2d, 1.f, 0.f);
-            if (d_mid.defined())
-                gemm_into(d_mid, la, dx2d, 1.f, 1.f);
+            if (!d_mid.defined() || !lora_fusion_enabled(dt, rank) ||
+                !lora_gemm(false, dy2d, bw, la, d_mid, dx2d)) {
+                gemm_into(dy2d, bw, dx2d, 1.f, 0.f);
+                if (d_mid.defined())
+                    gemm_into(d_mid, la, dx2d, 1.f, 1.f);
+            }
             dx = dx2d.view(x_shape);
         }
         if (ctx->needs_input_grad(1)) {
@@ -838,12 +875,24 @@ static Tensor lora_linear_autocast(Tensor x, Tensor base_w, Opt base_bias, Tenso
 }
 
 TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("_lora_gemm_counts() -> (int, int)", [] {
+        return std::make_tuple(lora_fwd_count.load(std::memory_order_relaxed),
+                               lora_dx_count.load(std::memory_order_relaxed));
+    });
     m.def("lora_linear(Tensor x, Tensor base_weight, Tensor? base_bias, Tensor lora_a, "
           "Tensor lora_b, float scaling) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) { m.impl("lora_linear", lora_linear_op); }
 TORCH_LIBRARY_IMPL(aurora, AutogradPrivateUse1, m) { m.impl("lora_linear", lora_linear_op); }
 TORCH_LIBRARY_IMPL(aurora, AutocastPrivateUse1, m) { m.impl("lora_linear", lora_linear_autocast); }
+
+static std::atomic<int64_t> cat_copies_saved{0};
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("_cat_copies_saved() -> int", [] {
+        return cat_copies_saved.load(std::memory_order_relaxed);
+    });
+}
+
 static Tensor cat_into(const at::ITensorListRef &values, int64_t dim, Tensor out = {}) {
     auto xs = values.materialize();
     TORCH_CHECK(!xs.empty(), "Empty tensor list");
@@ -869,6 +918,8 @@ static Tensor cat_into(const at::ITensorListRef &values, int64_t dim, Tensor out
             TORCH_CHECK(i == dim || x.size(i) == shape[i], "Inconsistent sizes for cat");
         shape[dim] += x.size(dim);
     }
+    const bool scalar_stack = !out.defined() && first.dim() == 1 &&
+                              (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16);
     if (out.defined()) {
         // FSDP packs gradients directly into a preallocated reduce-scatter buffer.
         TORCH_CHECK(out.device() == first.device() && at::canCast(dtype, out.scalar_type()),
@@ -881,10 +932,33 @@ static Tensor cat_into(const at::ITensorListRef &values, int64_t dim, Tensor out
         out = make(shape, dtype);
     }
     int64_t offset = 0;
-    for (auto &ref : xs) {
-        auto &x = ref.get();
+    for (size_t i = 0; i < xs.size(); ++i) {
+        auto &x = xs[i].get();
         if (x.dim() == 1 && !x.numel())
             continue;
+        // stack(_foreach_norm(...)) unsqueezes adjacent scalars from one vector.
+        // Only widen the source view. Stack still owns a separate result, and
+        // cat.out keeps its original overlap checks and strided writes.
+        if (scalar_stack && x.numel() == 1 && x.scalar_type() == dtype &&
+            x.device() == out.device() && x.has_storage() && !x.is_neg()) {
+            const auto *storage = x.storage().unsafeGetStorageImpl();
+            int64_t run = 1;
+            while (i + run < xs.size()) {
+                auto &y = xs[i + run].get();
+                if (y.numel() != 1 || y.scalar_type() != dtype || y.device() != x.device() ||
+                    !y.has_storage() || y.storage().unsafeGetStorageImpl() != storage ||
+                    y.storage_offset() - x.storage_offset() != run || y.is_neg())
+                    break;
+                ++run;
+            }
+            if (run > 1) {
+                copy_to(x.as_strided({run}, {1}), out.narrow(0, offset, run));
+                cat_copies_saved.fetch_add(run - 1, std::memory_order_relaxed);
+                offset += run;
+                i += run - 1;
+                continue;
+            }
+        }
         copy_to(x, out.narrow(dim, offset, x.size(dim)));
         offset += x.size(dim);
     }
@@ -1850,15 +1924,16 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
     // Allocate once per pass, including during capture (which pins all
     // allocations). The SDK supports overwriting logits with their gradient.
     static Tensor run(Tensor x, Tensor w, Tensor ids, int64_t ignore, double smoothing,
-                      int64_t chunk, Tensor grad, Tensor dx, Tensor dw) {
+                      int64_t chunk, Tensor scale, Tensor dx, Tensor dw) {
         int64_t n = x.size(0), vocab = w.size(0);
         auto buffer = make({std::min(n, chunk), vocab}, x.scalar_type());
         auto losses = make({n}, at::kFloat);
-        auto valid = ids.ne(ignore).sum().to(at::kFloat);
-        bool back = grad.defined();
-        Tensor scale;
-        if (back)
-            scale = (grad.to(at::kFloat) / valid.clamp_min(1)).contiguous();
+        bool write_grad = dx.defined() || dw.defined();
+        // For cached FP16 gradients, shift the bounded softmax residual into
+        // normal range even for large vocabularies. Undo this exact power of
+        // two in the FP32 GEMM epilogue, before applying the user's scale.
+        bool mixed = dx.defined() && x.scalar_type() == at::kHalf && dx.scalar_type() == at::kFloat;
+        constexpr float boost = 0x1p14f;
         for (int64_t start = 0; start < n; start += chunk) {
             int64_t rows = std::min(chunk, n - start);
             auto h = x.narrow(0, start, rows);
@@ -1866,24 +1941,35 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
             gemm_into(h, w.t(), logits);
             check(auroraCrossEntropyForwardBackwardDevScale(
                 logits.data_ptr(), ids.data_ptr<int64_t>() + start, losses.data_ptr<float>() + start,
-                back ? logits.data_ptr() : nullptr, blas_type(x), rows, vocab, ignore,
-                float(smoothing), 1.f, back ? scale.data_ptr<float>() : nullptr, back, stream()));
-            if (back) {
-                if (dx.defined())
-                    gemm_into(logits, w, dx.narrow(0, start, rows));
-                if (dw.defined())
-                    gemm_into(logits.t(), h, dw, 1.f, start ? 1.f : 0.f);
+                write_grad ? logits.data_ptr() : nullptr, blas_type(x), rows, vocab, ignore,
+                float(smoothing), mixed ? boost : 1.f,
+                scale.defined() ? scale.data_ptr<float>() : nullptr, write_grad, stream()));
+            if (mixed) {
+                // The projection above checked all three dimensions. Both
+                // operands are contiguous, so BLAS sees dX^T = W^T dLogits^T.
+                int width = w.size(1);
+                float alpha = 1.f / boost, beta = 0.f;
+                blas_check(hipblasGemmEx(shared_blas_handle(stream()), HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                         width, rows, vocab, &alpha, w.data_ptr(), HIP_R_16F, width,
+                                         logits.data_ptr(), HIP_R_16F, vocab, &beta,
+                                         dx.data_ptr<float>() + start * width, HIP_R_32F, width,
+                                         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+            } else if (dx.defined()) {
+                gemm_into(logits, w, dx.narrow(0, start, rows));
             }
+            if (dw.defined())
+                gemm_into(logits.t(), h, dw, 1.f, start ? 1.f : 0.f);
         }
-        return back ? Tensor() : losses.sum() / valid;
+        return losses;
     }
     static Tensor forward(Context *ctx, Tensor x, Tensor w, Tensor ids, int64_t ignore,
                           double smoothing, int64_t chunk) {
-        ctx->save_for_backward({x, w, ids});
+        auto valid = ids.ne(ignore).sum().to(at::kFloat);
+        ctx->save_for_backward({x, w, ids, valid});
         ctx->saved_data["ignore"] = ignore;
         ctx->saved_data["smoothing"] = smoothing;
         ctx->saved_data["chunk"] = chunk;
-        return run(x, w, ids, ignore, smoothing, chunk, {}, {}, {});
+        return run(x, w, ids, ignore, smoothing, chunk, {}, {}, {}).sum() / valid;
     }
     static Tensors backward(Context *ctx, Tensors grads) {
         auto saved = ctx->get_saved_variables();
@@ -1892,11 +1978,62 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
         auto dw = ctx->needs_input_grad(1) ? at::empty_like(w) : Tensor();
         if (!x.size(0) && dw.defined())
             dw.zero_();
+        auto scale = (grads[0].to(at::kFloat) / saved[3].clamp_min(1)).contiguous();
         run(x, w, ids, ctx->saved_data["ignore"].toInt(), ctx->saved_data["smoothing"].toDouble(),
-            ctx->saved_data["chunk"].toInt(), grads[0], dx, dw);
+            ctx->saved_data["chunk"].toInt(), scale, dx, dw);
         return {dx, dw, Tensor(), Tensor(), Tensor(), Tensor()};
     }
 };
+
+// A frozen head needs only dX. Consume each chunk's softmax residual while
+// it is live, saving the sum gradient in place of the input activation.
+// For a small trainable head the caller can also retain dW, limited to
+// one chunk of logits. Larger trainable heads continue to recompute.
+struct PrecomputedCE : torch::autograd::Function<PrecomputedCE> {
+    // Counts nonempty forward dispatches, including graph capture but not replay.
+    static inline std::atomic<int64_t> count{0};
+
+    static Tensor forward(Context *ctx, Tensor x, Tensor w, Tensor ids, int64_t ignore,
+                          double smoothing, int64_t chunk) {
+        auto mask = ids.ne(ignore);
+        auto valid = mask.sum().to(at::kFloat);
+        auto dt = x.scalar_type();
+        // An unnormalized dX can overflow FP16 even when the final result fits.
+        auto dx = make(x.sizes(), dt == at::kHalf ? at::kFloat : dt);
+        auto dw = w.requires_grad() ? at::empty_like(w) : Tensor();
+        auto losses = ChunkedCE::run(x, w, ids, ignore, smoothing, chunk, {}, dx, dw);
+        if (x.size(0))
+            count.fetch_add(1, std::memory_order_relaxed);
+        ctx->save_for_backward({dx, valid, mask, dw});
+        ctx->saved_data["dtype"] = dt;
+        return losses.sum() / valid;
+    }
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        // Scale in FP32 on device, rounding only the result. Never modify the
+        // saved gradient: retained graphs can receive a different scale next time.
+        at::NoGradGuard guard;
+        // Mask the scale before multiplying so ignored rows stay zero even
+        // for a NaN upstream gradient (e.g. a function of an all-ignored loss).
+        auto mean = grads[0].to(at::kFloat) / saved[1];
+        auto scale = at::where(saved[2], mean, at::zeros_like(saved[2], at::kFloat));
+        auto dx = make(saved[0].sizes(), ctx->saved_data["dtype"].toScalarType());
+        at::mul_out(dx, saved[0], scale.unsqueeze(1));
+        Tensor dw;
+        if (saved[3].defined()) {
+            dw = at::empty_like(saved[3]);
+            auto factor = at::where(saved[1].gt(0), mean, at::zeros_like(mean));
+            at::mul_out(dw, saved[3], factor);
+        }
+        return {dx, dw, Tensor(), Tensor(), Tensor(), Tensor()};
+    }
+};
+
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("_ce_precompute_count() -> int", [] {
+        return PrecomputedCE::count.load(std::memory_order_relaxed);
+    });
+}
 
 static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets, int64_t ignore,
                                     double smoothing, int64_t chunk) {
@@ -1912,8 +2049,22 @@ static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets
     auto dt = autocast ? at::autocast::get_autocast_dtype(key) : hidden.scalar_type();
     TORCH_CHECK(autocast || hidden.dtype() == weight.dtype(),
                 "Hidden and weight must have the same dtype outside autocast");
-    return ChunkedCE::apply(hidden.to(dt).contiguous(), weight.to(dt).contiguous(),
-                            targets.contiguous(), ignore, smoothing, chunk);
+    hidden = hidden.to(dt).contiguous();
+    weight = weight.to(dt).contiguous();
+    targets = targets.contiguous();
+    // Check grad mode here because custom Function::forward runs under no_grad.
+    if (at::GradMode::is_enabled() && hidden.requires_grad()) {
+        if (weight.requires_grad()) {
+            const char *cache = std::getenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE");
+            if (dt != at::kBFloat16 || weight.size(1) > std::min(chunk, hidden.size(0)) ||
+                !cache || std::strcmp(cache, "1") != 0)
+                return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+        }
+        const char *disable = std::getenv("AURORA_HIP_DISABLE_CE_PRECOMPUTE");
+        if (!disable || std::strcmp(disable, "1") != 0)
+            return PrecomputedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+    }
+    return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
 }
 
 #ifdef AURORA_HAS_QLORA
@@ -1932,6 +2083,21 @@ static std::tuple<Tensor, Tensor> qlora_quantize(Tensor weight, int64_t block_si
     return {packed, scales};
 }
 
+// At 8192 x 28672 the SDK's 32 MiB slab needs 14 separate products
+// and repeatedly rounds the input gradient to BF16. With enough memory,
+// use one allocator-owned workspace per invocation. It is recycled on
+// stream order, including within a captured graph, and never saved in ctx.
+static Tensor qlora_workspace(int64_t tokens, int64_t rows, int64_t cols, ScalarType dt) {
+    constexpr int64_t max_elems = (512LL << 20) / 2;
+    if (dt != at::kBFloat16 || tokens < 256 || rows <= 0 || cols <= 0 ||
+        rows > max_elems / cols || rows * cols <= (32LL << 20) / 2)
+        return {};
+    const char *wide = std::getenv("AURORA_HIP_QLORA_WIDE");
+    if (!wide || std::strcmp(wide, "1") != 0)
+        return {};
+    return make({rows, cols}, dt);
+}
+
 struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
@@ -1945,10 +2111,13 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         out_shape.back() = out_features;
         auto y = make(out_shape, xc.scalar_type());
         hipblasHandle_t blas = shared_blas_handle(stream());
+        auto workspace = qlora_workspace(tokens, out_features, in_features, xc.scalar_type());
         check(auroraQloraLinearForward(
             blas, xc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
             bc.defined() ? bc.data_ptr() : nullptr, y.data_ptr(), blas_type(xc), tokens,
-            out_features, in_features, int(block_size), int(fmt), nullptr, 0, stream()));
+            out_features, in_features, int(block_size), int(fmt),
+            workspace.defined() ? workspace.data_ptr() : nullptr,
+            workspace.defined() ? workspace.nbytes() : 0, stream()));
         ctx->save_for_backward({packed, scales});
         ctx->saved_data["out_features"] = out_features;
         ctx->saved_data["in_features"] = in_features;
@@ -1975,10 +2144,12 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         if (ctx->needs_input_grad(0)) {
             dx = make(x_shape, dt);
             hipblasHandle_t blas = shared_blas_handle(stream());
+            auto workspace = qlora_workspace(tokens, out_features, in_features, dt);
             check(auroraQloraLinearBackwardInput(
                 blas, dy.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
                 dx.data_ptr(), blas_type(dy), tokens, out_features, in_features, int(block_size),
-                int(fmt), nullptr, 0, stream()));
+                int(fmt), workspace.defined() ? workspace.data_ptr() : nullptr,
+                workspace.defined() ? workspace.nbytes() : 0, stream()));
         }
         Tensor db;
         if (has_bias && ctx->needs_input_grad(3))

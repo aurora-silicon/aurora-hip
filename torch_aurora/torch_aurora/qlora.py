@@ -491,7 +491,23 @@ class QloraLinear(nn.Module):
             x_lora = self.lora_dropout(x_lora)
         a_w = self.lora_A if self.lora_A.dtype == out_dt else self.lora_A.to(out_dt)
         b_w = self.lora_B if self.lora_B.dtype == out_dt else self.lora_B.to(out_dt)
-        lora_out = F.linear(F.linear(x_lora, a_w), b_w)
+        mid = F.linear(x_lora, a_w)
+        # The native base returns fresh storage and saves only the packed
+        # weights. Accumulate directly into that storage instead of writing
+        # and scaling a second [tokens, out_features] activation.
+        if (
+            qlora_linear_fn is not None
+            and out_dt == torch.bfloat16
+            and mid.ndim >= 2
+            and self.scaling != 0.0
+            and math.isfinite(self.scaling)
+            and os.environ.get("AURORA_HIP_QLORA_WIDE") == "1"
+        ):
+            base.view(-1, self.out_features).addmm_(
+                mid.reshape(-1, self.r), b_w.t(), alpha=self.scaling
+            )
+            return base
+        lora_out = F.linear(mid, b_w)
         if self.scaling != 1.0:
             lora_out = lora_out * self.scaling
         return base + lora_out
