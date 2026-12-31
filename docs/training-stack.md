@@ -576,6 +576,15 @@ support `every_n_layers`, `--checkpoint-every 2` recomputes layers
 0, 2, 4 and so on. This trades more memory for less recomputation.
 Omit both flags to save every layer's activations.
 
+For example, on M5 Ultra at `53a85a3`, switching from
+`--checkpoint-every 1` to `--checkpoint-every 2` raised synthetic Llama
+70B NF4 throughput from 208 to 248 tokens/s. Peak allocated memory grew
+from 44.55 to 65.23 GiB, with 66.58 GiB reserved at the end of the
+second configuration. Allow room for that increase before reducing
+checkpoint coverage. This comparison used BF16, batch 1, sequence length
+2048 and `AURORA_HIP_QLORA_WIDE=1`, with two warmup and three timed
+steps per process in 1/2/2/1 order.
+
 Keep the default two warmup steps when comparing steady-state allocator
 counts. The first step creates optimizer state. The second step exercises
 the allocator with that state resident. With a single warmup step,
