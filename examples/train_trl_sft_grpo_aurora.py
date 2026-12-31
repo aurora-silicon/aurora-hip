@@ -1009,8 +1009,10 @@ def generate_grpo_completions(
     cur = prompt_ids.unsqueeze(1).expand(-1, group_size, -1).reshape(-1, prompt_ids.shape[1]).contiguous()
     keep = _logits_kwargs(model, 1)
     cache = {}
-    for step in range(completion_len):
-        with runtime.autocast_context(dtype_name):
+    # The policy is fixed during generation. Keep autocast's weight casts
+    # for the rollout, then release them before scoring and updates.
+    with runtime.autocast_context(dtype_name):
+        for step in range(completion_len):
             shared_prompt = rollout_cache and step == 0 and group_size > 1
             inputs = cur[:, -1:].contiguous() if cache else cur
             out = model(
@@ -1034,13 +1036,13 @@ def generate_grpo_completions(
             next_logits = out.logits[:, -1, :].to(torch.float32)
             if shared_prompt:
                 next_logits = next_logits.repeat_interleave(group_size, dim=0)
-        if temperature > 0.0:
-            u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
-            gumbel = -torch.log(-torch.log(u))
-            next_tok = (next_logits / temperature + gumbel).argmax(dim=-1, keepdim=True)
-        else:
-            next_tok = next_logits.argmax(dim=-1, keepdim=True)
-        cur = torch.cat([cur, next_tok], dim=1)
+            if temperature > 0.0:
+                u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
+                gumbel = -torch.log(-torch.log(u))
+                next_tok = (next_logits / temperature + gumbel).argmax(dim=-1, keepdim=True)
+            else:
+                next_tok = next_logits.argmax(dim=-1, keepdim=True)
+            cur = torch.cat([cur, next_tok], dim=1)
     return cur
 
 
@@ -1223,9 +1225,12 @@ def run_grpo_parity(
             old_logps_cpu = compute_per_token_logps(
                 cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
             )
-            old_logps_tgt = compute_per_token_logps(
-                target_model, full_tgt, args.prompt_len, runtime, args.dtype
-            )
+            # Keep an independent old-policy pass on the CPU oracle.
+            old_logps_tgt = None
+            if not args.rollout_cache:
+                old_logps_tgt = compute_per_token_logps(
+                    target_model, full_tgt, args.prompt_len, runtime, args.dtype
+                )
         ref_logps_cpu = compute_reference_logps(
             cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype
         )
@@ -1248,6 +1253,8 @@ def run_grpo_parity(
             logps_t = compute_per_token_logps(
                 target_model, full_tgt, args.prompt_len, runtime, args.dtype
             )
+            if old_logps_tgt is None:
+                old_logps_tgt = logps_t.detach()
             loss_t, kl_t = grpo_surrogate_loss(
                 logps_t, old_logps_tgt, ref_logps_tgt, adv_tgt, args.clip_eps, args.kl_beta
             )
@@ -1392,8 +1399,10 @@ def run_grpo_train(
         rewards = verifiable_grpo_reward(prompts, comp_ids, args.group_size, meta["vocab_size"])
         advantages = compute_grpo_advantages(rewards)
 
-        with torch.no_grad():
-            old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+        old_logps = None
+        if not args.rollout_cache:
+            with torch.no_grad():
+                old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
         ref_logps = compute_reference_logps(
             model, ref_model, full_ids, args.prompt_len, runtime, args.dtype
         )
@@ -1403,6 +1412,11 @@ def run_grpo_train(
         for epoch in range(args.grpo_epochs):
             optimizer.zero_grad(set_to_none=True)
             logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+            # Cached rollouts require dropout off. Before the first update
+            # these are also the old policy's scores. Freeze them once so
+            # later epochs still compare against the original policy.
+            if old_logps is None:
+                old_logps = logps.detach()
             loss, kl = grpo_surrogate_loss(
                 logps, old_logps, ref_logps, advantages, args.clip_eps, args.kl_beta
             )

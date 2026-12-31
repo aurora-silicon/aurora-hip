@@ -529,7 +529,8 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
   `trl.GRPOTrainer` RLVR loop):
   - Generates `G` completions per prompt on GPU via Gumbel-Max temperature
     sampling (mathematically identical to categorical sampling, zero CPU
-    fallbacks).
+    fallbacks). A single autocast scope lets PyTorch reuse converted
+    weights until the rollout ends, before scoring or updating the policy.
   - When the model exposes `logits_to_keep`, projects just the final position
     during sampling. Scoring keeps the completion and one preceding position
     so the last prompt token predicts the first completion token.
@@ -540,8 +541,12 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     own draws from the first token onward. Subsequent steps process one
     token per completion. Use this with dropout disabled and a model that
     returns a KV cache. Each rollout starts with a fresh cache. Policy and
-    reference scoring still use the full input. Different matrix sizes
-    can change BF16 rounding and the sampled completions.
+    reference scoring still use the full input. With dropout off, the
+    first training pass also supplies the old policy's log-probabilities.
+    These are detached before the first update and held fixed for all
+    inner epochs of that rollout, saving one forward pass. Without
+    `--rollout-cache`, the old policy is scored separately. Different
+    matrix sizes can change BF16 rounding and the sampled completions.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused

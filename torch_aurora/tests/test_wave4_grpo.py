@@ -177,3 +177,26 @@ def test_group_rollout_shares_prompt_but_samples_independently(grpo, completion)
     assert shapes == [(2, 3)] + [(8, 1)] * (completion - 1)
     assert torch.equal(got, expected)
     assert got[:4, 3].unique().numel() > 1
+
+
+def test_autocast_is_scoped_to_one_rollout(grpo, monkeypatch):
+    rt = grpo.DeviceRuntime("cpu")
+    model = FullHead()
+    ids = torch.tensor([[2, 7]])
+    scopes = []
+    autocast = rt.autocast_context
+
+    def track(dtype):
+        scopes.append(dtype)
+        return autocast(dtype)
+
+    monkeypatch.setattr(rt, "autocast_context", track)
+    # Changing the winning token between calls catches stale cached weights.
+    with torch.no_grad():
+        model.embed.weight.fill_(1)
+        for token in [3, 5]:
+            model.head.weight.zero_()
+            model.head.weight[token].fill_(1)
+            out = grpo.generate_grpo_completions(model, ids, 1, 4, 0.0, rt, "bf16")
+            assert torch.equal(out[:, 2:], torch.full((1, 4), token))
+    assert scopes == ["bf16", "bf16"]
