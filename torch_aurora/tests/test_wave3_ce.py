@@ -1,0 +1,181 @@
+"""Frozen LM-head chunked CE parity, replay and workspace checks."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+try:
+    import torch_aurora as au
+except ImportError:
+    au = None
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(au, "chunked_cross_entropy") or not au.is_available(),
+    reason="Requires torch_aurora with libaurora_train and an Aurora device",
+)
+
+DISABLE = "AURORA_HIP_DISABLE_CE_PRECOMPUTE"
+
+
+@pytest.fixture(autouse=True)
+def enable_fast_path(monkeypatch):
+    monkeypatch.delenv(DISABLE, raising=False)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("smooth,ignore", [(0.0, -100), (0.15, 0)])
+def test_frozen_parity_and_retained_graph(dtype, smooth, ignore):
+    rng = torch.Generator().manual_seed(144)
+    x = torch.randn(13, 19, generator=rng).to(dtype)
+    w = torch.randn(61, 13, generator=rng).to(dtype)
+    ids = torch.randint(1, 61, (38,), generator=rng)
+    ids[::6] = ignore
+    h = x.to("aurora").t().requires_grad_()
+    weight = w.to("aurora")
+    targets = ids.to("aurora")[::2]
+
+    # Match the projection rounding, then differentiate CE and the projection
+    # in FP32 to avoid reproducing low-precision gradient scaling in the oracle.
+    z = (x.t().float() @ w.float().t()).to(dtype).float().requires_grad_()
+    ref = F.cross_entropy(z, ids[::2], ignore_index=ignore, label_smoothing=smooth)
+    (dz,) = torch.autograd.grad(ref, z)
+    expected = dz @ w.float()
+    tol = {torch.float32: 2e-5, torch.float16: 1e-3, torch.bfloat16: 8e-3}[dtype]
+    before = au.cpu_fallback_count()
+    loss = au.chunked_cross_entropy(h, weight, targets, ignore, smooth, 6)
+    assert loss.dtype == torch.float32 and loss.ndim == 0
+    torch.testing.assert_close(loss.cpu(), ref, atol=tol, rtol=tol)
+    for scale in (0.0, -1.75, 0.375):
+        (dx,) = torch.autograd.grad(loss, h, torch.full_like(loss, scale), retain_graph=True)
+        assert dx.dtype == dtype
+        torch.testing.assert_close(dx.cpu().float(), expected * scale, atol=tol, rtol=tol)
+        assert dx.cpu()[ids[::2] == ignore].count_nonzero() == 0
+    assert weight.grad is None
+    assert au.cpu_fallback_count() == before
+
+
+def test_fp16_unscaled_overflow_and_tiny_upstream():
+    # The sum gradient is 90,000. It overflows half, while its mean fits.
+    # At 2^-26 even the upstream scalar itself would round to zero in half.
+    h = torch.zeros(5, 1, device="aurora", dtype=torch.float16, requires_grad=True)
+    w = torch.tensor([[-60000], [60000], [60000], [60000]], dtype=torch.float16).to("aurora")
+    ids = torch.tensor([0, -100, 0, 0, 0]).to("aurora")
+    loss = au.chunked_cross_entropy(h, w, ids, chunk_size=2)
+    for scale in (1.0, 2.0**-26):
+        (dx,) = torch.autograd.grad(loss, h, torch.full_like(loss, scale), retain_graph=True)
+        expected = torch.full((5, 1), 22500.0 * scale, dtype=torch.float16)
+        expected[1] = 0
+        torch.testing.assert_close(dx.cpu(), expected, atol=0, rtol=0)
+
+
+def test_fp16_tiny_softmax_tail():
+    # exp(-18) rounds to zero in half but its contribution to dX is visible.
+    h = torch.tensor([[1.0, 0.0]], dtype=torch.float16).to("aurora").requires_grad_()
+    w = torch.tensor([[0.0, 0.0], [-18.0, 60000.0]], dtype=torch.float16).to("aurora")
+    loss = au.chunked_cross_entropy(h, w, torch.tensor([0]).to("aurora"))
+    loss.backward()
+    expected = torch.exp(torch.tensor(-18.0)) * 60000.0
+    torch.testing.assert_close(h.grad.cpu()[0, 1].float(), expected, atol=0, rtol=0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_autocast_fp32_master_and_large_scale(dtype):
+    h = torch.zeros(2, 3, device="aurora", requires_grad=True)
+    w = torch.tensor([[0.0, 0.125, 0.25], [0.25, 0.0, -0.25]]).to("aurora")
+    ids = torch.tensor([0, 1]).to("aurora")
+    with torch.amp.autocast("aurora", dtype=dtype):
+        loss = au.chunked_cross_entropy(h, w, ids, chunk_size=1)
+    assert loss.dtype == torch.float32
+    loss.backward(torch.full_like(loss, 2.0**18))
+    row = torch.tensor([0.25, -0.125, -0.5]) * 2.0**16
+    torch.testing.assert_close(h.grad.cpu(), torch.stack([row, -row]))
+
+
+@pytest.mark.parametrize("rows", [0, 9])
+def test_no_valid_tokens(rows):
+    h = torch.ones(rows, 7, device="aurora", requires_grad=True)
+    w = torch.ones(17, 7, device="aurora")
+    ids = torch.full((rows,), -100, dtype=torch.long, device="aurora")
+    loss = au.chunked_cross_entropy(h, w, ids, label_smoothing=0.1, chunk_size=4)
+    assert torch.isnan(loss.cpu())
+    for scale in (1.0, float("nan")):
+        (dx,) = torch.autograd.grad(loss, h, torch.full_like(loss, scale), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), torch.zeros(rows, 7))
+
+
+@pytest.mark.parametrize("train_hidden", [False, True])
+def test_trainable_head(train_hidden):
+    rng = torch.Generator().manual_seed(498)
+    x = torch.randn(15, 7, generator=rng, requires_grad=train_hidden)
+    w = torch.randn(31, 7, generator=rng, requires_grad=True)
+    ids = torch.arange(15)
+    ids[1::4] = -100
+    ref = F.cross_entropy(x @ w.t(), ids, label_smoothing=0.05)
+    (ref * -0.75).backward()
+    h = x.detach().to("aurora").requires_grad_(train_hidden)
+    weight = w.detach().to("aurora").requires_grad_()
+    loss = au.chunked_cross_entropy(h, weight, ids.to("aurora"), -100, 0.05, 4)
+    (loss * -0.75).backward()
+    torch.testing.assert_close(loss.cpu(), ref)
+    torch.testing.assert_close(weight.grad.cpu(), w.grad)
+    if train_hidden:
+        torch.testing.assert_close(h.grad.cpu(), x.grad)
+    else:
+        assert h.grad is None
+
+
+def test_frozen_backward_has_no_logits_workspace(monkeypatch):
+    rows, width, vocab, chunk = 129, 32, 4096, 32
+    h = torch.randn(rows, width, device="aurora", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(vocab, width, device="aurora", dtype=h.dtype)
+    ids = torch.arange(rows, device="aurora")
+    chunk_bytes = chunk * vocab * h.element_size()
+
+    def run(disable):
+        monkeypatch.setenv(DISABLE, str(int(disable)))
+        loss = au.chunked_cross_entropy(h, weight, ids, chunk_size=chunk)
+        base = au.memory_allocated()
+        au.reset_peak_memory_stats()
+        (dx,) = torch.autograd.grad(loss, h)
+        return loss.detach().cpu(), dx.cpu(), au.max_memory_allocated() - base
+
+    count = torch.ops.aurora._ce_precompute_count
+    before = count()
+    fast, dx, peak = run(False)
+    assert count() == before + 1
+    control, control_dx, control_peak = run(True)
+    torch.testing.assert_close(fast, control)
+    torch.testing.assert_close(dx, control_dx, rtol=0.03, atol=0.001)
+    # Positive control catches an ineffective toggle or an unobserved allocator.
+    assert peak < chunk_bytes <= control_peak
+    with torch.no_grad():
+        monkeypatch.delenv(DISABLE)
+        assert not au.chunked_cross_entropy(h, weight, ids, chunk_size=chunk).requires_grad
+    assert count() == before + 1
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_frozen_graph_reloads_mask_and_scale(dtype):
+    h = torch.randn(17, 16, device="aurora", dtype=dtype, requires_grad=True)
+    w = torch.randn(64, 16, device="aurora", dtype=dtype)
+    ids = torch.arange(17, device="aurora")
+    grad = torch.ones((), device="aurora")
+
+    def step():
+        loss = au.chunked_cross_entropy(h, w, ids, label_smoothing=0.1, chunk_size=5)
+        return loss, torch.autograd.grad(loss, h, grad)[0]
+
+    step()
+    graph = au.Graph()
+    with au.graph(graph):
+        captured = step()
+    for ignored, scale in ((3, -2.0), (17, 1.0), (4, 0.375)):
+        labels = torch.arange(17)
+        labels[:ignored] = -100
+        ids.copy_(labels)
+        h.detach().copy_(torch.randn_like(h))
+        grad.fill_(scale)
+        graph.replay()
+        actual = [t.cpu() for t in captured]
+        for got, want in zip(actual, step()):
+            torch.testing.assert_close(got, want.cpu(), rtol=0, atol=0, equal_nan=True)

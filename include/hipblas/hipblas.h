@@ -298,6 +298,14 @@ hipblasStatus_t auroraGemmFusedEx(
     const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
     int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
     auroraGemmEpilogue_t epilogue, const float* bias);
+// Try C[m,n] = BF16(op(W) X) + op(adapter) mid with dense column-major
+// BF16 storage, X[k,n], mid[16,n] already scaled and a disjoint output.
+// Forward transposes W[k,m] and adapter[16,m]. Input gradient uses W[m,k]
+// and adapter[m,16] directly. On success with *launched=false, use GEMMs.
+hipError_t auroraTryLoraGemmBF16(bool forward, int m, int n, int k, const void* weight,
+                                 const void* x, const void* adapter, const void* mid,
+                                 void* output, hipStream_t stream, bool* launched);
+
 hipblasStatus_t hipblasGemmBatchedEx(
     hipblasHandle_t handle, hipblasOperation_t transA, hipblasOperation_t transB,
     int m, int n, int k, const void* alpha, const void* const a[], hipDataType aType, int lda,

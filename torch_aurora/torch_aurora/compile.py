@@ -106,7 +106,7 @@ def _native_boundaries():
     from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 
     def native(self, tx, *args, **kwargs):
-        x = args[0] if args else next(iter(kwargs.values()), None)
+        x = args[0] if args else kwargs.get("x", next(iter(kwargs.values()), None))
         if _aurora_trace(tx, x):
             raise torch._dynamo.exc.Unsupported("Native Aurora autograd kernel")
 
@@ -135,6 +135,12 @@ def _native_boundaries():
             handlers.setdefault(op, native)
             handlers.setdefault(op.default, native)
 
+    # LoRA is registered directly under aurora, without a pybind alias.
+    lora = getattr(torch.ops.aurora, "lora_linear", None)
+    if isinstance(lora, torch._ops.OpOverloadPacket):
+        handlers.setdefault(lora, native)
+        handlers.setdefault(lora.default, native)
+
     # Transformers suppresses the data-dependent packing check while tracing.
     # That forces a dense mask (and math SDPA) even on plain causal sequences.
     # Permit the same graph break and value check as eager. Never assume a
@@ -155,6 +161,58 @@ def _native_boundaries():
         trace_rules.get_torch_obj_rule_map().setdefault(tracing, PackingCheck)
 
 
+def _native_swiglu(gm):
+    """Keep an isolated SwiGLU or linear projection MLP on native autograd.
+
+    The native backward needs real storage. Match before AOT, and leave
+    larger graphs to its pointwise fusion. Low precision needs the eager
+    rounding boundary between SiLU and multiplication.
+    """
+    op = getattr(_C, "fused_swiglu", None)
+    if op is None:
+        return False
+    nodes = [n for n in gm.graph.nodes if n.op not in ("placeholder", "output")]
+    if any(n.op != "call_function" for n in nodes):
+        return False
+    core = [n for n in nodes if n.target != torch.nn.functional.linear]
+    if len(core) != 2:
+        return False
+    silu, mul = core
+    if (
+        silu.target != torch.nn.functional.silu
+        or len(silu.args) != 1
+        or silu.kwargs.get("inplace", False) is not False
+        or len(silu.users) != 1
+        or mul.target not in (operator.mul, torch.mul)
+        or len(mul.args) != 2
+        or mul.kwargs
+        or mul.args[0] is not silu
+        or not getattr(mul.meta.get("example_value"), "requires_grad", False)
+    ):
+        return False
+    gate, up = silu.args[0], mul.args[1]
+    if not isinstance(up, fx.Node) or up is silu:
+        return False
+    g, u = (n.meta.get("example_value") for n in (gate, up))
+    if any(
+        not isinstance(t, torch.Tensor)
+        or t.device.type != "aurora"
+        or t.dtype != torch.float32
+        or t.layout != torch.strided
+        or any(isinstance(d, torch.SymInt) for d in t.shape)
+        or not t.is_contiguous()
+        for t in (g, u)
+    ):
+        return False
+    if g.device != u.device or g.shape != u.shape:
+        return False
+    mul.target = op.default
+    mul.args = (gate, up)
+    gm.graph.erase_node(silu)
+    gm.recompile()
+    return True
+
+
 def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     from torch._dynamo.backends.common import aot_autograd
 
@@ -162,6 +220,8 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     config = sys.modules.get("torch._inductor.config")
     default = mode == "reduce-overhead" or getattr(getattr(config, "triton", None), "cudagraphs", False)
     capture = options.get("cudagraphs", options.get("triton.cudagraphs", default))
+    if options.get("native_swiglu", False) and not capture and _native_swiglu(gm):
+        return gm.forward
     # A separate low-rank projection can share its input with a native
     # sibling projection across a graph break. AOT would accumulate the base
     # and adapter gradients first, reordering BF16 adds across that boundary.

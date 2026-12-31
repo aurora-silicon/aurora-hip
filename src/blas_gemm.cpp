@@ -717,3 +717,54 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
 }
 
 } // namespace aurora
+
+// Keep this dispatch separate so ordinary GEMMs never carry adapter
+// descriptors, access hints or a branch in the inner loop.
+extern "C" hipError_t auroraTryLoraGemmBF16(bool forward, int m, int n, int k, const void* weight,
+                                            const void* x, const void* adapter, const void* mid,
+                                            void* output, hipStream_t stream, bool* launched) {
+    using namespace aurora;
+    if (!launched || m < 0 || n < 0 || k < 0) return hipErrorInvalidValue;
+    *launched = false;
+    if (!m || !n || m % 64 || n % 64 || k <= 64 || k % 16 ||
+        m / 64 > 65535 || n / 64 > 65535)
+        return hipSuccess;
+    // Don't replace the parallel K reduction or change its summation order.
+    // trySplitK can only select grids smaller than 256 output tiles.
+    const dim3 grid(m / 64, n / 64);
+    if (k >= 1024 && grid.x * grid.y < 256) return hipSuccess;
+    const char* disabled = std::getenv("AURORA_HIP_DISABLE_COOPMAT");
+    if (disabled && std::strcmp(disabled, "0") != 0) return hipSuccess;
+    hipDeviceProp_t props{};
+    if (auto err = hipGetDeviceProperties(&props, 0)) return err;
+    constexpr unsigned required = CoopMatBF16_16x16x16_F32 | CoopMat2;
+    if ((props.coopMatMask & required) != required || props.warpSize != 32 ||
+        props.maxThreadsPerBlock < 64 || props.sharedMemPerBlock < 8192)
+        return hipSuccess;
+
+    const AuroraAccessHint hints[] = {
+        {weight, size_t(m) * k * 2, 0}, {x, size_t(k) * n * 2, 0},
+        {output, size_t(m) * n * 2, 1}, {adapter, size_t(m) * 16 * 2, 0},
+        {mid, size_t(n) * 16 * 2, 0},
+    };
+    for (const auto& h : hints) {
+        // Reserve space for the descriptor alignment prefix. Leave large
+        // spans to hipBLAS's descriptor tiling and misaligned views to tails.
+        if (h.bytes + 4096 > props.memPitch) return hipSuccess;
+        void* base = nullptr;
+        size_t size = 0;
+        if (auto err = hipMemGetAddressRange(&base, &size, const_cast<void*>(h.ptr))) return err;
+        const size_t offset = uintptr_t(h.ptr) - uintptr_t(base);
+        if (h.bytes > size || offset > size - h.bytes) return hipErrorInvalidValue;
+        if (offset % 16) return hipSuccess;
+    }
+
+    const auto& shader = forward ? gemm_spv::bfb_lora16_fwd : gemm_spv::bfb_lora16_dx;
+    ScopedLaunchAccessHints scope(hints, 5);
+    const auto err = launch(grid, dim3(64), 0, stream, shader.words, shader.bytes,
+                            {weight, x, output, adapter, mid},
+                            {unsigned(k), unsigned(forward ? k : m), unsigned(k), unsigned(m),
+                             grid.x, grid.y}, 8192, false, /*subviews=*/true, /*halfMask=*/0x1f);
+    *launched = err == hipSuccess;
+    return err;
+}

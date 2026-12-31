@@ -227,11 +227,20 @@ layout(binding=2) buffer C4 { uvec2 c4[]; };
 #else
 layout(binding=2) buffer C { float16_t c[]; };
 #endif
+#if LORA16
+layout(binding=3) readonly buffer Adapter { INPUT adapter[]; };
+layout(binding=4) readonly buffer Mid { INPUT mid[]; };
+#endif
 layout(push_constant) uniform Params {
     uint k;
     uint lda;
     uint ldb;
     uint ldc;
+#if LORA16
+    uint tilesM, tilesN;
+    // The runtime appends BF16 subview offsets in binding order.
+    uint baseA, baseB, baseC, baseAdapter, baseMid;
+#else
     uint baseA;
     uint baseB;
     uint baseC;
@@ -251,7 +260,12 @@ layout(push_constant) uniform Params {
 #if SPLITK
     uint m, n, splitK;
 #endif
+#endif
 };
+#if LORA16
+const uint strideA = 0u, strideB = 0u, strideC = 0u;
+const float alpha = 1.0, beta = 0.0;
+#endif
 #if EDGE
 // One subgroup owns the whole tile. Only the last K fragment and
 // partially covered output fragments need shared storage.
@@ -463,10 +477,39 @@ void main() {
 
 #if C_BF16
     uint base = sg * uint(RM * 256);
+#if LORA16
+    // The adapter has the same orientation as the base weight. Load
+    // after the large-K loop so its prefetch fragments are dead.
+    MA up[RM];
+    for (int i = 0; i < RM; ++i) {
+#if TA
+        coopMatLoad(up[i], adapter, baseAdapter + (row + i * 16u) * 16u,
+                    16u, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(up[i], adapter, baseAdapter + row + i * 16u,
+                    ldc, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    }
+#endif
     for (int j = 0; j < RN; ++j) {
-        for (int i = 0; i < RM; ++i)
+#if LORA16
+        MB down;
+        coopMatLoad(down, mid, baseMid + (col + j * 16u) * 16u,
+                    16u, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        for (int i = 0; i < RM; ++i) {
+#if LORA16
+            // Reproduce the two GEMMs: round the base to BF16, then add
+            // the independently accumulated FP32 rank-16 product.
+            MC delta = coopMatMulAdd(up[i], down, MC(0.0));
+            MC value = acc[j * RM + i];
+            for (int l = 0; l < value.length(); ++l)
+                value[l] = uintBitsToFloat(f32_to_bf16_bits(value[l]) << 16u);
+            acc[j * RM + i] = delta + value;
+#endif
             coopMatStore(acc[j * RM + i], Cs, base + uint(i * 16), RM * 16,
                          gl_CooperativeMatrixLayoutColumnMajor);
+        }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         uint s0 = col + uint(j * 16);
@@ -2771,6 +2814,13 @@ def main() -> None:
                                       dict(SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, TA=ta, TB=tb, C_F32=1, PREFETCH=pref, SPLITK=1)))
                 specs.append((f"{ctag}_coop_sm_{mt}", H_COOP_SM, 'vulkan1.2',
                               dict(SG_M=2, SG_N=2, RM=1, RN=2, BK=32, PAD=8, TA=ta, TB=tb, C_F32=c_f32)))
+
+    # Keep the base 64x64 prefetch tile. Only the BF16 LoRA shaders
+    # carry extra bindings and a rank-16 epilogue.
+    for ta, direction in ((1, 'fwd'), (0, 'dx')):
+        specs.append((f"bfb_lora16_{direction}", H_COOP_DIR, 'vulkan1.2',
+                      dict(BF=1, C_F32=0, C_BF16=1, SG_M=1, SG_N=2, RM=4, RN=2,
+                           TA=ta, TB=0, PREFETCH=1, LORA16=1)))
 
     # Dedicated TN (TA=1, TB=0) direct NAX tiles for SG32/CoopMat2 (Apple M5):
     # - 2x2_4sg_k4 (64x64, 4 subgroups) accelerates tiny-K LoRA up-projections (k <= 64);
