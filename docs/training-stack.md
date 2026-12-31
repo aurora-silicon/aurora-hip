@@ -500,6 +500,13 @@ python3 examples/train_trl_sft_grpo_aurora.py \
 
 ### Advanced Training Stack Features (QLoRA, MoE, Varlen FlashAttention-2)
 
+In `examples/train_70b_qlora_aurora.py`, use `--grad-checkpoint` to
+recompute all decoder layers during backward. With Transformers that
+support `every_n_layers`, `--checkpoint-every 2` recomputes layers
+0, 2, 4 and so on. This trades more memory for less recomputation.
+Omit both flags to save every layer's activations.
+
+
 Beyond standard dense pretraining, LoRA SFT, and GRPO, the Aurora HIP training
 stack is structured around three additional large-model post-training primitives:
 

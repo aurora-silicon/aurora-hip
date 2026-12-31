@@ -297,8 +297,19 @@ def _build_hf_config(preset: QloraPreset, arch: str, seq_len: int, attn_impl: st
     raise ValueError(f"Unsupported --arch: {arch}")
 
 
-def _enable_grad_checkpointing(model: nn.Module) -> None:
-    if hasattr(model, "activation_checkpointing_enable"):
+def _enable_grad_checkpointing(model: nn.Module, every: int = 1) -> None:
+    if every > 1:
+        # Older Transformers may silently ignore a checkpoint interval.
+        # Verify the requested schedule before allocating training state.
+        enable = getattr(model, "activation_checkpointing_enable", None)
+        if not callable(enable):
+            raise ValueError("--checkpoint-every requires Transformers with every_n_layers support")
+        from transformers.modeling_layers import GradientCheckpointingLayer
+        enable(activation_checkpointing_kwargs={"use_reentrant": False}, every_n_layers=every)
+        layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+        if not layers or any(m.gradient_checkpointing != (i % every == 0) for i, m in enumerate(layers)):
+            raise ValueError("The model did not apply the requested activation checkpoint schedule")
+    elif hasattr(model, "activation_checkpointing_enable"):
         try:
             model.activation_checkpointing_enable(
                 activation_checkpointing_kwargs={"use_reentrant": False}
@@ -456,7 +467,7 @@ def build_qlora_model(
     )
 
     if args.grad_checkpoint:
-        _enable_grad_checkpointing(model)
+        _enable_grad_checkpointing(model, args.checkpoint_every or 1)
 
     patch_summary: dict[str, Any] | None = None
     if args.patch_hf and runtime.device_name == "aurora":
@@ -510,7 +521,7 @@ def load_qlora_checkpoint(
     model.config.use_cache = False
 
     if args.grad_checkpoint:
-        _enable_grad_checkpointing(model)
+        _enable_grad_checkpointing(model, args.checkpoint_every or 1)
 
     runtime.synchronize()
     init_time_s = time.perf_counter() - t0
@@ -1724,6 +1735,7 @@ def run_benchmark(
         f"  Shape               : B={args.batch_size}, grad_accum={args.grad_accum}, "
         f"S={meta['seq_len']} ({stats.tokens_per_step:,} tok/step), "
         f"grad_checkpoint={'ON' if args.grad_checkpoint else 'OFF'}"
+        + (f", every={args.checkpoint_every}" if args.checkpoint_every else "")
     )
     print(f"  Loss (start -> end) : {losses[0]:.4f} -> {losses[-1]:.4f}")
     print(
@@ -1756,6 +1768,7 @@ def run_benchmark(
         "grad_accum": args.grad_accum,
         "seq_len": meta["seq_len"],
         "grad_checkpoint": args.grad_checkpoint,
+        "checkpoint_every": (args.checkpoint_every or 1) if args.grad_checkpoint else None,
         "warmup": args.warmup,
         "steps": args.steps,
         "meta": meta,
@@ -1863,6 +1876,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable HF gradient checkpointing (use_reentrant=False).",
     )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        help="Checkpoint every Nth layer starting at layer 0. Implies --grad-checkpoint.",
+    )
     parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate (default: 2e-4).")
     parser.add_argument("--weight-decay", type=float, default=0.01, help="Weight decay (default: 0.01).")
     parser.add_argument(
@@ -1926,6 +1944,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.checkpoint_every is not None:
+        if args.checkpoint_every < 1:
+            raise ValueError("--checkpoint-every must be positive")
+        args.grad_checkpoint = True
     if args.steps <= 0:
         raise ValueError("--steps must be >= 1")
     if args.warmup < 0:
