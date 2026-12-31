@@ -684,20 +684,23 @@ def run_qlora_step(
     grad_accum = len(batches)
     total_loss = 0.0
 
-    for input_ids in batches:
+    for index, input_ids in enumerate(batches, start=1):
         with runtime.autocast_context(dtype_name):
             out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
             loss = out.loss
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
+        if index == grad_accum:
+            # Submit the update before the final scalar read. Earlier reads
+            # still release each microbatch before starting the next.
+            if max_grad_norm > 0.0:
+                trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+                if trainable:
+                    torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+
+            optimizer.step()
         total_loss += float(loss.detach().cpu().item()) / grad_accum
 
-    if max_grad_norm > 0.0:
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        if trainable:
-            torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-
-    optimizer.step()
     return total_loss
 
 
