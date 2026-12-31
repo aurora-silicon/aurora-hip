@@ -456,6 +456,15 @@ and the valid-token count. This saves one vocabulary projection per
 chunk and changes the order of rounding. FP16 stores the unscaled input
 gradient in FP32. Set `AURORA_HIP_DISABLE_CE_PRECOMPUTE=1` to recompute.
 
+For large BF16 linear projections on M5, hipBLAS visits output features
+in order and skips register prefetch. This applies to aligned full tiles
+of `X @ W.T` with at least 1,024 rows in X, both weight dimensions at
+least 8,192, and at least 384 MiB of BF16 weights. It preserves the
+accumulation order and needs no additional workspace. Set
+`AURORA_HIP_GEMM_TN_OPT=0` to compare against the swizzled tile. This
+switch also disables the small-rank TN optimizations. For 70B QLoRA the
+wide workspace option below lets the full MLP weights reach this path.
+
 These experimental options are off by default. Compare each against the
 same inputs and check memory and training parity before enabling it.
 

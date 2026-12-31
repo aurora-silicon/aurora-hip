@@ -406,6 +406,12 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     const auto* sk = bf ? bf_coop_dir_4x2_2sg_splitk : hf_coop_dir_4x2_2sg_splitk;
                     if (trySplitK(sk[mode], 64, 64, 16, dim3(64), 0, launched, err)) return err;
                     if (alignedC) {
+                        // For large BF16 weights and long token batches the eight-tile
+                        // swizzle and register prefetch lose to a linear grid. Keep
+                        // smaller projections (including attention) on the original tile.
+                        if (tnOpt && bfb && n >= 1024 && std::min(m, k) >= 8192 &&
+                            uint64_t(m) * k >= (192ull << 20))
+                            return launchTile(bfb_coop_dir_4x2_2sg_linear_tn, 64, 64, dim3(64), 8192);
                         const auto* dir = bfb ? bfb_coop_dir_4x2_2sg : bf ? bf_coop_dir_4x2_2sg :
                                           isHalfOut ? h_coop_dir_4x2_2sg : hf_coop_dir_4x2_2sg;
                         return launchTile(dir[mode], 64, 64, dim3(64), bfb ? 8192 : 0);
