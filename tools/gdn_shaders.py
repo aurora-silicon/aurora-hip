@@ -252,8 +252,8 @@ void main() {
         uint q_base = qOff + (t * numKHeads + hk) * dk;
         uint k_base = kOff + (t * numKHeads + hk) * dk;
 
-        float sq = 0.0;
-        float sk = 0.0;
+        precise float sq = 0.0;
+        precise float sk = 0.0;
         for (uint i = tid; i < dk; i += 64u) {
             float qv = READ(q[q_base + i]);
             float kv = READ(k[k_base + i]);
@@ -262,13 +262,13 @@ void main() {
                 s_k[i] = kv;
             }
             if (l2NormQk != 0u) {
-                sq += qv * qv;
-                sk += kv * kv;
+                sq = fma(qv, qv, sq);
+                sk = fma(kv, kv, sk);
             }
         }
 
-        float inv_q = scale;
-        float inv_k = 1.0;
+        precise float inv_q = scale;
+        precise float inv_k = 1.0;
         if (l2NormQk != 0u) {
             s_rq[tid] = sq;
             s_rk[tid] = sk;
@@ -294,59 +294,62 @@ void main() {
 
 #if PREFILL
             if (cache_state) {
-                float kv_pred = 0.0;
+                precise float kv_pred = 0.0;
                 for (uint i = 0u; i < 64u; ++i) {
                     if (i < dk) {
-                        float sv = reg_s[i] * dec;
+                        precise float ki = s_k[i] * inv_k;
+                        precise float sv = reg_s[i] * dec;
                         reg_s[i] = sv;
-                        kv_pred += sv * (s_k[i] * inv_k);
+                        kv_pred = fma(sv, ki, kv_pred);
                     }
                 }
-                float delta = bet * (vv - kv_pred);
-                float acc_out = 0.0;
+                precise float delta = bet * (vv - kv_pred);
+                precise float acc_out = 0.0;
                 for (uint i = 0u; i < 64u; ++i) {
                     if (i < dk) {
-                        float sv = reg_s[i] + (s_k[i] * inv_k) * delta;
+                        precise float ki = s_k[i] * inv_k;
+                        precise float qi = s_q[i] * inv_q;
+                        precise float sv = fma(ki, delta, reg_s[i]);
                         reg_s[i] = sv;
-                        acc_out += sv * (s_q[i] * inv_q);
+                        acc_out = fma(sv, qi, acc_out);
                     }
                 }
                 out_buf[outOff + vo_idx] = WRITE(acc_out);
             } else {
-                float kv_pred = 0.0;
+                precise float kv_pred = 0.0;
                 for (uint i = 0u; i < dk; ++i) {
-                    float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
-                    float sv = state[s_base + i * dv] * dec;
+                    precise float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
+                    precise float sv = state[s_base + i * dv] * dec;
                     state[s_base + i * dv] = sv;
-                    kv_pred += sv * ki;
+                    kv_pred = fma(sv, ki, kv_pred);
                 }
-                float delta = bet * (vv - kv_pred);
-                float acc_out = 0.0;
+                precise float delta = bet * (vv - kv_pred);
+                precise float acc_out = 0.0;
                 for (uint i = 0u; i < dk; ++i) {
-                    float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
-                    float qi = (use_sh ? s_q[i] : READ(q[q_base + i])) * inv_q;
-                    float sv = state[s_base + i * dv] + ki * delta;
+                    precise float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
+                    precise float qi = (use_sh ? s_q[i] : READ(q[q_base + i])) * inv_q;
+                    precise float sv = fma(ki, delta, state[s_base + i * dv]);
                     state[s_base + i * dv] = sv;
-                    acc_out += sv * qi;
+                    acc_out = fma(sv, qi, acc_out);
                 }
                 out_buf[outOff + vo_idx] = WRITE(acc_out);
             }
 #else
-            float kv_pred = 0.0;
+            precise float kv_pred = 0.0;
             for (uint i = 0u; i < dk; ++i) {
-                float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
-                float sv = state[s_base + i * dv] * dec;
+                precise float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
+                precise float sv = state[s_base + i * dv] * dec;
                 state[s_base + i * dv] = sv;
-                kv_pred += sv * ki;
+                kv_pred = fma(sv, ki, kv_pred);
             }
-            float delta = bet * (vv - kv_pred);
-            float acc_out = 0.0;
+            precise float delta = bet * (vv - kv_pred);
+            precise float acc_out = 0.0;
             for (uint i = 0u; i < dk; ++i) {
-                float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
-                float qi = (use_sh ? s_q[i] : READ(q[q_base + i])) * inv_q;
-                float sv = state[s_base + i * dv] + ki * delta;
+                precise float ki = (use_sh ? s_k[i] : READ(k[k_base + i])) * inv_k;
+                precise float qi = (use_sh ? s_q[i] : READ(q[q_base + i])) * inv_q;
+                precise float sv = fma(ki, delta, state[s_base + i * dv]);
                 state[s_base + i * dv] = sv;
-                acc_out += sv * qi;
+                acc_out = fma(sv, qi, acc_out);
             }
             out_buf[outOff + vo_idx] = WRITE(acc_out);
 #endif

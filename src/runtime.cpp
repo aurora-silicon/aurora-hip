@@ -7517,14 +7517,17 @@ hipError_t registerExternalBuffer(ExternalRuntimeView& view, const ExternalBuffe
     if (!outDevPtr || !info.buffer || !info.memory || !info.size)
         return hipErrorInvalidValue;
     uintptr_t key = 0;
-    if (view.hasBda && info.deviceAddress) {
+    // Prefer the native BDA GPU address so BDA kernels can dereference the
+    // returned pointer directly. If the same underlying GEM BO is already
+    // registered (e.g. re-importing a self-exported DMA-BUF or creating a
+    // second read-only alias on drivers that deduplicate imported BO VAs),
+    // fall back to a non-overlapping host mapping or synthetic handle key so
+    // each imported handle keeps its own readOnly flag and lifetime.
+    if (view.hasBda && info.deviceAddress &&
+        !r.overlaps(static_cast<uintptr_t>(info.deviceAddress), info.size)) {
         key = static_cast<uintptr_t>(info.deviceAddress);
-        if (r.overlaps(key, info.size))
-            return hipErrorOutOfMemory;
-    } else if (info.data) {
+    } else if (info.data && !r.overlaps(reinterpret_cast<uintptr_t>(info.data), info.size)) {
         key = reinterpret_cast<uintptr_t>(info.data);
-        if (r.overlaps(key, info.size))
-            return hipErrorOutOfMemory;
     } else {
         if (info.size > UINT64_MAX - 0xFFFFull)
             return hipErrorOutOfMemory;

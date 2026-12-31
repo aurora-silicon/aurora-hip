@@ -665,15 +665,19 @@ void testLiveAneHardware(hipblasHandle_t blas, hipStream_t stream) {
     auroraAneLinearDestroy(lin);
 
     // Fused SwiGLU / GeGLU / GELU-ERF MLP subgraphs.
-    const auto gHost = randomVec<float>(ff * k, 2020u, 0.25f);
-    const auto uHost = randomVec<float>(ff * k, 3030u, 0.25f);
-    const auto downHost = randomVec<float>(k * ff, 4040u, 0.25f);
+    // Use realistic transformer pre-activation scale (rms(g) ~ 0.94, max ~ 3.4)
+    // so activations span the ANE's 33-knot piecewise-linear SiLU/GELU LUT
+    // instead of sitting entirely inside the single [-0.5, +0.5] knot interval.
+    const auto gHost = randomVec<float>(ff * k, 2020u, 0.35f);
+    const auto uHost = randomVec<float>(ff * k, 3030u, 0.35f);
+    const auto downHost = randomVec<float>(k * ff, 4040u, 0.35f);
     DeviceBuf<float> dX64(chunkM * k);
     DeviceBuf<float> dY64(chunkM * k);
-    std::vector<float> x64(xHost.begin(), xHost.begin() + chunkM * k);
+    const auto x64 = randomVec<float>(chunkM * k, 1337u, 1.0f);
     dX64.put(x64);
 
     auto testSubgraph = [&](int mode) {
+        const char* names[3] = {"SwiGLU", "GeGLU", "GELU-ERF"};
         auroraAneSubgraph_t sub = nullptr;
         if (mode == 0) {
             OK(auroraAneSubgraphCreateSwiglu(chunkM, k, ff, gHost.data(), uHost.data(),
@@ -717,7 +721,9 @@ void testLiveAneHardware(hipblasHandle_t blas, hipStream_t stream) {
                 ref[r * k + c] = acc;
             }
         }
-        REQUIRE(relL2(std::vector<double>(got.begin(), got.end()), ref) < 0.03);
+        const double err = relL2(std::vector<double>(got.begin(), got.end()), ref);
+        std::printf("  [live ANE] %s relL2=%.4e\n", names[mode], err);
+        REQUIRE(err < 0.03);
         auroraAneSubgraphDestroy(sub);
     };
 
