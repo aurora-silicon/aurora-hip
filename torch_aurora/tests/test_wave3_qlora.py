@@ -88,3 +88,35 @@ def test_wide_adapter_updates_matrix_without_copy_slices(monkeypatch, shape):
     for actual, expected in zip((y, *grads), (base, *ref_grads), strict=True):
         assert torch.equal(actual.detach().cpu(), expected.detach().cpu())
     assert backward_calls < ref_calls
+
+
+def test_qlora_wide_down_projection(monkeypatch):
+    from torch_aurora.qlora import QloraLinear
+
+    # With 3072 output rows the SDK balances the work across two strips.
+    # Halving the token count instead preserves the original single GEMM
+    # for each half of the reference output and input gradient.
+    monkeypatch.setenv("AURORA_HIP_QLORA_WIDE", "1")
+    torch.manual_seed(191)
+    n, k, m = 2048, 24576, 3072
+    w = QloraLinear.from_empty(k, m, seed=51)
+    x = torch.randn(n, k, dtype=torch.bfloat16).to("aurora").requires_grad_()
+    dy = torch.randn(n, m, dtype=x.dtype).to("aurora")
+
+    def project(a):
+        return au.qlora_linear(
+            a, w.weight_packed, w.weight_scales, None, m, k, w.block_size, w.qlora_format
+        )
+
+    before = au.cpu_fallback_count()
+    au.reset_peak_memory_stats()
+    start = au.memory_allocated()
+    y = project(x)
+    peak = au.max_memory_allocated() - start
+    assert (96 << 20) <= peak < (144 << 20)
+    (dx,) = torch.autograd.grad(y, x, dy)
+    ref = torch.cat([project(part) for part in x.chunk(2)])
+    (ref_dx,) = torch.autograd.grad(ref, x, dy)
+    assert au.cpu_fallback_count() == before
+    assert torch.equal(y.detach().cpu().view(torch.uint8), ref.detach().cpu().view(torch.uint8))
+    assert torch.equal(dx.cpu().view(torch.uint8), ref_dx.cpu().view(torch.uint8))

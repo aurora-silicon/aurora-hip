@@ -472,7 +472,13 @@ same inputs and check memory and training parity before enabling it.
 |---|---|
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
-| `AURORA_HIP_QLORA_WIDE=1` | Allow a full dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+| `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+
+In wide mode, forward uses at most 2,048 weight rows per strip for
+inputs with 24,576–32,768 features, 3,072–8,192 outputs, and at least
+2,048 tokens. Input width and token count must be multiples of 64, and
+output width a multiple of 1,024. This bounds the forward workspace
+at 128 MiB. Other layers and backward can still set the training peak.
 
 For `torch.compile(fn, backend="aurora", options={"native_lora": True,
 "native_swiglu": True})`, the compiler recognizes isolated static
