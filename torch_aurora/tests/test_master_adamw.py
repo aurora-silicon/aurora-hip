@@ -47,3 +47,39 @@ def test_master_update(monkeypatch, clip):
     with pytest.raises(ValueError, match="gradient"):
         opt.step(clip)
     assert opt.steps == 4
+
+
+def test_graph_replaces_gradients_after_weight_and_batch_changes(monkeypatch):
+    pytest.importorskip("transformers")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples"))
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_LOGITS", "1")
+    import train_hf_peft_aurora as hf
+
+    rt = hf.DeviceRuntime("aurora")
+    model, meta = hf.build_hf_model(
+        "qwen3", "tiny", None, "pretrain", "bf16", "sdpa", 16, 32., 0., False, 42, 128,
+    )
+    model.to(rt.device).train()
+    au.patch_hf(model)
+    params = list(model.parameters())
+    opt = hf._MasterAdamW(params, .0003, .01)
+    xs = [hf.make_synthetic_input_ids(2, 128, meta["vocab_size"], i, rt.device) for i in range(4)]
+    hf.run_hf_step(model, opt, rt, xs[:1], "bf16", 1., dense_causal=True)
+    rt.synchronize()
+    captured = hf._CapturedBackward(model, opt, xs[0])
+    buffers = [p.grad for p in params]
+    for x in xs[1:]:
+        # Compare both paths at identical weights. Poison the graph's
+        # previous results to catch an additive update or a stale buffer.
+        for g in buffers:
+            g.fill_(float("nan"))
+        loss = captured.replay(x).cpu()
+        opt.zero_grad(set_to_none=True)
+        ref = model(input_ids=x, labels=x, use_cache=False).loss
+        ref.backward()
+        torch.testing.assert_close(loss, ref.detach().cpu(), rtol=1e-5, atol=1e-5)
+        for p, g in zip(params, buffers):
+            torch.testing.assert_close(g.cpu(), p.grad.cpu(), rtol=.01, atol=1e-5)
+            p.grad = g
+        opt.step(1.)
+    assert opt.steps == 4

@@ -547,6 +547,36 @@ class _MasterAdamW:
         self.steps += 1
 
 
+class _CapturedBackward:
+    """Replay a dense Qwen3 forward and backward into persistent gradients.
+
+    Clear gradients only at capture. With no gradient to accumulate into,
+    autograd records writes that replace the entire gradient on each replay.
+    Eager AdamW updates the same parameter storage between replays.
+    """
+
+    def __init__(self, model, optimizer: _MasterAdamW, sample: torch.Tensor):
+        import torch_aurora
+
+        self.input_ids = sample.clone()
+        self.graph = torch_aurora.Graph()
+        optimizer.zero_grad(set_to_none=True)
+        with torch_aurora.graph(self.graph):
+            loss = model(
+                input_ids=self.input_ids,
+                labels=self.input_ids,
+                use_cache=False,
+                attention_mask={"full_attention": None},
+            ).loss
+            loss.backward()
+            self.loss = loss.detach()
+
+    def replay(self, input_ids):
+        self.input_ids.copy_(input_ids)
+        self.graph.replay()
+        return self.loss
+
+
 def run_hf_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer | _MasterAdamW,
@@ -872,13 +902,22 @@ def run_benchmark(
         for step in range(count)
     ]
 
+    captured = None
+
     def train_step(index):
+        if captured is not None:
+            loss = captured.replay(batches[index % count][0])
+            optimizer.step(args.max_grad_norm)
+            return float(loss.cpu())
         return run_hf_step(
             model, optimizer, runtime, batches[index % count], args.dtype,
             args.max_grad_norm, args.dense_causal,
         )
 
     for index in range(args.warmup):
+        if index == 1 and args.graph:
+            runtime.synchronize()
+            captured = _CapturedBackward(model, optimizer, batches[0][0])
         train_step(index)
     runtime.synchronize()
 
@@ -989,6 +1028,7 @@ def run_benchmark(
         "seq_len": meta["seq_len"],
         "grad_checkpoint": args.grad_checkpoint,
         "master_adamw": args.master_adamw,
+        "graph": args.graph,
         "fresh_batches": args.fresh_batches,
         "dense_causal": args.dense_causal,
         "warmup": args.warmup,
@@ -1113,6 +1153,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path (or '-' for stdout) to write structured JSON results.",
     )
+    parser.add_argument("--graph", action="store_true",
+                        help="Capture synthetic dense Qwen3 forward/backward after one eager warmup.")
     parser.add_argument("--master-adamw", action="store_true",
                         help="Use BF16 parameters and gradients with FP32 master weights and AdamW moments.")
     parser.add_argument("--fresh-batches", action="store_true",
@@ -1128,6 +1170,12 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--patch-hf requires --device aurora")
     if args.check_parity and (args.master_adamw or args.fresh_batches or args.dense_causal):
         raise ValueError("Benchmark-only options cannot be combined with --check-parity")
+    if args.graph and (
+        not args.master_adamw or not args.dense_causal or not args.patch_hf
+        or args.grad_checkpoint or args.warmup < 2
+    ):
+        raise ValueError("--graph needs --master-adamw --dense-causal --patch-hf, at least two "
+                         "warmups and checkpointing off")
     if args.master_adamw and (
         args.device != "aurora" or args.mode != "pretrain" or args.dtype != "bf16"
         or args.grad_accum != 1 or args.model is not None

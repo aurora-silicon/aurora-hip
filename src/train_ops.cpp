@@ -7,6 +7,7 @@
 #include <aurora/train.h>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <hip/hip_bfloat16.h>
 
 using namespace aurora::train;
@@ -116,6 +117,11 @@ E reduceRmsWeight(Kernel k, D d, const void* dy, const void* x, const float* inv
     hints.read(x, bytesOf(rows * n, k == ResidualRmsWeight ? sizeof(float) : width(d)));
     hints.read(inv, bytesOf(rows, sizeof(float)));
     hints.write(dw, bytesOf(n, sizeof(float)));
+    if (k == RmsWeight && d == HIP_R_16BF && n == 64 && rows >= 4096) {
+        const char* flag = std::getenv("AURORA_HIP_HEAD_WIDE");
+        if (flag && std::strcmp(flag, "1") == 0)
+            return launchHinted(hints, RmsWeight64, d, n, s, dy, x, inv, dw, rows, n);
+    }
     return launchHinted(hints, k, d, n / 8, s, dy, x, inv, dw, rows, n);
 }
 

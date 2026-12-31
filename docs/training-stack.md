@@ -353,6 +353,18 @@ before timing. On synthetic Qwen3 with Transformers 5.27.1 and SDPA,
 and skips automatic segment detection. Causal masking remains active inside
 SDPA. All three flags are benchmark-only and off by default.
 
+For the synthetic BF16 Qwen3 benchmark, combine `--graph` with
+`--master-adamw --dense-causal --patch-hf`, at least two warmup steps
+and no checkpointing. After one eager update the example captures the
+forward and backward passes. Each replay copies the current input into a
+fixed buffer, including when using `--fresh-batches`. Clipping and AdamW
+still run eagerly. The timer includes the input copy and optimizer update.
+
+On long BF16 RMSNorm inputs with 64 features and at least 4096 rows,
+`AURORA_HIP_HEAD_WIDE=1` assigns a full workgroup to each weight gradient
+on the existing column reduction path. It changes the FP32 accumulation
+order. Leave the variable unset for the original reduction.
+
 For reproducibility checks, compare two runs of the same model on fixed
 tokens before comparing training paths. A one-bit difference in the FP32
 clipping scale can change later BF16 updates. Aurora limits each FP32

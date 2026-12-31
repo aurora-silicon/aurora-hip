@@ -1294,6 +1294,22 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
     }
 }
 
+// At 64 features the ordinary column reduction launches only eight
+// blocks. Give each feature a full block for long Qwen3 head matrices.
+__global__ void rmsWeight64(const BF* dy, const BF* x, const float* rstd,
+                            float* dw, I rows, I cols) {
+    __shared__ float partial[8];
+    I col = blockIdx.x;
+    float acc = 0.f;
+    for (I r = threadIdx.x; r < rows; r += block) {
+        I i = r * cols + col;
+        acc += float(dy[i]) * (float(x[i]) * rstd[r]);
+    }
+    float total = fold(acc, partial);
+    if (!threadIdx.x)
+        dw[col] = total;
+}
+
 // Reduce eight adjacent feature columns per workgroup. The ordinary
 // backward kernel accumulates dWeight with one global atomic per block
 // per column. For many token rows the blocks contend on the same small
@@ -2259,6 +2275,8 @@ template <class T> static const void* floatKernel(Kernel k) {
 const void* kernel(Kernel k, int d) {
     if (k == ResidualRmsWeight)
         return (const void*)rmsWeight<BF, float>;
+    if (k == RmsWeight64)
+        return (const void*)rmsWeight64;
     if (k == RmsWeight)
         return d == HIP_R_32F ? (const void*)rmsWeight<float, float>
                               : (const void*)rmsWeight<BF, BF>;
