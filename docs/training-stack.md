@@ -404,6 +404,14 @@ as 151,936 on Qwen3-7B save even more VRAM and bandwidth).
 
 ### Training kernel choices
 
+For 128-element BF16 heads with an affine weight, RMSNorm processes
+each aligned row with 32 lanes in forward and 16 lanes in backward when
+the weight is frozen. This covers Qwen3 query and key normalization.
+The input gradient uses explicit FP32 fused multiply-adds before rounding
+to BF16. The last bits can differ from the generic kernel on devices
+that contract a different set of operations. Weight gradients continue
+to use the generic backward kernel.
+
 Chunked cross-entropy with a frozen head computes the input gradient
 while each chunk of logits is live. Backward applies the upstream scale
 and the valid-token count. This saves one vocabulary projection per
@@ -506,6 +514,12 @@ support `every_n_layers`, `--checkpoint-every 2` recomputes layers
 0, 2, 4 and so on. This trades more memory for less recomputation.
 Omit both flags to save every layer's activations.
 
+Keep the default two warmup steps when comparing steady-state allocator
+counts. The first step creates optimizer state. The second step exercises
+the allocator with that state resident. With a single warmup step,
+the reported `hipMalloc` count includes any pool growth on step two.
+The count tracks new device allocations, so it can be zero even when
+PyTorch requests temporary tensors from its cache.
 
 Beyond standard dense pretraining, LoRA SFT, and GRPO, the Aurora HIP training
 stack is structured around three additional large-model post-training primitives:
