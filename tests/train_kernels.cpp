@@ -299,6 +299,15 @@ void residualRmsNormMixedSuite() {
     residualRmsNormMixedCase<float, BF, float, BF>(8, 768, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(4, 4096, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(300, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(2048, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(256, 768, true, true, true, false, false, false);
+    // Check the column reduction across partial tiles and ensure the
+    // in-place dNorm update cannot race the read of the original gradients.
+    residualRmsNormMixedCase<float, BF, float, BF>(257, 768, true, true, true, true, false, true,
+                                                   0, true);
+    residualRmsNormMixedCase<float, BF, float, BF>(256, 264, false, false, false, true, false, false, 1);
+    residualRmsNormMixedCase<float, BF, float, BF>(255, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(257, 769, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, F16, float, F16>(8, 768, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, F16, float, F16>(4, 4096, true, true, true, true, false, false);
     // Optional flags & aliasing: dSumNext == nullptr, sumOut == residual, dSumOut == dSumNext,

@@ -412,6 +412,15 @@ to BF16. The last bits can differ from the generic kernel on devices
 that contract a different set of operations. Weight gradients continue
 to use the generic backward kernel.
 
+For fused residual RMSNorm with an FP32 residual and BF16 output gradient,
+Apple GPUs with 32-lane shuffles reduce trainable weight gradients by
+column before computing the input gradients. This replaces a zero fill
+and contended atomic updates, and preserves the original gradient when
+the addend gradient reuses its storage. The FP32 summation order changes.
+This path requires at least 256 rows, a width of at least 256 divisible
+by eight, and a BF16 addend gradient if requested. Frozen weights skip
+the column reduction.
+
 Chunked cross-entropy with a frozen head computes the input gradient
 while each chunk of logits is live. Backward applies the upstream scale
 and the valid-token count. This saves one vocabulary projection per

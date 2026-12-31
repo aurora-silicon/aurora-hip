@@ -1284,6 +1284,37 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
     }
 }
 
+// Reduce eight adjacent feature columns per workgroup. The ordinary
+// backward kernel accumulates dWeight with one global atomic per block
+// per column. For many token rows the blocks contend on the same small
+// vector. Here each column has one writer and needs no initial fill.
+__global__ void residualRmsWeight(const BF* dy, const float* x, const float* rstd,
+                                  float* dw, I rows, I cols) {
+    __shared__ float partial[block];
+    unsigned t = threadIdx.x;
+    for (I base = I(blockIdx.x) * 8; base < cols; base += I(gridDim.x) * 8) {
+        I j = base + (t & 7);
+        float acc = 0.f;
+        for (I r = t / 8; r < rows; r += block / 8) {
+            I i = r * cols + j;
+            acc += float(dy[i]) * (x[i] * rstd[r]);
+        }
+        partial[t] = acc;
+        __syncthreads();
+        if (t < 32) {
+            float sum = partial[t];
+#pragma unroll
+            for (unsigned i = 32; i < block; i += 32)
+                sum += partial[t + i];
+            sum += __shfl_xor(sum, 16, 32);
+            sum += __shfl_xor(sum, 8, 32);
+            if (t < 8)
+                dw[j] = sum;
+        }
+        __syncthreads();
+    }
+}
+
 // Generic mixed-dtype fused residual add + RMSNorm covering every combination of
 // {FP32, FP16, BF16} for (residualDtype, addendDtype, weightDtype, normOutDtype).
 __global__ void residualRmsNormFwdMixedGeneric(const void* residual, const void* addend,
@@ -2215,6 +2246,8 @@ template <class T> static const void* floatKernel(Kernel k) {
 }
 
 const void* kernel(Kernel k, int d) {
+    if (k == ResidualRmsWeight)
+        return (const void*)residualRmsWeight;
     if (k == RmsHead128)
         return (const void*)rmsHead128;
     if (k == RmsHead128Dx)

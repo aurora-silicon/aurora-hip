@@ -35,6 +35,19 @@ int width(int d) {
     }
 }
 
+// On Apple GPUs many blocks updating the same dWeight vector serialize.
+// On RADV the extra read costs more than the atomics. Aurora exposes one
+// device and reports Vulkan's vendor and device IDs in gcnArchName.
+bool preferColumnRmsWeight() {
+    static const bool useColumns = [] {
+        hipDeviceProp_t props{};
+        constexpr char apple[] = "vulkan-106b:";
+        return hipGetDeviceProperties(&props, 0) == hipSuccess && props.hasShuffle &&
+               props.warpSize == 32 && !std::strncmp(props.gcnArchName, apple, sizeof(apple) - 1);
+    }();
+    return useColumns;
+}
+
 bool flag(int v) { return v == 0 || v == 1; }
 bool fits(I n, I factor = 1, I bytes = 8) {
     return n >= 0 && factor > 0 && bytes > 0 && n <= INT64_MAX / bytes / factor;
@@ -394,6 +407,21 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
     if (residualDtype == weightDtype && residualDtype == dNormDtype && !dAddendOut) {
         return auroraResidualRmsNormBackward(dNorm, dSumNext, sumIn, weight, rstd, dSumOut,
                                              dWeight, residualDtype, r, n, s);
+    }
+    // Read both inputs before the row kernel can overwrite them through
+    // an aliased output. In particular, dAddendOut may be dNorm.
+    if (dWeight && residualDtype == HIP_R_32F && dNormDtype == HIP_R_16BF &&
+        (!dAddendOut || addendDtype == dNormDtype) && r >= 256 && n >= 256 && n % 8 == 0 &&
+        preferColumnRmsWeight()) {
+        HintSet partial;
+        partial.read(dNorm, bytesOf(r * n, 2));
+        partial.read(sumIn, bytesOf(r * n, sizeof(float)));
+        partial.read(rstd, bytesOf(r, sizeof(float)));
+        partial.write(dWeight, bytesOf(n, sizeof(float)));
+        if (auto e = launchHinted(partial, ResidualRmsWeight, HIP_R_16BF, n / 8, s, dNorm,
+                                  sumIn, rstd, dWeight, r, n))
+            return e;
+        dWeight = nullptr;
     }
     if (dWeight) {
         if (auto e = auroraFill(dWeight, HIP_R_32F, n, 0, s))
