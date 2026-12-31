@@ -14,6 +14,7 @@
 #include <aurora/ane.h>
 #include <hipblas/hipblas.h>
 #include <memory>
+#include <vector>
 #endif
 
 namespace ta {
@@ -94,6 +95,16 @@ py::dict interop_caps_dict() {
 }
 
 #ifdef AURORA_HAS_ANE
+
+template <class Fn>
+void destroy_without_gil(Fn &&fn) {
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        py::gil_scoped_release release;
+        fn();
+    } else {
+        fn();
+    }
+}
 
 const at::Tensor &unpack_tensor(const py::handle &obj, const char *name) {
     auto &rt = get_rt();
@@ -253,11 +264,53 @@ py::object unpack_surface(const py::object &src_obj, py::object dst_obj, size_t 
     return dst_obj;
 }
 
+class AneSharedSurfaceWrapper {
+  public:
+    explicit AneSharedSurfaceWrapper(size_t size_bytes) : size_bytes_(size_bytes) {
+        TORCH_CHECK(size_bytes_ > 0, "size_bytes must be positive");
+        auroraAneSharedSurface_t h = nullptr;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneSharedSurfaceCreate(size_bytes_, &h));
+        }
+        handle_ = h;
+    }
+
+    ~AneSharedSurfaceWrapper() {
+        if (handle_)
+            auroraAneSharedSurfaceDestroy(handle_);
+    }
+
+    AneSharedSurfaceWrapper(const AneSharedSurfaceWrapper &) = delete;
+    AneSharedSurfaceWrapper &operator=(const AneSharedSurfaceWrapper &) = delete;
+
+    size_t size_bytes() const { return auroraAneSharedSurfaceSizeBytes(handle_); }
+    auroraAneSharedSurface_t handle_ptr() const { return handle_; }
+
+  private:
+    auroraAneSharedSurface_t handle_ = nullptr;
+    size_t size_bytes_ = 0;
+};
+
+hipDataType hip_dtype_from_py(const py::object &dt_obj) {
+    auto &rt = get_rt();
+    if (dt_obj.is(rt.dtype_f32))
+        return HIP_R_32F;
+    if (dt_obj.is(rt.dtype_f16))
+        return HIP_R_16F;
+    if (dt_obj.is(rt.dtype_bf16))
+        return HIP_R_16BF;
+    TORCH_CHECK(false, "ANE ops require torch.float32, torch.float16, or torch.bfloat16 dtype");
+}
+
 class AneLinearWrapper {
   public:
     AneLinearWrapper(size_t chunk_m, const py::object &weights_obj, const py::object &bias_obj,
-                     const std::string &quant_str)
-        : chunk_m_(chunk_m) {
+                     const std::string &quant_str,
+                     std::shared_ptr<AneSharedSurfaceWrapper> shared_input = nullptr,
+                     std::shared_ptr<AneSharedSurfaceWrapper> shared_output = nullptr)
+        : chunk_m_(chunk_m), shared_input_(std::move(shared_input)),
+          shared_output_(std::move(shared_output)) {
         const auto &w = unpack_tensor(weights_obj, "weights");
         check_cpu_weight(w, "weights");
         TORCH_CHECK(w.dim() == 2, "weights must be 2D [out_features, in_features]");
@@ -275,18 +328,29 @@ class AneLinearWrapper {
         }
         const AuroraAneQuant q = parse_quant(quant_str);
         const void *w_ptr = w.data_ptr();
+        const auroraAneSharedSurface_t in_surf =
+            shared_input_ ? shared_input_->handle_ptr() : nullptr;
+        const auroraAneSharedSurface_t out_surf =
+            shared_output_ ? shared_output_->handle_ptr() : nullptr;
         auroraAneLinear_t h = nullptr;
         {
             py::gil_scoped_release release;
-            check(auroraAneLinearCreate(chunk_m_, in_features_, out_features_, w_ptr, bias_ptr, dt,
-                                        q, &h));
+            if (in_surf || out_surf) {
+                check(auroraAneLinearCreateShared(chunk_m_, in_features_, out_features_, w_ptr,
+                                                  bias_ptr, dt, q, in_surf, out_surf, &h));
+            } else {
+                check(auroraAneLinearCreate(chunk_m_, in_features_, out_features_, w_ptr, bias_ptr,
+                                            dt, q, &h));
+            }
         }
         handle_ = h;
     }
 
     ~AneLinearWrapper() {
-        if (handle_)
-            auroraAneLinearDestroy(handle_);
+        if (handle_) {
+            destroy_without_gil([this] { auroraAneLinearDestroy(handle_); });
+            handle_ = nullptr;
+        }
     }
 
     AneLinearWrapper(const AneLinearWrapper &) = delete;
@@ -297,6 +361,21 @@ class AneLinearWrapper {
     size_t chunk_m() const { return auroraAneLinearChunkM(handle_); }
     size_t in_features() const { return in_features_; }
     size_t out_features() const { return out_features_; }
+
+    py::object cached_split_decision(size_t m, const py::object &dtype_obj) const {
+        const hipDataType dt = dtype_obj.is_none() ? HIP_R_16F : hip_dtype_from_py(dtype_obj);
+        AuroraAneSplitDecision dec{};
+        int found = 0;
+        check(auroraAneGetCachedSplitDecision(handle_, m, dt, &dec, &found));
+        if (!found)
+            return py::none();
+        py::dict out;
+        out["ane_share"] = dec.aneShare;
+        out["contention_factor"] = dec.contentionFactor;
+        out["predicted_gain"] = dec.predictedGain;
+        out["use_ane"] = static_cast<bool>(dec.useAne);
+        return out;
+    }
 
     void kick(const py::object &x_obj) {
         const auto &x = unpack_tensor(x_obj, "x");
@@ -381,6 +460,211 @@ class AneLinearWrapper {
     size_t chunk_m_ = 0;
     size_t in_features_ = 0;
     size_t out_features_ = 0;
+    std::shared_ptr<AneSharedSurfaceWrapper> shared_input_;
+    std::shared_ptr<AneSharedSurfaceWrapper> shared_output_;
+};
+
+class AneMultiLinearWrapper {
+  public:
+    AneMultiLinearWrapper(size_t chunk_m, size_t in_features, const py::sequence &weights_seq,
+                          const py::object &biases_obj,
+                          std::shared_ptr<AneSharedSurfaceWrapper> shared_input = nullptr,
+                          const py::object &shared_outputs_obj = py::none())
+        : chunk_m_(chunk_m), in_features_(in_features),
+          shared_input_(std::move(shared_input)) {
+        TORCH_CHECK(chunk_m_ > 0, "chunk_m must be positive");
+        TORCH_CHECK(in_features_ > 0, "in_features must be positive");
+        TORCH_CHECK(!py::isinstance<py::str>(weights_seq) && !py::isinstance<py::bytes>(weights_seq),
+                    "weights must be a sequence of torch.Tensor");
+        const size_t num_outputs = py::len(weights_seq);
+        TORCH_CHECK(num_outputs >= 1 && num_outputs <= 15,
+                    "num_outputs must be in [1, 15], got ", num_outputs);
+
+        std::vector<AuroraAneProjectionSpec> specs(num_outputs);
+        out_features_list_.resize(num_outputs);
+        at::ScalarType weight_dtype = at::ScalarType::Undefined;
+        for (size_t i = 0; i < num_outputs; ++i) {
+            const auto &w = unpack_tensor(weights_seq[i], "weights[i]");
+            check_cpu_weight(w, "weights[i]");
+            TORCH_CHECK(w.dim() == 2, "each weight must be 2D [out_features, in_features]");
+            TORCH_CHECK(static_cast<size_t>(w.size(1)) == in_features_,
+                        "weight[", i, "] in_features mismatch: expected ", in_features_, ", got ",
+                        w.size(1));
+            const size_t out_f = static_cast<size_t>(w.size(0));
+            TORCH_CHECK(out_f > 0, "weight[", i, "] out_features must be positive");
+            if (i == 0) {
+                weight_dtype = w.scalar_type();
+            } else {
+                TORCH_CHECK(w.scalar_type() == weight_dtype,
+                            "all weights in AneMultiLinear must share the same dtype");
+            }
+            out_features_list_[i] = out_f;
+            specs[i].outChannels = out_f;
+            specs[i].weightsHost = w.data_ptr();
+            specs[i].biasHost = nullptr;
+        }
+
+        if (!biases_obj.is_none()) {
+            TORCH_CHECK(py::isinstance<py::sequence>(biases_obj) &&
+                            !py::isinstance<py::str>(biases_obj) &&
+                            !py::isinstance<py::bytes>(biases_obj),
+                        "biases must be None or a sequence matching weights");
+            py::sequence biases_seq = biases_obj.cast<py::sequence>();
+            TORCH_CHECK(py::len(biases_seq) == num_outputs,
+                        "biases length must match weights length (", num_outputs, ")");
+            for (size_t i = 0; i < num_outputs; ++i) {
+                py::object b_obj = biases_seq[i];
+                if (b_obj.is_none())
+                    continue;
+                const auto &b = unpack_tensor(b_obj, "biases[i]");
+                check_cpu_weight(b, "biases[i]");
+                TORCH_CHECK(b.dim() == 1 && static_cast<size_t>(b.size(0)) == out_features_list_[i],
+                            "bias[", i, "] must have shape [", out_features_list_[i], "]");
+                TORCH_CHECK(b.scalar_type() == weight_dtype,
+                            "bias[", i, "] dtype must match weights dtype");
+                specs[i].biasHost = b.data_ptr();
+            }
+        }
+
+        const auroraAneSharedSurface_t in_surf =
+            shared_input_ ? shared_input_->handle_ptr() : nullptr;
+        std::vector<auroraAneSharedSurface_t> out_surfs;
+        const auroraAneSharedSurface_t *out_surfs_ptr = nullptr;
+        if (!shared_outputs_obj.is_none()) {
+            TORCH_CHECK(py::isinstance<py::sequence>(shared_outputs_obj) &&
+                            !py::isinstance<py::str>(shared_outputs_obj) &&
+                            !py::isinstance<py::bytes>(shared_outputs_obj),
+                        "shared_outputs must be None or a sequence matching weights");
+            py::sequence so_seq = shared_outputs_obj.cast<py::sequence>();
+            TORCH_CHECK(py::len(so_seq) == num_outputs,
+                        "shared_outputs length must match weights length (", num_outputs, ")");
+            out_surfs.resize(num_outputs, nullptr);
+            shared_outputs_.resize(num_outputs);
+            for (size_t i = 0; i < num_outputs; ++i) {
+                py::object s_obj = so_seq[i];
+                if (s_obj.is_none())
+                    continue;
+                auto surf = s_obj.cast<std::shared_ptr<AneSharedSurfaceWrapper>>();
+                out_surfs[i] = surf ? surf->handle_ptr() : nullptr;
+                shared_outputs_[i] = std::move(surf);
+            }
+            out_surfs_ptr = out_surfs.data();
+        }
+
+        const hipDataType dt = to_hip_dtype(weight_dtype);
+        auroraAneMultiLinear_t h = nullptr;
+        {
+            py::gil_scoped_release release;
+            check(auroraAneMultiLinearCreate(chunk_m_, in_features_, num_outputs, specs.data(), dt,
+                                             in_surf, out_surfs_ptr, &h));
+        }
+        handle_ = h;
+    }
+
+    ~AneMultiLinearWrapper() {
+        if (handle_) {
+            destroy_without_gil([this] { auroraAneMultiLinearDestroy(handle_); });
+            handle_ = nullptr;
+        }
+    }
+
+    AneMultiLinearWrapper(const AneMultiLinearWrapper &) = delete;
+    AneMultiLinearWrapper &operator=(const AneMultiLinearWrapper &) = delete;
+
+    size_t output_count() const { return auroraAneMultiLinearOutputCount(handle_); }
+    size_t resident_bytes() const { return auroraAneMultiLinearResidentBytes(handle_); }
+    bool uses_dma_buf() const { return auroraAneMultiLinearUsesDmaBuf(handle_) != 0; }
+    size_t chunk_m() const { return auroraAneMultiLinearChunkM(handle_); }
+    size_t in_features() const { return in_features_; }
+    std::vector<size_t> out_features_list() const { return out_features_list_; }
+
+    void kick(const py::object &x_obj) {
+        const auto &x = unpack_tensor(x_obj, "x");
+        check_aurora_tensor(x, "x");
+        TORCH_CHECK(x.dim() == 2 && static_cast<size_t>(x.size(1)) == in_features_,
+                    "x must have shape [m, ", in_features_, "]");
+        const size_t m = static_cast<size_t>(x.size(0));
+        const hipDataType dt = to_hip_dtype(x.scalar_type());
+        const hipStream_t s = stream();
+        py::gil_scoped_release release;
+        check(auroraAneMultiLinearKick(handle_, x.data_ptr(), dt, m, s));
+    }
+
+    py::list finish(const py::object &outs_obj, const py::object &dtype_obj, size_t m,
+                    bool accumulate) {
+        const size_t num_outputs = out_features_list_.size();
+        py::list out_list;
+        at::ScalarType st = at::ScalarType::Undefined;
+
+        if (outs_obj.is_none()) {
+            TORCH_CHECK(m > 0, "m must be > 0 when outs is None");
+            auto &rt = get_rt();
+            py::object py_dt = dtype_obj.is_none() ? rt.dtype_f16 : dtype_obj;
+            const hipDataType hip_dt = hip_dtype_from_py(py_dt);
+            for (size_t i = 0; i < num_outputs; ++i) {
+                out_list.append(alloc_aurora(
+                    py::make_tuple(static_cast<int64_t>(m),
+                                   static_cast<int64_t>(out_features_list_[i])),
+                    py_dt));
+            }
+            std::vector<void *> y_devs(num_outputs);
+            for (size_t i = 0; i < num_outputs; ++i) {
+                const auto &y = unpack_tensor(out_list[i], "outs[i]");
+                check_aurora_tensor(y, "outs[i]");
+                y_devs[i] = y.data_ptr();
+            }
+            const hipStream_t s = stream();
+            {
+                py::gil_scoped_release release;
+                check(auroraAneMultiLinearFinish(handle_, y_devs.data(), hip_dt, m,
+                                                 accumulate ? 1 : 0, s));
+            }
+            return out_list;
+        }
+
+        TORCH_CHECK(py::isinstance<py::sequence>(outs_obj) &&
+                        !py::isinstance<py::str>(outs_obj) &&
+                        !py::isinstance<py::bytes>(outs_obj),
+                    "outs must be None or a sequence of torch.Tensor");
+        py::sequence outs_seq = outs_obj.cast<py::sequence>();
+        TORCH_CHECK(py::len(outs_seq) == num_outputs,
+                    "outs length must match output_count (", num_outputs, ")");
+        std::vector<void *> y_devs(num_outputs);
+        for (size_t i = 0; i < num_outputs; ++i) {
+            py::object y_obj = outs_seq[i];
+            const auto &y = unpack_tensor(y_obj, "outs[i]");
+            check_aurora_tensor(y, "outs[i]");
+            TORCH_CHECK(y.dim() == 2 && static_cast<size_t>(y.size(1)) == out_features_list_[i],
+                        "outs[", i, "] must have shape [m, ", out_features_list_[i], "]");
+            if (i == 0) {
+                st = y.scalar_type();
+                if (m == 0)
+                    m = static_cast<size_t>(y.size(0));
+            } else {
+                TORCH_CHECK(y.scalar_type() == st, "all output tensors must have matching dtype");
+            }
+            TORCH_CHECK(static_cast<size_t>(y.size(0)) == m,
+                        "outs[", i, "] row count mismatch: expected ", m, ", got ", y.size(0));
+            y_devs[i] = y.data_ptr();
+            out_list.append(y_obj);
+        }
+        const hipDataType hip_dt = to_hip_dtype(st);
+        const hipStream_t s = stream();
+        {
+            py::gil_scoped_release release;
+            check(auroraAneMultiLinearFinish(handle_, y_devs.data(), hip_dt, m, accumulate ? 1 : 0,
+                                             s));
+        }
+        return out_list;
+    }
+
+  private:
+    auroraAneMultiLinear_t handle_ = nullptr;
+    size_t chunk_m_ = 0;
+    size_t in_features_ = 0;
+    std::vector<size_t> out_features_list_;
+    std::shared_ptr<AneSharedSurfaceWrapper> shared_input_;
+    std::vector<std::shared_ptr<AneSharedSurfaceWrapper>> shared_outputs_;
 };
 
 class AneSubgraphWrapper {
@@ -450,8 +734,10 @@ class AneSubgraphWrapper {
     }
 
     ~AneSubgraphWrapper() {
-        if (handle_)
-            auroraAneSubgraphDestroy(handle_);
+        if (handle_) {
+            destroy_without_gil([this] { auroraAneSubgraphDestroy(handle_); });
+            handle_ = nullptr;
+        }
     }
 
     AneSubgraphWrapper(const AneSubgraphWrapper &) = delete;
@@ -533,8 +819,10 @@ class AneFrozenLinearWrapper {
     }
 
     ~AneFrozenLinearWrapper() {
-        if (handle_)
-            auroraAneFrozenLinearDestroy(handle_);
+        if (handle_) {
+            destroy_without_gil([this] { auroraAneFrozenLinearDestroy(handle_); });
+            handle_ = nullptr;
+        }
     }
 
     AneFrozenLinearWrapper(const AneFrozenLinearWrapper &) = delete;
@@ -687,7 +975,7 @@ void register_ane_module(py::module_ &m) {
             return out;
         },
         py::arg("gpu_only_ns"), py::arg("low_point"), py::arg("high_point"),
-        py::arg("min_gain") = 1.0);
+        py::arg("min_gain") = 0.02);
     m.def("ane_align_split_units", &auroraAneAlignSplitUnits, py::arg("total"), py::arg("share"),
           py::arg("unit"));
     m.def("ane_surface_row_stride_bytes", &auroraAneSurfaceRowStrideBytes, py::arg("chunk_m"));
@@ -698,22 +986,50 @@ void register_ane_module(py::module_ &m) {
     m.def("ane_unpack_surface", &unpack_surface, py::arg("src"), py::arg("dst") = py::none(),
           py::arg("m") = 0, py::arg("channels") = 0, py::arg("row_stride_bytes") = 0,
           py::arg("accumulate") = false);
+    m.def("ane_clear_calibration_cache", [] { auroraAneClearCalibrationCache(); });
+
+    py::class_<AneSharedSurfaceWrapper, std::shared_ptr<AneSharedSurfaceWrapper>>(
+        m, "AneSharedSurface")
+        .def(py::init<size_t>(), py::arg("size_bytes"))
+        .def_property_readonly("size_bytes", &AneSharedSurfaceWrapper::size_bytes);
 
     py::class_<AneLinearWrapper, std::shared_ptr<AneLinearWrapper>>(m, "AneLinear")
-        .def(py::init<size_t, const py::object &, const py::object &, const std::string &>(),
+        .def(py::init<size_t, const py::object &, const py::object &, const std::string &,
+                      std::shared_ptr<AneSharedSurfaceWrapper>,
+                      std::shared_ptr<AneSharedSurfaceWrapper>>(),
              py::arg("chunk_m"), py::arg("weights"), py::arg("bias") = py::none(),
-             py::arg("quant") = "int8")
+             py::arg("quant") = "int8", py::arg("shared_input") = nullptr,
+             py::arg("shared_output") = nullptr, py::keep_alive<1, 6>(), py::keep_alive<1, 7>())
         .def_property_readonly("resident_bytes", &AneLinearWrapper::resident_bytes)
         .def_property_readonly("uses_dma_buf", &AneLinearWrapper::uses_dma_buf)
         .def_property_readonly("chunk_m", &AneLinearWrapper::chunk_m)
         .def_property_readonly("in_features", &AneLinearWrapper::in_features)
         .def_property_readonly("out_features", &AneLinearWrapper::out_features)
+        .def("cached_split_decision", &AneLinearWrapper::cached_split_decision, py::arg("m"),
+             py::arg("dtype") = py::none())
         .def("kick", &AneLinearWrapper::kick, py::arg("x"))
         .def("finish", &AneLinearWrapper::finish, py::arg("y"), py::arg("accumulate") = false)
         .def("forward", &AneLinearWrapper::forward, py::arg("x"),
              py::arg("gpu_weights") = py::none(), py::arg("gpu_bias") = py::none(),
              py::arg("out") = py::none(), py::arg("policy") = "auto",
              py::arg("explicit_ane_share") = 0.0);
+
+    py::class_<AneMultiLinearWrapper, std::shared_ptr<AneMultiLinearWrapper>>(m, "AneMultiLinear")
+        .def(py::init<size_t, size_t, const py::sequence &, const py::object &,
+                      std::shared_ptr<AneSharedSurfaceWrapper>, const py::object &>(),
+             py::arg("chunk_m"), py::arg("in_features"), py::arg("weights"),
+             py::arg("biases") = py::none(), py::arg("shared_input") = nullptr,
+             py::arg("shared_outputs") = py::none(), py::keep_alive<1, 6>(),
+             py::keep_alive<1, 7>())
+        .def_property_readonly("output_count", &AneMultiLinearWrapper::output_count)
+        .def_property_readonly("resident_bytes", &AneMultiLinearWrapper::resident_bytes)
+        .def_property_readonly("uses_dma_buf", &AneMultiLinearWrapper::uses_dma_buf)
+        .def_property_readonly("chunk_m", &AneMultiLinearWrapper::chunk_m)
+        .def_property_readonly("in_features", &AneMultiLinearWrapper::in_features)
+        .def_property_readonly("out_features_list", &AneMultiLinearWrapper::out_features_list)
+        .def("kick", &AneMultiLinearWrapper::kick, py::arg("x"))
+        .def("finish", &AneMultiLinearWrapper::finish, py::arg("outs") = py::none(),
+             py::arg("dtype") = py::none(), py::arg("m") = 0, py::arg("accumulate") = false);
 
     py::class_<AneSubgraphWrapper, std::shared_ptr<AneSubgraphWrapper>>(m, "AneSubgraph")
         .def_static("swiglu",

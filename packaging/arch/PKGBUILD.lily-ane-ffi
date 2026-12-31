@@ -1,0 +1,62 @@
+# Maintainer: Aurora Silicon <dev@aurora-silicon.org>
+# Standalone build and install of Aurora Lily's pure-Rust H16/H17 HWX compiler
+# and Linux accel/ane ABI v3 C FFI library (liblily_ane.{so,a} + lily_ane.h).
+
+pkgname=lily-ane-ffi-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Apple Neural Engine H16/H17 HWX compiler and ABI v3 runtime C library"
+arch=('aarch64' 'x86_64')
+url="https://github.com/aurora-silicon/aurora-lily"
+license=('Apache-2.0')
+makedepends=(
+  'git'
+  'rust'
+  'cargo'
+)
+provides=('lily-ane-ffi')
+conflicts=('lily-ane-ffi')
+options=('!lto' 'staticlibs')
+source=("aurora-lily::git+https://github.com/aurora-silicon/aurora-lily.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/aurora-lily"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+build() {
+  cd "$srcdir/aurora-lily"
+  export CARGO_TARGET_DIR="$srcdir/aurora-lily/target"
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,liblily_ane.so"
+  cargo build --release --locked -p lily-ane-ffi
+}
+
+package() {
+  cd "$srcdir/aurora-lily"
+  export CARGO_TARGET_DIR="$srcdir/aurora-lily/target"
+
+  install -Dm755 "target/release/liblily_ane.so" \
+    "$pkgdir/usr/lib/liblily_ane.so"
+  install -Dm644 "target/release/liblily_ane.a" \
+    "$pkgdir/usr/lib/liblily_ane.a"
+
+  local header=""
+  if [[ -f "crates/lily-ane-ffi/include/lily_ane.h" ]]; then
+    header="crates/lily-ane-ffi/include/lily_ane.h"
+  elif [[ -f "lily-ane-ffi/crates/lily-ane-ffi/include/lily_ane.h" ]]; then
+    header="lily-ane-ffi/crates/lily-ane-ffi/include/lily_ane.h"
+  else
+    echo "error: lily_ane.h not found in aurora-lily checkout" >&2
+    return 1
+  fi
+  install -Dm644 "$header" "$pkgdir/usr/include/lily_ane.h"
+
+  if [[ -f "LICENSE" ]]; then
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

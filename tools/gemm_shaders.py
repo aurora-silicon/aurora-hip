@@ -735,6 +735,449 @@ void main() {
 }
 '''
 
+# Small-batch 16x32 cooperative-matrix 8x8x8 BF16/FP16 GEMM (64 threads,
+# 2 subgroups in a 1x2 grid across N -> 2x2 8x8 accumulators per subgroup).
+# Avoids the 75-87.5% dead-row waste of the 64x64 tile when M <= 16.
+H_COOP_M8_SMALL = r'''#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#if BF
+#extension GL_EXT_bfloat16 : require
+#define INPUT bfloat16_t
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define INPUT float16_t
+#endif
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer A { INPUT a[]; };
+layout(binding=0) readonly buffer A4 { uvec4 a4[]; };
+layout(binding=1) readonly buffer B { INPUT b[]; };
+layout(binding=1) readonly buffer B4 { uvec4 b4[]; };
+#if C_F32
+layout(binding=2) buffer C { float c[]; };
+#elif C_BF16
+layout(binding=2) buffer C { uint16_t c[]; };
+#else
+layout(binding=2) buffer C { float16_t c[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint k;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint baseA;
+    uint baseB;
+    uint baseC;
+    uint strideA;
+    uint strideB;
+    uint strideC;
+    float alpha;
+    float beta;
+    uint tilesM;
+    uint tilesN;
+    uint m;
+    uint n;
+};
+
+#define MatA8 coopmat<INPUT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<INPUT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#define TILE_M 16u
+#define TILE_N 32u
+#define TILE_K 32u
+#define S_STRIDE 40u
+
+shared INPUT s_a[TILE_M * S_STRIDE];
+shared INPUT s_b[TILE_N * S_STRIDE];
+shared float s_out[2u * 64u];
+
+#if BF
+INPUT m8_lo(uint w) { return bfloat16_t(uintBitsToFloat(w << 16u)); }
+INPUT m8_hi(uint w) { return bfloat16_t(uintBitsToFloat(w & 0xffff0000u)); }
+#else
+INPUT m8_lo(uint w) { return unpackFloat2x16(w).x; }
+INPUT m8_hi(uint w) { return unpackFloat2x16(w).y; }
+#endif
+
+#if C_BF16
+uint f32_to_bf16_bits(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16u) | 0x0040u;
+    u += 0x7fffu + ((u >> 16u) & 1u);
+    return u >> 16u;
+}
+#endif
+
+void m8_store_elem(uint c0, uint r, uint col, float v) {
+    if (r < m && col < n) {
+        uint idx = c0 + col * ldc + r;
+        float outv = alpha * v;
+        if (beta != 0.0) {
+#if C_BF16
+            outv += beta * uintBitsToFloat(uint(c[idx]) << 16u);
+#else
+            outv += beta * float(c[idx]);
+#endif
+        }
+#if C_BF16
+        c[idx] = uint16_t(f32_to_bf16_bits(outv));
+#elif C_F32
+        c[idx] = outv;
+#else
+        c[idx] = float16_t(outv);
+#endif
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // 64 threads load s_a[16, 32] (8 elems/thread) and s_b[32, 32] (16 elems/thread).
+    const uint a_row_loc = tid >> 2u;
+    const uint a_col_loc = (tid & 3u) * 8u;
+    const uint b_row_loc = tid >> 1u;
+    const uint b_col_loc = (tid & 1u) * 16u;
+
+    const uint batch = gl_WorkGroupID.z;
+    const uint a0 = baseA + batch * strideA;
+    const uint b0 = baseB + batch * strideB;
+    const uint c0 = baseC + batch * strideC;
+
+    const uint m0 = gl_WorkGroupID.x * TILE_M;
+    const uint n0 = gl_WorkGroupID.y * TILE_N;
+    const uint mr = m0 + a_row_loc;
+    const uint nr = n0 + b_row_loc;
+
+    const bool fast_a = (TA != 0) && (((a0 | lda) & 7u) == 0u) && (mr < m);
+    const bool fast_b = (TB == 0) && (((b0 | ldb) & 7u) == 0u) && (nr < n);
+
+    const uint sg_n = sg * 16u;
+
+    MatC8 acc[2][2];
+    for (uint i = 0u; i < 2u; ++i)
+        for (uint j = 0u; j < 2u; ++j)
+            acc[i][j] = MatC8(0.0);
+
+    for (uint k0 = 0u; k0 < k; k0 += TILE_K) {
+        const uint sa_base = a_row_loc * S_STRIDE + a_col_loc;
+        const uint sb_base = b_row_loc * S_STRIDE + b_col_loc;
+#if TA
+        if (fast_a && k0 + TILE_K <= k) {
+            const uint ap = (a0 + mr * lda + k0 + a_col_loc) >> 3u;
+            const uvec4 av0 = a4[ap];
+            s_a[sa_base + 0u] = m8_lo(av0.x); s_a[sa_base + 1u] = m8_hi(av0.x);
+            s_a[sa_base + 2u] = m8_lo(av0.y); s_a[sa_base + 3u] = m8_hi(av0.y);
+            s_a[sa_base + 4u] = m8_lo(av0.z); s_a[sa_base + 5u] = m8_hi(av0.z);
+            s_a[sa_base + 6u] = m8_lo(av0.w); s_a[sa_base + 7u] = m8_hi(av0.w);
+        } else {
+            for (uint c_i = 0u; c_i < 8u; ++c_i) {
+                const uint kk = k0 + a_col_loc + c_i;
+                s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + mr * lda + kk] : INPUT(0.0);
+            }
+        }
+#else
+        for (uint c_i = 0u; c_i < 8u; ++c_i) {
+            const uint kk = k0 + a_col_loc + c_i;
+            s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + kk * lda + mr] : INPUT(0.0);
+        }
+#endif
+#if TB
+        for (uint c_i = 0u; c_i < 16u; ++c_i) {
+            const uint kk = k0 + b_col_loc + c_i;
+            s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + kk * ldb + nr] : INPUT(0.0);
+        }
+#else
+        if (fast_b && k0 + TILE_K <= k) {
+            const uint bp = (b0 + nr * ldb + k0 + b_col_loc) >> 3u;
+            const uvec4 bv0 = b4[bp];
+            const uvec4 bv1 = b4[bp + 1u];
+            s_b[sb_base + 0u]  = m8_lo(bv0.x); s_b[sb_base + 1u]  = m8_hi(bv0.x);
+            s_b[sb_base + 2u]  = m8_lo(bv0.y); s_b[sb_base + 3u]  = m8_hi(bv0.y);
+            s_b[sb_base + 4u]  = m8_lo(bv0.z); s_b[sb_base + 5u]  = m8_hi(bv0.z);
+            s_b[sb_base + 6u]  = m8_lo(bv0.w); s_b[sb_base + 7u]  = m8_hi(bv0.w);
+            s_b[sb_base + 8u]  = m8_lo(bv1.x); s_b[sb_base + 9u]  = m8_hi(bv1.x);
+            s_b[sb_base + 10u] = m8_lo(bv1.y); s_b[sb_base + 11u] = m8_hi(bv1.y);
+            s_b[sb_base + 12u] = m8_lo(bv1.z); s_b[sb_base + 13u] = m8_hi(bv1.z);
+            s_b[sb_base + 14u] = m8_lo(bv1.w); s_b[sb_base + 15u] = m8_hi(bv1.w);
+        } else {
+            for (uint c_i = 0u; c_i < 16u; ++c_i) {
+                const uint kk = k0 + b_col_loc + c_i;
+                s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + nr * ldb + kk] : INPUT(0.0);
+            }
+        }
+#endif
+        barrier();
+
+        for (uint ks = 0u; ks < TILE_K; ks += 8u) {
+            MatA8 ma[2];
+            MatB8 mb[2];
+            for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(ma[i], s_a, (8u * i) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0u; j < 2u; ++j) {
+                coopMatLoad(mb[j], s_b, (sg_n + 8u * j) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (uint i = 0u; i < 2u; ++i) {
+                for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane;
+    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint e1 = e0 + 1u;
+    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint r0 = m0 + 8u * i + lr0;
+        const uint r1 = m0 + 8u * i + lr1;
+        for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            m8_store_elem(c0, r0, n0 + sg_n + 8u * j + lc0, s_out[out_base + e0]);
+            m8_store_elem(c0, r1, n0 + sg_n + 8u * j + lc1, s_out[out_base + e1]);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}
+'''
+
+# Small-batch 32x16 cooperative-matrix 8x8x8 BF16/FP16 GEMM (64 threads,
+# 2 subgroups in a 2x1 grid across M -> 2x2 8x8 accumulators per subgroup).
+# Symmetric mirror of H_COOP_M8_SMALL for row-major small-batch workloads
+# (column-major BLAS receives m = out, n = tokens <= 16).
+H_COOP_M8_N16 = r'''#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#if BF
+#extension GL_EXT_bfloat16 : require
+#define INPUT bfloat16_t
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define INPUT float16_t
+#endif
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer A { INPUT a[]; };
+layout(binding=0) readonly buffer A4 { uvec4 a4[]; };
+layout(binding=1) readonly buffer B { INPUT b[]; };
+layout(binding=1) readonly buffer B4 { uvec4 b4[]; };
+#if C_F32
+layout(binding=2) buffer C { float c[]; };
+#elif C_BF16
+layout(binding=2) buffer C { uint16_t c[]; };
+#else
+layout(binding=2) buffer C { float16_t c[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint k;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint baseA;
+    uint baseB;
+    uint baseC;
+    uint strideA;
+    uint strideB;
+    uint strideC;
+    float alpha;
+    float beta;
+    uint tilesM;
+    uint tilesN;
+    uint m;
+    uint n;
+};
+
+#define MatA8 coopmat<INPUT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<INPUT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#define TILE_M 32u
+#define TILE_N 16u
+#define TILE_K 32u
+#define S_STRIDE 40u
+
+shared INPUT s_a[TILE_M * S_STRIDE];
+shared INPUT s_b[TILE_N * S_STRIDE];
+shared float s_out[2u * 64u];
+
+#if BF
+INPUT m8_lo(uint w) { return bfloat16_t(uintBitsToFloat(w << 16u)); }
+INPUT m8_hi(uint w) { return bfloat16_t(uintBitsToFloat(w & 0xffff0000u)); }
+#else
+INPUT m8_lo(uint w) { return unpackFloat2x16(w).x; }
+INPUT m8_hi(uint w) { return unpackFloat2x16(w).y; }
+#endif
+
+#if C_BF16
+uint f32_to_bf16_bits(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16u) | 0x0040u;
+    u += 0x7fffu + ((u >> 16u) & 1u);
+    return u >> 16u;
+}
+#endif
+
+void m8_store_elem(uint c0, uint r, uint col, float v) {
+    if (r < m && col < n) {
+        uint idx = c0 + col * ldc + r;
+        float outv = alpha * v;
+        if (beta != 0.0) {
+#if C_BF16
+            outv += beta * uintBitsToFloat(uint(c[idx]) << 16u);
+#else
+            outv += beta * float(c[idx]);
+#endif
+        }
+#if C_BF16
+        c[idx] = uint16_t(f32_to_bf16_bits(outv));
+#elif C_F32
+        c[idx] = outv;
+#else
+        c[idx] = float16_t(outv);
+#endif
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // 64 threads load s_a[32, 32] (16 elems/thread) and s_b[16, 32] (8 elems/thread).
+    const uint a_row_loc = tid >> 1u;
+    const uint a_col_loc = (tid & 1u) * 16u;
+    const uint b_row_loc = tid >> 2u;
+    const uint b_col_loc = (tid & 3u) * 8u;
+
+    const uint batch = gl_WorkGroupID.z;
+    const uint a0 = baseA + batch * strideA;
+    const uint b0 = baseB + batch * strideB;
+    const uint c0 = baseC + batch * strideC;
+
+    const uint m0 = gl_WorkGroupID.x * TILE_M;
+    const uint n0 = gl_WorkGroupID.y * TILE_N;
+    const uint mr = m0 + a_row_loc;
+    const uint nr = n0 + b_row_loc;
+
+    const bool fast_a = (TA != 0) && (((a0 | lda) & 7u) == 0u) && (mr < m);
+    const bool fast_b = (TB == 0) && (((b0 | ldb) & 7u) == 0u) && (nr < n);
+
+    const uint sg_m = sg * 16u;
+
+    MatC8 acc[2][2];
+    for (uint i = 0u; i < 2u; ++i)
+        for (uint j = 0u; j < 2u; ++j)
+            acc[i][j] = MatC8(0.0);
+
+    for (uint k0 = 0u; k0 < k; k0 += TILE_K) {
+        const uint sa_base = a_row_loc * S_STRIDE + a_col_loc;
+        const uint sb_base = b_row_loc * S_STRIDE + b_col_loc;
+#if TA
+        if (fast_a && k0 + TILE_K <= k) {
+            const uint ap = (a0 + mr * lda + k0 + a_col_loc) >> 3u;
+            const uvec4 av0 = a4[ap];
+            const uvec4 av1 = a4[ap + 1u];
+            s_a[sa_base + 0u]  = m8_lo(av0.x); s_a[sa_base + 1u]  = m8_hi(av0.x);
+            s_a[sa_base + 2u]  = m8_lo(av0.y); s_a[sa_base + 3u]  = m8_hi(av0.y);
+            s_a[sa_base + 4u]  = m8_lo(av0.z); s_a[sa_base + 5u]  = m8_hi(av0.z);
+            s_a[sa_base + 6u]  = m8_lo(av0.w); s_a[sa_base + 7u]  = m8_hi(av0.w);
+            s_a[sa_base + 8u]  = m8_lo(av1.x); s_a[sa_base + 9u]  = m8_hi(av1.x);
+            s_a[sa_base + 10u] = m8_lo(av1.y); s_a[sa_base + 11u] = m8_hi(av1.y);
+            s_a[sa_base + 12u] = m8_lo(av1.z); s_a[sa_base + 13u] = m8_hi(av1.z);
+            s_a[sa_base + 14u] = m8_lo(av1.w); s_a[sa_base + 15u] = m8_hi(av1.w);
+        } else {
+            for (uint c_i = 0u; c_i < 16u; ++c_i) {
+                const uint kk = k0 + a_col_loc + c_i;
+                s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + mr * lda + kk] : INPUT(0.0);
+            }
+        }
+#else
+        for (uint c_i = 0u; c_i < 16u; ++c_i) {
+            const uint kk = k0 + a_col_loc + c_i;
+            s_a[sa_base + c_i] = (mr < m && kk < k) ? a[a0 + kk * lda + mr] : INPUT(0.0);
+        }
+#endif
+#if TB
+        for (uint c_i = 0u; c_i < 8u; ++c_i) {
+            const uint kk = k0 + b_col_loc + c_i;
+            s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + kk * ldb + nr] : INPUT(0.0);
+        }
+#else
+        if (fast_b && k0 + TILE_K <= k) {
+            const uint bp = (b0 + nr * ldb + k0 + b_col_loc) >> 3u;
+            const uvec4 bv0 = b4[bp];
+            s_b[sb_base + 0u] = m8_lo(bv0.x); s_b[sb_base + 1u] = m8_hi(bv0.x);
+            s_b[sb_base + 2u] = m8_lo(bv0.y); s_b[sb_base + 3u] = m8_hi(bv0.y);
+            s_b[sb_base + 4u] = m8_lo(bv0.z); s_b[sb_base + 5u] = m8_hi(bv0.z);
+            s_b[sb_base + 6u] = m8_lo(bv0.w); s_b[sb_base + 7u] = m8_hi(bv0.w);
+        } else {
+            for (uint c_i = 0u; c_i < 8u; ++c_i) {
+                const uint kk = k0 + b_col_loc + c_i;
+                s_b[sb_base + c_i] = (nr < n && kk < k) ? b[b0 + nr * ldb + kk] : INPUT(0.0);
+            }
+        }
+#endif
+        barrier();
+
+        for (uint ks = 0u; ks < TILE_K; ks += 8u) {
+            MatA8 ma[2];
+            MatB8 mb[2];
+            for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(ma[i], s_a, (sg_m + 8u * i) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0u; j < 2u; ++j) {
+                coopMatLoad(mb[j], s_b, (8u * j) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (uint i = 0u; i < 2u; ++i) {
+                for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane;
+    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint e1 = e0 + 1u;
+    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint r0 = m0 + sg_m + 8u * i + lr0;
+        const uint r1 = m0 + sg_m + 8u * i + lr1;
+        for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            m8_store_elem(c0, r0, n0 + 8u * j + lc0, s_out[out_base + e0]);
+            m8_store_elem(c0, r1, n0 + 8u * j + lc1, s_out[out_base + e1]);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}
+'''
+
 # Direct 8x8x8 FP32->FP32 cooperative matrix GEMM with 8-wide L2 tile swizzle
 # and optional register prefetch. Only EDGE variants use shared memory.
 S_COOP_DIR = r'''#version 460
@@ -2288,6 +2731,8 @@ def main() -> None:
                               dict(mode, FUSED=1, COOP=0, BM=64, BN=32, BK=16, PAD=4)))
                 if tag != 's':
                     specs.append((f"{tag}_coop_m8_{mt}", H_COOP_M8, 'vulkan1.2', mode))
+                    specs.append((f"{tag}_coop_m8_s16_{mt}", H_COOP_M8_SMALL, 'vulkan1.2', mode))
+                    specs.append((f"{tag}_coop_m8_n16_{mt}", H_COOP_M8_N16, 'vulkan1.2', mode))
 
     for ta in (0, 1):
         for tb in (0, 1):

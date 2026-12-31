@@ -102,7 +102,7 @@ def ane_solve_two_point_split(
     gpu_only_ns: float,
     low_point: dict[str, float],
     high_point: dict[str, float],
-    min_gain: float = 1.0,
+    min_gain: float = 0.02,
 ) -> dict[str, Any]:
     """Solve the two-point GPU+ANE memory-contention split model."""
     return dict(
@@ -162,16 +162,101 @@ def _parse_split(split: str | float) -> tuple[str, float]:
     return (p, 0.0)
 
 
+def ane_clear_calibration_cache() -> None:
+    """Clear all cached live two-point GPU+ANE split calibration decisions."""
+    fn = getattr(_C, "ane_clear_calibration_cache", None)
+    if fn is not None:
+        fn()
+
+
+class AneSharedSurface:
+    """Reusable external ANE surface shared across compiled ANE programs.
+
+    Callers must not execute two programs bound to the same surface
+    concurrently. Programs holding a reference to this surface keep it alive
+    automatically until destroyed.
+    """
+
+    def __init__(self, size_bytes: int) -> None:
+        size = int(size_bytes)
+        if size <= 0:
+            raise ValueError(f"AneSharedSurface size_bytes must be positive, got {size}")
+        if not ane_available():
+            raise RuntimeError("ANE device is not available for AneSharedSurface allocation")
+        cls = _require_ane_binding("AneSharedSurface")
+        self._handle = cls(size)
+
+    @property
+    def size_bytes(self) -> int:
+        return int(self._handle.size_bytes)
+
+    @property
+    def handle(self) -> Any:
+        return self._handle
+
+
+def _effective_compute_dtype(x: torch.Tensor) -> torch.dtype:
+    if x.device.type == "aurora":
+        is_ac = getattr(torch, "is_autocast_enabled", None)
+        if callable(is_ac):
+            try:
+                if is_ac("aurora"):
+                    return torch.get_autocast_dtype("aurora")
+            except TypeError:
+                pass
+    return x.dtype
+
+
 def _try_compile_linear(
     chunk_m: int,
     weight_cpu: torch.Tensor,
     bias_cpu: torch.Tensor | None,
     quant: str,
+    shared_input: AneSharedSurface | None = None,
+    shared_output: AneSharedSurface | None = None,
 ):
     if not ane_available() or not hasattr(_C, "AneLinear"):
         return None
     try:
+        if shared_input is not None or shared_output is not None:
+            return _C.AneLinear(
+                int(chunk_m),
+                weight_cpu,
+                bias_cpu,
+                quant,
+                shared_input._handle if shared_input is not None else None,
+                shared_output._handle if shared_output is not None else None,
+            )
         return _C.AneLinear(int(chunk_m), weight_cpu, bias_cpu, quant)
+    except RuntimeError:
+        return None
+
+
+def _try_compile_multi_linear(
+    chunk_m: int,
+    in_features: int,
+    weights_cpu: Sequence[torch.Tensor],
+    biases_cpu: Sequence[torch.Tensor | None] | None,
+    shared_input: AneSharedSurface | None = None,
+    shared_outputs: Sequence[AneSharedSurface | None] | None = None,
+):
+    if not ane_available() or not hasattr(_C, "AneMultiLinear"):
+        return None
+    try:
+        in_h = shared_input._handle if shared_input is not None else None
+        out_hs = (
+            [s._handle if s is not None else None for s in shared_outputs]
+            if shared_outputs is not None
+            else None
+        )
+        return _C.AneMultiLinear(
+            int(chunk_m),
+            int(in_features),
+            list(weights_cpu),
+            list(biases_cpu) if biases_cpu is not None else None,
+            in_h,
+            out_hs,
+        )
     except RuntimeError:
         return None
 
@@ -230,6 +315,8 @@ class AneLinear(nn.Module):
         min_tokens: int = 32,
         keep_gpu_weight: bool = True,
         compile_now: bool = True,
+        shared_input: AneSharedSurface | None = None,
+        shared_output: AneSharedSurface | None = None,
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
@@ -239,6 +326,8 @@ class AneLinear(nn.Module):
         self.chunk_m = int(chunk_m)
         self.min_tokens = int(min_tokens)
         self.keep_gpu_weight = bool(keep_gpu_weight)
+        self._shared_input = shared_input
+        self._shared_output = shared_output
         self._handle = None
 
         w_detach = weight.detach()
@@ -246,7 +335,14 @@ class AneLinear(nn.Module):
         if compile_now:
             w_cpu = w_detach.to(device="cpu").contiguous()
             b_cpu = b_detach.to(device="cpu").contiguous() if b_detach is not None else None
-            self._handle = _try_compile_linear(self.chunk_m, w_cpu, b_cpu, self.quant)
+            self._handle = _try_compile_linear(
+                self.chunk_m,
+                w_cpu,
+                b_cpu,
+                self.quant,
+                shared_input=shared_input,
+                shared_output=shared_output,
+            )
 
         if keep_gpu_weight or self._handle is None:
             self.register_buffer("weight", w_detach.clone())
@@ -263,6 +359,18 @@ class AneLinear(nn.Module):
     def resident_bytes(self) -> int:
         return int(self._handle.resident_bytes) if self._handle is not None else 0
 
+    def cached_split_decision(
+        self, m: int, dtype: torch.dtype | None = None
+    ) -> dict[str, Any] | None:
+        """Return the cached live 2-point split decision for ``(m, dtype)``, or ``None``."""
+        if self._handle is None:
+            return None
+        fn = getattr(self._handle, "cached_split_decision", None)
+        if fn is None:
+            return None
+        res = fn(int(m), dtype)
+        return dict(res) if res is not None else None
+
     @classmethod
     def from_linear(
         cls,
@@ -273,6 +381,8 @@ class AneLinear(nn.Module):
         chunk_m: int = 512,
         min_tokens: int = 32,
         keep_gpu_weight: bool = True,
+        shared_input: AneSharedSurface | None = None,
+        shared_output: AneSharedSurface | None = None,
     ) -> "AneLinear":
         return cls(
             linear.in_features,
@@ -284,6 +394,8 @@ class AneLinear(nn.Module):
             chunk_m=chunk_m,
             min_tokens=min_tokens,
             keep_gpu_weight=keep_gpu_weight,
+            shared_input=shared_input,
+            shared_output=shared_output,
         )
 
     def to_linear(self) -> nn.Linear:
@@ -314,10 +426,11 @@ class AneLinear(nn.Module):
         orig_shape = x.shape
         x2d = x.reshape(-1, self.in_features).contiguous()
         tokens = x2d.shape[0]
+        compute_dtype = _effective_compute_dtype(x2d)
         use_ane = (
             self._handle is not None
             and x2d.device.type == "aurora"
-            and x2d.dtype in _FP_DTYPES
+            and compute_dtype in _FP_DTYPES
             and tokens > 0
             and (tokens >= self.min_tokens or self.weight is None)
         )
@@ -326,22 +439,28 @@ class AneLinear(nn.Module):
                 raise RuntimeError(
                     "AneLinear requires keep_gpu_weight=True for CPU/non-ANE fallback"
                 )
-            w = self.weight.to(x.dtype) if self.weight.dtype != x.dtype else self.weight
+            x_in = (
+                x.to(compute_dtype)
+                if (compute_dtype != x.dtype and compute_dtype in _FP_DTYPES)
+                else x
+            )
+            w = self.weight.to(x_in.dtype) if self.weight.dtype != x_in.dtype else self.weight
             b = (
-                self.bias.to(x.dtype)
-                if (self.bias is not None and self.bias.dtype != x.dtype)
+                self.bias.to(x_in.dtype)
+                if (self.bias is not None and self.bias.dtype != x_in.dtype)
                 else self.bias
             )
-            return F.linear(x, w, b)
+            return F.linear(x_in, w, b)
 
+        x_in = x2d if x2d.dtype == compute_dtype else x2d.to(compute_dtype)
         gw = None
         gb = None
-        if self.weight is not None and self.weight.device == x2d.device:
-            gw = self.weight.to(x2d.dtype) if self.weight.dtype != x2d.dtype else self.weight
-            if self.bias is not None and self.bias.device == x2d.device:
-                gb = self.bias.to(x2d.dtype) if self.bias.dtype != x2d.dtype else self.bias
+        if self.weight is not None and self.weight.device == x_in.device:
+            gw = self.weight.to(x_in.dtype) if self.weight.dtype != x_in.dtype else self.weight
+            if self.bias is not None and self.bias.device == x_in.device:
+                gb = self.bias.to(x_in.dtype) if self.bias.dtype != x_in.dtype else self.bias
         out2d = self._handle.forward(
-            x2d,
+            x_in,
             gpu_weights=gw,
             gpu_bias=gb,
             out=None,
@@ -349,6 +468,183 @@ class AneLinear(nn.Module):
             explicit_ane_share=self.explicit_ane_share,
         )
         return out2d.reshape(*orig_shape[:-1], self.out_features)
+
+
+class AneMultiLinear(nn.Module):
+    """Multi-output FP16 projection sharing one input surface and one ANE kick.
+
+    Useful for fused Q/K/V or Gate+Up projections. Falls back transparently to
+    per-output ``F.linear`` when ANE is unavailable or ``tokens < min_tokens``.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features_list: Sequence[int],
+        *,
+        bias: bool = False,
+        chunk_m: int = 512,
+        min_tokens: int = 32,
+        shared_input: AneSharedSurface | None = None,
+        shared_outputs: Sequence[AneSharedSurface | None] | None = None,
+        weights: Sequence[torch.Tensor] | None = None,
+        biases: Sequence[torch.Tensor | None] | None = None,
+        compile_now: bool = True,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features_list = [int(o) for o in out_features_list]
+        if self.in_features <= 0:
+            raise ValueError(f"in_features must be positive, got {self.in_features}")
+        if not (1 <= len(self.out_features_list) <= 15):
+            raise ValueError(
+                f"out_features_list must have 1..15 entries, got {len(self.out_features_list)}"
+            )
+        for out_f in self.out_features_list:
+            if out_f <= 0:
+                raise ValueError(f"each out_features must be positive, got {out_f}")
+        if shared_outputs is not None and len(shared_outputs) != len(self.out_features_list):
+            raise ValueError(
+                f"shared_outputs length ({len(shared_outputs)}) must match "
+                f"out_features_list length ({len(self.out_features_list)})"
+            )
+        if weights is not None and len(weights) != len(self.out_features_list):
+            raise ValueError(
+                f"weights length ({len(weights)}) must match "
+                f"out_features_list length ({len(self.out_features_list)})"
+            )
+        if biases is not None and len(biases) != len(self.out_features_list):
+            raise ValueError(
+                f"biases length ({len(biases)}) must match "
+                f"out_features_list length ({len(self.out_features_list)})"
+            )
+
+        self.has_bias = bool(bias)
+        self.chunk_m = int(chunk_m)
+        self.min_tokens = int(min_tokens)
+        self._shared_input = shared_input
+        self._shared_outputs = tuple(shared_outputs) if shared_outputs is not None else None
+        self._handle = None
+
+        w_params: list[nn.Parameter] = []
+        for i, out_f in enumerate(self.out_features_list):
+            if weights is not None:
+                w = weights[i].detach().clone()
+                if tuple(w.shape) != (out_f, self.in_features):
+                    raise ValueError(
+                        f"weights[{i}] expected shape {(out_f, self.in_features)}, "
+                        f"got {tuple(w.shape)}"
+                    )
+            else:
+                w = torch.empty((out_f, self.in_features), dtype=torch.float32)
+                nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+            w_params.append(nn.Parameter(w))
+        self.weights = nn.ParameterList(w_params)
+
+        if self.has_bias:
+            b_params: list[nn.Parameter] = []
+            for i, out_f in enumerate(self.out_features_list):
+                if biases is not None and biases[i] is not None:
+                    b = biases[i].detach().clone()
+                    if tuple(b.shape) != (out_f,):
+                        raise ValueError(
+                            f"biases[{i}] expected shape {(out_f,)}, got {tuple(b.shape)}"
+                        )
+                else:
+                    b = torch.zeros((out_f,), dtype=self.weights[i].dtype)
+                b_params.append(nn.Parameter(b))
+            self.biases: nn.ParameterList | None = nn.ParameterList(b_params)
+        else:
+            self.biases = None
+
+        if compile_now:
+            self.compile()
+
+    def compile(self) -> bool:
+        """Compile (or recompile) the ANE multi-output program from current weights."""
+        w_cpu = [w.detach().to(device="cpu").contiguous() for w in self.weights]
+        b_cpu = (
+            [b.detach().to(device="cpu").contiguous() for b in self.biases]
+            if self.biases is not None
+            else None
+        )
+        self._handle = _try_compile_multi_linear(
+            self.chunk_m,
+            self.in_features,
+            w_cpu,
+            b_cpu,
+            shared_input=self._shared_input,
+            shared_outputs=self._shared_outputs,
+        )
+        return self._handle is not None
+
+    @property
+    def uses_ane(self) -> bool:
+        return self._handle is not None
+
+    @property
+    def output_count(self) -> int:
+        return len(self.out_features_list)
+
+    @property
+    def resident_bytes(self) -> int:
+        return int(self._handle.resident_bytes) if self._handle is not None else 0
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if x.dim() < 1 or x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"AneMultiLinear expected input with >=1 dims and last dim {self.in_features}, "
+                f"got shape {tuple(x.shape)}"
+            )
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.in_features).contiguous()
+        tokens = x2d.shape[0]
+        compute_dtype = _effective_compute_dtype(x2d)
+        needs_grad = torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.parameters())
+        )
+        use_ane = (
+            self._handle is not None
+            and not needs_grad
+            and x2d.device.type == "aurora"
+            and compute_dtype in _FP_DTYPES
+            and tokens > 0
+            and tokens >= self.min_tokens
+        )
+        if use_ane:
+            x_in = x2d.to(compute_dtype) if x2d.dtype != compute_dtype else x2d
+            if tokens <= self.chunk_m:
+                self._handle.kick(x_in)
+                outs = self._handle.finish(None, compute_dtype, tokens, accumulate=False)
+            else:
+                outs = [
+                    torch.empty((tokens, out_f), device=x_in.device, dtype=compute_dtype)
+                    for out_f in self.out_features_list
+                ]
+                for row0 in range(0, tokens, self.chunk_m):
+                    row1 = min(row0 + self.chunk_m, tokens)
+                    self._handle.kick(x_in[row0:row1].contiguous())
+                    self._handle.finish(
+                        [out[row0:row1] for out in outs],
+                        compute_dtype,
+                        row1 - row0,
+                        accumulate=False,
+                    )
+            return tuple(
+                o.reshape(*orig_shape[:-1], out_f)
+                for o, out_f in zip(outs, self.out_features_list)
+            )
+
+        x_in = x.to(compute_dtype) if (compute_dtype != x.dtype and compute_dtype in _FP_DTYPES) else x
+        results: list[torch.Tensor] = []
+        for i, w_param in enumerate(self.weights):
+            w = w_param.to(x_in.dtype) if w_param.dtype != x_in.dtype else w_param
+            b = None
+            if self.biases is not None:
+                b_param = self.biases[i]
+                b = b_param.to(x_in.dtype) if b_param.dtype != x_in.dtype else b_param
+            results.append(F.linear(x_in, w, b))
+        return tuple(results)
 
 
 class _AneSubgraphMLPBase(nn.Module):
@@ -832,8 +1128,13 @@ def patch_model_ane(
     keep_gpu_weight: bool = True,
     skip_modules: Sequence[nn.Module] | None = None,
     exclude_predicate: Callable[[nn.Module, str, nn.Module], bool] | None = None,
+    shared_surfaces: bool = True,
 ) -> tuple[dict[str, Any], list[tuple[nn.Module, str, nn.Module]]]:
     """Replace matching ``nn.Linear`` layers with ``AneLinear`` or ``AneFrozenLoraLinear``.
+
+    When ``shared_surfaces=True`` and the device supports external ANE surfaces,
+    pools one reusable :class:`AneSharedSurface` per distinct input/output
+    surface byte size across patched ``AneLinear`` layers.
 
     Returns ``(summary, restores)`` where ``restores`` can be passed directly to
     :func:`unpatch_model_ane`.
@@ -848,6 +1149,32 @@ def patch_model_ane(
                 skipped_ids.add(id(sub))
     restores: list[tuple[nn.Module, str, nn.Module]] = []
     compiled_count = 0
+
+    alloc_bytes_fn = getattr(_C, "ane_surface_alloc_bytes", None)
+    use_shared_surfaces = (
+        bool(shared_surfaces)
+        and ane_available()
+        and bool(ane_device_info().get("supports_external_surfaces", False))
+        and hasattr(_C, "AneSharedSurface")
+        and callable(alloc_bytes_fn)
+    )
+    input_surface_pool: dict[int, AneSharedSurface] = {}
+    output_surface_pool: dict[int, AneSharedSurface] = {}
+
+    def _get_pooled_surface(pool: dict[int, AneSharedSurface], channels: int) -> AneSharedSurface | None:
+        if not use_shared_surfaces or channels <= 0 or chunk_m <= 0:
+            return None
+        size_bytes = int(alloc_bytes_fn(int(channels), int(chunk_m)))
+        if size_bytes <= 0:
+            return None
+        surf = pool.get(size_bytes)
+        if surf is None:
+            try:
+                surf = AneSharedSurface(size_bytes)
+                pool[size_bytes] = surf
+            except RuntimeError:
+                return None
+        return surf
 
     for parent in list(model.modules()):
         if id(parent) in skipped_ids:
@@ -875,6 +1202,8 @@ def patch_model_ane(
                     keep_gpu_weight=keep_gpu_weight,
                 )
             else:
+                si = _get_pooled_surface(input_surface_pool, child.in_features)
+                so = _get_pooled_surface(output_surface_pool, child.out_features)
                 new_mod = AneLinear.from_linear(
                     child,
                     quant=quant,
@@ -882,6 +1211,8 @@ def patch_model_ane(
                     chunk_m=chunk_m,
                     min_tokens=min_tokens,
                     keep_gpu_weight=keep_gpu_weight,
+                    shared_input=si,
+                    shared_output=so,
                 )
             new_mod.train(child.training)
             setattr(parent, name, new_mod)
@@ -894,6 +1225,7 @@ def patch_model_ane(
         "compiled": compiled_count,
         "quant": _parse_quant(quant),
         "ane_available": ane_available(),
+        "shared_surfaces": len(input_surface_pool) + len(output_surface_pool),
     }
     return summary, restores
 

@@ -4,6 +4,7 @@
 // hipErrorNotSupported when AURORA_HAS_LILY_ANE is not defined.
 #include "backend_lily.hpp"
 
+#include <cstring>
 #include <unistd.h>
 
 namespace aurora::ane {
@@ -105,6 +106,20 @@ hipError_t CompiledHwx::compileLinearFp16(uint32_t targetChip, size_t m, size_t 
                                           CompiledHwx& out) {
     lily_ane_compiled_t* raw = nullptr;
     const auto st = lily_ane_compile_linear_fp16(targetChip, m, k, n, weightsF16, biasF16, &raw);
+    if (st != LILY_ANE_OK) {
+        return toHipError(st);
+    }
+    out.reset(raw);
+    return hipSuccess;
+}
+
+hipError_t CompiledHwx::compileFp16Projections(uint32_t targetChip, size_t m, size_t inputCount,
+                                               const size_t* inputChannels, size_t outputCount,
+                                               const Fp16ProjectionDesc* outputs,
+                                               CompiledHwx& out) {
+    lily_ane_compiled_t* raw = nullptr;
+    const auto st = lily_ane_compile_fp16_projections(
+        targetChip, m, inputChannels, inputCount, outputs, outputCount, &raw);
     if (st != LILY_ANE_OK) {
         return toHipError(st);
     }
@@ -283,10 +298,30 @@ void SharedSurface::reset(lily_ane_shared_surface_t* ptr) noexcept {
 hipError_t AneProgram::load(const char* devicePath, const uint8_t* hwxData, size_t hwxLen,
                             const int32_t* externalSurfaceFds, size_t externalSurfaceCount,
                             AneProgram& out) {
+    if (externalSurfaceCount > 0 && !externalSurfaceFds) {
+        return hipErrorInvalidValue;
+    }
+    bool hasExternal = false;
+    for (size_t i = 0; i < externalSurfaceCount; ++i) {
+        if (externalSurfaceFds[i] >= 0) {
+            hasExternal = true;
+            break;
+        }
+    }
+    const int32_t* fdsArg = hasExternal ? externalSurfaceFds : nullptr;
+    const size_t countArg = hasExternal ? externalSurfaceCount : 0u;
     lily_ane_program_t* raw = nullptr;
     const auto st = lily_ane_program_load(
-        devicePath, hwxData, hwxLen, externalSurfaceFds, externalSurfaceCount, &raw);
+        devicePath, hwxData, hwxLen, fdsArg, countArg, &raw);
     if (st != LILY_ANE_OK) {
+        if (st == LILY_ANE_ERR_RUNTIME) {
+            const char* msg = lastLilyError();
+            if (msg && (std::strstr(msg, "driver supports") ||
+                        std::strstr(msg, "does not advertise") ||
+                        std::strstr(msg, "unsupported"))) {
+                return hipErrorNotSupported;
+            }
+        }
         return toHipError(st);
     }
     out.reset(raw);
@@ -400,6 +435,11 @@ void CompiledHwx::reset(lily_ane_compiled_t* ptr) noexcept { ptr_ = ptr; }
 
 hipError_t CompiledHwx::compileLinearFp16(uint32_t, size_t, size_t, size_t,
                                           const uint16_t*, const uint16_t*, CompiledHwx&) {
+    return hipErrorNotSupported;
+}
+
+hipError_t CompiledHwx::compileFp16Projections(uint32_t, size_t, size_t, const size_t*,
+                                               size_t, const Fp16ProjectionDesc*, CompiledHwx&) {
     return hipErrorNotSupported;
 }
 

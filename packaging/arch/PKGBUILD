@@ -25,6 +25,7 @@ makedepends=(
 )
 optdepends=(
   'clang: required for hipcc --clang-spv, hiprtc Clang backend, and compiling .cu/.hip kernels'
+  'lily-ane-ffi: Apple Neural Engine H16/H17 HWX compiler and ABI v3 runtime for libaurora_ane'
   'llvm: libLLVM bitcode/SPIR-V lowering for hipcc --clang-spv'
   'python-pytorch: PyTorch PrivateUse1 training backend (torch_aurora wheel)'
   'spirv-tools: SPIR-V validation and disassembly (spirv-val / spirv-dis)'
@@ -49,13 +50,18 @@ pkgver() {
 }
 
 build() {
+  # Default package disables liblily_ane so DT_NEEDED matches depends (lily-ane-ffi
+  # stays in optdepends). To build with ANE enabled, add 'lily-ane-ffi' to depends
+  # and pass -DAURORA_HIP_ENABLE_ANE=ON (keeping AURORA_HIP_BUNDLE_LILY_ANE=OFF).
   cmake -S "$srcdir/aurora-hip" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_INSTALL_RPATH='$ORIGIN' \
     -DBUILD_SHARED_LIBS=ON \
     -DBUILD_TESTING=OFF \
-    -DAURORA_HIP_INSTALL_COMPAT_PACKAGES=ON
+    -DAURORA_HIP_INSTALL_COMPAT_PACKAGES=ON \
+    -DAURORA_HIP_ENABLE_ANE=OFF \
+    -DAURORA_HIP_BUNDLE_LILY_ANE=OFF
 
   cmake --build "$srcdir/build" --target \
     aurora_hip \
@@ -69,7 +75,10 @@ build() {
     aurora_train \
     aurora_qlora \
     aurora_moe \
-    aurora_fp8
+    aurora_fp8 \
+    aurora_quant \
+    aurora_gdn \
+    aurora_ane
 }
 
 package() {
@@ -85,5 +94,9 @@ package() {
   if [[ -f "$srcdir/aurora-hip/docs/training-stack.md" ]]; then
     install -Dm644 "$srcdir/aurora-hip/docs/training-stack.md" \
       "$pkgdir/usr/share/doc/$pkgname/training-stack.md"
+  fi
+  if [[ -f "$srcdir/aurora-hip/docs/ane.md" ]]; then
+    install -Dm644 "$srcdir/aurora-hip/docs/ane.md" \
+      "$pkgdir/usr/share/doc/$pkgname/ane.md"
   fi
 }
