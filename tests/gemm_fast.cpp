@@ -379,6 +379,43 @@ void testQueryFlushAndBatchOverflow(hipblasHandle_t h) {
     CHECK(hipStreamDestroy(s) == hipSuccess);
 }
 
+// Use exact binary fractions so a CPU dot product can check the BF16
+// rounding boundary independently of both the fused and split GPU paths.
+void checkLoraGemm(bool forward, bool eligible) {
+    using T = hipblasBfloat16;
+    constexpr int m = 128, n = 64, k = 144, r = 16, off = 8;
+    auto pattern = [](int count, int seed) {
+        std::vector<T> v(count + off);
+        for (int i = 0; i < count; ++i)
+            v[i + off] = T(float(((i * seed + i / 19) % 23) - 11) / 32);
+        return v;
+    };
+    auto w = pattern(m * k, 3), x = pattern(k * n, 5);
+    auto adapter = pattern(m * r, 7), mid = pattern(r * n, 11);
+    DevBuf<T> dw(w.size()), dx(x.size()), da(adapter.size()), dh(mid.size()), dy(m * n + off);
+    dw.upload(w);
+    dx.upload(x);
+    da.upload(adapter);
+    dh.upload(mid);
+    bool launched = false;
+    CHECK(auroraTryLoraGemmBF16(forward, m, n, k, dw.ptr + off, dx.ptr + off,
+                                da.ptr + off, dh.ptr + off, dy.ptr + off,
+                                nullptr, &launched) == hipSuccess);
+    CHECK(launched == eligible);
+    if (!launched) return;
+    auto y = dy.download();
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            float base = 0, delta = 0;
+            for (int l = 0; l < k; ++l)
+                base += float(w[off + (forward ? i * k + l : l * m + i)]) * float(x[off + j * k + l]);
+            for (int l = 0; l < r; ++l)
+                delta += float(adapter[off + (forward ? i * r + l : l * m + i)]) * float(mid[off + j * r + l]);
+            CHECK(float(y[off + j * m + i]) == float(T(float(T(base)) + delta)));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -483,6 +520,10 @@ int main() {
 
     CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
     auto caps = aurora::coopMatrixCaps();
+    constexpr unsigned mask = aurora::CoopMatBF16_16x16x16_F32 | aurora::CoopMat2;
+    for (bool forward : {false, true})
+        checkLoraGemm(forward, (caps.mask & mask) == mask && caps.subgroupSize == 32 &&
+                                   props.maxThreadsPerBlock >= 64 && props.sharedMemPerBlock >= 8192);
     if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK(caps.mask == 0);
     if (std::getenv("AURORA_HIP_DISABLE_COOPMAT2")) CHECK(!(caps.mask & aurora::CoopMat2));
     std::printf("gemm_fast passed (coopMask=0x%x subgroup=%u)\n", caps.mask, caps.subgroupSize);
