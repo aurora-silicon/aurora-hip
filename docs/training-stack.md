@@ -388,6 +388,12 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
    The native operator scales the low-rank intermediate and adds bias
    after the update. Low-precision results can differ from PEFT.
 
+When training with activation checkpointing, the original Transformers
+decoder forward controls replay. This skips the decoder-level residual
+fusion while preserving the accelerated projections and normalization
+inside the layer. Check that backward revisits a projection before
+comparing memory with a non-checkpointed run.
+
 Call `torch_aurora.unpatch_hf(model)` to restore every patched method and
 modeling-module function cleanly. On `ewb-pc` (RX 7900 XTX, RADV), an
 interleaved A/B on real HuggingFace `Qwen3-1B` + `peft` LoRA (`B=4, S=1024`,

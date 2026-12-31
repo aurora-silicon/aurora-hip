@@ -279,6 +279,11 @@ def _patch_decoder_layer_residual_rms_norm(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        # Transformers may implement checkpointing in the class forward
+        # wrapper. The instance patch must leave it in charge of replay,
+        # including when a trainer turns checkpointing on after patch_hf.
+        if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
+            return orig_bound(hidden_states, *args, **kwargs)
         post_norm = self.post_attention_layernorm
         post_eps_val = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
         try:

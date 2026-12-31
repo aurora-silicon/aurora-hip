@@ -243,3 +243,47 @@ def test_native_peft_parity(monkeypatch, amp):
     for result, ref in zip(actual, expected, strict=True):
         tol = 0.04 if amp else 1e-4
         torch.testing.assert_close(result, ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("arch", ["Llama", "Qwen3"])
+def test_checkpoint_replays_patched_decoder(arch):
+    """Transformers can wrap forward itself. Count real projection replays."""
+    au = pytest.importorskip("torch_aurora")
+    if not au.is_available():
+        pytest.skip("requires Aurora")
+    hf = pytest.importorskip("transformers")
+    config = getattr(hf, arch + "Config")(
+        vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, use_cache=False,
+    )
+    torch.manual_seed(481)
+    model = getattr(hf, arch + "ForCausalLM")(config).train().to("aurora")
+    ids = torch.arange(16, device="aurora").view(1, 16)
+    visits = []
+    layer = model.model.layers[0]
+    assert au.patch_hf(model)["residual_rms_norm"] == 1
+    try:
+        def run():
+            model.zero_grad(set_to_none=True)
+            visits.clear()
+            loss = model(input_ids=ids, labels=ids).loss
+            assert len(visits) == 1
+            loss.backward()
+            return loss.detach().cpu(), layer.self_attn.q_proj.weight.grad.cpu()
+
+        with layer.self_attn.q_proj.register_forward_pre_hook(lambda *_: visits.append(1)):
+            reference = run()
+            assert len(visits) == 1
+            if hasattr(model, "activation_checkpointing_enable"):
+                model.activation_checkpointing_enable(
+                    activation_checkpointing_kwargs={"use_reentrant": False}
+                )
+            else:
+                model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            actual = run()
+            assert len(visits) == 2
+            torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-5)
+    finally:
+        au.unpatch_hf(model)
