@@ -267,6 +267,15 @@ python3 examples/train_llm_aurora.py \
 
 #### 4. Performance, memory, and graph options
 
+- `--grad-checkpoint` recomputes every decoder layer during backward.
+  Use `--checkpoint-every N` with a positive integer to checkpoint layers
+  0, N, 2N and so on. For example, `--checkpoint-every 2` recomputes the
+  even layers and saves the odd layers' activations. It works with both
+  standard and fused residual paths. Omit both flags to save all layers'
+  activations. The benchmark reports the interval as `checkpoint_every`
+  in JSON, with `null` when disabled. Compare peak memory for your batch
+  and sequence length before choosing an interval. Optimizer state can
+  dominate peak memory even when fewer activations are saved.
 - `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
   over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
   when present, or a checkpointed Python fallback when absent. Eliminates the

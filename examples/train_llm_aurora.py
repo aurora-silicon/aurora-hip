@@ -589,10 +589,14 @@ class AuroraLLM(nn.Module):
         fused_rope: FusedRopeAdapter | None = None,
         fused_swiglu_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         fused_res_norm_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+        checkpoint_every: int | None = None,
     ):
         super().__init__()
+        if checkpoint_every is not None and checkpoint_every < 1:
+            raise ValueError("--checkpoint-every must be positive")
         self.cfg = cfg
-        self.grad_checkpoint = grad_checkpoint
+        self.grad_checkpoint = grad_checkpoint or checkpoint_every is not None
+        self.checkpoint_every = checkpoint_every or 1
         self.fused_rope = fused_rope
         self.fused_swiglu_fn = fused_swiglu_fn
         self.fused_res_norm_fn = fused_res_norm_fn
@@ -675,14 +679,16 @@ class AuroraLLM(nn.Module):
             cos_half = cos_half.to(dtype=rope_dtype)
             sin_half = sin_half.to(dtype=rope_dtype)
 
+        # Both residual layouts checkpoint the same zero-based layer indices.
+        every = self.checkpoint_every if self.training and self.grad_checkpoint else 0
         if (
             self.fused_res_norm_fn is not None
             and x.device.type == "aurora"
             and len(self.layers) > 0
         ):
             residual: torch.Tensor | None = None
-            for layer in self.layers:
-                if self.grad_checkpoint and self.training:
+            for index, layer in enumerate(self.layers):
+                if every and index % every == 0:
                     x, residual = checkpoint(
                         layer, x, cos, sin, cos_half, sin_half, residual, True,
                         use_reentrant=False,
@@ -698,8 +704,8 @@ class AuroraLLM(nn.Module):
             )
             return out
 
-        for layer in self.layers:
-            if self.grad_checkpoint and self.training:
+        for index, layer in enumerate(self.layers):
+            if every and index % every == 0:
                 x = checkpoint(layer, x, cos, sin, cos_half, sin_half, use_reentrant=False)
             else:
                 x = layer(x, cos, sin, cos_half, sin_half)
@@ -1817,7 +1823,8 @@ def run_benchmark(
     print(f"  Shape               : B={args.batch_size}, grad_accum={args.grad_accum}, S={cfg.seq_len} ({stats.tokens_per_step:,} tok/step)")
     print(f"  Parameters          : total={stats.total_params / 1e6:.2f}M, trainable={stats.trainable_params / 1e6:.2f}M ({100.0 * stats.trainable_params / stats.total_params:.2f}%), active_matmul={stats.active_matmul_params / 1e6:.2f}M")
     print(
-        f"  Options             : grad_ckpt={'ON' if args.grad_checkpoint else 'OFF'} | "
+        f"  Options             : grad_ckpt={'ON' if model.grad_checkpoint else 'OFF'} | "
+        f"checkpoint_every={model.checkpoint_every if model.grad_checkpoint else None} | "
         f"chunked_ce={'native' if chunked_ce_native else ('python' if args.chunked_ce else 'OFF')} | "
         f"fused_ops={'ON(rope=' + ('native' if fused_rope_active else 'fallback') + ',swiglu=' + ('native' if fused_swiglu_active else 'fallback') + ',res_norm=' + ('native' if fused_res_norm_active else 'fallback') + ')' if args.fused_ops else 'OFF'} | "
         f"graph={'ON' if args.graph else 'OFF'}"
@@ -1841,7 +1848,8 @@ def run_benchmark(
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
         "seq_len": cfg.seq_len,
-        "grad_checkpoint": args.grad_checkpoint,
+        "grad_checkpoint": model.grad_checkpoint,
+        "checkpoint_every": model.checkpoint_every if model.grad_checkpoint else None,
         "chunked_ce": args.chunked_ce,
         "chunked_ce_native": chunked_ce_native,
         "fused_ops": args.fused_ops,
@@ -1913,6 +1921,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--grad-checkpoint",
         action="store_true",
         help="Enable activation checkpointing (torch.utils.checkpoint, use_reentrant=False).",
+    )
+    parser.add_argument(
+        "--checkpoint-every", type=int, metavar="N",
+        help="Checkpoint layers 0, N, 2N, ... during training. Implies --grad-checkpoint.",
     )
     parser.add_argument("--lr", type=float, default=None, help="AdamW learning rate.")
     parser.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (default: 0.01).")
@@ -1992,6 +2004,7 @@ def build_model(
     use_enable_gqa: bool,
     grad_checkpoint: bool,
     seed: int,
+    checkpoint_every: int | None = None,
 ) -> AuroraLLM:
     """Instantiate model deterministically; in LoRA mode freeze base weights in target dtype."""
     torch.manual_seed(seed)
@@ -2006,6 +2019,7 @@ def build_model(
         cfg,
         use_enable_gqa=use_enable_gqa,
         grad_checkpoint=grad_checkpoint,
+        checkpoint_every=checkpoint_every,
         weight_dtype=base_weight_dtype,
     )
     if mode == "lora":
@@ -2096,6 +2110,7 @@ def main(argv: list[str] | None = None) -> int:
         lora_dropout=args.lora_dropout,
         use_enable_gqa=use_enable_gqa,
         grad_checkpoint=args.grad_checkpoint,
+        checkpoint_every=args.checkpoint_every,
         seed=args.seed,
     )
     stats = compute_model_stats(
