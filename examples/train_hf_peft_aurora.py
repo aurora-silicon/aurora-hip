@@ -500,33 +500,117 @@ def make_synthetic_input_ids(
     return input_ids
 
 
+class _MasterAdamW:
+    """Dense benchmark update with BF16 compute and FP32 AdamW state.
+
+    Own the original FP32 storage before the first forward. Only cast
+    parameters, leaving rotary frequencies and other buffers untouched.
+    Every parameter must receive one dense gradient on each update.
+    """
+
+    def __init__(self, params, lr: float, weight_decay: float):
+        self.params = list(params)
+        if not self.params or any(
+            p.device.type != "aurora" or p.dtype != torch.float32 or not p.is_contiguous()
+            for p in self.params
+        ):
+            raise ValueError("Master AdamW needs contiguous FP32 Aurora parameters")
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.steps = 0
+        self.masters = [p.detach() for p in self.params]
+        self.first = [torch.zeros_like(x) for x in self.masters]
+        self.second = [torch.zeros_like(x) for x in self.masters]
+        for p in self.params:
+            p.data = p.data.bfloat16()
+
+    def zero_grad(self, *, set_to_none: bool):
+        for p in self.params:
+            p.grad = None
+
+    @torch.no_grad()
+    def step(self, max_grad_norm: float):
+        grads = [p.grad for p in self.params]
+        if any(g is None for g in grads):
+            raise ValueError("Master AdamW requires a gradient for every parameter")
+        scale = 1.0
+        if max_grad_norm > 0.0:
+            # Match FP32 clipping without a materialized FP32 gradient or a
+            # rounded BF16 rescale. The kernel scales as it loads each grad.
+            norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
+            norm = torch.linalg.vector_norm(torch.stack(norms))
+            scale = min(max_grad_norm / (float(norm.cpu()) + 1e-6), 1.0)
+        torch.ops.torch_aurora._master_adamw_(
+            self.params, grads, self.masters, self.first, self.second,
+            self.steps + 1, self.lr, self.weight_decay, scale,
+        )
+        self.steps += 1
+
+
+class _CapturedBackward:
+    """Replay a dense Qwen3 forward and backward into persistent gradients.
+
+    Clear gradients only at capture. With no gradient to accumulate into,
+    autograd records writes that replace the entire gradient on each replay.
+    Eager AdamW updates the same parameter storage between replays.
+    """
+
+    def __init__(self, model, optimizer: _MasterAdamW, sample: torch.Tensor):
+        import torch_aurora
+
+        self.input_ids = sample.clone()
+        self.graph = torch_aurora.Graph()
+        optimizer.zero_grad(set_to_none=True)
+        with torch_aurora.graph(self.graph):
+            loss = model(
+                input_ids=self.input_ids,
+                labels=self.input_ids,
+                use_cache=False,
+                attention_mask={"full_attention": None},
+            ).loss
+            loss.backward()
+            self.loss = loss.detach()
+
+    def replay(self, input_ids):
+        self.input_ids.copy_(input_ids)
+        self.graph.replay()
+        return self.loss
+
+
 def run_hf_step(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: torch.optim.Optimizer | _MasterAdamW,
     runtime: DeviceRuntime,
     batches: list[torch.Tensor],
     dtype_name: str,
     max_grad_norm: float,
+    dense_causal: bool = False,
 ) -> float:
     """Run one standard HF CausalLM training step (forward, backward, clip, AdamW)."""
     optimizer.zero_grad(set_to_none=True)
     grad_accum = len(batches)
     losses: list[torch.Tensor] = []
 
+    master = isinstance(optimizer, _MasterAdamW)
+    # Unpadded synthetic sequences have no segment boundaries. Qwen3 can
+    # pass this directly to causal SDPA without examining GPU position IDs.
+    mask = {"full_attention": None} if dense_causal else None
     for input_ids in batches:
-        with runtime.autocast_context(dtype_name):
-            out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+        with nullcontext() if master else runtime.autocast_context(dtype_name):
+            out = model(input_ids=input_ids, labels=input_ids, use_cache=False, attention_mask=mask)
             loss = out.loss
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
         losses.append(loss.detach())
 
-    if max_grad_norm > 0.0:
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        if trainable:
-            torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-
-    optimizer.step()
+    if master:
+        optimizer.step(max_grad_norm)
+    else:
+        if max_grad_norm > 0.0:
+            trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+            if trainable:
+                torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+        optimizer.step()
     # Queue clipping and AdamW before the first device-to-host wait. Keep
     # the original per-microbatch division and summation in Python precision.
     total_loss = 0.0
@@ -791,31 +875,50 @@ def run_benchmark(
     meta: dict[str, Any],
 ) -> dict[str, Any]:
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-        weight_decay=args.weight_decay,
-        fused=(runtime.device_name == "aurora"),
-    )
+    if args.master_adamw:
+        optimizer = _MasterAdamW(trainable_params, args.lr, args.weight_decay)
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=args.weight_decay,
+            fused=(runtime.device_name == "aurora"),
+        )
 
     if args.strict:
         runtime.set_strict_mode(True)
 
+    count = args.warmup + args.steps if args.fresh_batches else 1
     batches = [
-        make_synthetic_input_ids(
-            args.batch_size,
-            meta["seq_len"],
-            meta["vocab_size"],
-            args.seed + 100 + idx,
-            runtime.device,
-        )
-        for idx in range(args.grad_accum)
+        [
+            make_synthetic_input_ids(
+                args.batch_size, meta["seq_len"], meta["vocab_size"],
+                args.seed + 100 + step * args.grad_accum + idx, runtime.device,
+            )
+            for idx in range(args.grad_accum)
+        ]
+        for step in range(count)
     ]
 
-    for _ in range(args.warmup):
-        run_hf_step(model, optimizer, runtime, batches, args.dtype, args.max_grad_norm)
+    captured = None
+
+    def train_step(index):
+        if captured is not None:
+            loss = captured.replay(batches[index % count][0])
+            optimizer.step(args.max_grad_norm)
+            return float(loss.cpu())
+        return run_hf_step(
+            model, optimizer, runtime, batches[index % count], args.dtype,
+            args.max_grad_norm, args.dense_causal,
+        )
+
+    for index in range(args.warmup):
+        if index == 1 and args.graph:
+            runtime.synchronize()
+            captured = _CapturedBackward(model, optimizer, batches[0][0])
+        train_step(index)
     runtime.synchronize()
 
     fallbacks_before = runtime.cpu_fallback_count()
@@ -824,12 +927,10 @@ def run_benchmark(
     step_times_s: list[float] = []
     losses: list[float] = []
     t_total_start = time.perf_counter()
-    for _ in range(args.steps):
+    for index in range(args.steps):
         runtime.synchronize()
         t0 = time.perf_counter()
-        loss_val = run_hf_step(
-            model, optimizer, runtime, batches, args.dtype, args.max_grad_norm
-        )
+        loss_val = train_step(index + args.warmup)
         runtime.synchronize()
         t1 = time.perf_counter()
         step_times_s.append(t1 - t0)
@@ -926,6 +1027,10 @@ def run_benchmark(
         "grad_accum": args.grad_accum,
         "seq_len": meta["seq_len"],
         "grad_checkpoint": args.grad_checkpoint,
+        "master_adamw": args.master_adamw,
+        "graph": args.graph,
+        "fresh_batches": args.fresh_batches,
+        "dense_causal": args.dense_causal,
         "warmup": args.warmup,
         "steps": args.steps,
         "meta": meta,
@@ -1048,6 +1153,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path (or '-' for stdout) to write structured JSON results.",
     )
+    parser.add_argument("--graph", action="store_true",
+                        help="Capture synthetic dense Qwen3 forward/backward after one eager warmup.")
+    parser.add_argument("--master-adamw", action="store_true",
+                        help="Use BF16 parameters and gradients with FP32 master weights and AdamW moments.")
+    parser.add_argument("--fresh-batches", action="store_true",
+                        help="Prepare a distinct synthetic batch for every warmup and timed update.")
+    parser.add_argument("--dense-causal", action="store_true",
+                        help="Pass the full-attention mask mapping for unpadded synthetic Qwen3 SDPA.")
     return parser.parse_args(argv)
 
 
@@ -1055,6 +1168,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.patch_hf and args.device != "aurora":
         raise ValueError("--patch-hf requires --device aurora")
+    if args.check_parity and (args.master_adamw or args.fresh_batches or args.dense_causal):
+        raise ValueError("Benchmark-only options cannot be combined with --check-parity")
+    if args.graph and (
+        not args.master_adamw or not args.dense_causal or not args.patch_hf
+        or args.grad_checkpoint or args.warmup < 2
+    ):
+        raise ValueError("--graph needs --master-adamw --dense-causal --patch-hf, at least two "
+                         "warmups and checkpointing off")
+    if args.master_adamw and (
+        args.device != "aurora" or args.mode != "pretrain" or args.dtype != "bf16"
+        or args.grad_accum != 1 or args.model is not None
+    ):
+        raise ValueError("--master-adamw needs synthetic BF16 Aurora pretraining with --grad-accum 1")
+    if args.dense_causal and (
+        args.arch != "qwen3" or args.model is not None or args.attn_impl != "sdpa"
+    ):
+        raise ValueError("--dense-causal needs synthetic Qwen3 SDPA")
     if args.steps <= 0:
         raise ValueError("--steps must be >= 1")
     if args.warmup < 0:

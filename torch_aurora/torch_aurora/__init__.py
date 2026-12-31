@@ -10,8 +10,8 @@ With ``libaurora_train``, ``fused_rope`` accepts BHSD or BSHD activations and
 ``silu(gate) * up``, ``fused_residual_rms_norm`` computes
 ``(rms_norm(residual + addend, weight, eps), residual + addend)`` in a single
 pass, and ``chunked_cross_entropy`` computes mean FP32 cross-entropy from
-``[N, D]`` hidden states and ``[V, D]`` LM-head weights without materializing
-full ``[N, V]`` logits.
+``[N, D]`` hidden states and ``[V, D]`` LM-head weights. By default, only
+one chunk of logits is allocated.
 """
 
 from __future__ import annotations

@@ -289,7 +289,7 @@ python3 examples/train_llm_aurora.py \
 
 - `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
   over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
-  when present, or a checkpointed Python fallback when absent. Eliminates the
+  when present, or a checkpointed Python fallback when absent. By default it avoids the
   full `[B * S, vocab_size]` logits buffer (2.5–5 GiB on 7B/32B LoRA with
   151,936 vocab). The standard non-chunked path also passes BF16/FP16 logits
   directly into `F.cross_entropy` without an intermediate `logits.float()` cast
@@ -337,6 +337,33 @@ The benchmark queues gradient clipping and the optimizer step before reading
 losses back to the host. It keeps one detached loss scalar per microbatch
 until then. The timed step includes those reads and reports the same
 per-microbatch average. The CPU parity loop still reads each loss after backward.
+
+For synthetic BF16 pretraining on Aurora, `--master-adamw` keeps FP32
+weights and moments alongside BF16 model parameters. The model computes
+gradients in BF16, including accumulation into tied weights. The benchmark
+computes the global gradient norm in FP32, reads one scalar for clipping,
+then applies the scale in FP32 inside AdamW as it refreshes the BF16 copy.
+Use one microbatch per update. Expect numerical differences from the
+default FP32 model with autocast. This experimental path requires a matching
+torch_aurora extension with libaurora_train.
+
+Use `--fresh-batches` for a distinct seeded batch per update, allocated
+before timing. On synthetic Qwen3 with Transformers 5.27.1 and SDPA,
+`--dense-causal` passes a full-attention mask mapping for unpacked sequences
+and skips automatic segment detection. Causal masking remains active inside
+SDPA. All three flags are benchmark-only and off by default.
+
+For the synthetic BF16 Qwen3 benchmark, combine `--graph` with
+`--master-adamw --dense-causal --patch-hf`, at least two warmup steps
+and no checkpointing. After one eager update the example captures the
+forward and backward passes. Each replay copies the current input into a
+fixed buffer, including when using `--fresh-batches`. Clipping and AdamW
+still run eagerly. The timer includes the input copy and optimizer update.
+
+On long BF16 RMSNorm inputs with 64 features and at least 4096 rows,
+`AURORA_HIP_HEAD_WIDE=1` assigns a full workgroup to each weight gradient
+on the existing column reduction path. It changes the FP32 accumulation
+order. Leave the variable unset for the original reduction.
 
 For reproducibility checks, compare two runs of the same model on fixed
 tokens before comparing training paths. A one-bit difference in the FP32
@@ -408,8 +435,8 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
 4. **Chunked LM Head + Cross-Entropy:** when `labels is not None` and `lm_head`
    is an unbiased `nn.Linear`, shifts hidden states and labels and calls
    `torch_aurora.chunked_cross_entropy(..., chunk_size=ce_chunk_size)` directly,
-   returning `CausalLMOutputWithPast(loss=loss, logits=None)` without ever
-   materializing `[B * S, vocab_size]` logits. When `labels is None` (e.g.,
+   returning `CausalLMOutputWithPast(loss=loss, logits=None)`. By default
+   only one chunk of logits is allocated. When `labels is None` (e.g.,
    generation or RL logprob scoring), full logits are returned normally.
    With 2-D CPU int64 labels, the patch skips the common ignored prompt
    prefix, keeping the last prompt state and allowing up to 63 extra rows
@@ -499,8 +526,16 @@ same inputs and check memory and training parity before enabling it.
 | Option | Effect |
 |---|---|
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
+| `AURORA_HIP_TRAIN_CE_LOGITS=1` | Retain the BF16 logits for backward when hidden states and head weights both need gradients and the full projection fits in 128 MiB. Larger projections recompute. Eligible gradient precomputation takes priority if both options are enabled. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
+| `AURORA_HIP_DECODE4=1` | Opt in to a four-row BF16 projection on 32-lane CoopMat2 devices. Requires contiguous, pair-aligned reduction axes, 512–8192 input channels and at least 256 outputs. The subgroup sum changes FP32 reduction order. Leave unset for the original reduction. |
 | `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+
+The logits option saves a vocabulary projection during backward without
+changing when gradients are scaled. Each backward reads the saved logits
+and writes a separate chunk of gradients, so a retained graph can use
+different upstream scales. The limit is per live projection. For example,
+2,048 positions and 32,000 vocabulary entries cost 125 MiB per projection.
 
 In wide mode, forward uses at most 2,048 weight rows per strip for
 inputs with 24,576–32,768 features, 3,072–8,192 outputs, and at least
@@ -562,13 +597,43 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     returns a KV cache. With gradient checkpointing enabled, cached sampling
     temporarily uses evaluation mode so older Transformers versions keep
     their KV cache. Training mode is restored before scoring and backward.
-    Each rollout starts with a fresh cache. Policy and
+    Each rollout starts with a fresh cache. By default policy and
     reference scoring still use the full input. With dropout off, the
     first training pass also supplies the old policy's log-probabilities.
     These are detached before the first update and held fixed for all
     inner epochs of that rollout, saving one forward pass. Without
     `--rollout-cache`, the old policy is scored separately. Different
     matrix sizes can change BF16 rounding and the sampled completions.
+  - Add `--share-prompt-scores` to `--rollout-cache` to score each prompt
+    once per group in the reference pass and again in each policy epoch.
+    The policy builds a fresh differentiable KV cache so every completion
+    contributes to the prompt gradient. The last prompt logit predicts
+    the first token. Each branch processes its own completion and drops
+    the unused last prediction. For four 16-token completions of a 256-token
+    prompt this sends 320 positions through the MLPs instead of 1,088.
+    Aurora pads suffix queries on the left to keep causal FlashAttention
+    and its reduction order. This repeats some attention work. Short prompts
+    may not offset the extra call. Use full-attention Llama or Qwen3 with
+    fixed position scaling, SDPA, head dimension 64, 128 or 256 on Aurora,
+    at least two completions, a cache supporting batch repetition, and
+    gradient checkpointing off. This option implies `--fp32-logps`.
+  - For the 1B Qwen3 benchmark on M5 Max, set `AURORA_HIP_GRPO_PACKED=1`
+    and `AURORA_HIP_GEMM_SPLITK=0` together with `--share-prompt-scores`.
+    The packed path processes the prompt and all completions in one
+    forward pass. Each branch restarts its positions after the prompt.
+    Only SDPA expands the branches, with an independent causal triangle
+    per completion. It requires Transformers to pass a rank-four mask to
+    SDPA unchanged. Disabling split-K keeps the reduction order stable
+    when the packed batch changes projection shapes. Use that setting
+    for the unshared FP32 scoring reference as well. The two-pass cache
+    path failed the 1B second-update gradient check on this device.
+  - Use `--fp32-logps` alone for a full-sequence scoring control. Both
+    options convert completion logits to FP32 before cross-entropy. Near
+    a log-probability of −10, BF16 rounds in increments of 0.0625. This
+    can move a ratio across the 1.2 clipping threshold, changing which
+    tokens contribute policy gradients. FP32 scores cost extra workspace
+    proportional to completion length and vocabulary size. Differences
+    in BF16 model arithmetic can still change later rollouts.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused

@@ -292,24 +292,25 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
 // kernel's four-element forward and eight-element backward accumulation
 // order, but give each row just the lanes with data. All XOR partners stay
 // inside the row, including the last partial workgroup.
-__global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows, float eps) {
+template <int Lanes>
+__global__ void rmsHead(const BF* x, const BF* w, BF* y, float* rstd, I rows, float eps) {
     // Preserve the generic kernel's intermediate FP32 rounding before
     // multiplying by the weight, even when the compiler hoists that load.
 #pragma clang fp contract(off) reassociate(off)
-    I col = (threadIdx.x & 31) * 4;
+    I col = (threadIdx.x % Lanes) * 4;
     float weight[4];
     Vec4<BF>::load(w + col, weight);
-    for (I row = first() / 32; row < rows; row += step() / 32) {
-        I off = row * 128 + col;
+    for (I row = first() / Lanes; row < rows; row += step() / Lanes) {
+        I off = row * (Lanes * 4) + col;
         float v[4], ss = 0;
         Vec4<BF>::load(x + off, v);
 #pragma unroll
         for (int k = 0; k < 4; ++k)
             ss += v[k] * v[k];
 #pragma unroll
-        for (int i = 16; i; i >>= 1)
-            ss += __shfl_xor(ss, i, 32);
-        float inv = rsqrtf(ss / 128.f + eps);
+        for (int i = Lanes / 2; i; i >>= 1)
+            ss += __shfl_xor(ss, i, Lanes);
+        float inv = rsqrtf(ss / float(Lanes * 4) + eps);
         if (col == 0)
             rstd[row] = inv;
 #pragma unroll
@@ -1293,6 +1294,22 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
     }
 }
 
+// At 64 features the ordinary column reduction launches only eight
+// blocks. Give each feature a full block for long Qwen3 head matrices.
+__global__ void rmsWeight64(const BF* dy, const BF* x, const float* rstd,
+                            float* dw, I rows, I cols) {
+    __shared__ float partial[8];
+    I col = blockIdx.x;
+    float acc = 0.f;
+    for (I r = threadIdx.x; r < rows; r += block) {
+        I i = r * cols + col;
+        acc += float(dy[i]) * (float(x[i]) * rstd[r]);
+    }
+    float total = fold(acc, partial);
+    if (!threadIdx.x)
+        dw[col] = total;
+}
+
 // Reduce eight adjacent feature columns per workgroup. The ordinary
 // backward kernel accumulates dWeight with one global atomic per block
 // per column. For many token rows the blocks contend on the same small
@@ -2258,11 +2275,15 @@ template <class T> static const void* floatKernel(Kernel k) {
 const void* kernel(Kernel k, int d) {
     if (k == ResidualRmsWeight)
         return (const void*)rmsWeight<BF, float>;
+    if (k == RmsWeight64)
+        return (const void*)rmsWeight64;
     if (k == RmsWeight)
         return d == HIP_R_32F ? (const void*)rmsWeight<float, float>
                               : (const void*)rmsWeight<BF, BF>;
     if (k == RmsHead128)
-        return (const void*)rmsHead128;
+        return (const void*)rmsHead<32>;
+    if (k == RmsHead64)
+        return (const void*)rmsHead<16>;
     if (k == RmsHead128Dx)
         return (const void*)rmsHeadDx<16>;
     if (k == RmsHead64Dx)

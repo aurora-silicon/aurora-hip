@@ -646,6 +646,47 @@ __global__ void point_kernel(Args t, void *dst, const void *pa, const void *pb, 
         store(dst, t.out, i, v);
     }
 }
+// During sampling, a handful of rows can each span the whole vocabulary.
+// Compare (value, index) pairs so equal maxima and NaNs select the first
+// occurrence even when candidates came from different lanes.
+__device__ inline bool better_max(float v, unsigned j, float best, unsigned at) {
+    if (isnan(v))
+        return !isnan(best) || j < at;
+    return v > best || (v == best && j < at);
+}
+__global__ void row_max_kernel(const float *src, float *dst, I *indices, unsigned width) {
+    __shared__ float values[256];
+    __shared__ unsigned positions[256];
+    unsigned lane = threadIdx.x;
+    const float *row = src + I(blockIdx.x) * width;
+    unsigned at = lane;
+    float best = row[lane];
+    for (unsigned j = lane + 256; j < width; j += 256) {
+        float v = row[j];
+        if (better_max(v, j, best, at)) {
+            best = v;
+            at = j;
+        }
+    }
+    values[lane] = best;
+    positions[lane] = at;
+    for (unsigned stride = 128; stride; stride >>= 1) {
+        __syncthreads();
+        if (lane < stride) {
+            float v = values[lane + stride];
+            unsigned j = positions[lane + stride];
+            if (better_max(v, j, best, at)) {
+                values[lane] = best = v;
+                positions[lane] = at = j;
+            }
+        }
+    }
+    if (!lane) {
+        dst[blockIdx.x] = best;
+        indices[blockIdx.x] = at;
+    }
+}
+
 __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *grad, void *indices) {
     EACH(t.n) {
         I start = (i / t.inner) * t.width * t.inner + i % t.inner;
@@ -681,7 +722,8 @@ __global__ void reduce_kernel(Args t, void *dst, const void *src, const void *gr
                     break;
                 }
             } else if (t.op == Max || t.op == Min || t.op == Softmax || t.op == LogSoftmax) {
-                if (!j || (t.op == Min ? v < s : v > s) || isnan(v)) {
+                // Keep the first NaN index on the serial path as well.
+                if (!j || (t.op == Min ? v < s : v > s) || (isnan(v) && !isnan(s))) {
                     arg = j;
                     s = v;
                 }
@@ -1565,6 +1607,13 @@ void reduce(hipStream_t s, Args t, void *d, const void *a, const void *b, void *
             h.add_elems(idx, t.n, I64, 1);
     }
     ArmedHints armed(h);
+    if (t.op == Max && t.y && t.inner == 1 && t.a == F32 && t.out == F32 &&
+        t.n <= 65535 && t.width >= 1024 && t.width <= 0x7fffffff) {
+        row_max_kernel<<<unsigned(t.n), 256, 0, s>>>(
+            static_cast<const float *>(a), static_cast<float *>(d), static_cast<I *>(idx),
+            unsigned(t.width));
+        return;
+    }
     reduce_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, idx);
 }
 void scan(hipStream_t s, Args t, void *dst, const void *src) {

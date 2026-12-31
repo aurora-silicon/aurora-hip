@@ -953,22 +953,34 @@ def compute_per_token_logps(
     prompt_len: int,
     runtime: DeviceRuntime,
     dtype_name: str,
+    score_group_size: int = 1,
+    fp32_logps: bool = False,
 ) -> torch.Tensor:
     """Compute per-token log-probabilities for completion tokens.
+
+    For grouped scoring the caller supplies adjacent completions of each
+    identical prompt, as produced by generate_grpo_completions. Recompute
+    the prefix on every call so gradients flow into the current policy.
 
     Uses ``-F.cross_entropy(..., reduction="none")`` directly on the completion
     prediction logits so no ``log_softmax`` buffer or ``torch.gather`` op is
     needed, guaranteeing 0 CPU fallbacks on ``device="aurora"``.
     """
     comp_len = full_ids.shape[1] - prompt_len
-    # The last prompt position predicts the first completion token. The
-    # last completion position predicts an unused token, so drop that row.
-    keep = _logits_kwargs(model, comp_len + 1)
     with runtime.autocast_context(dtype_name):
-        out = model(input_ids=full_ids, labels=None, use_cache=False, **keep)
-    pred_logits = out.logits[:, -(comp_len + 1) : -1, :].contiguous()
+        if score_group_size > 1:
+            pred_logits = _grouped_logits(model, full_ids, prompt_len, score_group_size)
+        else:
+            keep = _logits_kwargs(model, comp_len + 1)
+            out = model(input_ids=full_ids, labels=None, use_cache=False, **keep)
+            pred_logits = out.logits[:, -(comp_len + 1) : -1, :].contiguous()
     targets = full_ids[:, prompt_len:].contiguous()
     vocab = pred_logits.shape[-1]
+    # Near log p = -10, rounding to BF16 quantizes log ratios in steps
+    # of 0.0625. A single step can flip PPO clipping at log(1.2).
+    # Preserve the loss precision before taking the policy difference.
+    if fp32_logps or score_group_size > 1:
+        pred_logits = pred_logits.float()
     nll = F.cross_entropy(
         pred_logits.reshape(-1, vocab),
         targets.reshape(-1),
@@ -985,6 +997,151 @@ def _rollout_cache(output: Any) -> tuple[str, Any]:
     if state is None:
         raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
     return "past_key_values", state
+
+
+class _PackedAttention(torch.overrides.TorchFunctionMode):
+    """Expand branches only for SDPA, where each needs its own causal triangle."""
+
+    def __init__(self, prompt_len: int, group: int, completion: int, mask: torch.Tensor):
+        super().__init__()
+        self.prompt_len = prompt_len
+        self.group = group
+        self.completion = completion
+        self.mask = mask
+        self.calls = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is not F.scaled_dot_product_attention:
+            return func(*args, **kwargs)
+        if len(args) != 3 or kwargs.get("attn_mask") is not self.mask or kwargs.get("dropout_p", 0):
+            raise ValueError("Packed scoring requires unmodified SDPA mask and zero dropout")
+        q, k, v = args
+        p, g, c = self.prompt_len, self.group, self.completion
+        b, h, length, d = q.shape
+        if length != p + g * c or any(
+            t.dim() != 4 or t.size(0) != b or t.shape[-2:] != (length, d) for t in (k, v)
+        ):
+            raise ValueError("Packed scoring requires full-length attention")
+        self.calls += 1
+
+        def expand(x):
+            heads = x.size(1)
+            tails = x[:, :, p:].reshape(b, heads, g, c, d).transpose(1, 2)
+            return torch.cat((
+                x[:, :, :p].repeat_interleave(g, dim=0),
+                tails.reshape(b * g, heads, c, d),
+            ), dim=2)
+
+        out = func(expand(q), expand(k), expand(v), **dict(kwargs, attn_mask=None, is_causal=True))
+        # All prefix outputs agree by causality. The shared prefix will
+        # receive gradients from every branch at the following layer.
+        tails = out[:, :, p:].reshape(b, g, h, c, d).transpose(1, 2)
+        return torch.cat((out[::g, :, :p], tails.reshape(b, h, g * c, d)), dim=2)
+
+
+def _packed_logits(model: nn.Module, ids: torch.Tensor, p: int, g: int) -> torch.Tensor:
+    """Keep one prefix and G independent tails through the token-wise layers."""
+    if ids.device.type == "aurora" and os.environ.get("AURORA_HIP_GEMM_SPLITK") != "0":
+        raise ValueError("Packed scoring requires AURORA_HIP_GEMM_SPLITK=0 for consistent reductions")
+    b, c = ids.size(0) // g, ids.size(1) - p
+    packed = torch.cat((ids[::g, :p], ids[:, p:].reshape(b, g * c)), dim=1)
+    pos = torch.arange(p + c, device=ids.device)
+    positions = torch.cat((pos[:p], pos[p:].expand(g, c).contiguous().reshape(-1))).unsqueeze(0)
+    # The rank-four sentinel bypasses packed-sequence inference in HF.
+    # Refuse models that consume or transform it outside the scoped SDPA.
+    mask = torch.ones(1, 1, 1, 1, dtype=torch.bool, device=ids.device)
+    with _PackedAttention(p, g, c, mask) as mode:
+        out = model(input_ids=packed, position_ids=positions, attention_mask=mask,
+                    use_cache=False, **_logits_kwargs(model, g * c + 1))
+    if mode.calls != model.config.num_hidden_layers:
+        raise ValueError("Packed scoring needs SDPA in every layer")
+    logits = out.logits[:, -(g * c + 1):]
+    first = logits[:, :1].repeat_interleave(g, dim=0)
+    tails = logits[:, 1:].reshape(b * g, c, -1)
+    return torch.cat((first, tails[:, :-1]), dim=1)
+
+
+class _SuffixAttention(torch.overrides.TorchFunctionMode):
+    """Keep the grouped suffix on Aurora's causal FlashAttention path.
+
+    Aurora's causal SDPA aligns Q and K at the upper left. Empty query
+    rows align the suffix with its absolute positions, preserving the
+    original dot-product reduction without repeating any prompt MLPs.
+    This mode is scoped to the unpadded, full-attention GRPO suffix.
+    """
+
+    def __init__(self, prompt_len: int, mask: torch.Tensor):
+        super().__init__()
+        self.prompt_len = prompt_len
+        self.mask = mask
+        self.calls = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is F.scaled_dot_product_attention and len(args) == 3:
+            q, k, v = args
+            mask = kwargs.get("attn_mask")
+            # Transformers 4.x takes a full-length slice of the mask. Only
+            # accept views of our own storage with identical element mapping.
+            same_mask = mask is self.mask or (
+                isinstance(mask, torch.Tensor) and mask.device == self.mask.device
+                and mask.dtype == self.mask.dtype and mask.shape == self.mask.shape
+                and mask.stride() == self.mask.stride() and mask.data_ptr() == self.mask.data_ptr()
+            )
+            if (
+                same_mask
+                and q.shape[-2] == self.mask.shape[-2] and k.shape[-2] == self.mask.shape[-1]
+                and not kwargs.get("dropout_p", 0)
+                and q.shape[-1] in (64, 128, 256)
+                and q.dtype in (torch.float16, torch.bfloat16)
+            ):
+                self.calls += 1
+                padding = q.new_zeros((*q.shape[:-2], self.prompt_len, q.size(-1)))
+                padded = torch.cat((padding, q), dim=-2)
+                out = func(padded, k, v, **dict(kwargs, attn_mask=None, is_causal=True))
+                return out[..., self.prompt_len:, :]
+        return func(*args, **kwargs)
+
+
+def _grouped_logits(
+    model: nn.Module, full_ids: torch.Tensor, prompt_len: int, group_size: int
+) -> torch.Tensor:
+    """Score a group with one differentiable prefix and independent suffixes."""
+    if full_ids.shape[0] % group_size or prompt_len < 1 or prompt_len >= full_ids.shape[1]:
+        raise ValueError("Grouped scoring requires complete groups and nonempty prompts and completions")
+    if os.environ.get("AURORA_HIP_GRPO_PACKED") == "1":
+        return _packed_logits(model, full_ids, prompt_len, group_size)
+    prompts = full_ids[::group_size, :prompt_len].contiguous()
+    prefix = model(input_ids=prompts, use_cache=True, **_logits_kwargs(model, 1))
+    # The last prompt position predicts the first token in every completion.
+    first = prefix.logits[:, -1:, :].repeat_interleave(group_size, dim=0)
+    if full_ids.shape[1] == prompt_len + 1:
+        return first
+
+    key, cache = _rollout_cache(prefix)
+    repeat = getattr(cache, "batch_repeat_interleave", None)
+    if not callable(repeat):
+        raise ValueError("Grouped scoring requires a cache with batch_repeat_interleave")
+    repeat(group_size)
+    # Process the complete tail to keep the normal projection tile shape.
+    # The last output has no target and is discarded.
+    tail_ids = full_ids[:, prompt_len:].contiguous()
+    mode = nullcontext()
+    options = {}
+    if full_ids.device.type == "aurora":
+        # Use a unique mask so the mode can only replace this exact causal
+        # pattern. Other masks stay on SDPA.
+        pos = torch.arange(full_ids.shape[1], device=full_ids.device)
+        mask = (pos[prompt_len:, None] >= pos[None, :])[None, None]
+        mode = _SuffixAttention(prompt_len, mask)
+        options = {"attention_mask": mask}
+    with mode:
+        tail = model(input_ids=tail_ids, use_cache=True, **{key: cache}, **options)
+    if isinstance(mode, _SuffixAttention) and first.dtype in (torch.bfloat16, torch.float16):
+        if mode.calls != model.config.num_hidden_layers:
+            raise ValueError("Grouped scoring needs causal SDPA in every layer on Aurora")
+    return torch.cat((first, tail.logits[:, :-1]), dim=1)
 
 
 @contextmanager
@@ -1112,16 +1269,21 @@ def compute_reference_logps(
     prompt_len: int,
     runtime: DeviceRuntime,
     dtype_name: str,
+    score_group_size: int = 1,
+    fp32_logps: bool = False,
 ) -> torch.Tensor:
     with torch.no_grad():
+        def score(policy):
+            return compute_per_token_logps(
+                policy, full_ids, prompt_len, runtime, dtype_name, score_group_size, fp32_logps
+            )
+
         if ref_model is not None:
-            return compute_per_token_logps(ref_model, full_ids, prompt_len, runtime, dtype_name)
-        # PEFT LoRA: temporarily disable adapter to evaluate frozen base model (0 extra VRAM).
+            return score(ref_model)
+        # PEFT LoRA: evaluate the frozen base without copying its weights.
         disable_ctx = getattr(model, "disable_adapter", None)
-        if callable(disable_ctx):
-            with disable_ctx():
-                return compute_per_token_logps(model, full_ids, prompt_len, runtime, dtype_name)
-        return compute_per_token_logps(model, full_ids, prompt_len, runtime, dtype_name)
+        with disable_ctx() if callable(disable_ctx) else nullcontext():
+            return score(model)
 
 
 def grpo_surrogate_loss(
@@ -1145,6 +1307,28 @@ def grpo_surrogate_loss(
 def _prepare_grpo_policy(
     model: nn.Module, runtime: DeviceRuntime, args: argparse.Namespace
 ) -> tuple[nn.Module | None, dict[str, Any] | None]:
+    if args.share_prompt_scores:
+        if not args.rollout_cache or args.group_size < 2:
+            raise ValueError("--share-prompt-scores requires --rollout-cache and at least two completions")
+        checkpointed = getattr(model, "is_activation_checkpointing", None)
+        if checkpointed is None:
+            checkpointed = getattr(model, "is_gradient_checkpointing", False)
+        if args.grad_checkpoint or checkpointed:
+            raise ValueError("--share-prompt-scores requires gradient checkpointing to be off")
+        config = getattr(model, "config", None)
+        if getattr(config, "model_type", None) not in ("llama", "qwen3"):
+            raise ValueError("--share-prompt-scores supports Llama and Qwen3")
+        if getattr(config, "use_sliding_window", False) or "sliding_attention" in (
+            getattr(config, "layer_types", None) or ()
+        ):
+            raise ValueError("--share-prompt-scores requires full causal attention")
+        # Sequence-dependent RoPE can rotate the same prompt differently
+        # when scored alone and when followed by the complete suffix.
+        rope = getattr(config, "rope_parameters", None)
+        if rope is None:
+            rope = getattr(config, "rope_scaling", None)
+        if rope and rope.get("rope_type", rope.get("type")) in ("dynamic", "longrope"):
+            raise ValueError("--share-prompt-scores requires position scaling independent of sequence length")
     if args.rollout_cache:
         # Reusing first-epoch scores requires a deterministic policy. Also
         # cover loaded checkpoints and programmatic callers without CLI flags.
@@ -1178,6 +1362,8 @@ def run_grpo_parity(
 
     cpu_ref = None if args.mode == "lora" else copy.deepcopy(cpu_model).eval()
     tgt_ref, patch_summary = _prepare_grpo_policy(target_model, runtime, args)
+    score_group = args.group_size if args.share_prompt_scores else 1
+    fp32_logps = args.share_prompt_scores or args.fp32_logps
 
     cpu_params = [(n, p) for n, p in cpu_model.named_parameters() if p.requires_grad]
     tgt_params = [(n, p) for n, p in target_model.named_parameters() if p.requires_grad]
@@ -1250,19 +1436,19 @@ def run_grpo_parity(
 
         with torch.no_grad():
             old_logps_cpu = compute_per_token_logps(
-                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
+                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
             )
             # Keep an independent old-policy pass on the CPU oracle.
             old_logps_tgt = None
             if not args.rollout_cache:
                 old_logps_tgt = compute_per_token_logps(
-                    target_model, full_tgt, args.prompt_len, runtime, args.dtype
+                    target_model, full_tgt, args.prompt_len, runtime, args.dtype, fp32_logps=fp32_logps
                 )
         ref_logps_cpu = compute_reference_logps(
-            cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype
+            cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
         )
         ref_logps_tgt = compute_reference_logps(
-            target_model, tgt_ref, full_tgt, args.prompt_len, runtime, args.dtype
+            target_model, tgt_ref, full_tgt, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
         )
 
         for epoch in range(args.grpo_epochs):
@@ -1270,7 +1456,7 @@ def run_grpo_parity(
             tgt_opt.zero_grad(set_to_none=True)
 
             logps_c = compute_per_token_logps(
-                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
+                cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype, fp32_logps=fp32_logps
             )
             loss_c, kl_c = grpo_surrogate_loss(
                 logps_c, old_logps_cpu, ref_logps_cpu, adv_cpu, args.clip_eps, args.kl_beta
@@ -1278,7 +1464,7 @@ def run_grpo_parity(
             loss_c.backward()
 
             logps_t = compute_per_token_logps(
-                target_model, full_tgt, args.prompt_len, runtime, args.dtype
+                target_model, full_tgt, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
             )
             if old_logps_tgt is None:
                 old_logps_tgt = logps_t.detach()
@@ -1382,6 +1568,8 @@ def run_grpo_train(
     meta: dict[str, Any],
 ) -> dict[str, Any]:
     ref_model, patch_summary = _prepare_grpo_policy(model, runtime, args)
+    score_group = args.group_size if args.share_prompt_scores else 1
+    fp32_logps = args.share_prompt_scores or args.fp32_logps
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(trainable, args.optimizer, args.lr, args.weight_decay, runtime.device_name)
 
@@ -1430,16 +1618,20 @@ def run_grpo_train(
         old_logps = None
         if not args.rollout_cache:
             with torch.no_grad():
-                old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+                old_logps = compute_per_token_logps(
+                    model, full_ids, args.prompt_len, runtime, args.dtype, fp32_logps=fp32_logps
+                )
         ref_logps = compute_reference_logps(
-            model, ref_model, full_ids, args.prompt_len, runtime, args.dtype
+            model, ref_model, full_ids, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
         )
 
         last_loss = 0.0
         last_kl = 0.0
         for epoch in range(args.grpo_epochs):
             optimizer.zero_grad(set_to_none=True)
-            logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+            logps = compute_per_token_logps(
+                model, full_ids, args.prompt_len, runtime, args.dtype, score_group, fp32_logps
+            )
             # Cached rollouts require dropout off. Before the first update
             # these are also the old policy's scores. Freeze them once so
             # later epochs still compare against the original policy.
@@ -1485,6 +1677,8 @@ def run_grpo_train(
 
     return {
         "task": "grpo",
+        "share_prompt_scores": args.share_prompt_scores,
+        "fp32_logps": fp32_logps,
         "patch_hf": patch_summary,
         "mean_step_ms": mean_ms,
         "history": history,
@@ -1552,6 +1746,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--rollout-cache", action="store_true",
         help="Reuse the KV cache within each GRPO rollout. Use with dropout disabled.",
     )
+    parser.add_argument(
+        "--fp32-logps", action="store_true",
+        help="Compute GRPO token log-probabilities in FP32 before PPO clipping. Implied by --share-prompt-scores.",
+    )
+    parser.add_argument(
+        "--share-prompt-scores", action="store_true",
+        help="Score the prompt once per group in each policy and reference pass. Requires --rollout-cache.",
+    )
     parser.add_argument("--group-size", type=int, default=4, help="GRPO completions per prompt (G).")
     parser.add_argument("--prompt-len", type=int, default=32, help="GRPO prompt length.")
     parser.add_argument("--completion-len", type=int, default=16, help="GRPO completion length.")
@@ -1567,6 +1769,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if (args.share_prompt_scores or args.fp32_logps) and args.task != "grpo":
+        raise ValueError("--share-prompt-scores and --fp32-logps require --task grpo")
     if args.task == "grpo" and args.rollout_cache and args.mode == "lora" and args.lora_dropout:
         raise ValueError("--rollout-cache requires --lora-dropout 0")
     if args.batch_size is None:

@@ -1924,11 +1924,15 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
     // Allocate once per pass, including during capture (which pins all
     // allocations). The SDK supports overwriting logits with their gradient.
     static Tensor run(Tensor x, Tensor w, Tensor ids, int64_t ignore, double smoothing,
-                      int64_t chunk, Tensor scale, Tensor dx, Tensor dw) {
+                      int64_t chunk, Tensor scale, Tensor dx, Tensor dw, Tensor cache = {}) {
         int64_t n = x.size(0), vocab = w.size(0);
-        auto buffer = make({std::min(n, chunk), vocab}, x.scalar_type());
-        auto losses = make({n}, at::kFloat);
+        // A retained graph can run backward more than once. Read the original
+        // logits on every backward and write dLogits into separate scratch.
         bool write_grad = dx.defined() || dw.defined();
+        auto buffer = cache.defined() && !write_grad
+                          ? Tensor()
+                          : make({std::min(n, chunk), vocab}, x.scalar_type());
+        auto losses = make({n}, at::kFloat);
         // For cached FP16 gradients, shift the bounded softmax residual into
         // normal range even for large vocabularies. Undo this exact power of
         // two in the FP32 GEMM epilogue, before applying the user's scale.
@@ -1937,10 +1941,13 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
         for (int64_t start = 0; start < n; start += chunk) {
             int64_t rows = std::min(chunk, n - start);
             auto h = x.narrow(0, start, rows);
-            auto logits = buffer.narrow(0, 0, rows);
-            gemm_into(h, w.t(), logits);
+            auto scores = cache.defined() ? cache.narrow(0, start, rows)
+                                          : buffer.narrow(0, 0, rows);
+            if (!cache.defined() || !write_grad)
+                gemm_into(h, w.t(), scores);
+            auto logits = write_grad ? buffer.narrow(0, 0, rows) : Tensor();
             check(auroraCrossEntropyForwardBackwardDevScale(
-                logits.data_ptr(), ids.data_ptr<int64_t>() + start, losses.data_ptr<float>() + start,
+                scores.data_ptr(), ids.data_ptr<int64_t>() + start, losses.data_ptr<float>() + start,
                 write_grad ? logits.data_ptr() : nullptr, blas_type(x), rows, vocab, ignore,
                 float(smoothing), mixed ? boost : 1.f,
                 scale.defined() ? scale.data_ptr<float>() : nullptr, write_grad, stream()));
@@ -1963,13 +1970,14 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
         return losses;
     }
     static Tensor forward(Context *ctx, Tensor x, Tensor w, Tensor ids, int64_t ignore,
-                          double smoothing, int64_t chunk) {
+                          double smoothing, int64_t chunk, bool save_logits) {
         auto valid = ids.ne(ignore).sum().to(at::kFloat);
-        ctx->save_for_backward({x, w, ids, valid});
+        auto cache = save_logits ? make({x.size(0), w.size(0)}, x.scalar_type()) : Tensor();
+        ctx->save_for_backward({x, w, ids, valid, cache});
         ctx->saved_data["ignore"] = ignore;
         ctx->saved_data["smoothing"] = smoothing;
         ctx->saved_data["chunk"] = chunk;
-        return run(x, w, ids, ignore, smoothing, chunk, {}, {}, {}).sum() / valid;
+        return run(x, w, ids, ignore, smoothing, chunk, {}, {}, {}, cache).sum() / valid;
     }
     static Tensors backward(Context *ctx, Tensors grads) {
         auto saved = ctx->get_saved_variables();
@@ -1980,8 +1988,8 @@ struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
             dw.zero_();
         auto scale = (grads[0].to(at::kFloat) / saved[3].clamp_min(1)).contiguous();
         run(x, w, ids, ctx->saved_data["ignore"].toInt(), ctx->saved_data["smoothing"].toDouble(),
-            ctx->saved_data["chunk"].toInt(), scale, dx, dw);
-        return {dx, dw, Tensor(), Tensor(), Tensor(), Tensor()};
+            ctx->saved_data["chunk"].toInt(), scale, dx, dw, saved[4]);
+        return {dx, dw, Tensor(), Tensor(), Tensor(), Tensor(), Tensor()};
     }
 };
 
@@ -2053,18 +2061,27 @@ static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets
     weight = weight.to(dt).contiguous();
     targets = targets.contiguous();
     // Check grad mode here because custom Function::forward runs under no_grad.
+    bool save_logits = false;
     if (at::GradMode::is_enabled() && hidden.requires_grad()) {
-        if (weight.requires_grad()) {
+        bool precompute = !weight.requires_grad();
+        if (weight.requires_grad() && dt == at::kBFloat16) {
             const char *cache = std::getenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE");
-            if (dt != at::kBFloat16 || weight.size(1) > std::min(chunk, hidden.size(0)) ||
-                !cache || std::strcmp(cache, "1") != 0)
-                return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+            precompute = weight.size(1) <= std::min(chunk, hidden.size(0)) && cache &&
+                         std::strcmp(cache, "1") == 0;
+            // Bound the extra saved BF16 activation independently of chunk size.
+            constexpr int64_t max_elements = (128LL << 20) / 2;
+            if (hidden.size(0) && hidden.size(0) <= max_elements / weight.size(0)) {
+                const char *enabled = std::getenv("AURORA_HIP_TRAIN_CE_LOGITS");
+                save_logits = enabled && std::strcmp(enabled, "1") == 0;
+            }
         }
-        const char *disable = std::getenv("AURORA_HIP_DISABLE_CE_PRECOMPUTE");
-        if (!disable || std::strcmp(disable, "1") != 0)
-            return PrecomputedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+        if (precompute) {
+            const char *disable = std::getenv("AURORA_HIP_DISABLE_CE_PRECOMPUTE");
+            if (!disable || std::strcmp(disable, "1") != 0)
+                return PrecomputedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+        }
     }
-    return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk);
+    return ChunkedCE::apply(hidden, weight, targets, ignore, smoothing, chunk, save_logits);
 }
 
 #ifdef AURORA_HAS_QLORA
@@ -2542,7 +2559,46 @@ static std::tuple<Tensor, Tensor> fused_residual_rms_norm(Tensor residual, Tenso
     return {outs[0], outs[1]};
 }
 
+// The full-training example owns distinct dense tensors and a single step
+// counter. Keep moments and master weights in FP32 across BF16 model updates.
+static void master_adamw(at::TensorList params, at::TensorList grads, at::TensorList masters,
+                         at::TensorList first, at::TensorList second, int64_t step,
+                         double lr, double wd, double scale) {
+    const auto n = params.size();
+    TORCH_CHECK(n && grads.size() == n && masters.size() == n && first.size() == n &&
+                    second.size() == n && step > 0 && lr >= 0 && wd >= 0,
+                "Invalid master AdamW state");
+    // Validate the entire list before any batch writes parameters.
+    std::vector<AuroraAdamWTensorDesc> items;
+    items.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &p = params[i];
+        auto validate = [&](const Tensor &x, ScalarType dtype) {
+            TORCH_CHECK(x.device().type() == key && x.device() == p.device() &&
+                            x.scalar_type() == dtype && x.is_contiguous() && x.sizes() == p.sizes(),
+                        "Expected matching contiguous Aurora AdamW tensors at index ", i);
+        };
+        validate(p, at::kBFloat16);
+        validate(grads[i], at::kBFloat16);
+        validate(masters[i], at::kFloat);
+        validate(first[i], at::kFloat);
+        validate(second[i], at::kFloat);
+        items.push_back({p.data_ptr(), grads[i].data_ptr(), first[i].data_ptr<float>(),
+                         second[i].data_ptr<float>(), masters[i].data_ptr<float>(), nullptr,
+                         p.numel()});
+    }
+    for (size_t i = 0; i < n; i += AURORA_ADAMW_BATCH_MAX) {
+        int count = int(std::min<size_t>(n - i, AURORA_ADAMW_BATCH_MAX));
+        check(auroraAdamWMultiTensorStep(items.data() + i, count, HIP_R_16BF, HIP_R_16BF,
+                                         float(lr), nullptr, .9f, .95f, 1.e-8f, float(wd),
+                                         float(step), float(scale), stream()));
+    }
+}
+
 TORCH_LIBRARY(torch_aurora, m) {
+    m.def("_master_adamw_(Tensor(a!)[] params, Tensor[] grads, Tensor(b!)[] masters, "
+          "Tensor(c!)[] first, Tensor(d!)[] second, int step, float lr, float wd, float scale) -> ()",
+          master_adamw);
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
     m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor",

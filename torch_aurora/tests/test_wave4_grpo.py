@@ -250,3 +250,126 @@ def test_cache_error_restores_mixed_modes(grpo):
             rollout_cache=True, checkpointed=True,
         )
     assert [module.training for module in model.modules()] == states
+
+
+@pytest.mark.parametrize("arch", ["Llama", "Qwen3"])
+@pytest.mark.parametrize("completion", [1, 4])
+@pytest.mark.parametrize("packed", [False, True])
+def test_grouped_scores_and_prompt_gradients(grpo, arch, completion, packed, monkeypatch):
+    monkeypatch.setenv("AURORA_HIP_GRPO_PACKED", "1" if packed else "0")
+    hf = pytest.importorskip("transformers")
+    torch.manual_seed(107)
+    config = getattr(hf, arch + "Config")(
+        vocab_size=37, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    )
+    model = getattr(hf, arch + "ForCausalLM")(config).train()
+    runtime = grpo.DeviceRuntime("cpu")
+    # Distinct prompts, divergent branches, and nonuniform weights exercise
+    # the sum of gradients through the shared prefix K/V at each layer.
+    prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    tails = torch.randint(7, 37, (6, completion))
+    ids = torch.cat((prompts.repeat_interleave(3, dim=0), tails), dim=1)
+    weights = torch.randn(6, completion)
+    expected = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32")
+    shapes = []
+    model.get_input_embeddings().register_forward_pre_hook(
+        lambda _, args: shapes.append(tuple(args[0].shape))
+    )
+    got = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32", 3)
+    if packed:
+        assert shapes == [(2, 3 + 3 * completion)]
+    else:
+        assert shapes == [(2, 3)] + ([(6, completion)] if completion > 1 else [])
+    torch.testing.assert_close(got, expected, atol=2e-6, rtol=1e-5)
+    params = tuple(model.parameters())
+    for actual, ref in zip(torch.autograd.grad(got, params, weights),
+                           torch.autograd.grad(expected, params, weights)):
+        torch.testing.assert_close(actual, ref, atol=3e-6, rtol=1e-4)
+
+
+@pytest.mark.parametrize("extra,reason", [
+    ([], "--rollout-cache"),
+    (["--rollout-cache", "--group-size", "1"], "two completions"),
+    (["--rollout-cache", "--grad-checkpoint"], "checkpointing"),
+    (["--rollout-cache"], "Llama and Qwen3"),
+])
+def test_grouped_scoring_guards(grpo, extra, reason):
+    args = grpo.parse_args(["--task", "grpo", "--share-prompt-scores", *extra])
+    with pytest.raises(ValueError, match=reason):
+        grpo._prepare_grpo_policy(FullHead(), grpo.DeviceRuntime("cpu"), args)
+
+
+def test_grouped_scoring_rejects_dynamic_positions_and_sft(grpo):
+    args = grpo.parse_args(["--task", "grpo", "--share-prompt-scores", "--rollout-cache"])
+    model = FullHead()
+    model.config = SimpleNamespace(model_type="llama", rope_scaling={"rope_type": "dynamic"})
+    with pytest.raises(ValueError, match="position scaling"):
+        grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+    with pytest.raises(ValueError, match="--task grpo"):
+        grpo.main(["--task", "sft", "--share-prompt-scores"])
+
+
+def test_fp32_scores_preserve_unclipped_ratio(grpo):
+    class Head(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.logits = nn.Parameter(torch.zeros(1, 2, 4096, dtype=torch.bfloat16))
+
+        def forward(self, input_ids, **kwargs):
+            return SimpleNamespace(logits=self.logits)
+
+    head = Head()
+    ids = torch.zeros(1, 2, dtype=torch.long)
+    rt = grpo.DeviceRuntime("cpu")
+
+    def score(precise):
+        return grpo.compute_per_token_logps(head, ids, 1, rt, "fp32", fp32_logps=precise)
+
+    old = score(True).detach()
+    rounded_old = score(False).detach()
+    with torch.no_grad():
+        head.logits[0, 0, 0] = 0.18
+    current = score(True)
+    # Rounding the two scores independently moves this ratio past 1.2.
+    assert (score(False) - rounded_old).exp().item() > 1.2
+    assert 1.19 < (current - old).exp().item() < 1.2
+    loss, _ = grpo.grpo_surrogate_loss(current, old, old, torch.ones_like(old), 0.2, 0.0)
+    loss.backward()
+    assert head.logits.grad[0, 0, 0] < -1
+
+
+def test_suffix_attention_uses_only_its_own_mask(grpo):
+    torch.manual_seed(116)
+    q = torch.randn(2, 4, 3, 64, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(2, 4, 8, 64, dtype=q.dtype, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    pos = torch.arange(8)
+    mask = (pos[5:, None] >= pos[None, :])[None, None]
+    other = mask.clone()
+    other[..., 0] = False
+    expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    ordinary = F.scaled_dot_product_attention(q, k, v, attn_mask=other)
+    mode = grpo._SuffixAttention(5, mask)
+    with mode:
+        actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        sliced = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[..., :8])
+        unchanged = F.scaled_dot_product_attention(q, k, v, attn_mask=other)
+    assert mode.calls == 2
+    torch.testing.assert_close(sliced, expected)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(unchanged, ordinary, rtol=0, atol=0)
+    grad = torch.randn_like(actual)
+    for got, ref in zip(torch.autograd.grad(actual, (q, k, v), grad),
+                        torch.autograd.grad(expected, (q, k, v), grad), strict=True):
+        torch.testing.assert_close(got, ref)
+
+
+def test_packed_attention_rejects_changed_mask_and_dropout(grpo):
+    q = torch.randn(1, 2, 5, 8)
+    mask = torch.ones(1, 1, 1, 1, dtype=torch.bool)
+    with grpo._PackedAttention(1, 2, 2, mask):
+        with pytest.raises(ValueError, match="unmodified"):
+            F.scaled_dot_product_attention(q, q, q, attn_mask=mask.clone())
+        with pytest.raises(ValueError, match="dropout"):
+            F.scaled_dot_product_attention(q, q, q, attn_mask=mask, dropout_p=0.1)
