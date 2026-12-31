@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import copy
+import inspect
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -932,6 +933,18 @@ def run_sft_benchmark(
 # Task 2: GRPO (DeepSeek-R1 / trl.GRPOTrainer RLVR loop)
 # ---------------------------------------------------------------------------
 
+def _logits_kwargs(model: nn.Module, count: int) -> dict[str, int]:
+    # PEFT passes model kwargs through to the underlying causal LM.
+    # A generic **kwargs alone does not establish support on older models.
+    get_base = getattr(model, "get_base_model", None)
+    base = get_base() if callable(get_base) else model
+    try:
+        params = inspect.signature(base.forward).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"logits_to_keep": count} if "logits_to_keep" in params else {}
+
+
 def compute_per_token_logps(
     model: nn.Module,
     full_ids: torch.Tensor,
@@ -945,12 +958,13 @@ def compute_per_token_logps(
     prediction logits so no ``log_softmax`` buffer or ``torch.gather`` op is
     needed, guaranteeing 0 CPU fallbacks on ``device="aurora"``.
     """
-    with runtime.autocast_context(dtype_name):
-        out = model(input_ids=full_ids, labels=None, use_cache=False)
-        logits = out.logits
     comp_len = full_ids.shape[1] - prompt_len
-    # Position `prompt_len - 1 + t` predicts completion token `t`.
-    pred_logits = logits[:, prompt_len - 1 : prompt_len - 1 + comp_len, :].contiguous()
+    # The last prompt position predicts the first completion token. The
+    # last completion position predicts an unused token, so drop that row.
+    keep = _logits_kwargs(model, comp_len + 1)
+    with runtime.autocast_context(dtype_name):
+        out = model(input_ids=full_ids, labels=None, use_cache=False, **keep)
+    pred_logits = out.logits[:, -(comp_len + 1) : -1, :].contiguous()
     targets = full_ids[:, prompt_len:].contiguous()
     vocab = pred_logits.shape[-1]
     nll = F.cross_entropy(
@@ -970,6 +984,8 @@ def generate_grpo_completions(
     temperature: float,
     runtime: DeviceRuntime,
     dtype_name: str,
+    *,
+    rollout_cache: bool = False,
 ) -> torch.Tensor:
     """Autoregressively generate ``G`` completions per prompt on GPU.
 
@@ -979,9 +995,25 @@ def generate_grpo_completions(
     """
     # Expand [B_p, L_p] -> [B_p * G, L_p]
     cur = prompt_ids.unsqueeze(1).expand(-1, group_size, -1).reshape(-1, prompt_ids.shape[1]).contiguous()
-    for _ in range(completion_len):
+    keep = _logits_kwargs(model, 1)
+    cache = {}
+    for step in range(completion_len):
         with runtime.autocast_context(dtype_name):
-            out = model(input_ids=cur, labels=None, use_cache=False)
+            out = model(
+                input_ids=cur[:, -1:].contiguous() if cache else cur,
+                labels=None, use_cache=rollout_cache, **keep, **cache,
+            )
+            if rollout_cache and step + 1 < completion_len:
+                # Transformers renamed past_key_values to cache. Pass the
+                # returned object back under the matching keyword.
+                state = getattr(out, "cache", None)
+                if state is not None:
+                    cache = {"cache": state}
+                else:
+                    state = getattr(out, "past_key_values", None)
+                    if state is None:
+                        raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
+                    cache = {"past_key_values": state}
             next_logits = out.logits[:, -1, :].to(torch.float32)
         if temperature > 0.0:
             u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
@@ -1147,6 +1179,7 @@ def run_grpo_parity(
             args.temperature,
             runtime,
             args.dtype,
+            rollout_cache=args.rollout_cache,
         )
         runtime.synchronize()
 
@@ -1330,6 +1363,7 @@ def run_grpo_train(
             args.temperature,
             runtime,
             args.dtype,
+            rollout_cache=args.rollout_cache,
         )
         comp_ids = full_ids[:, args.prompt_len :]
         rewards = verifiable_grpo_reward(prompts, comp_ids, args.group_size, meta["vocab_size"])
@@ -1447,6 +1481,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Verify safetensors LoRA adapter save/reload in SFT mode (default: enabled).",
     )
     # GRPO options
+    parser.add_argument(
+        "--rollout-cache", action="store_true",
+        help="Reuse the KV cache within each GRPO rollout. Use with dropout disabled.",
+    )
     parser.add_argument("--group-size", type=int, default=4, help="GRPO completions per prompt (G).")
     parser.add_argument("--prompt-len", type=int, default=32, help="GRPO prompt length.")
     parser.add_argument("--completion-len", type=int, default=16, help="GRPO completion length.")
@@ -1462,6 +1500,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.task == "grpo" and args.rollout_cache and args.mode == "lora" and args.lora_dropout:
+        raise ValueError("--rollout-cache requires --lora-dropout 0")
     if args.batch_size is None:
         if args.task == "grpo":
             args.batch_size = 2

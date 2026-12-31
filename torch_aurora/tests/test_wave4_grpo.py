@@ -1,0 +1,107 @@
+"""GRPO suffix selection must preserve the causal shift and policy gradients."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+@pytest.fixture
+def grpo(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples"))
+    import train_trl_sft_grpo_aurora
+
+    return train_trl_sft_grpo_aurora
+
+
+class FullHead(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(37, 8)
+        self.head = nn.Linear(8, 37, bias=False)
+
+    def forward(self, input_ids, labels=None, use_cache=False, **kwargs):
+        assert not kwargs
+        return SimpleNamespace(logits=self.head(self.embed(input_ids)))
+
+
+class SuffixHead(FullHead):
+    def forward(self, input_ids, labels=None, use_cache=False, logits_to_keep=0):
+        return SimpleNamespace(logits=self.head(self.embed(input_ids)[:, -logits_to_keep:]))
+
+
+@pytest.mark.parametrize("suffix", [False, True])
+@pytest.mark.parametrize("prompt,completion", [(1, 1), (7, 3)])
+def test_completion_scores(grpo, suffix, prompt, completion):
+    torch.manual_seed(709)
+    model = SuffixHead() if suffix else FullHead()
+    ids = torch.randint(37, (2, prompt + completion))
+    lengths = []
+    model.head.register_forward_pre_hook(lambda _, args: lengths.append(args[0].shape[1]))
+    scores = grpo.compute_per_token_logps(model, ids, prompt, grpo.DeviceRuntime("cpu"), "fp32")
+    assert lengths == [completion + 1 if suffix else ids.shape[1]]
+    full = model(input_ids=ids).logits
+    expected = F.log_softmax(full[:, prompt - 1:-1], dim=-1).gather(
+        -1, ids[:, prompt:, None]
+    ).squeeze(-1)
+    torch.testing.assert_close(scores, expected)
+    params = tuple(model.parameters())
+    for got, ref in zip(torch.autograd.grad(scores.sum(), params),
+                        torch.autograd.grad(expected.sum(), params)):
+        torch.testing.assert_close(got, ref)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_peft_rollout(grpo, cache):
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    torch.manual_seed(19)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=37, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2,
+    ))
+    if not grpo._logits_kwargs(model, 1):
+        pytest.skip("Transformers version lacks logits_to_keep")
+    wrapped = peft.get_peft_model(model, peft.LoraConfig(
+        r=4, target_modules=["q_proj"], task_type="CAUSAL_LM"
+    )).eval()
+    lengths = []
+    model.lm_head.register_forward_pre_hook(lambda _, args: lengths.append(args[0].shape[1]))
+    ids = torch.randint(4, 37, (2, 7))
+    inputs = []
+    model.model.embed_tokens.register_forward_pre_hook(lambda _, args: inputs.append(args[0].shape[1]))
+    for _ in range(2):
+        got = grpo.generate_grpo_completions(
+            wrapped, ids, 2, 3, 0.0, grpo.DeviceRuntime("cpu"), "fp32", rollout_cache=cache
+        )
+    assert lengths == [1] * 6
+    assert inputs == ([7, 1, 1] if cache else [7, 8, 9]) * 2
+    ref = ids.repeat_interleave(2, dim=0)
+    for _ in range(3):
+        logits = wrapped(input_ids=ref, use_cache=False).logits
+        ref = torch.cat([ref, logits[:, -1].argmax(-1, keepdim=True)], dim=1)
+    assert torch.equal(got, ref)
+
+
+def test_legacy_cache(grpo):
+    class Legacy(FullHead):
+        def forward(self, input_ids, labels=None, use_cache=False, past_key_values=None):
+            assert use_cache
+            if past_key_values is not None:
+                assert input_ids.shape[1] == 1
+                input_ids = torch.cat([past_key_values, input_ids], dim=1)
+            lengths.append(input_ids.shape[1])
+            result = super().forward(input_ids)
+            result.past_key_values = input_ids
+            return result
+
+    ids = torch.tensor([[2, 3, 4]])
+    lengths = []
+    rt = grpo.DeviceRuntime("cpu")
+    grpo.generate_grpo_completions(Legacy(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
+    assert lengths == [3, 4, 5]
+    with pytest.raises(RuntimeError, match="KV cache"):
+        grpo.generate_grpo_completions(FullHead(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)

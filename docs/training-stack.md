@@ -521,6 +521,14 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
   - Generates `G` completions per prompt on GPU via Gumbel-Max temperature
     sampling (mathematically identical to categorical sampling, zero CPU
     fallbacks).
+  - When the model exposes `logits_to_keep`, projects just the final position
+    during sampling. Scoring keeps the completion and one preceding position
+    so the last prompt token predicts the first completion token.
+  - With `--rollout-cache`, passes the key/value cache from the prompt to
+    each one-token generation step. Use this with dropout disabled and a
+    model that returns a KV cache. Each rollout starts with a fresh cache.
+    Policy and reference scoring still use the full input. Different matrix
+    sizes can change BF16 rounding and the sampled completions.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused
