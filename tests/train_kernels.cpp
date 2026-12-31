@@ -446,6 +446,29 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
             check("norm dx", i, dxp[i],
                   s * (g - (layer ? avg : 0) - (double(xp[i]) - mu) * s * dot));
         }
+        // For the frozen BF16 head, reconstruct the device's 16 lanes of
+        // eight products with explicit FP32 rounding. Use its rstd so the
+        // comparison is independent of the hardware reciprocal square root.
+        if (frozen && n == 128 && d == HIP_R_16BF && affine && !alignOff) {
+            float lanes[16] = {};
+            for (int j = 0; j < 128; ++j) {
+                I i = r * n + j;
+                float z = float(xp[i]) * inv[r];
+                float v = float(dyp[i]) * float(wp[j]);
+                lanes[j / 8] = std::fma(v, z, lanes[j / 8]);
+            }
+            for (int half = 8; half; half >>= 1)
+                for (int j = 0; j < half; ++j)
+                    lanes[j] += lanes[j + half];
+            float a = lanes[0] / 128.f;
+            for (int j = 0; j < 128; ++j) {
+                I i = r * n + j;
+                float z = float(xp[i]) * inv[r];
+                float v = float(dyp[i]) * float(wp[j]);
+                float expected = float(BF(std::fma(-z, a, v) * inv[r]));
+                check("head rms dx", i, float(dxp[i]), expected, 0, 0);
+            }
+        }
     }
     if (frozen)
         return;
