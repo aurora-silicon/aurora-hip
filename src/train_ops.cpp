@@ -408,6 +408,7 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
         return auroraResidualRmsNormBackward(dNorm, dSumNext, sumIn, weight, rstd, dSumOut,
                                              dWeight, residualDtype, r, n, s);
     }
+    int splitWeight = 0;
     // Read both inputs before the row kernel can overwrite them through
     // an aliased output. In particular, dAddendOut may be dNorm.
     if (dWeight && residualDtype == HIP_R_32F && dNormDtype == HIP_R_16BF &&
@@ -422,6 +423,7 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
                                   sumIn, rstd, dWeight, r, n))
             return e;
         dWeight = nullptr;
+        splitWeight = 1;
     }
     if (dWeight) {
         if (auto e = auroraFill(dWeight, HIP_R_32F, n, 0, s))
@@ -444,7 +446,7 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
         (!dAddendOut || addendDtype == dNormDtype)) {
         return launchHinted(hints, ResidualRmsNormGradF32Low, dNormDtype, grid, s, dNorm, dSumNext,
                             sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(weightDtype), r,
-                            n);
+                            n, splitWeight);
     }
     return launchHinted(hints, ResidualRmsNormGradMixed, HIP_R_32F, grid, s, dNorm, dSumNext,
                         sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(residualDtype),

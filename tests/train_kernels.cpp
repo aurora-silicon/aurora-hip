@@ -270,6 +270,25 @@ void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, b
         },
         (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2, expectedKernel);
 
+    // For the full 125M shape, compare both input gradients exactly with
+    // the original trainable kernel. FP32 differences inside tolerance can
+    // cross a BF16 rounding boundary and compound through earlier layers.
+    if (expectedKernel) {
+        REQUIRE(!aliasDSumToNext && !aliasDAddendToDNorm && withDAddend);
+        Buffer<ResT> oldSum(total);
+        Buffer<AddT> oldAdd(total);
+        Buffer<float> oldWeight(n);
+        int wt = dtype<WT>, split = 0;
+        OK(auroraFill(oldWeight.p, HIP_R_32F, n, 0, stream));
+        void* args[] = {&dNormP, &dSumNextP, &sumP, &wP, &rstd.p, &oldSum.p,
+                        &oldAdd.p, &oldWeight.p, &wt, &rows, &n, &split};
+        auto fn = aurora::train::kernel(aurora::train::ResidualRmsNormGradF32Low, HIP_R_16BF);
+        OK(hipLaunchKernel(fn, dim3(256), dim3(aurora::train::block), args, 0, stream));
+        OK(hipStreamSynchronize(stream));
+        REQUIRE(!std::memcmp(oldSum.p, dSumOutP, total * sizeof(ResT)));
+        REQUIRE(!std::memcmp(oldAdd.p, dAddendP, total * sizeof(AddT)));
+    }
+
     std::vector<double> gw(n, 0.0);
     for (I r = 0; r < rows; ++r) {
         double ss = 0.0;

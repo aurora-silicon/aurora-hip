@@ -416,7 +416,9 @@ For fused residual RMSNorm with an FP32 residual and BF16 output gradient,
 Apple GPUs with 32-lane shuffles reduce trainable weight gradients by
 column before computing the input gradients. This replaces a zero fill
 and contended atomic updates, and preserves the original gradient when
-the addend gradient reuses its storage. The FP32 summation order changes.
+the addend gradient reuses its storage. The weight gradient uses a
+different FP32 summation order. The input gradients use the same
+arithmetic as the original trainable kernel.
 This path requires at least 256 rows, a width of at least 256 divisible
 by eight, and a BF16 addend gradient if requested. Frozen weights skip
 the column reduction.

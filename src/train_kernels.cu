@@ -1093,7 +1093,7 @@ template <class LowT>
 __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNext,
                                          const float* sumIn, const void* w, const float* rstd,
                                          float* dsumOut, LowT* daddendOut, float* dw, int wType,
-                                         I rows, I n) {
+                                         I rows, I n, int splitWeight) {
     __shared__ float scratch[8];
     constexpr I W = 8;
     constexpr int kMaxAcc = 24; // Covers cols <= 6144 with 24 floats/thread (96 B).
@@ -1103,7 +1103,9 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                       (!daddendOut || aligned16(daddendOut)) && (!w || aligned16(w)) &&
                       (n % W == 0);
 
-    if (dw && n <= kMaxAcc * I(block)) {
+    // Keep the original trainable row arithmetic when dWeight is split.
+    // Using the frozen path can change dX rounding before the BF16 store.
+    if ((dw || splitWeight) && n <= kMaxAcc * I(block)) {
         float dwAcc[kMaxAcc] = {};
         if (allAligned) {
             I vecCount = n / W;
@@ -1160,6 +1162,8 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                     }
                 }
             }
+            if (!dw)
+                return;
 #pragma unroll
             for (int iter = 0; iter < kMaxVecIters; ++iter) {
                 I vj = I(iter) * block + threadIdx.x;
@@ -1200,6 +1204,8 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                 }
             }
         }
+        if (!dw)
+            return;
         for (int iter = 0; iter < kMaxAcc; ++iter) {
             I j = I(iter) * block + threadIdx.x;
             if (j < n)
