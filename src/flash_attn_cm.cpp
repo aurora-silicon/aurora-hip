@@ -1,5 +1,6 @@
 // FlashAttention-2. The two backward grids own disjoint gradients and
 // recompute tile-local probabilities, so capture needs no device scratch.
+#include <aurora/dispatch_hints.h>
 #include <aurora/flash_attn.h>
 #include "flash_attn_shaders.hpp"
 
@@ -14,6 +15,24 @@
 
 namespace {
 using namespace aurora::flash_spv;
+
+struct HintSet {
+    AuroraAccessHint items[16]{};
+    size_t count = 0;
+
+    void add(const void* ptr, size_t bytes, bool write) {
+        if (!ptr) return;
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].ptr == ptr && items[i].bytes == bytes) {
+                if (write) items[i].write = 1;
+                return;
+            }
+        }
+        if (count < 16) items[count++] = {ptr, bytes, uint8_t(write ? 1 : 0)};
+    }
+    void read(const void* ptr, size_t bytes) { add(ptr, bytes, false); }
+    void write(const void* ptr, size_t bytes) { add(ptr, bytes, true); }
+};
 
 struct Span {
     const void* data;
@@ -98,11 +117,60 @@ struct Attention {
         return hipSuccess;
     }
 
+    HintSet buildHints(const std::vector<const void*>& rawBuffers, bool forward, bool kv,
+                       bool save) const {
+        HintSet hints;
+        // Dense tensors have exact contiguous byte spans so disjoint tensors
+        // sharing a 2 MiB slab can elide barriers. Packed totals live on device
+        // and may change across graph replays, so use 0 (full remaining extent)
+        // to avoid under-approximating while keeping exact spans for cuQ/cuKV.
+        const size_t qSpan = packed ? 0 : qBytes;
+        const size_t kvSpan = packed ? 0 : kvBytes;
+        const size_t lseSpan = packed ? 0 : lseBytes;
+        const size_t cuSpan = (size_t(batch) + 1) * sizeof(int32_t);
+        if (forward) {
+            hints.read(rawBuffers[0], qSpan);
+            if (!packed || nk > 0) {
+                hints.read(rawBuffers[1], kvSpan);
+                hints.read(rawBuffers[2], kvSpan);
+            }
+            hints.write(rawBuffers[3], qSpan);
+            if (save) hints.write(rawBuffers[4], lseSpan);
+        } else if (kv) {
+            if (!packed || nq > 0) {
+                hints.read(rawBuffers[0], qSpan);
+                hints.read(rawBuffers[3], qSpan);
+                hints.read(rawBuffers[4], lseSpan);
+                hints.read(rawBuffers[5], qSpan);
+            }
+            hints.read(rawBuffers[1], kvSpan);
+            hints.read(rawBuffers[2], kvSpan);
+            hints.write(rawBuffers[6], kvSpan);
+            hints.write(rawBuffers[7], kvSpan);
+        } else {
+            hints.read(rawBuffers[0], qSpan);
+            if (!packed || nk > 0) {
+                hints.read(rawBuffers[1], kvSpan);
+                hints.read(rawBuffers[2], kvSpan);
+            }
+            hints.read(rawBuffers[3], qSpan);
+            hints.read(rawBuffers[4], lseSpan);
+            hints.read(rawBuffers[5], qSpan);
+            hints.write(rawBuffers[6], qSpan);
+        }
+        if (packed) {
+            hints.read(cuQ, cuSpan);
+            hints.read(cuKV, cuSpan);
+        }
+        return hints;
+    }
+
     hipError_t enqueue(const Shader* table, std::vector<const void*> buffers) const {
         const bool forward = table == fwd;
         const bool kv = table == dkv;
+        if (packed && !(kv ? nk : nq)) return hipSuccess;
+        const HintSet hints = buildHints(buffers, forward, kv, forward && buffers[4] != nullptr);
         if (packed) {
-            if (!(kv ? nk : nq)) return hipSuccess;
             // A zero maximum permits null tensors on that side. Bind an
             // existing descriptor of suitable alignment for the unused slots.
             if (!nk) buffers[1] = buffers[2] = buffers[0];
@@ -124,6 +192,53 @@ struct Attention {
         const bool fast = props.hasShuffle && (!legacy || std::strcmp(legacy, "1")) &&
                           (packed || (nq % 16 == 0 && nk % (forward ? 32 : 16) == 0));
         const Shader* cmPtr = &variants[(sg == 32 ? 1 : 2) + (fast ? 2 : 0)];
+        bool useFwdM5 = false;
+        // On Apple M5 (SG32 + CoopMat2), use dedicated direct-load forward
+        // kernels (multi-subgroup BQ tiles with 0 WG barriers at D=64/128,
+        // 4-subgroup D-split at D=256 with 0 spills, 2-pass log2 SMEM softmax,
+        // LPT + GQA scheduling). RADV (!CoopMat2) keeps the existing table.
+        if (!packed && forward && fast && sg == 32 && props.hasVote &&
+            (caps.mask & aurora::CoopMat2)) {
+            const char* fwdOptEnv = std::getenv("AURORA_HIP_FA2_FWD_OPT");
+            if (!fwdOptEnv || std::strcmp(fwdOptEnv, "0") != 0) {
+                const int bfOff = dtype == HIP_R_16BF ? 8 : 0;
+                const uint64_t bh = uint64_t(batch) * uint64_t(heads);
+                const uint64_t grid32 = uint64_t((nq + 31) / 32) * bh;
+                const uint64_t grid64 = uint64_t((nq + 63) / 64) * bh;
+                int idx = -1;
+                if (dim == 64) {
+                    const int base = bfOff + 0;
+                    if (fwdOptEnv && std::strcmp(fwdOptEnv, "16x32") == 0) idx = base + 0;
+                    else if (fwdOptEnv && std::strcmp(fwdOptEnv, "32x32") == 0) idx = base + 1;
+                    else if (fwdOptEnv && std::strcmp(fwdOptEnv, "64x64") == 0) idx = base + 2;
+                    else if (nq % 64 == 0 && nk >= 64 && grid64 >= 20u) idx = base + 2;
+                    else if (nq >= 32) idx = base + 1;
+                    else idx = base + 0;
+                } else if (dim == 128) {
+                    const int base = bfOff + 3;
+                    if (fwdOptEnv && std::strcmp(fwdOptEnv, "16x32") == 0) idx = base + 0;
+                    else if (fwdOptEnv && std::strcmp(fwdOptEnv, "64x32") == 0) idx = base + 1;
+                    else if (fwdOptEnv && std::strcmp(fwdOptEnv, "32x64") == 0) idx = base + 2;
+                    else if (nq % 64 == 0 && grid64 >= 20u) idx = base + 1;
+                    else if (nq % 32 == 0 && nk >= 64 && grid32 >= 20u) idx = base + 2;
+                    else if (nq % 32 == 0 && grid64 >= 20u) idx = base + 1;
+                    else idx = base + 0;
+                } else {
+                    const int base = bfOff + 6;
+                    if (fwdOptEnv && std::strcmp(fwdOptEnv, "16x32") == 0) idx = base + 0;
+                    else if (fwdOptEnv && std::strcmp(fwdOptEnv, "32x32") == 0) idx = base + 1;
+                    else if (nq % 32 == 0 && grid32 >= 20u) idx = base + 1;
+                    else idx = base + 0;
+                }
+                if (idx >= 0) {
+                    const Shader& opt = fwd_m5[idx];
+                    if (opt.threads <= caps.maxInvocations && opt.shared <= props.sharedMemPerBlock) {
+                        cmPtr = &opt;
+                        useFwdM5 = true;
+                    }
+                }
+            }
+        }
         // On Apple M5 (SG32 + CoopMat2), use direct-load backward kernels with
         // BQ=32/BK=16 (or 32x32 at D=64) for 2x L1/L2 reuse & 0.5x rowStats,
         // and BQ=16/BK=32 for smaller grids or odd-16 lengths. RADV (!CoopMat2)
@@ -168,6 +283,7 @@ struct Attention {
                 if (!save) swaBufs[4] = swaBufs[0];
                 const uint32_t swaHalves = 15u | (save ? 0u : 16u);
                 swaBufs.insert(swaBufs.end(), {cuQ, cuKV});
+                aurora::ScopedLaunchAccessHints scopedHints(hints.items, hints.count);
                 auto rc = aurora::launch(swaGrid, dim3(swa.threads), 0, stream,
                                          swa.words, swa.bytes, swaBufs, std::move(swaParams),
                                          0, /*dynamic=*/false, /*subviews=*/true, swaHalves,
@@ -199,11 +315,15 @@ struct Attention {
         const uint32_t halves = ((1u << buffers.size()) - 1) & ~vectors & ~(save ? 16u : 0u);
         // Offset arrays have four-byte elements, outside the half mask.
         if (packed) buffers.insert(buffers.end(), {cuQ, cuKV});
-        constexpr uint32_t basic = 0x01u, shuffle = 0x10u;
+        constexpr uint32_t basic = 0x01u, vote = 0x02u, shuffle = 0x10u;
+        aurora::ScopedLaunchAccessHints scopedHints(hints.items, hints.count);
         return aurora::launch(grid, dim3(shader.threads), 0, stream, shader.words, shader.bytes,
                               buffers, std::move(params),
                               shader.shared, /*dynamic=*/false, /*subviews=*/true, halves,
-                              /*needsHalf=*/true, coop ? basic | (forward || fast ? shuffle : 0u) : 0u,
+                              /*needsHalf=*/true,
+                              coop ? basic | (forward || fast ? shuffle : 0u) |
+                                         (useFwdM5 ? vote : 0u)
+                                   : 0u,
                               coop ? sg : 0u, /*vec2Mask=*/0, vectors);
     }
 };

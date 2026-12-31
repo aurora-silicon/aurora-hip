@@ -18,6 +18,9 @@ HEADER = r"""#version 460
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#if FWD_OPT
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
 #pragma use_vulkan_memory_model
 #endif
 #if BF && SG
@@ -153,7 +156,16 @@ bool locate(out uint first, out uint qHead, out uint kHead) {
 #else
     uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (index >= total) return false;
-#if BWD_OPT
+#if FWD_OPT
+    // Group query heads sharing a KV head (GQA) on the same tileIdx for L2
+    // K/V reuse, and schedule longest causal tiles first (LPT) so short tail
+    // tiles drain cleanly across all GPU cores.
+    uint numHeads = total / tiles;
+    uint tileIdx = index / numHeads;
+    uint head = index % numHeads;
+    if (causal != 0u) tileIdx = tiles - 1u - tileIdx;
+    first = tileIdx * BQ;
+#elif BWD_OPT
     uint head, tileIdx;
     if (causal != 0u) {
         // Schedule longest causal tiles first across all heads (LPT) so
@@ -222,6 +234,7 @@ float weight(float score, float peak) {
 COOP = r"""
 #define LANES (SG / 16)
 #define COUNT (BK / LANES)
+#define STAGED_SG32 (!DIRECT && SG == 32)
 #if !DIRECT
 #define NT (SG * (BQ / 16))
 #define PARTS (BK * (D/8) / NT)
@@ -313,7 +326,7 @@ void main() {
         result[d] = C(0.0);
     }
     float peak = masked, mass = 0;
-#if !DIRECT
+#if !DIRECT && !STAGED_SG32
     uvec4 vk[PARTS], vv[PARTS];
     if (begin < end)
         for (int i = 0; i < PARTS; ++i)
@@ -323,6 +336,17 @@ void main() {
         bool full = interior(first, j);
 #if !DIRECT
         barrier();
+#if STAGED_SG32
+        // Load K (and V when side-by-side) right before staging so no async
+        // DEVICE_LOAD stays live across softmax LOCAL_STORE writes (avoids
+        // G16G spilling and DEVICE_LOAD x LOCAL_STORE scoreboard hazards).
+        for (int i = 0; i < PARTS; ++i) {
+            stage(t + i*NT, k[k0 + kvIndex(kHead, j, t + i*NT)], false);
+#if VBASE
+            stage(t + i*NT, v[v0 + kvIndex(kHead, j, t + i*NT)], true);
+#endif
+        }
+#else
         for (int i = 0; i < PARTS; ++i) {
             stage(t + i*NT, vk[i], false);
             vv[i] = v[v0 + kvIndex(kHead, j, t + i*NT)];
@@ -330,6 +354,7 @@ void main() {
             stage(t + i*NT, vv[i], true);
 #endif
         }
+#endif
         barrier();
 #endif
         C scores[BK/16];
@@ -353,10 +378,15 @@ void main() {
         subgroupBarrier();
 #else
         barrier();
+#if STAGED_SG32
+        for (int i = 0; i < PARTS; ++i)
+            stage(t + i*NT, v[v0 + kvIndex(kHead, j, t + i*NT)], true);
+#else
         for (int i = 0; i < PARTS; ++i)
             stage(t + i*NT, vv[i], true);
 #endif
-#if !DIRECT
+#endif
+#if !DIRECT && !STAGED_SG32
         // Dense heads can prefetch unconditionally with the clamped index.
 #if VARLEN
         if (j + BK < end)
@@ -366,6 +396,30 @@ void main() {
 #endif
         // Transposed scores give consecutive lanes consecutive addresses.
         // A row spans 2 or 4 lanes, independent of matrix fragment layout.
+#if STAGED_SG32
+        // 2-pass SMEM softmax avoids float weights[COUNT] (frees 16 r32 on M4).
+        float top = peak;
+        for (int i = 0; i < COUNT; ++i) {
+            uint col = i * LANES + lane / 16;
+            if (full || (j + col >= left && j + col < limit))
+                top = max(top, scratch[r * BK + lane + i * SG] * scale);
+        }
+        for (uint delta = 16; delta < SG; delta *= 2)
+            top = max(top, subgroupShuffleXor(top, delta));
+        float correction = exp2((peak - top) * 1.44269504089);
+        peak = top;
+        float sum = 0;
+        for (int i = 0; i < COUNT; ++i) {
+            uint col = i * LANES + lane / 16;
+            float p = 0;
+            if (full || (j + col >= left && j + col < limit)) {
+                float s = scratch[r * BK + lane + i * SG] * scale;
+                p = weight(s, top);
+            }
+            sum += p;
+            prob[row * (BK+8) + i * LANES + lane / 16] = T(p);
+        }
+#else
         float weights[COUNT];
         float top = peak;
         for (int i = 0; i < COUNT; ++i) {
@@ -384,6 +438,7 @@ void main() {
             sum += p;
             prob[row * (BK+8) + i * LANES + lane / 16] = T(p);
         }
+#endif
         for (uint delta = 16; delta < SG; delta *= 2)
             sum += subgroupShuffleXor(sum, delta);
         mass = mass * correction + sum;
@@ -949,7 +1004,7 @@ void main() {
 #if SG
         if (begin >= end) break;
         uint start = src + g*HSTEP;
-#if !DIRECT
+#if !DIRECT && SG != 32
         Tile next = fetch(start + begin*stepIn, end - begin, KV != 0);
 #endif
 #endif
@@ -964,9 +1019,16 @@ void main() {
 #endif
 #if SG
 #if !DIRECT
+#if SG == 32
+            // Fetch right before staging on staged SG32 (M4 G16G) to free
+            // 32 r32 (Tile next) and keep zero DEVICE_LOADs live across
+            // coopMatStore / ds / prob LOCAL_STORE writes.
+            stage(fetch(start + j*stepIn, end - j, KV != 0), KV != 0);
+#else
             stage(next, KV != 0);
             if (j + BQ < end)
                 next = fetch(start + (j + BQ)*stepIn, end - j - BQ, KV != 0);
+#endif
 #endif
             C s = C(0.0), dp = C(0.0);
             for (int h = 0; h < 4; ++h) {
@@ -1070,6 +1132,438 @@ void main() {
         }
     }
 #endif
+#endif
+}
+"""
+
+
+FWD_OPT_SHADER = r"""
+// Dedicated direct-load FlashAttention-2 forward kernel for SG32 + CoopMat2
+// (Apple M5 NAX). Features:
+//  - Multi-subgroup BQ tiles (up to 4x L1 K/V reuse) with zero WG barriers
+//    at D=64/128 (PARTS=1), and 4-subgroup D-split (64 cols/sg) at D=256
+//    (PARTS=4) to eliminate register spilling.
+//  - Per-subgroup tight causal bounds and interior tile fast path.
+//  - 2-pass streaming SMEM softmax in log2 domain (zero weights[] register
+//    array), packed 32-bit probability writes, and subgroup-uniform rescale skip.
+//  - Burst-loaded K and V fragments to overlap memory latency with NAX MMAs.
+const float masked = -3.40282346e38;
+#define LOG2E 1.4426950408889634
+#define P_STRIDE ((BK + 8) / 2)
+#define MTILES (BQ / 16)
+
+uint pack2(float a, float b) {
+#if BF
+    return (floatBitsToUint(float(T(a))) >> 16u) |
+           (floatBitsToUint(float(T(b))) & 0xffff0000u);
+#else
+    return packHalf2x16(vec2(a, b));
+#endif
+}
+
+#if PARTS == 1
+shared float scratch[BQ * BK];
+#else
+shared float pscores[MTILES * PARTS * 16 * BK];
+#endif
+shared uint prob[BQ * P_STRIDE];
+shared float rebase[BQ];
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint first, qHead, kHead;
+    if (!locate(first, qHead, kHead)) return;
+    const float scaleLog2 = scale * LOG2E;
+#if PARTS == 1
+    uint r = gl_SubgroupID * 16u;
+    if (first + r >= nq) return;
+    uint row = r + (lane & 15u);
+    uint qRowBase = qHead + first + r;
+    uint sgEnd = upper(min(nq, first + r + 16u));
+    uint limit = upper(first + row + 1u);
+    uint minLimit = upper(first + r + 1u);
+
+    A query[D / 16];
+    C result[D / 16];
+    for (int d = 0; d < D / 16; ++d) {
+        coopMatLoad(query[d], q, q0 + qRowBase * (D / 8) + uint(d * 2), D / 8, ROW);
+        result[d] = C(0.0);
+    }
+    float peakRaw = masked, peakLog2 = masked, mass = 0.0;
+
+    for (uint j = 0u; j < sgEnd; j += uint(BK)) {
+#if BK == 64
+        bool secondHalf = (j + 32u < sgEnd);
+        uint activeBK = secondHalf ? 64u : 32u;
+        int activeCount = secondHalf ? 32 : 16;
+        int activeBlocks = secondHalf ? 4 : 2;
+#else
+        uint activeBK = 32u;
+        int activeCount = 16;
+        int activeBlocks = 2;
+#endif
+        bool full = (causal == 0u) || (j + activeBK <= minLimit);
+
+#if BK == 64 && D == 128
+        // Compute Q*K^T in two 32-col strips reusing scores[2] to stay <= 240 halfregs.
+        for (int strip = 0; strip < (secondHalf ? 2 : 1); ++strip) {
+            C scores[2];
+            scores[0] = C(0.0);
+            scores[1] = C(0.0);
+            uint kStrip = k0 + (kHead + j + uint(strip * 32)) * (D / 8);
+            for (int d = 0; d < D / 16; ++d) {
+                B k0m, k1m;
+                uint off = kStrip + uint(d * 2);
+                coopMatLoad(k0m, k, off, D / 8, COL);
+                coopMatLoad(k1m, k, off + 16u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[d], k0m, scores[0]);
+                scores[1] = coopMatMulAdd(query[d], k1m, scores[1]);
+            }
+            coopMatStore(scores[0], scratch, r * uint(BK) + uint(strip * 512), 16, COL);
+            coopMatStore(scores[1], scratch, r * uint(BK) + uint(strip * 512 + 256), 16, COL);
+        }
+#elif BK == 64
+        // D == 64: scores[4] stays comfortably within register budget.
+        if (secondHalf) {
+            C scores[4];
+            scores[0] = C(0.0);
+            scores[1] = C(0.0);
+            scores[2] = C(0.0);
+            scores[3] = C(0.0);
+            uint kBase = k0 + (kHead + j) * (D / 8);
+            for (int d = 0; d < D / 16; ++d) {
+                B k0m, k1m, k2m, k3m;
+                uint off = kBase + uint(d * 2);
+                coopMatLoad(k0m, k, off, D / 8, COL);
+                coopMatLoad(k1m, k, off + 16u * (D / 8), D / 8, COL);
+                coopMatLoad(k2m, k, off + 32u * (D / 8), D / 8, COL);
+                coopMatLoad(k3m, k, off + 48u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[d], k0m, scores[0]);
+                scores[1] = coopMatMulAdd(query[d], k1m, scores[1]);
+                scores[2] = coopMatMulAdd(query[d], k2m, scores[2]);
+                scores[3] = coopMatMulAdd(query[d], k3m, scores[3]);
+            }
+            coopMatStore(scores[0], scratch, r * uint(BK) + 0u, 16, COL);
+            coopMatStore(scores[1], scratch, r * uint(BK) + 256u, 16, COL);
+            coopMatStore(scores[2], scratch, r * uint(BK) + 512u, 16, COL);
+            coopMatStore(scores[3], scratch, r * uint(BK) + 768u, 16, COL);
+        } else {
+            C scores[2];
+            scores[0] = C(0.0);
+            scores[1] = C(0.0);
+            uint kBase = k0 + (kHead + j) * (D / 8);
+            for (int d = 0; d < D / 16; ++d) {
+                B k0m, k1m;
+                uint off = kBase + uint(d * 2);
+                coopMatLoad(k0m, k, off, D / 8, COL);
+                coopMatLoad(k1m, k, off + 16u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[d], k0m, scores[0]);
+                scores[1] = coopMatMulAdd(query[d], k1m, scores[1]);
+            }
+            coopMatStore(scores[0], scratch, r * uint(BK) + 0u, 16, COL);
+            coopMatStore(scores[1], scratch, r * uint(BK) + 256u, 16, COL);
+        }
+#else
+        // BK == 32 (D == 64 or D == 128)
+        {
+            C scores[2];
+            scores[0] = C(0.0);
+            scores[1] = C(0.0);
+            uint kBase = k0 + (kHead + j) * (D / 8);
+#if D == 64
+            for (int d = 0; d < D / 16; d += 2) {
+                B k00, k01, k10, k11;
+                uint off0 = kBase + uint(d * 2);
+                uint off1 = kBase + uint((d + 1) * 2);
+                coopMatLoad(k00, k, off0, D / 8, COL);
+                coopMatLoad(k01, k, off0 + 16u * (D / 8), D / 8, COL);
+                coopMatLoad(k10, k, off1, D / 8, COL);
+                coopMatLoad(k11, k, off1 + 16u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[d], k00, scores[0]);
+                scores[1] = coopMatMulAdd(query[d], k01, scores[1]);
+                scores[0] = coopMatMulAdd(query[d + 1], k10, scores[0]);
+                scores[1] = coopMatMulAdd(query[d + 1], k11, scores[1]);
+            }
+#else
+            for (int d = 0; d < D / 16; ++d) {
+                B k0m, k1m;
+                uint off = kBase + uint(d * 2);
+                coopMatLoad(k0m, k, off, D / 8, COL);
+                coopMatLoad(k1m, k, off + 16u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[d], k0m, scores[0]);
+                scores[1] = coopMatMulAdd(query[d], k1m, scores[1]);
+            }
+#endif
+            coopMatStore(scores[0], scratch, r * uint(BK) + 0u, 16, COL);
+            coopMatStore(scores[1], scratch, r * uint(BK) + 256u, 16, COL);
+        }
+#endif
+        subgroupBarrier();
+
+        uint sBase = r * uint(BK) + lane;
+        float tileRawMax = masked;
+        if (full) {
+            for (int i = 0; i < activeCount; ++i)
+                tileRawMax = max(tileRawMax, scratch[sBase + uint(i * 32)]);
+        } else {
+            for (int i = 0; i < activeCount; ++i) {
+                uint col = uint(i * 2) + (lane >> 4u);
+                if (j + col < limit)
+                    tileRawMax = max(tileRawMax, scratch[sBase + uint(i * 32)]);
+            }
+        }
+        tileRawMax = max(tileRawMax, subgroupShuffleXor(tileRawMax, 16u));
+        float topRaw = max(peakRaw, tileRawMax);
+        float topLog2 = (topRaw == masked) ? masked : topRaw * scaleLog2;
+        bool rowNeedsRescale = (peakRaw != masked) && (topRaw > peakRaw);
+        float correction = rowNeedsRescale ? exp2(peakLog2 - topLog2) : 1.0;
+
+        float sum = 0.0;
+        if (full) {
+            for (int i = 0; i < activeCount; ++i) {
+                float s = scratch[sBase + uint(i * 32)];
+                float p = exp2(fma(s, scaleLog2, -topLog2));
+                sum += p;
+                float pOther = subgroupShuffleXor(p, 16u);
+                if (lane < 16u)
+                    prob[row * uint(P_STRIDE) + uint(i)] = pack2(p, pOther);
+            }
+        } else {
+            for (int i = 0; i < activeCount; ++i) {
+                uint col = uint(i * 2) + (lane >> 4u);
+                float p = 0.0;
+                if (j + col < limit) {
+                    float s = scratch[sBase + uint(i * 32)];
+                    p = exp2(fma(s, scaleLog2, -topLog2));
+                }
+                sum += p;
+                float pOther = subgroupShuffleXor(p, 16u);
+                if (lane < 16u)
+                    prob[row * uint(P_STRIDE) + uint(i)] = pack2(p, pOther);
+            }
+        }
+        sum += subgroupShuffleXor(sum, 16u);
+        mass = mass * correction + sum;
+        peakRaw = topRaw;
+        peakLog2 = topLog2;
+
+        bool doRescale = subgroupAny(rowNeedsRescale);
+        if (doRescale && lane < 16u) rebase[row] = correction;
+        subgroupBarrier();
+        if (doRescale) {
+            C factor;
+            coopMatLoad(factor, rebase, r, 0, COL);
+            for (int d = 0; d < D / 16; ++d)
+                for (int i = 0; i < factor.length(); ++i)
+                    result[d][i] *= factor[i];
+        }
+
+        for (int b = 0; b < activeBlocks; ++b) {
+            A p;
+            coopMatLoad(p, prob, r * uint(P_STRIDE) + uint(b * 8), uint(P_STRIDE), ROW);
+            uint vBase = v0 + (kHead + j + uint(b * 16)) * (D / 8);
+            for (int d = 0; d < D / 16; d += 4) {
+                B v0m, v1m, v2m, v3m;
+                coopMatLoad(v0m, v, vBase + uint((d + 0) * 2), D / 8, ROW);
+                coopMatLoad(v1m, v, vBase + uint((d + 1) * 2), D / 8, ROW);
+                coopMatLoad(v2m, v, vBase + uint((d + 2) * 2), D / 8, ROW);
+                coopMatLoad(v3m, v, vBase + uint((d + 3) * 2), D / 8, ROW);
+                result[d + 0] = coopMatMulAdd(p, v0m, result[d + 0]);
+                result[d + 1] = coopMatMulAdd(p, v1m, result[d + 1]);
+                result[d + 2] = coopMatMulAdd(p, v2m, result[d + 2]);
+                result[d + 3] = coopMatMulAdd(p, v3m, result[d + 3]);
+            }
+        }
+    }
+
+    subgroupBarrier();
+    if (lane < 16u) {
+        rebase[row] = mass > 0.0 ? 1.0 / mass : 0.0;
+        if (saveLse != 0u && first + row < nq)
+            lse[l0 + qHead + first + row] = mass > 0.0 ? peakRaw * scale + log(mass) : 0.0;
+    }
+    subgroupBarrier();
+    uint oBase = o0 + (qHead + first) * uint(D);
+    for (int base = 0; base < D; base += BK) {
+        for (int b = 0; b < BK / 16; ++b)
+            coopMatStore(result[base / 16 + b], scratch, r * uint(BK) + uint(b * 16), uint(BK), ROW);
+        subgroupBarrier();
+        for (uint i = lane; i < uint(16 * BK); i += 32u) {
+            uint y = r + i / uint(BK);
+            if (first + y < nq)
+                o[oBase + y * uint(D) + uint(base) + i % uint(BK)] =
+                    WRITE(scratch[r * uint(BK) + i] * rebase[y]);
+        }
+        subgroupBarrier();
+    }
+#else
+    // PARTS == 4 (D == 256, BK == 32): each subgroup owns 64 columns (4 fragments),
+    // eliminating the 416-halfreg spilling with only 2 barrier()s per K-tile.
+    uint mTile = gl_SubgroupID / 4u;
+    uint pId = gl_SubgroupID & 3u;
+    uint r = mTile * 16u;
+    uint row = r + (lane & 15u);
+    uint colD = pId * 64u;
+    uint colD8 = pId * 8u;
+    bool validTile = (first + r < nq);
+    uint qRowBase = qHead + (validTile ? (first + r) : first);
+    uint end = upper(min(nq, first + uint(BQ)));
+    uint mEnd = validTile ? upper(min(nq, first + r + 16u)) : 0u;
+    uint limit = upper(first + row + 1u);
+    uint minLimit = upper(first + r + 1u);
+
+    A query[4];
+    C result[4];
+    for (int h = 0; h < 4; ++h) {
+        coopMatLoad(query[h], q, q0 + qRowBase * (D / 8) + colD8 + uint(h * 2), D / 8, ROW);
+        result[h] = C(0.0);
+    }
+    float peakRaw = masked, peakLog2 = masked, mass = 0.0;
+    uint mScoreBase = mTile * 2048u;
+    uint pSlot = mScoreBase + pId * 512u;
+
+    for (uint j = 0u; j < end; j += 32u) {
+        bool activeIter = validTile && (j < mEnd);
+        if (activeIter) {
+            C scores[2];
+            scores[0] = C(0.0);
+            scores[1] = C(0.0);
+            uint kBase = k0 + (kHead + j) * (D / 8) + colD8;
+            for (int h = 0; h < 4; h += 2) {
+                B k00, k01, k10, k11;
+                uint off0 = kBase + uint(h * 2);
+                uint off1 = kBase + uint((h + 1) * 2);
+                coopMatLoad(k00, k, off0, D / 8, COL);
+                coopMatLoad(k01, k, off0 + 16u * (D / 8), D / 8, COL);
+                coopMatLoad(k10, k, off1, D / 8, COL);
+                coopMatLoad(k11, k, off1 + 16u * (D / 8), D / 8, COL);
+                scores[0] = coopMatMulAdd(query[h], k00, scores[0]);
+                scores[1] = coopMatMulAdd(query[h], k01, scores[1]);
+                scores[0] = coopMatMulAdd(query[h + 1], k10, scores[0]);
+                scores[1] = coopMatMulAdd(query[h + 1], k11, scores[1]);
+            }
+            coopMatStore(scores[0], pscores, pSlot, 16, COL);
+            coopMatStore(scores[1], pscores, pSlot + 256u, 16, COL);
+        }
+        barrier();
+
+        bool doRescale = false;
+        if (activeIter) {
+            bool full = (causal == 0u) || (j + 32u <= minLimit);
+            float tileRawMax = masked;
+            if (full) {
+                for (int i = 0; i < 16; ++i) {
+                    uint idx = mScoreBase + lane + uint(i * 32);
+                    float s = (pscores[idx] + pscores[idx + 512u]) +
+                              (pscores[idx + 1024u] + pscores[idx + 1536u]);
+                    tileRawMax = max(tileRawMax, s);
+                }
+            } else {
+                for (int i = 0; i < 16; ++i) {
+                    uint col = uint(i * 2) + (lane >> 4u);
+                    if (j + col < limit) {
+                        uint idx = mScoreBase + lane + uint(i * 32);
+                        float s = (pscores[idx] + pscores[idx + 512u]) +
+                                  (pscores[idx + 1024u] + pscores[idx + 1536u]);
+                        tileRawMax = max(tileRawMax, s);
+                    }
+                }
+            }
+            tileRawMax = max(tileRawMax, subgroupShuffleXor(tileRawMax, 16u));
+            float topRaw = max(peakRaw, tileRawMax);
+            float topLog2 = (topRaw == masked) ? masked : topRaw * scaleLog2;
+            bool rowNeedsRescale = (peakRaw != masked) && (topRaw > peakRaw);
+            doRescale = subgroupAny(rowNeedsRescale);
+
+            if (pId == 0u) {
+                float correction = rowNeedsRescale ? exp2(peakLog2 - topLog2) : 1.0;
+                float sum = 0.0;
+                if (full) {
+                    for (int i = 0; i < 16; ++i) {
+                        uint idx = mScoreBase + lane + uint(i * 32);
+                        float s = (pscores[idx] + pscores[idx + 512u]) +
+                                  (pscores[idx + 1024u] + pscores[idx + 1536u]);
+                        float p = exp2(fma(s, scaleLog2, -topLog2));
+                        sum += p;
+                        float pOther = subgroupShuffleXor(p, 16u);
+                        if (lane < 16u)
+                            prob[row * uint(P_STRIDE) + uint(i)] = pack2(p, pOther);
+                    }
+                } else {
+                    for (int i = 0; i < 16; ++i) {
+                        uint col = uint(i * 2) + (lane >> 4u);
+                        float p = 0.0;
+                        if (j + col < limit) {
+                            uint idx = mScoreBase + lane + uint(i * 32);
+                            float s = (pscores[idx] + pscores[idx + 512u]) +
+                                      (pscores[idx + 1024u] + pscores[idx + 1536u]);
+                            p = exp2(fma(s, scaleLog2, -topLog2));
+                        }
+                        sum += p;
+                        float pOther = subgroupShuffleXor(p, 16u);
+                        if (lane < 16u)
+                            prob[row * uint(P_STRIDE) + uint(i)] = pack2(p, pOther);
+                    }
+                }
+                sum += subgroupShuffleXor(sum, 16u);
+                mass = mass * correction + sum;
+                if (doRescale && lane < 16u) rebase[row] = correction;
+            }
+            peakRaw = topRaw;
+            peakLog2 = topLog2;
+        }
+        barrier();
+
+        if (activeIter) {
+            if (doRescale) {
+                C factor;
+                coopMatLoad(factor, rebase, r, 0, COL);
+                for (int h = 0; h < 4; ++h)
+                    for (int i = 0; i < factor.length(); ++i)
+                        result[h][i] *= factor[i];
+            }
+            for (int b = 0; b < 2; ++b) {
+                A p;
+                coopMatLoad(p, prob, r * uint(P_STRIDE) + uint(b * 8), uint(P_STRIDE), ROW);
+                uint vBase = v0 + (kHead + j + uint(b * 16)) * (D / 8) + colD8;
+                B v0m, v1m, v2m, v3m;
+                coopMatLoad(v0m, v, vBase + 0u, D / 8, ROW);
+                coopMatLoad(v1m, v, vBase + 2u, D / 8, ROW);
+                coopMatLoad(v2m, v, vBase + 4u, D / 8, ROW);
+                coopMatLoad(v3m, v, vBase + 6u, D / 8, ROW);
+                result[0] = coopMatMulAdd(p, v0m, result[0]);
+                result[1] = coopMatMulAdd(p, v1m, result[1]);
+                result[2] = coopMatMulAdd(p, v2m, result[2]);
+                result[3] = coopMatMulAdd(p, v3m, result[3]);
+            }
+        }
+    }
+
+    barrier();
+    if (validTile && pId == 0u && lane < 16u) {
+        rebase[row] = mass > 0.0 ? 1.0 / mass : 0.0;
+        if (saveLse != 0u && first + row < nq)
+            lse[l0 + qHead + first + row] = mass > 0.0 ? peakRaw * scale + log(mass) : 0.0;
+    }
+    barrier();
+    uint oBase = o0 + (qHead + first) * uint(D);
+    for (int h = 0; h < 4; h += 2) {
+        coopMatStore(result[h], pscores, pSlot, 16, ROW);
+        coopMatStore(result[h + 1], pscores, pSlot + 256u, 16, ROW);
+        subgroupBarrier();
+        if (validTile) {
+            for (uint b = 0u; b < 2u; ++b) {
+                for (uint i = lane; i < 256u; i += 32u) {
+                    uint y = r + (i >> 4u);
+                    uint x = colD + uint((h + int(b)) * 16) + (i & 15u);
+                    if (first + y < nq)
+                        o[oBase + y * uint(D) + x] =
+                            WRITE(pscores[pSlot + b * 256u + i] * rebase[y]);
+                }
+            }
+        }
+        subgroupBarrier();
+    }
 #endif
 }
 """
@@ -1434,6 +1928,47 @@ def main():
                     lines.append('};')
                     entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
         tables += [f'static constexpr Shader {prefix}{mode}[] = {{', *entries, '};']
+
+    # Dedicated direct-load forward kernels for SG32 + CoopMat2 (Apple M5 NAX):
+    # Layout per BF (8 entries):
+    #   D=64  (off 0): (16,32), (32,32), (64,64)  [PARTS=1, 0 WG barriers]
+    #   D=128 (off 3): (16,32), (64,32), (32,64)  [PARTS=1, 0 WG barriers]
+    #   D=256 (off 6): (16,32), (32,32)           [PARTS=4, 64 cols/sg, 0 spills]
+    # Keeps existing RADV (!CoopMat2, SG64) forward tables 100% untouched.
+    fwd_m5_entries = []
+    fwd_m5_specs = (
+        (64,  ((16, 32, 1), (32, 32, 1), (64, 64, 1))),
+        (128, ((16, 32, 1), (64, 32, 1), (32, 64, 1))),
+        (256, ((16, 32, 4), (32, 32, 4))),
+    )
+    for bf in (0, 1):
+        for d, tiers in fwd_m5_specs:
+            for bq, bk, parts in tiers:
+                sg = 32
+                mtiles = bq // 16
+                threads = sg * parts * mtiles
+                p_stride = (bk + 8) // 2
+                score_bytes = (bq * bk * 4) if parts == 1 else (mtiles * parts * 16 * bk * 4)
+                shared = score_bytes + bq * p_stride * 4 + bq * 4
+                name = f'fwd_m5_bf{bf}_d{d}_q{bq}_k{bk}'
+                if shared > 32768:
+                    sys.exit(f"{name} uses {shared} bytes of shared memory")
+                cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.2', '-O',
+                       f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
+                       f'-DPARTS={parts}', '-DBACKWARD=0', '-DKV=0', '-DDIRECT=1',
+                       '-DFAST=1', '-DVARLEN=0', '-DFWD_OPT=1', '-o', '-', '-']
+                binary = subprocess.check_output(cmd, input=(HEADER + FWD_OPT_SHADER).encode())
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                reflected = workgroup_bytes(binary)
+                if reflected != shared:
+                    sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
+                words = [f'0x{x:08x}' for x, in struct.iter_unpack('<I', binary)]
+                lines.append(f'static constexpr uint32_t {name}[] = {{')
+                for start in range(0, len(words), 8):
+                    lines.append('    ' + ', '.join(words[start:start+8]) + ',')
+                lines.append('};')
+                fwd_m5_entries.append(f'    {{{name}, sizeof({name}), {shared}, {bq}, {threads}}},')
+    tables += ['static constexpr Shader fwd_m5[] = {', *fwd_m5_entries, '};']
 
     # Dedicated direct-load backward kernels for SG32 + CoopMat2 (Apple M5 NAX):
     # - Tier 0: BQ=16, BK=32 (always valid for nq%16==0 && nk%16==0, high WG count for small S)
