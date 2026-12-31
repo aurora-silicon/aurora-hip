@@ -103,6 +103,11 @@ def test_legacy_cache(grpo):
     rt = grpo.DeviceRuntime("cpu")
     grpo.generate_grpo_completions(Legacy(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
     assert lengths == [3, 4, 5]
+    lengths.clear()
+    policy = Legacy()
+    grouped = grpo.generate_grpo_completions(policy, ids, 3, 3, 0.0, rt, "fp32", rollout_cache=True)
+    assert lengths == [3, 3, 4, 5]
+    assert torch.equal(grouped, grouped[:1].expand(3, -1))
     with pytest.raises(RuntimeError, match="KV cache"):
         grpo.generate_grpo_completions(FullHead(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
 
@@ -136,3 +141,39 @@ def test_grpo_reference_before_hf_patch(grpo, mode):
     assert torch.count_nonzero(before) > 0
     torch.testing.assert_close(after, before)
     assert torch.count_nonzero(policy) == 0
+
+
+@pytest.mark.parametrize("completion", [1, 4])
+def test_group_rollout_shares_prompt_but_samples_independently(grpo, completion):
+    class Cache:
+        def __init__(self, tokens):
+            self.tokens = tokens
+
+        def batch_repeat_interleave(self, repeats):
+            self.tokens = self.tokens.repeat_interleave(repeats, dim=0)
+
+    class Policy(FullHead):
+        def forward(self, input_ids, labels=None, use_cache=False, cache=None):
+            shapes.append(tuple(input_ids.shape))
+            ids = input_ids if cache is None else torch.cat([cache.tokens, input_ids], dim=1)
+            out = super().forward(ids)
+            # Make each prediction depend on the prompt and the sampled prefix.
+            out.logits = out.logits.cumsum(dim=1)
+            out.cache = Cache(ids)
+            return out
+
+    torch.manual_seed(17)
+    model = Policy()
+    ids = torch.tensor([[4, 7, 1], [2, 1, 9]])
+    rt = grpo.DeviceRuntime("cpu")
+    shapes = []
+    torch.manual_seed(559)
+    expected = grpo.generate_grpo_completions(model, ids, 4, completion, 1.0, rt, "fp32")
+    shapes.clear()
+    torch.manual_seed(559)
+    got = grpo.generate_grpo_completions(
+        model, ids, 4, completion, 1.0, rt, "fp32", rollout_cache=True
+    )
+    assert shapes == [(2, 3)] + [(8, 1)] * (completion - 1)
+    assert torch.equal(got, expected)
+    assert got[:4, 3].unique().numel() > 1

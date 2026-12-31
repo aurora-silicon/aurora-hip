@@ -524,11 +524,15 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
   - When the model exposes `logits_to_keep`, projects just the final position
     during sampling. Scoring keeps the completion and one preceding position
     so the last prompt token predicts the first completion token.
-  - With `--rollout-cache`, passes the key/value cache from the prompt to
-    each one-token generation step. Use this with dropout disabled and a
-    model that returns a KV cache. Each rollout starts with a fresh cache.
-    Policy and reference scoring still use the full input. Different matrix
-    sizes can change BF16 rounding and the sampled completions.
+  - With `--rollout-cache`, encodes each prompt once and repeats its
+    key/value cache across the group when the model supports
+    `batch_repeat_interleave`. Older caches without that operation require
+    a second prompt pass on the expanded batch. Each completion gets its
+    own draws from the first token onward. Subsequent steps process one
+    token per completion. Use this with dropout disabled and a model that
+    returns a KV cache. Each rollout starts with a fresh cache. Policy and
+    reference scoring still use the full input. Different matrix sizes
+    can change BF16 rounding and the sampled completions.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused

@@ -975,6 +975,16 @@ def compute_per_token_logps(
     return (-nll).view(full_ids.shape[0], comp_len).to(torch.float32)
 
 
+def _rollout_cache(output: Any) -> tuple[str, Any]:
+    state = getattr(output, "cache", None)
+    if state is not None:
+        return "cache", state
+    state = getattr(output, "past_key_values", None)
+    if state is None:
+        raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
+    return "past_key_values", state
+
+
 @torch.no_grad()
 def generate_grpo_completions(
     model: nn.Module,
@@ -999,22 +1009,29 @@ def generate_grpo_completions(
     cache = {}
     for step in range(completion_len):
         with runtime.autocast_context(dtype_name):
+            shared_prompt = rollout_cache and step == 0 and group_size > 1
+            inputs = cur[:, -1:].contiguous() if cache else cur
             out = model(
-                input_ids=cur[:, -1:].contiguous() if cache else cur,
+                input_ids=prompt_ids if shared_prompt else inputs,
                 labels=None, use_cache=rollout_cache, **keep, **cache,
             )
             if rollout_cache and step + 1 < completion_len:
                 # Transformers renamed past_key_values to cache. Pass the
                 # returned object back under the matching keyword.
-                state = getattr(out, "cache", None)
-                if state is not None:
-                    cache = {"cache": state}
-                else:
-                    state = getattr(out, "past_key_values", None)
-                    if state is None:
-                        raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
-                    cache = {"past_key_values": state}
+                key, state = _rollout_cache(out)
+                if shared_prompt:
+                    repeat = getattr(state, "batch_repeat_interleave", None)
+                    if callable(repeat):
+                        repeat(group_size)
+                    else:
+                        # Legacy cache layouts are model-specific.
+                        shared_prompt = False
+                        out = model(input_ids=cur, labels=None, use_cache=True, **keep)
+                        key, state = _rollout_cache(out)
+                cache = {key: state}
             next_logits = out.logits[:, -1, :].to(torch.float32)
+            if shared_prompt:
+                next_logits = next_logits.repeat_interleave(group_size, dim=0)
         if temperature > 0.0:
             u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
             gumbel = -torch.log(-torch.log(u))
