@@ -691,11 +691,25 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
     return hipSuccess;
 }
 
+namespace {
+// Clears any armed thread-local ScopedBdaAccessHint on early error or non-BDA
+// exit paths; disarmed only right before delegating to a launch path that will
+// consume or clear it.
+struct BdaHintClearGuard {
+    bool active = true;
+    void disarm() { active = false; }
+    ~BdaHintClearGuard() {
+        if (active) aurora::clearBdaAccessHint();
+    }
+};
+} // namespace
+
 static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra,
                                  hipEvent_t start, hipEvent_t stop) {
     return api([&] {
+        BdaHintClearGuard clearHint;
         if (!handle) return hipErrorInvalidResourceHandle;
         if (!gx || !gy || !gz || !bx || !by || !bz || (args && extra))
             return hipErrorInvalidValue;
@@ -703,6 +717,7 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
         auto it = functions.find(handle);
         if (it == functions.end()) {
             guard.unlock();
+            clearHint.disarm();
             return aurora::launchSymbol(handle, {gx, gy, gz}, {bx, by, bz}, shared, stream, args, extra, start, stop);
         }
         const auto* fn = it->second;
@@ -724,9 +739,12 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
             k.symbolOffsets = fn->symbolOffsets.data();
             k.needsDouble = fn->needsDouble;
             k.needsAtomics64 = fn->needsAtomics64;
+            clearHint.disarm();
             return aurora::launchModuleBda(k, {gx, gy, gz}, {bx, by, bz}, shared, stream,
                                            args, extra, start, stop);
         }
+        aurora::clearBdaAccessHint();
+        clearHint.disarm();
         std::vector<const void*> pointers;
         std::vector<uint32_t> scalars;
         if (auto rc = aurora::decodeArguments(fn->layout.c_str(), args, extra, pointers, scalars))
@@ -952,6 +970,7 @@ hipError_t hipKernelGetParamInfo(hipKernel_t kernel, size_t index, size_t* offse
 hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy, unsigned gz,
                                  unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                  hipStream_t stream, void** args, void** extra) {
+    BdaHintClearGuard clearHint;
     // Grid and block dimensions outside the HIP device limits are bad
     // arguments. A tighter per-kernel launch bound is a configuration error.
     if (!handle) return aurora::recordError(hipErrorInvalidResourceHandle);
@@ -963,6 +982,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t handle, unsigned gx, unsigned gy,
         !aurora::fitsLaunchBounds({bx, by, bz}, props.maxThreadsPerBlock) ||
         shared > props.sharedMemPerBlock)
         return aurora::recordError(hipErrorInvalidValue);
+    clearHint.disarm();
     return moduleLaunch(handle, gx, gy, gz, bx, by, bz, shared, stream, args, extra, nullptr, nullptr);
 }
 
@@ -970,6 +990,7 @@ static hipError_t cooperativeLaunch(hipFunction_t fn, unsigned gx, unsigned gy, 
                                     unsigned bx, unsigned by, unsigned bz, unsigned shared,
                                     hipStream_t stream, void** args, void** extra) {
     return api([&] {
+        BdaHintClearGuard clearHint;
         Occupancy occ;
         if (auto rc = occ.query(fn, shared)) return rc;
         const auto& p = occ.device;
@@ -983,6 +1004,7 @@ static hipError_t cooperativeLaunch(hipFunction_t fn, unsigned gx, unsigned gy, 
         if (gx > capacity / gy / gz) return hipErrorCooperativeLaunchTooLarge;
         // Aurora shaders support workgroup barriers only. For those kernels
         // a cooperative launch uses the same dispatch and argument ABI.
+        clearHint.disarm();
         return hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra);
     });
 }
@@ -996,9 +1018,11 @@ hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t fn, unsigned gx, unsig
 // reports as an invalid device.
 hipError_t hipModuleLaunchCooperativeKernelMultiDevice(hipFunctionLaunchParams* launches,
                                                        unsigned devices, unsigned flags) {
+    BdaHintClearGuard clearHint;
     if (!launches || !devices || flags > 3) return aurora::recordError(hipErrorInvalidValue);
     if (devices != 1) return aurora::recordError(hipErrorInvalidDevice);
     const auto& p = *launches;
+    clearHint.disarm();
     return cooperativeLaunch(p.function, p.gridDimX, p.gridDimY, p.gridDimZ, p.blockDimX,
                              p.blockDimY, p.blockDimZ, p.sharedMemBytes, p.hStream,
                              p.kernelParams, nullptr);
@@ -1008,6 +1032,7 @@ hipError_t hipExtModuleLaunchKernel(hipFunction_t fn, uint32_t gx, uint32_t gy, 
                                      uint32_t bx, uint32_t by, uint32_t bz, size_t shared,
                                      hipStream_t stream, void** args, void** extra,
                                      hipEvent_t start, hipEvent_t stop, uint32_t flags) {
+    BdaHintClearGuard clearHint;
     if (flags & ~hipExtAnyOrderLaunch) return aurora::recordError(hipErrorInvalidValue);
     if (!fn) return aurora::recordError(hipErrorInvalidResourceHandle);
     if (!gx || !gy || !gz || shared > UINT32_MAX) return aurora::recordError(hipErrorInvalidValue);
@@ -1030,6 +1055,7 @@ hipError_t hipExtModuleLaunchKernel(hipFunction_t fn, uint32_t gx, uint32_t gy, 
         bx = std::min(bx, gx), by = std::min(by, gy), bz = std::min(bz, gz);
         if (gx % bx || gy % by || gz % bz) return aurora::recordError(hipErrorInvalidValue);
     }
+    clearHint.disarm();
     return moduleLaunch(fn, gx / bx, gy / by, gz / bz, bx, by, bz, unsigned(shared), stream,
                         args, extra, start, stop);
 }
@@ -1045,12 +1071,14 @@ extern "C" hipError_t hipHccModuleLaunchKernel(hipFunction_t fn, uint32_t gx, ui
 hipError_t hipExtLaunchKernel(const void* address, dim3 grid, dim3 block, void** args,
                               size_t shared, hipStream_t stream, hipEvent_t start,
                               hipEvent_t stop, int flags) {
+    BdaHintClearGuard clearHint;
     if (flags & ~hipExtAnyOrderLaunch) return aurora::recordError(hipErrorInvalidValue);
     if (shared > UINT32_MAX) return aurora::recordError(hipErrorInvalidConfiguration);
     hipFunction_t fn = aurora::libraryFunction(reinterpret_cast<hipKernel_t>(const_cast<void*>(address)));
     if (!fn) {
         if (auto rc = hipGetFuncBySymbol(&fn, address)) return rc;
     }
+    clearHint.disarm();
     return moduleLaunch(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z, unsigned(shared),
                         stream, args, nullptr, start, stop);
 }
@@ -1082,22 +1110,27 @@ hipError_t validateConfig(const Config* c, bool& cooperative) {
 } // namespace
 
 hipError_t hipLaunchKernelExC(const hipLaunchConfig_t* c, const void* fn, void** args) {
+    BdaHintClearGuard clearHint;
     bool cooperative;
     if (auto rc = validateConfig(c, cooperative)) return aurora::recordError(rc);
     if (cooperative) {
         if (c->dynamicSmemBytes > UINT32_MAX) return aurora::recordError(hipErrorInvalidConfiguration);
+        clearHint.disarm();
         return hipLaunchCooperativeKernel(fn, c->gridDim, c->blockDim, args,
                                           unsigned(c->dynamicSmemBytes), c->stream);
     }
+    clearHint.disarm();
     return hipLaunchKernel(fn, c->gridDim, c->blockDim, args, c->dynamicSmemBytes, c->stream);
 }
 hipError_t hipDrvLaunchKernelEx(const HIP_LAUNCH_CONFIG* c, hipFunction_t fn, void** args, void** extra) {
+    BdaHintClearGuard clearHint;
     bool cooperative;
     if (auto rc = validateConfig(c, cooperative)) return aurora::recordError(rc);
     if (!fn) return aurora::recordError(hipErrorInvalidResourceHandle);
     if (!c->blockDimX || !c->blockDimY || !c->blockDimZ)
         return aurora::recordError(hipErrorInvalidConfiguration);
     auto launch = cooperative ? cooperativeLaunch : hipModuleLaunchKernel;
+    clearHint.disarm();
     return launch(fn, c->gridDimX, c->gridDimY, c->gridDimZ, c->blockDimX, c->blockDimY,
                   c->blockDimZ, c->sharedMemBytes, c->hStream, args, extra);
 }

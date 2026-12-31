@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <list>
@@ -14,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace aurora {
@@ -22,6 +24,8 @@ namespace {
 std::atomic<bool> gFaulted{false};
 std::atomic<uint64_t> gAcceptedSerial{0};
 std::atomic<uint64_t> gCompletedSerial{0};
+std::atomic<uint64_t> gEagerBarriersEmitted{0};
+std::atomic<uint64_t> gEagerBarriersElided{0};
 std::mutex gFaultMutex;
 std::string gFaultMessage;
 
@@ -130,6 +134,151 @@ struct PipelineHash {
     }
 };
 
+struct SpirvAccessInfo {
+    uint32_t readOnlyBindingMask{}; // Bit i = 1 iff set 0 binding i is proven NonWritable SSBO.
+    bool usesBda{};                 // True if shader uses PhysicalStorageBuffer / BDA.
+    bool valid{};                   // False if SPIR-V is malformed or uses decoration groups.
+};
+
+// Reflect read-only storage buffer bindings once at pipeline creation.
+// Conservatively defaults any unrecognized, aliased-writable, or non-SSBO
+// binding to writable (bit = 0).
+SpirvAccessInfo inspectSpirvAccess(const uint32_t* code, size_t bytes) {
+    if (!code || bytes < 5 * sizeof(uint32_t) || (bytes % sizeof(uint32_t)) != 0)
+        return {};
+    const size_t words = bytes / sizeof(uint32_t);
+    if (code[0] != 0x07230203u)
+        return {};
+
+    std::unordered_map<uint32_t, uint32_t> bindingOf;
+    std::unordered_map<uint32_t, uint32_t> setOf;
+    std::unordered_set<uint32_t> nonWritableVars;
+    std::unordered_set<uint32_t> blockStructs;
+    std::unordered_set<uint32_t> bufferBlockStructs;
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> nonWritableMembers;
+    std::unordered_map<uint32_t, uint32_t> structMemberCount;
+    struct PtrType {
+        uint32_t storageClass;
+        uint32_t pointee;
+    };
+    std::unordered_map<uint32_t, PtrType> ptrTypes;
+    struct GlobalVar {
+        uint32_t id;
+        uint32_t ptrTypeId;
+        uint32_t storageClass;
+    };
+    std::vector<GlobalVar> vars;
+    bool usesBda = false;
+
+    for (size_t i = 5; i < words;) {
+        const uint32_t word = code[i];
+        const uint32_t len = word >> 16;
+        const uint32_t op = word & 0xffffu;
+        if (len == 0 || i + len > words)
+            return {};
+        switch (op) {
+        case 14u: // OpMemoryModel
+            if (len >= 3 && code[i + 1] == 5348u) // PhysicalStorageBuffer64
+                usesBda = true;
+            break;
+        case 17u: // OpCapability
+            if (len >= 2 && code[i + 1] == 5347u) // PhysicalStorageBufferAddresses
+                usesBda = true;
+            break;
+        case 30u: // OpTypeStruct
+            if (len >= 2)
+                structMemberCount[code[i + 1]] = len - 2;
+            break;
+        case 32u: // OpTypePointer
+            if (len == 4) {
+                if (code[i + 2] == 5349u) // PhysicalStorageBuffer
+                    usesBda = true;
+                ptrTypes[code[i + 1]] = {code[i + 2], code[i + 3]};
+            }
+            break;
+        case 54u: // OpFunction: all capabilities, decorations, types, and global vars precede this.
+            i = words;
+            continue;
+        case 59u: // OpVariable
+            if (len >= 4)
+                vars.push_back({code[i + 2], code[i + 1], code[i + 3]});
+            break;
+        case 71u: // OpDecorate
+            if (len >= 3) {
+                const uint32_t target = code[i + 1];
+                const uint32_t dec = code[i + 2];
+                if (dec == 2u) blockStructs.insert(target);          // Block
+                else if (dec == 3u) bufferBlockStructs.insert(target); // BufferBlock
+                else if (dec == 24u) nonWritableVars.insert(target); // NonWritable
+                else if (dec == 33u && len >= 4) bindingOf[target] = code[i + 3]; // Binding
+                else if (dec == 34u && len >= 4) setOf[target] = code[i + 3];     // DescriptorSet
+            }
+            break;
+        case 72u: // OpMemberDecorate
+            if (len >= 4 && code[i + 3] == 24u) // NonWritable
+                nonWritableMembers[code[i + 1]].insert(code[i + 2]);
+            break;
+        case 75u: // OpGroupDecorate
+        case 76u: // OpGroupMemberDecorate
+            return {0u, usesBda, false};
+        default:
+            break;
+        }
+        i += len;
+    }
+
+    uint32_t seenMask = 0;
+    uint32_t writableMask = 0;
+    for (const auto& v : vars) {
+        auto bindIt = bindingOf.find(v.id);
+        if (bindIt == bindingOf.end())
+            continue;
+        auto setIt = setOf.find(v.id);
+        if (setIt != setOf.end() && setIt->second != 0u)
+            continue;
+        const uint32_t binding = bindIt->second;
+        if (binding >= 32u)
+            continue;
+        seenMask |= (1u << binding);
+
+        auto ptrIt = ptrTypes.find(v.ptrTypeId);
+        if (ptrIt == ptrTypes.end() || ptrIt->second.storageClass != v.storageClass) {
+            writableMask |= (1u << binding);
+            continue;
+        }
+        const uint32_t pointee = ptrIt->second.pointee;
+        // StorageBuffer (12) + Block, or Vulkan 1.0 Uniform (2) + BufferBlock.
+        const bool isSsbo =
+            (v.storageClass == 12u && blockStructs.count(pointee)) ||
+            (v.storageClass == 2u && bufferBlockStructs.count(pointee));
+        if (!isSsbo) {
+            writableMask |= (1u << binding);
+            continue;
+        }
+
+        bool provenReadOnly = nonWritableVars.count(v.id) != 0;
+        if (!provenReadOnly) {
+            auto mcIt = structMemberCount.find(pointee);
+            auto nwIt = nonWritableMembers.find(pointee);
+            if (mcIt != structMemberCount.end() && mcIt->second > 0 &&
+                nwIt != nonWritableMembers.end()) {
+                const uint32_t memberCount = mcIt->second;
+                bool allNonWritable = true;
+                for (uint32_t m = 0; m < memberCount; ++m) {
+                    if (!nwIt->second.count(m)) {
+                        allNonWritable = false;
+                        break;
+                    }
+                }
+                provenReadOnly = allNonWritable;
+            }
+        }
+        if (!provenReadOnly)
+            writableMask |= (1u << binding);
+    }
+    return {seenMask & ~writableMask, usesBda, true};
+}
+
 struct Pipeline {
     explicit Pipeline(PipelineKey input)
         : device(input.device), code(input.code, input.code + input.bytes / sizeof(uint32_t)),
@@ -143,6 +292,7 @@ struct Pipeline {
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
+    SpirvAccessInfo access{};
 
     ~Pipeline() {
         if (isDeviceFaulted()) return;
@@ -150,6 +300,14 @@ struct Pipeline {
         vkDestroyPipelineLayout(device, layout, nullptr);
         vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
     }
+};
+
+struct TrackedSpan {
+    VkBuffer buffer{};
+    VkDeviceSize offset{};
+    VkDeviceSize size{};
+    bool isWrite{};
+    VkPipelineStageFlags stage{};
 };
 
 constexpr size_t max_pipelines = 1024;
@@ -188,6 +346,13 @@ struct Batch {
     bool needsHostBarrier{};
     VkAccessFlags pendingWrites{};
     bool lastWasTimestamp{};
+    // Live eager hazard tracking since the last intra-batch barrier.
+    TrackedSpan trackedSpans[kMaxTrackedSpans]{};
+    uint32_t trackedSpanCount{};
+    bool hasTrackedRead{};
+    bool hasTrackedWrite{};
+    bool hasOpaqueRead{};
+    bool hasOpaqueWrite{};
     // A cache eviction must leave pipelines alive until the batch fence signals.
     std::vector<std::shared_ptr<Pipeline>> pipelines;
     std::vector<std::shared_ptr<Timestamp>> timestamps;
@@ -199,6 +364,14 @@ struct Batch {
     // Valid for a host operation or a submission queued behind one.
     std::future<VkResult> deferred;
 
+    void clearHazardTracking() {
+        trackedSpanCount = 0;
+        hasTrackedRead = false;
+        hasTrackedWrite = false;
+        hasOpaqueRead = false;
+        hasOpaqueWrite = false;
+    }
+
     void resetMetadata() {
         args.used = 0;
         firstSerial = 0;
@@ -208,6 +381,7 @@ struct Batch {
         needsHostBarrier = false;
         pendingWrites = 0;
         lastWasTimestamp = false;
+        clearHazardTracking();
         descriptorSetsUsed = 0;
         descriptorBuffersUsed = 0;
         pipelines.clear();
@@ -430,6 +604,8 @@ hipError_t preparePipeline(VkDevice device, dim3 block, uint32_t count, VkPushCo
     if (status != VK_SUCCESS)
         return result(status);
 
+    entry.access = inspectSpirvAccess(code, bytes);
+
     // Allocate both nodes before publishing either. Splice preserves iterators.
     decltype(state->cache) ready;
     ready.push_front(std::move(pending));
@@ -529,6 +705,7 @@ hipError_t finishRecording(Batch& batch) {
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 0, nullptr);
     }
+    batch.clearHazardTracking();
 
     return result(vkEndCommandBuffer(batch.cmd));
 }
@@ -747,9 +924,9 @@ hipError_t acquireOpen(VkDevice device, VkQueue queue, uint32_t family, uint32_t
 
 // Emit an intra-batch device dependency barrier before appending a new command
 // after an earlier command in the same command buffer.
-void emitIntraBarrier(Batch& batch) {
+bool emitIntraBarrier(Batch& batch) {
     if (!batch.ops || (!batch.lastWasTimestamp && !batch.pendingWrites))
-        return;
+        return false;
     // Keep subsequent kernels and copies from starting before a preceding
     // timestamp, and never skip flushing pending shader/transfer writes when
     // a timestamp also intervened.
@@ -766,9 +943,138 @@ void emitIntraBarrier(Batch& batch) {
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     const uint32_t count = batch.pendingWrites ? 1u : 0u;
     batch.pendingWrites = 0;
+    batch.clearHazardTracking();
     vkCmdPipelineBarrier(batch.cmd, srcStage,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, count, count ? &barrier : nullptr, 0, nullptr, 0, nullptr);
+    return true;
+}
+
+bool eagerDagBarriersEnabled() {
+    const char* env = std::getenv("AURORA_HIP_EAGER_DAG_BARRIERS");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
+bool spansOverlap(const TrackedSpan& a, const BufferAccess& b) {
+    if (a.buffer != b.buffer)
+        return false;
+    if (a.size == VK_WHOLE_SIZE || b.size == VK_WHOLE_SIZE)
+        return true;
+    if (a.size == 0 || b.size == 0)
+        return false;
+    if (a.offset < b.offset)
+        return (b.offset - a.offset) < a.size;
+    return (a.offset - b.offset) < b.size;
+}
+
+bool hasHazard(const Batch& batch, const AccessList& incoming) {
+    if (batch.lastWasTimestamp)
+        return true;
+    if (incoming.count == 0 && !incoming.opaqueRead && !incoming.opaqueWrite)
+        return true;
+
+    bool inHasRead = incoming.opaqueRead;
+    bool inHasWrite = incoming.opaqueWrite;
+    for (uint32_t i = 0; i < incoming.count; ++i) {
+        if (incoming.spans[i].isWrite)
+            inHasWrite = true;
+        else
+            inHasRead = true;
+    }
+
+    const bool batchHasRead = batch.hasOpaqueRead || batch.hasTrackedRead;
+    const bool batchHasWrite = batch.hasOpaqueWrite || batch.hasTrackedWrite;
+
+    // Conservative opaque hazard checks (RAW, WAR, WAW).
+    if (batch.hasOpaqueWrite && (inHasRead || inHasWrite))
+        return true;
+    if (batch.hasOpaqueRead && inHasWrite)
+        return true;
+    if (incoming.opaqueRead && batchHasWrite)
+        return true;
+    if (incoming.opaqueWrite && (batchHasRead || batchHasWrite))
+        return true;
+
+    // Exact span-vs-span RAW, WAR, WAW checks (RAR is permitted without barrier).
+    for (uint32_t i = 0; i < incoming.count; ++i) {
+        const auto& inSpan = incoming.spans[i];
+        for (uint32_t j = 0; j < batch.trackedSpanCount; ++j) {
+            const auto& prev = batch.trackedSpans[j];
+            if (!inSpan.isWrite && !prev.isWrite)
+                continue; // RAR: no hazard.
+            if (spansOverlap(prev, inSpan))
+                return true;
+        }
+    }
+    return false;
+}
+
+void recordBatchAccesses(Batch& batch, const AccessList& incoming, VkPipelineStageFlags stage) {
+    if (incoming.opaqueRead)
+        batch.hasOpaqueRead = true;
+    if (incoming.opaqueWrite)
+        batch.hasOpaqueWrite = true;
+    for (uint32_t i = 0; i < incoming.count; ++i) {
+        const auto& s = incoming.spans[i];
+        bool duplicate = false;
+        for (uint32_t j = 0; j < batch.trackedSpanCount; ++j) {
+            auto& existing = batch.trackedSpans[j];
+            if (existing.buffer == s.buffer && existing.offset == s.offset &&
+                existing.size == s.size && existing.isWrite == s.isWrite) {
+                existing.stage |= stage;
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        if (batch.trackedSpanCount < kMaxTrackedSpans) {
+            batch.trackedSpans[batch.trackedSpanCount++] = {
+                s.buffer, s.offset, s.size, s.isWrite, stage};
+            if (s.isWrite)
+                batch.hasTrackedWrite = true;
+            else
+                batch.hasTrackedRead = true;
+        } else {
+            if (s.isWrite)
+                batch.hasOpaqueWrite = true;
+            else
+                batch.hasOpaqueRead = true;
+        }
+    }
+}
+
+void prepareEagerBarrier(Batch& batch, const AccessList& incoming, VkPipelineStageFlags stage) {
+    const bool wouldHaveBarried =
+        batch.ops > 0 && (batch.lastWasTimestamp || batch.pendingWrites != 0);
+    if (wouldHaveBarried) {
+        const bool needBarrier = !eagerDagBarriersEnabled() || hasHazard(batch, incoming);
+        if (needBarrier) {
+            if (emitIntraBarrier(batch))
+                gEagerBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            gEagerBarriersElided.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    recordBatchAccesses(batch, incoming, stage);
+}
+
+VkDeviceSize transferSpanSize(VkDeviceSize bytes, size_t rows, size_t pitch,
+                              size_t depth, size_t slice) {
+    if (!bytes || !rows || !depth)
+        return 0;
+    VkDeviceSize span = bytes;
+    if (rows > 1) {
+        if (pitch > (UINT64_MAX - span) / (rows - 1))
+            return VK_WHOLE_SIZE;
+        span += static_cast<VkDeviceSize>(rows - 1) * pitch;
+    }
+    if (depth > 1) {
+        if (slice > (UINT64_MAX - span) / (depth - 1))
+            return VK_WHOLE_SIZE;
+        span += static_cast<VkDeviceSize>(depth - 1) * slice;
+    }
+    return span;
 }
 
 void commitOp(Batch& batch, bool isCompute, bool isTransfer, bool isTimestamp) {
@@ -823,6 +1129,15 @@ void graphBarrier(CompiledGraph& graph) {
 }
 
 uint64_t recordedGraphBarriers() { return state ? state->graphBarriers : 0; }
+
+uint64_t elidedEagerBarriers() { return gEagerBarriersElided.load(std::memory_order_relaxed); }
+
+uint64_t emittedEagerBarriers() { return gEagerBarriersEmitted.load(std::memory_order_relaxed); }
+
+void resetEagerBarrierStats() {
+    gEagerBarriersElided.store(0, std::memory_order_relaxed);
+    gEagerBarriersEmitted.store(0, std::memory_order_relaxed);
+}
 
 hipError_t endCompiledGraph(CompiledGraph& graph) {
     return finishRecording(graph.recording);
@@ -967,6 +1282,7 @@ hipError_t recordForeignBufferBarrier(VkDevice device, VkQueue queue, uint32_t f
         dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     vkCmdPipelineBarrier(batch.cmd, srcStage, dstStage, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    batch.clearHazardTracking();
     commitOp(batch, false, false, false);
     return flushOpen(device);
 } catch (const std::bad_alloc&) {
@@ -1101,7 +1417,8 @@ hipError_t recordTimestamp(VkDevice device, VkQueue queue, uint32_t family,
         return rc;
     auto& batch = state->open.front();
     batch.timestamps.push_back(sample);
-    emitIntraBarrier(batch);
+    if (emitIntraBarrier(batch))
+        gEagerBarriersEmitted.fetch_add(1, std::memory_order_relaxed);
     vkCmdResetQueryPool(batch.cmd, sample->pool, 0, 1);
     vkCmdWriteTimestamp(batch.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sample->pool, 0);
     commitOp(batch, false, false, true);
@@ -1188,23 +1505,54 @@ static hipError_t recordCopies(Batch& batch, const CopyRegion* regions, size_t c
 
 hipError_t copyBatch(VkDevice device, VkQueue queue, uint32_t family,
                      const CopyRegion* regions, size_t count) {
+    if (!count) return hipSuccess;
     if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
-    emitIntraBarrier(state->open.front());
+    AccessList access{};
+    for (size_t i = 0; i < count; ++i) {
+        const auto& r = regions[i];
+        const VkDeviceSize dstSpan = transferSpanSize(r.width, r.height, r.dstPitch, r.depth, r.dstSlice);
+        const VkDeviceSize srcSpan = transferSpanSize(r.width, r.height, r.srcPitch, r.depth, r.srcSlice);
+        if (r.dstExternal || !dstSpan)
+            access.opaqueWrite = true;
+        else
+            access.add(r.dst, r.dstOffset, dstSpan, true);
+        if (r.srcExternal || !srcSpan)
+            access.opaqueRead = true;
+        else
+            access.add(r.src, r.srcOffset, srcSpan, false);
+    }
+    prepareEagerBarrier(state->open.front(), access, VK_PIPELINE_STAGE_TRANSFER_BIT);
     return recordCopies(state->open.front(), regions, count);
 }
 
 hipError_t transfer(VkDevice device, VkQueue queue, uint32_t family, VkBuffer dst,
                     VkDeviceSize dstOffset, VkBuffer src, VkDeviceSize srcOffset,
                     VkDeviceSize bytes, uint32_t fillWord, size_t rows, size_t dpitch,
-                    size_t spitch, size_t depth, size_t dslice, size_t sslice, CompiledGraph* graph) {
+                    size_t spitch, size_t depth, size_t dslice, size_t sslice, CompiledGraph* graph,
+                    bool dstExternal, bool srcExternal) {
     if (!graph) {
         if (auto rc = acquireOpen(device, queue, family, 0)) return rc;
     }
     auto& batch = graph ? graph->recording : state->open.front();
-    if (!graph) emitIntraBarrier(batch);
+    if (!graph) {
+        AccessList access{};
+        const VkDeviceSize dstSpan = transferSpanSize(bytes, rows, dpitch, depth, dslice);
+        if (dstExternal || !dstSpan)
+            access.opaqueWrite = true;
+        else
+            access.add(dst, dstOffset, dstSpan, true);
+        if (src) {
+            const VkDeviceSize srcSpan = transferSpanSize(bytes, rows, spitch, depth, sslice);
+            if (srcExternal || !srcSpan)
+                access.opaqueRead = true;
+            else
+                access.add(src, srcOffset, srcSpan, false);
+        }
+        prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
     if (src) {
         const CopyRegion region{dst, src, dstOffset, srcOffset, bytes, rows, depth,
-                                dpitch, spitch, dslice, sslice};
+                                dpitch, spitch, dslice, sslice, dstExternal, srcExternal};
         return recordCopies(batch, &region, 1);
     }
     if (depth > 1 && dslice == rows * dpitch) {
@@ -1247,7 +1595,10 @@ static hipError_t recordDispatch(VkDevice device, VkQueue queue, uint32_t family
                                   const uint32_t* code, size_t bytes,
                                   const std::vector<VkDescriptorBufferInfo>& buffers,
                                   const void* data, size_t size, bool indirect, uint32_t dynamicWords,
-                                  CompiledGraph* graph = nullptr) try {
+                                  CompiledGraph* graph = nullptr,
+                                  const AccessList* explicitAccess = nullptr,
+                                  uint64_t externalMask = 0,
+                                  bool anyHighExternal = false) try {
     if (!state)
         state = new QueueState;
     state->queue = queue;
@@ -1311,7 +1662,35 @@ static hipError_t recordDispatch(VkDevice device, VkQueue queue, uint32_t family
         vkUpdateDescriptorSets(device, count, writes, 0, nullptr);
     }
 
-    if (!graph) emitIntraBarrier(batch);
+    if (batch.boundPipeline != entry.pipeline)
+        batch.pipelines.reserve(batch.pipelines.size() + 1);
+
+    if (!graph) {
+        AccessList access{};
+        if (explicitAccess) {
+            access = *explicitAccess;
+        } else if (!buffers.empty() && entry.access.valid && !entry.access.usesBda) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const bool readOnly =
+                    (i < 32u) && (((entry.access.readOnlyBindingMask >> i) & 1u) != 0u);
+                const bool isWrite = !readOnly;
+                const bool isExternal =
+                    (i < 64u) ? (((externalMask >> i) & 1ull) != 0ull) : anyHighExternal;
+                if (isExternal) {
+                    if (isWrite)
+                        access.opaqueWrite = true;
+                    else
+                        access.opaqueRead = true;
+                } else {
+                    access.add(buffers[i].buffer, buffers[i].offset, buffers[i].range, isWrite);
+                }
+            }
+        } else {
+            access = AccessList::opaque();
+        }
+        prepareEagerBarrier(batch, access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
     if (batch.boundPipeline != entry.pipeline) {
         batch.pipelines.push_back(std::move(pipeline));
         vkCmdBindPipeline(batch.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
@@ -1334,11 +1713,12 @@ hipError_t dispatch(VkDevice device, VkQueue queue, uint32_t family,
                     const uint32_t* code, size_t bytes,
                     const std::vector<VkDescriptorBufferInfo>& buffers,
                     const std::vector<uint32_t>& scalars, uint32_t dynamicWords,
-                    CompiledGraph* graph) {
+                    CompiledGraph* graph, uint64_t externalMask, bool anyHighExternal) {
     if (auto e = validateDispatch(limits, grid, block, code, bytes, buffers, scalars))
         return e;
     return recordDispatch(device, queue, family, grid, block, code, bytes, buffers, scalars.data(),
-                          scalars.size() * sizeof(uint32_t), false, dynamicWords, graph);
+                          scalars.size() * sizeof(uint32_t), false, dynamicWords, graph, nullptr,
+                          externalMask, anyHighExternal);
 }
 
 hipError_t validateBda(const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
@@ -1388,7 +1768,7 @@ hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                        const VkPhysicalDeviceLimits& limits, dim3 grid, dim3 block,
                        const uint32_t* code, size_t bytes, const void* argData, size_t argBytes,
                        bool indirect, uint32_t dynamicWords, CompiledGraph* graph,
-                       const StackDispatch* stack) {
+                       const StackDispatch* stack, const AccessList* access) {
     if (auto rc = validateBda(limits, grid, block, code, bytes, argBytes, indirect)) return rc;
     if (stack && stack->count > 1) {
         auto data = static_cast<const unsigned char*>(argData);
@@ -1403,8 +1783,11 @@ hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
                     std::memcpy(args.data() + argBytes - sizeof(StackArguments) +
                                 offsetof(StackArguments, origin), &origin, sizeof(origin));
                     if (graph && (x || y || z)) graphBarrier(*graph);
+                    // Multi-tile stack dispatches share the scratch slab across tiles;
+                    // force conservative opaque barriers between tiles.
                     if (auto rc = recordDispatch(device, queue, family, extent, block, code, bytes, {},
-                                                 args.data(), argBytes, indirect, dynamicWords, graph)) return rc;
+                                                 args.data(), argBytes, indirect, dynamicWords, graph,
+                                                 nullptr)) return rc;
                 }
         return hipSuccess;
     }
@@ -1418,7 +1801,13 @@ hipError_t dispatchBda(VkDevice device, VkQueue queue, uint32_t family,
         argBytes = padded.size() * 4;
     }
     return recordDispatch(device, queue, family, grid, block, code, bytes, {}, argData,
-                          argBytes, indirect, dynamicWords, graph);
+                          argBytes, indirect, dynamicWords, graph, access);
 }
 
 } // namespace aurora
+
+extern "C" {
+uint64_t auroraElidedEagerBarriers() { return aurora::elidedEagerBarriers(); }
+uint64_t auroraEmittedEagerBarriers() { return aurora::emittedEagerBarriers(); }
+void auroraResetEagerBarrierStats() { aurora::resetEagerBarrierStats(); }
+}
