@@ -999,6 +999,69 @@ def _rollout_cache(output: Any) -> tuple[str, Any]:
     return "past_key_values", state
 
 
+class _PackedAttention(torch.overrides.TorchFunctionMode):
+    """Expand branches only for SDPA, where each needs its own causal triangle."""
+
+    def __init__(self, prompt_len: int, group: int, completion: int, mask: torch.Tensor):
+        super().__init__()
+        self.prompt_len = prompt_len
+        self.group = group
+        self.completion = completion
+        self.mask = mask
+        self.calls = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is not F.scaled_dot_product_attention:
+            return func(*args, **kwargs)
+        if len(args) != 3 or kwargs.get("attn_mask") is not self.mask or kwargs.get("dropout_p", 0):
+            raise ValueError("Packed scoring requires unmodified SDPA mask and zero dropout")
+        q, k, v = args
+        p, g, c = self.prompt_len, self.group, self.completion
+        b, h, length, d = q.shape
+        if length != p + g * c or any(
+            t.dim() != 4 or t.size(0) != b or t.shape[-2:] != (length, d) for t in (k, v)
+        ):
+            raise ValueError("Packed scoring requires full-length attention")
+        self.calls += 1
+
+        def expand(x):
+            heads = x.size(1)
+            tails = x[:, :, p:].reshape(b, heads, g, c, d).transpose(1, 2)
+            return torch.cat((
+                x[:, :, :p].repeat_interleave(g, dim=0),
+                tails.reshape(b * g, heads, c, d),
+            ), dim=2)
+
+        out = func(expand(q), expand(k), expand(v), **dict(kwargs, attn_mask=None, is_causal=True))
+        # All prefix outputs agree by causality. The shared prefix will
+        # receive gradients from every branch at the following layer.
+        tails = out[:, :, p:].reshape(b, g, h, c, d).transpose(1, 2)
+        return torch.cat((out[::g, :, :p], tails.reshape(b, h, g * c, d)), dim=2)
+
+
+def _packed_logits(model: nn.Module, ids: torch.Tensor, p: int, g: int) -> torch.Tensor:
+    """Keep one prefix and G independent tails through the token-wise layers."""
+    if ids.device.type == "aurora" and os.environ.get("AURORA_HIP_GEMM_SPLITK") != "0":
+        raise ValueError("Packed scoring requires AURORA_HIP_GEMM_SPLITK=0 for consistent reductions")
+    b, c = ids.size(0) // g, ids.size(1) - p
+    packed = torch.cat((ids[::g, :p], ids[:, p:].reshape(b, g * c)), dim=1)
+    pos = torch.arange(p + c, device=ids.device)
+    positions = torch.cat((pos[:p], pos[p:].expand(g, c).contiguous().reshape(-1))).unsqueeze(0)
+    # The rank-four sentinel bypasses packed-sequence inference in HF.
+    # Refuse models that consume or transform it outside the scoped SDPA.
+    mask = torch.ones(1, 1, 1, 1, dtype=torch.bool, device=ids.device)
+    with _PackedAttention(p, g, c, mask) as mode:
+        out = model(input_ids=packed, position_ids=positions, attention_mask=mask,
+                    use_cache=False, **_logits_kwargs(model, g * c + 1))
+    if mode.calls != model.config.num_hidden_layers:
+        raise ValueError("Packed scoring needs SDPA in every layer")
+    logits = out.logits[:, -(g * c + 1):]
+    first = logits[:, :1].repeat_interleave(g, dim=0)
+    tails = logits[:, 1:].reshape(b * g, c, -1)
+    return torch.cat((first, tails[:, :-1]), dim=1)
+
+
 class _SuffixAttention(torch.overrides.TorchFunctionMode):
     """Keep the grouped suffix on Aurora's causal FlashAttention path.
 
@@ -1047,6 +1110,8 @@ def _grouped_logits(
     """Score a group with one differentiable prefix and independent suffixes."""
     if full_ids.shape[0] % group_size or prompt_len < 1 or prompt_len >= full_ids.shape[1]:
         raise ValueError("Grouped scoring requires complete groups and nonempty prompts and completions")
+    if os.environ.get("AURORA_HIP_GRPO_PACKED") == "1":
+        return _packed_logits(model, full_ids, prompt_len, group_size)
     prompts = full_ids[::group_size, :prompt_len].contiguous()
     prefix = model(input_ids=prompts, use_cache=True, **_logits_kwargs(model, 1))
     # The last prompt position predicts the first token in every completion.

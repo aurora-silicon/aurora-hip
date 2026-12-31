@@ -254,7 +254,9 @@ def test_cache_error_restores_mixed_modes(grpo):
 
 @pytest.mark.parametrize("arch", ["Llama", "Qwen3"])
 @pytest.mark.parametrize("completion", [1, 4])
-def test_grouped_scores_and_prompt_gradients(grpo, arch, completion):
+@pytest.mark.parametrize("packed", [False, True])
+def test_grouped_scores_and_prompt_gradients(grpo, arch, completion, packed, monkeypatch):
+    monkeypatch.setenv("AURORA_HIP_GRPO_PACKED", "1" if packed else "0")
     hf = pytest.importorskip("transformers")
     torch.manual_seed(107)
     config = getattr(hf, arch + "Config")(
@@ -275,7 +277,10 @@ def test_grouped_scores_and_prompt_gradients(grpo, arch, completion):
         lambda _, args: shapes.append(tuple(args[0].shape))
     )
     got = grpo.compute_per_token_logps(model, ids, 3, runtime, "fp32", 3)
-    assert shapes == [(2, 3)] + ([(6, completion)] if completion > 1 else [])
+    if packed:
+        assert shapes == [(2, 3 + 3 * completion)]
+    else:
+        assert shapes == [(2, 3)] + ([(6, completion)] if completion > 1 else [])
     torch.testing.assert_close(got, expected, atol=2e-6, rtol=1e-5)
     params = tuple(model.parameters())
     for actual, ref in zip(torch.autograd.grad(got, params, weights),
@@ -358,3 +363,13 @@ def test_suffix_attention_uses_only_its_own_mask(grpo):
     for got, ref in zip(torch.autograd.grad(actual, (q, k, v), grad),
                         torch.autograd.grad(expected, (q, k, v), grad), strict=True):
         torch.testing.assert_close(got, ref)
+
+
+def test_packed_attention_rejects_changed_mask_and_dropout(grpo):
+    q = torch.randn(1, 2, 5, 8)
+    mask = torch.ones(1, 1, 1, 1, dtype=torch.bool)
+    with grpo._PackedAttention(1, 2, 2, mask):
+        with pytest.raises(ValueError, match="unmodified"):
+            F.scaled_dot_product_attention(q, q, q, attn_mask=mask.clone())
+        with pytest.raises(ValueError, match="dropout"):
+            F.scaled_dot_product_attention(q, q, q, attn_mask=mask, dropout_p=0.1)

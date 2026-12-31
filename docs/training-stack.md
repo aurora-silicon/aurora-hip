@@ -605,6 +605,16 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     fixed position scaling, SDPA, head dimension 64, 128 or 256 on Aurora,
     at least two completions, a cache supporting batch repetition, and
     gradient checkpointing off. This option implies `--fp32-logps`.
+  - For the 1B Qwen3 benchmark on M5 Max, set `AURORA_HIP_GRPO_PACKED=1`
+    and `AURORA_HIP_GEMM_SPLITK=0` together with `--share-prompt-scores`.
+    The packed path processes the prompt and all completions in one
+    forward pass. Each branch restarts its positions after the prompt.
+    Only SDPA expands the branches, with an independent causal triangle
+    per completion. It requires Transformers to pass a rank-four mask to
+    SDPA unchanged. Disabling split-K keeps the reduction order stable
+    when the packed batch changes projection shapes. Use that setting
+    for the unshared FP32 scoring reference as well. The two-pass cache
+    path failed the 1B second-update gradient check on this device.
   - Use `--fp32-logps` alone for a full-sequence scoring control. Both
     options convert completion logits to FP32 before cross-entropy. Near
     a log-probability of −10, BF16 rounds in increments of 0.0625. This
