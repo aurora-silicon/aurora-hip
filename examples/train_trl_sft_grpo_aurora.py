@@ -630,19 +630,21 @@ def run_sft_step(
     optimizer.zero_grad(set_to_none=True)
     grad_accum = len(batches)
     total_loss = 0.0
-    for input_ids, labels in batches:
+    for index, (input_ids, labels) in enumerate(batches, start=1):
         with runtime.autocast_context(dtype_name):
             out = model(input_ids=input_ids, labels=labels, use_cache=False)
             loss = out.loss
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
+        if index == grad_accum:
+            # Queue clipping and the update before waiting for the last loss.
+            if max_grad_norm > 0.0:
+                trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+                if trainable:
+                    torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+            optimizer.step()
         total_loss += float(loss.detach().cpu().item()) / grad_accum
 
-    if max_grad_norm > 0.0:
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        if trainable:
-            torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-    optimizer.step()
     return total_loss
 
 
@@ -1398,7 +1400,7 @@ def run_grpo_train(
 
         last_loss = 0.0
         last_kl = 0.0
-        for _ in range(args.grpo_epochs):
+        for epoch in range(args.grpo_epochs):
             optimizer.zero_grad(set_to_none=True)
             logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
             loss, kl = grpo_surrogate_loss(
@@ -1410,8 +1412,10 @@ def run_grpo_train(
                     [p for p in trainable if p.grad is not None], args.max_grad_norm
                 )
             optimizer.step()
-            last_loss = float(loss.detach().cpu().item())
-            last_kl = float(kl.cpu().item())
+            # Only the final epoch contributes metrics to this rollout.
+            if epoch + 1 == args.grpo_epochs:
+                last_loss = float(loss.detach().cpu().item())
+                last_kl = float(kl.cpu().item())
 
         runtime.synchronize()
         elapsed = time.perf_counter() - t0
