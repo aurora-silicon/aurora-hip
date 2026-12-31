@@ -100,18 +100,20 @@ __global__ void reduce(Counters* results, unsigned* lanes) {
 __global__ void warp_early_continue(const unsigned* flags, unsigned* next_job, unsigned* out,
                                     unsigned num_jobs) {
     unsigned lane = threadIdx.x & 31u;
+    // Each 32-lane partition claims a separate job, including on wave64.
+    unsigned long long mask = 0xffffffffull << ((threadIdx.x % warpSize) & 32u);
     while (true) {
         unsigned slot = 0u;
         if (lane == 0u) slot = atomicAdd(next_job, 1u);
-        slot = __shfl_sync(0xffffffffu, slot, 0);
+        slot = __shfl_sync(mask, slot, 0, 32);
         if (slot >= num_jobs) break;
         unsigned f = flags[slot];
         unsigned my_bits = (lane == (slot & 31u)) ? (f >> 1) : 0u;
-        if (__any_sync(0xffffffffu, (f & 1u) != 0u)) {
-            if (__any_sync(0xffffffffu, my_bits != 0u)) {
+        if (__any_sync(mask, (f & 1u) != 0u)) {
+            if (__any_sync(mask, my_bits != 0u)) {
                 unsigned acc = my_bits;
                 for (int d = 16; d > 0; d >>= 1)
-                    acc |= __shfl_down_sync(0xffffffffu, acc, d);
+                    acc |= __shfl_down_sync(mask, acc, d, 32);
                 if (lane == 0u) {
                     unsigned v = acc;
                     for (unsigned k = 0; k < 4; ++k) v = v * 3u + k;
@@ -123,7 +125,7 @@ __global__ void warp_early_continue(const unsigned* flags, unsigned* next_job, u
         unsigned sum = lane + slot;
         for (unsigned k = 0; k < (f >> 1); ++k) sum ^= (sum << 1) + k;
         for (int off = 16; off > 0; off >>= 1)
-            sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            sum += __shfl_xor_sync(mask, sum, off, 32);
         if (lane == 0u) out[slot] = sum;
     }
 }
