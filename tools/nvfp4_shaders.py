@@ -6,6 +6,8 @@
 Generates `nvfp4_shaders.hpp` (`namespace aurora::nvfp4_spv`):
   - nvfp4_quant_{f32,f16,bf16}
   - nvfp4_dequant_{f32,f16,bf16}
+  - nvfp4_dequant_vec8_{f32,f16,bf16}
+  - nvfp4_add_bias_{f32,f16,bf16}
   - nvfp4_wht_quant_{f32,f16,bf16}
   - nvfp4_wht_dequant_{f32,f16,bf16}
   - linear_nvfp4_nax_{f16,bf16}
@@ -271,6 +273,114 @@ void main() {
         outVal = nvfp4_decode_code(code, nvfp4_e4m3_to_f32(sb));
     }
     dst[dst0 + idx] = T_WRITE(outVal);
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 2b. Vectorized Block-16 NVFP4 Dequantize (Vulkan 1.1, 128 threads, 8 elems/thread)
+#     Requires 16-byte aligned `dst` (`vec4Mask = 1 << 2`). Each thread decodes
+#     one packed uint32 word (8 elements from a single 16-element block) and
+#     emits one 128-bit store (FP16/BF16) or two 128-bit stores (FP32).
+# ---------------------------------------------------------------------------
+NVFP4_DEQUANT_VEC8 = r"""#version 450
+""" + NVFP4_COMMON + r"""
+#if DT == 2
+uint f32_to_bf16_bits(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16u) | 0x0040u;
+    u += 0x7fffu + ((u >> 16u) & 1u);
+    return u >> 16u;
+}
+#endif
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) readonly buffer Packed { uint packedWords[]; };
+layout(binding=1) readonly buffer Scales { uint scalesWords[]; };
+#if DT == 0
+layout(binding=2) writeonly buffer Dst4 { vec4 dst4[]; };
+#else
+layout(binding=2) writeonly buffer Dst4 { uvec4 dst4[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint rows, cols;
+    uint p0, sc0, dst0;
+};
+
+void main() {
+    uint totalWords = rows * (cols >> 3u);
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint maxWg = ((totalWords - 1u) >> 7u) + 1u;
+    if (wg >= maxWg) return;
+    uint w = (wg << 7u) + gl_LocalInvocationIndex;
+    if (w >= totalWords) return;
+
+    uint b = w >> 1u;
+    uint sb = (scalesWords[sc0 + (b >> 2u)] >> ((b & 3u) << 3u)) & 0xFFu;
+    if ((sb & 0x7Fu) == NVFP4_NAN_SCALE) {
+#if DT == 0
+        vec4 qn = vec4(uintBitsToFloat(NVFP4_QNAN_BITS));
+        dst4[dst0 + (w << 1u)] = qn;
+        dst4[dst0 + (w << 1u) + 1u] = qn;
+#elif DT == 1
+        dst4[dst0 + w] = uvec4(0x7E007E00u);
+#else
+        dst4[dst0 + w] = uvec4(0x7FC07FC0u);
+#endif
+        return;
+    }
+
+    float scale = nvfp4_e4m3_to_f32(sb);
+    uint word = packedWords[p0 + w];
+    float v0 = nvfp4_decode_code((word >>  0u) & 0xFu, scale);
+    float v1 = nvfp4_decode_code((word >>  4u) & 0xFu, scale);
+    float v2 = nvfp4_decode_code((word >>  8u) & 0xFu, scale);
+    float v3 = nvfp4_decode_code((word >> 12u) & 0xFu, scale);
+    float v4 = nvfp4_decode_code((word >> 16u) & 0xFu, scale);
+    float v5 = nvfp4_decode_code((word >> 20u) & 0xFu, scale);
+    float v6 = nvfp4_decode_code((word >> 24u) & 0xFu, scale);
+    float v7 = nvfp4_decode_code((word >> 28u) & 0xFu, scale);
+#if DT == 0
+    dst4[dst0 + (w << 1u)] = vec4(v0, v1, v2, v3);
+    dst4[dst0 + (w << 1u) + 1u] = vec4(v4, v5, v6, v7);
+#elif DT == 1
+    dst4[dst0 + w] = uvec4(
+        packHalf2x16(vec2(v0, v1)),
+        packHalf2x16(vec2(v2, v3)),
+        packHalf2x16(vec2(v4, v5)),
+        packHalf2x16(vec2(v6, v7)));
+#else
+    dst4[dst0 + w] = uvec4(
+        f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u),
+        f32_to_bf16_bits(v2) | (f32_to_bf16_bits(v3) << 16u),
+        f32_to_bf16_bits(v4) | (f32_to_bf16_bits(v5) << 16u),
+        f32_to_bf16_bits(v6) | (f32_to_bf16_bits(v7) << 16u));
+#endif
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 2c. Single-pass row-broadcast bias add: Y[m, n] += bias[n] (Vulkan 1.1)
+# ---------------------------------------------------------------------------
+NVFP4_ADD_BIAS = r"""#version 450
+""" + DTYPE_DEFS + r"""
+layout(local_size_x_id=0, local_size_y_id=1, local_size_z_id=2) in;
+layout(binding=0) buffer YBuf { T_STORE y[]; };
+layout(binding=1) readonly buffer BiasBuf { T_STORE bias[]; };
+layout(push_constant) uniform Params {
+    uint m, n;
+    uint y0, b0;
+};
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    for (uint row = gl_WorkGroupID.y; row < m; row += gl_NumWorkGroups.y) {
+        uint rowOff = y0 + row * n;
+        for (uint col = gl_WorkGroupID.x * 128u + tid; col < n; col += gl_NumWorkGroups.x * 128u) {
+            float v = T_READ(y[rowOff + col]) + T_READ(bias[b0 + col]);
+            y[rowOff + col] = T_WRITE(v);
+        }
+    }
 }
 """
 
@@ -694,6 +804,10 @@ def main() -> None:
     for dname, dt in dtypes:
         specs.append((f'nvfp4_dequant_{dname}', NVFP4_DEQUANT, 'vulkan1.1', dict(DT=dt)))
     for dname, dt in dtypes:
+        specs.append((f'nvfp4_dequant_vec8_{dname}', NVFP4_DEQUANT_VEC8, 'vulkan1.1', dict(DT=dt)))
+    for dname, dt in dtypes:
+        specs.append((f'nvfp4_add_bias_{dname}', NVFP4_ADD_BIAS, 'vulkan1.1', dict(DT=dt)))
+    for dname, dt in dtypes:
         specs.append((f'nvfp4_wht_quant_{dname}', NVFP4_WHT_QUANT, 'vulkan1.1', dict(DT=dt)))
     for dname, dt in dtypes:
         specs.append((f'nvfp4_wht_dequant_{dname}', NVFP4_WHT_DEQUANT, 'vulkan1.1', dict(DT=dt)))
@@ -729,6 +843,8 @@ def main() -> None:
 
     emit_table('nvfp4_quant', [f'nvfp4_quant_{d}' for d, _ in dtypes])
     emit_table('nvfp4_dequant', [f'nvfp4_dequant_{d}' for d, _ in dtypes])
+    emit_table('nvfp4_dequant_vec8', [f'nvfp4_dequant_vec8_{d}' for d, _ in dtypes])
+    emit_table('nvfp4_add_bias', [f'nvfp4_add_bias_{d}' for d, _ in dtypes])
     emit_table('nvfp4_wht_quant', [f'nvfp4_wht_quant_{d}' for d, _ in dtypes])
     emit_table('nvfp4_wht_dequant', [f'nvfp4_wht_dequant_{d}' for d, _ in dtypes])
     emit_table('linear_nvfp4_port', [f'linear_nvfp4_port_{d}' for d, _ in dtypes])
