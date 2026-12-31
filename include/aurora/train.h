@@ -303,7 +303,9 @@ enum Kernel {
     Unary,
     Where,
     Reduce,
-    Softmax
+    Softmax,
+    RmsHead128,
+    RmsHead128Dx
 };
 enum ActivationKind { SwiGLU, SiLU, ReLU, Gelu, GeluTanh };
 const void* kernel(Kernel k, int dtype);

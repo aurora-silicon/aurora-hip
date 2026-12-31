@@ -389,7 +389,8 @@ void residualRmsNormMixedSuite() {
     }
 }
 
-template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0) {
+template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0,
+                                      bool frozen = false) {
     constexpr float eps = 1e-5f;
     auto d = dtype<T>;
     Buffer<T> x(rows * n + alignOff), w(n + alignOff), b(n + alignOff), dy(rows * n + alignOff),
@@ -413,7 +414,8 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
                                            stream));
             } else {
                 OK(auroraRmsNormForward(xp, wp, yp, inv.p, d, rows, n, eps, stream));
-                OK(auroraRmsNormBackward(dyp, xp, wp, inv.p, dxp, dw.p, d, rows, n, stream));
+                OK(auroraRmsNormBackward(dyp, xp, wp, inv.p, dxp, frozen ? nullptr : dw.p, d,
+                                          rows, n, stream));
             }
         },
         2);
@@ -445,6 +447,8 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
                   s * (g - (layer ? avg : 0) - (double(xp[i]) - mu) * s * dot));
         }
     }
+    if (frozen)
+        return;
     double dwAbs = rows > 64 ? 4e-4 : 6e-6;
     for (I j = 0; j < n; ++j) {
         check("norm dw", j, dw[j], gw[j], dwAbs, 4e-5);
@@ -1131,6 +1135,13 @@ int main(int argc, char** argv) {
         suite<float>();
         suite<F16>();
         suite<BF>();
+        // Qwen3 query/key heads. Exercise partial groups in both directions
+        // and the unaligned, trainable and unweighted fallback paths.
+        for (I rows : {1, 7, 9, 16, 33, 257})
+            normsWithShape<BF>(rows, 128, false, true, 0, true);
+        normsWithShape<BF>(17, 128, false, true, 1, true);
+        normsWithShape<BF>(17, 128, false, true, 0);
+        normsWithShape<BF>(17, 128, false, false, 0, true);
         residualRmsNormMixedSuite();
         casting();
         std::printf("%zu numerical checks passed\n", checks);

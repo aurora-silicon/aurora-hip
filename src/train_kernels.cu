@@ -288,6 +288,61 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
     }
 }
 
+// Qwen3 normalizes each query and key head independently. Keep the generic
+// kernel's four-element forward and eight-element backward accumulation
+// order, but give each row just the lanes with data. All XOR partners stay
+// inside the row, including the last partial workgroup.
+__global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows, float eps) {
+    I col = (threadIdx.x & 31) * 4;
+    float weight[4];
+    Vec4<BF>::load(w + col, weight);
+    for (I row = first() / 32; row < rows; row += step() / 32) {
+        I off = row * 128 + col;
+        float v[4], ss = 0;
+        Vec4<BF>::load(x + off, v);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            ss += v[k] * v[k];
+#pragma unroll
+        for (int i = 16; i; i >>= 1)
+            ss += __shfl_xor(ss, i, 32);
+        float inv = rsqrtf(ss / 128.f + eps);
+        if (col == 0)
+            rstd[row] = inv;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            v[k] = (v[k] * inv) * weight[k] + 0.f;
+        Vec4<BF>::store(y + off, v);
+    }
+}
+
+__global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
+                             I rows) {
+    I col = (threadIdx.x & 15) * 8;
+    float weight[8];
+    Vec128<BF>::load(w + col, weight);
+    for (I row = first() / 16; row < rows; row += step() / 16) {
+        I off = row * 128 + col;
+        float v[8], g[8], dot = 0, inv = rstd[row];
+        Vec128<BF>::load(x + off, v);
+        Vec128<BF>::load(dy + off, g);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v[k] *= inv;
+            g[k] *= weight[k];
+            dot += g[k] * v[k];
+        }
+#pragma unroll
+        for (int i = 8; i; i >>= 1)
+            dot += __shfl_xor(dot, i, 16);
+        float a = dot / 128.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            g[k] = (g[k] - v[k] * a) * inv;
+        Vec128<BF>::store(dx + off, g);
+    }
+}
+
 template <class T>
 __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, float* rstd, I rows,
                      I n, float eps) {
@@ -2156,6 +2211,10 @@ template <class T> static const void* floatKernel(Kernel k) {
 }
 
 const void* kernel(Kernel k, int d) {
+    if (k == RmsHead128)
+        return (const void*)rmsHead128;
+    if (k == RmsHead128Dx)
+        return (const void*)rmsHead128Dx;
     if (k == Convert)
         return (const void*)convert;
     if (k == ResidualRmsNormMixed)

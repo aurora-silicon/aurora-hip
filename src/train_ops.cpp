@@ -132,6 +132,9 @@ E normForward(const void* x, const void* w, const void* b, void* y, float* mean,
     hints.write(y, bytesOf(rows * n, wd));
     hints.write(mean, bytesOf(rows, sizeof(float)));
     hints.write(inv, bytesOf(rows, sizeof(float)));
+    if (n == 128 && d == HIP_R_16BF && w && !mean && !b &&
+        !((uintptr_t(x) | uintptr_t(w) | uintptr_t(y)) & 7))
+        return launchHinted(hints, RmsHead128, d, groups(rows * 32), s, x, w, y, inv, rows, eps);
     return launchHinted(hints, Norm, d, rows, s, x, w, b, y, mean, inv, rows, n, eps);
 }
 E normBackward(const void* dy, const void* x, const void* w, const float* mean, const float* inv,
@@ -158,6 +161,9 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
     hints.write(dx, bytesOf(rows * n, wd));
     hints.write(dw, bytesOf(n, sizeof(float)));
     hints.write(db, bytesOf(n, sizeof(float)));
+    if (n == 128 && d == HIP_R_16BF && w && !mean && !dw && !db &&
+        !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(w) | uintptr_t(dx)) & 15))
+        return launchHinted(hints, RmsHead128Dx, d, groups(rows * 16), s, dy, x, w, inv, dx, rows);
     return launchHinted(hints, db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx,
                         dw, db, rows, n);
 }
