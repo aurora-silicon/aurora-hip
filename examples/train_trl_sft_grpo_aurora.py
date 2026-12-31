@@ -26,7 +26,7 @@ Demonstrates end-to-end post-training workloads using upstream HuggingFace
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import inspect
 from dataclasses import asdict, dataclass
@@ -987,6 +987,20 @@ def _rollout_cache(output: Any) -> tuple[str, Any]:
     return "past_key_values", state
 
 
+@contextmanager
+def _checkpointed_rollout(model: nn.Module):
+    # Older Transformers suppress KV caching in checkpointed training
+    # even under no_grad. Preserve mixed train/eval states on every exit.
+    training = [module for module in model.modules() if module.training]
+    try:
+        for module in training:
+            module.training = False
+        yield
+    finally:
+        for module in training:
+            module.training = True
+
+
 @torch.no_grad()
 def generate_grpo_completions(
     model: nn.Module,
@@ -998,6 +1012,7 @@ def generate_grpo_completions(
     dtype_name: str,
     *,
     rollout_cache: bool = False,
+    checkpointed: bool | None = None,
 ) -> torch.Tensor:
     """Autoregressively generate ``G`` completions per prompt on GPU.
 
@@ -1011,7 +1026,10 @@ def generate_grpo_completions(
     cache = {}
     # The policy is fixed during generation. Keep autocast's weight casts
     # for the rollout, then release them before scoring and updates.
-    with runtime.autocast_context(dtype_name):
+    if checkpointed is None and rollout_cache:
+        checkpointed = getattr(model, "is_gradient_checkpointing", False)
+    mode = _checkpointed_rollout(model) if rollout_cache and checkpointed else nullcontext()
+    with mode, runtime.autocast_context(dtype_name):
         for step in range(completion_len):
             shared_prompt = rollout_cache and step == 0 and group_size > 1
             inputs = cur[:, -1:].contiguous() if cache else cur
@@ -1127,6 +1145,14 @@ def grpo_surrogate_loss(
 def _prepare_grpo_policy(
     model: nn.Module, runtime: DeviceRuntime, args: argparse.Namespace
 ) -> tuple[nn.Module | None, dict[str, Any] | None]:
+    if args.rollout_cache:
+        # Reusing first-epoch scores requires a deterministic policy. Also
+        # cover loaded checkpoints and programmatic callers without CLI flags.
+        config = getattr(model, "config", None)
+        if getattr(config, "attention_dropout", 0) or any(
+            isinstance(module, nn.Dropout) and module.p > 0 for module in model.modules()
+        ):
+            raise ValueError("--rollout-cache requires model and adapter dropout to be disabled")
     # The HF patch installs bound methods and module references. Copy the
     # unpatched policy first so the frozen reference owns its own hooks.
     ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
@@ -1211,6 +1237,7 @@ def run_grpo_parity(
             runtime,
             args.dtype,
             rollout_cache=args.rollout_cache,
+            checkpointed=args.grad_checkpoint,
         )
         runtime.synchronize()
 
@@ -1394,6 +1421,7 @@ def run_grpo_train(
             runtime,
             args.dtype,
             rollout_cache=args.rollout_cache,
+            checkpointed=args.grad_checkpoint,
         )
         comp_ids = full_ids[:, args.prompt_len :]
         rewards = verifiable_grpo_reward(prompts, comp_ids, args.group_size, meta["vocab_size"])

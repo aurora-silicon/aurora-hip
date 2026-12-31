@@ -200,3 +200,53 @@ def test_autocast_is_scoped_to_one_rollout(grpo, monkeypatch):
             out = grpo.generate_grpo_completions(model, ids, 1, 4, 0.0, rt, "bf16")
             assert torch.equal(out[:, 2:], torch.full((1, 4), token))
     assert scopes == ["bf16", "bf16"]
+
+
+@pytest.mark.parametrize("arch", ["qwen3", "llama"])
+def test_checkpointed_rollout_restores_training(grpo, arch):
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    args = grpo.parse_args([
+        "--task", "grpo", "--arch", arch, "--size", "tiny", "--device", "cpu",
+        "--grad-checkpoint", "--rollout-cache", "--dtype", "fp32", "--steps", "1",
+        "--prompt-len", "3", "--completion-len", "3", "--group-size", "2",
+        "--batch-size", "1", "--grpo-epochs", "1", "--lr", "0.0001",
+    ])
+    model, meta = grpo.build_hf_model(
+        arch, "tiny", None, "lora", "fp32", 4, 8.0, 0.0, True, 42, None
+    )
+    seen = []
+    model.register_forward_pre_hook(
+        lambda m, a, kw: seen.append((kw.get("use_cache"), m.training, torch.is_grad_enabled())),
+        with_kwargs=True,
+    )
+    grpo.run_grpo_train(model, grpo.DeviceRuntime("cpu"), args, meta)
+    assert seen[:3] == [(True, False, False)] * 3
+    assert (False, True, True) in seen
+    assert model.training and model.is_gradient_checkpointing
+
+
+@pytest.mark.parametrize("kind", ["module", "attention"])
+def test_cached_policy_rejects_dropout(grpo, kind):
+    args = grpo.parse_args(["--task", "grpo", "--mode", "lora", "--rollout-cache"])
+    model = FullHead()
+    if kind == "module":
+        model.dropout = nn.Dropout(0.1)
+    else:
+        model.config = SimpleNamespace(attention_dropout=0.1)
+    with pytest.raises(ValueError, match="dropout"):
+        grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+    args.rollout_cache = False
+    grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+
+
+def test_cache_error_restores_mixed_modes(grpo):
+    model = FullHead()
+    model.head.eval()
+    states = [module.training for module in model.modules()]
+    with pytest.raises(RuntimeError, match="KV cache"):
+        grpo.generate_grpo_completions(
+            model, torch.tensor([[4, 7]]), 2, 3, 0.0, grpo.DeviceRuntime("cpu"), "fp32",
+            rollout_cache=True, checkpointed=True,
+        )
+    assert [module.training for module in model.modules()] == states

@@ -559,7 +559,10 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
     a second prompt pass on the expanded batch. Each completion gets its
     own draws from the first token onward. Subsequent steps process one
     token per completion. Use this with dropout disabled and a model that
-    returns a KV cache. Each rollout starts with a fresh cache. Policy and
+    returns a KV cache. With gradient checkpointing enabled, cached sampling
+    temporarily uses evaluation mode so older Transformers versions keep
+    their KV cache. Training mode is restored before scoring and backward.
+    Each rollout starts with a fresh cache. Policy and
     reference scoring still use the full input. With dropout off, the
     first training pass also supplies the old policy's log-probabilities.
     These are detached before the first update and held fixed for all
