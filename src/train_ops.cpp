@@ -604,8 +604,14 @@ E auroraMultiTensorNormSq(const AuroraMultiTensorItem* items, int count, D d, fl
             return invalid;
         I chunks = (it.n + baseChunk - 1) / baseChunk;
         I cElems = baseChunk;
-        if (chunks > 128) {
-            cElems = ((it.n + 127) / 128 + w - 1) / w * w;
+        // FP32 adapter gradients through rank 16 x 16384 fit in two
+        // groups. With zero-initialized foreach outputs, adding two
+        // nonnegative partials gives the same result in either order.
+        // More atomics can move the clip scale by an ulp and change
+        // later BF16 updates. Keep large dense reductions parallel.
+        const I limit = d == HIP_R_32F && it.n <= 256 * 1024 ? 2 : 128;
+        if (chunks > limit) {
+            cElems = ((it.n + limit - 1) / limit + w - 1) / w * w;
             chunks = (it.n + cElems - 1) / cElems;
         }
         int idx = batch.count++;

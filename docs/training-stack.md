@@ -338,6 +338,14 @@ losses back to the host. It keeps one detached loss scalar per microbatch
 until then. The timed step includes those reads and reports the same
 per-microbatch average. The CPU parity loop still reads each loss after backward.
 
+For reproducibility checks, compare two runs of the same model on fixed
+tokens before comparing training paths. A one-bit difference in the FP32
+clipping scale can change later BF16 updates. Aurora limits each FP32
+gradient of up to 262,144 elements to two partial sums in the batched L2
+norm used by `clip_grad_norm_`. This keeps the per-tensor result stable
+for the rank-16 adapters in the 1B and 7B examples. Larger gradients and
+other reductions can still vary with execution order.
+
 ### Common commands
 
 ```sh

@@ -109,3 +109,18 @@ def test_cat_strides_empty_and_out_overlap():
     torch.testing.assert_close(dst.cpu(), torch.tensor([0., -1., 1., -1., 2., -1., 3., -1.]))
     with pytest.raises(RuntimeError, match="overlap|single memory location"):
         torch.cat(parts, out=x[2:6])
+
+
+@needs_train
+def test_adapter_norm_replay():
+    # Exercise unequal, non-integer partial sums across the 64-item batch
+    # boundary. A small change in a clipping factor can flip a BF16 rounding
+    # decision after AdamW and change the next rollout's gradients.
+    gen = torch.Generator().manual_seed(3042)
+    widths = (1025, 16 * 2048, 16 * 5632, 16 * 11264, 16 * 16384, 32769)
+    rows = [torch.randn(widths[i % len(widths)], generator=gen) for i in range(70)]
+    grads = [g.to("aurora") for g in rows]
+    ref = torch.stack([g.double().norm() for g in rows]).float()
+    observed = torch.stack([torch.stack(torch._foreach_norm(grads)) for _ in range(12)]).cpu()
+    torch.testing.assert_close(observed[0], ref, rtol=2e-6, atol=0)
+    assert torch.equal(observed, observed[0].expand_as(observed))
