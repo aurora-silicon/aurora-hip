@@ -30,6 +30,28 @@ __device__ inline float unpackHiBF(uint32_t w) { return __builtin_bit_cast(float
 __device__ inline uint32_t pack2BF(float a, float b) {
     return uint32_t(BF(a).data) | (uint32_t(BF(b).data) << 16);
 }
+__device__ inline float readFloat(const void* p, int type, I i) {
+    if (type == HIP_R_32F)
+        return static_cast<const float*>(p)[i];
+    if (type == HIP_R_16F)
+        return float(static_cast<const F16*>(p)[i]);
+    return float(static_cast<const BF*>(p)[i]);
+}
+__device__ inline float roundToType(float v, int type) {
+    if (type == HIP_R_16F)
+        return float(F16(v));
+    if (type == HIP_R_16BF)
+        return float(BF(v));
+    return v;
+}
+__device__ inline void writeFloat(void* p, int type, I i, float v) {
+    if (type == HIP_R_32F)
+        static_cast<float*>(p)[i] = v;
+    else if (type == HIP_R_16F)
+        static_cast<F16*>(p)[i] = F16(v);
+    else
+        static_cast<BF*>(p)[i] = BF(v);
+}
 
 // 128-bit vector loads/stores: 4xFP32 (F4), 8xFP16 (H8), 8xBF16 (U4).
 template <class T> struct Vec128;
@@ -212,9 +234,10 @@ __device__ inline void online(const T* x, I base, I n, I stride, float* scratch,
 
 template <class T>
 __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I rows, I n, I ignore,
-                             float smooth, float scale) {
+                             float smooth, float scale, const float* scaleDev) {
     __shared__ float scratch[8];
     constexpr I W = Vec128<T>::kWidth;
+    float effScale = (dx && scaleDev) ? (scale * (*scaleDev)) : scale;
     for (I r = blockIdx.x; r < rows; r += gridDim.x) {
         I y = target[r], base = r * n;
         const T* xr = x + base;
@@ -253,13 +276,13 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
 #pragma unroll
                 for (int k = 0; k < W; ++k) {
                     float p = expf(xv[k] - m) * inv;
-                    ov[k] = scale * (p - uniform - (diff == k ? 1.f - smooth : 0.f));
+                    ov[k] = effScale * (p - uniform - (diff == k ? 1.f - smooth : 0.f));
                 }
                 Vec128<T>::store(dxr + off, ov);
             }
             for (I j = nVec + threadIdx.x; j < n; j += block) {
                 float p = expf(float(xr[j]) - m) * inv;
-                dxr[j] = T(scale * (p - uniform - (j == y ? 1.f - smooth : 0.f)));
+                dxr[j] = T(effScale * (p - uniform - (j == y ? 1.f - smooth : 0.f)));
             }
         }
     }
@@ -858,6 +881,477 @@ __global__ void residualRmsNormBwd(const T* dnorm, const T* dsumNext, const T* s
     }
 }
 
+__device__ inline void loadF32x8(const float* p, float (&v)[8]) {
+    F4 q0 = *reinterpret_cast<const F4*>(p);
+    F4 q1 = *reinterpret_cast<const F4*>(p + 4);
+    v[0] = q0[0];
+    v[1] = q0[1];
+    v[2] = q0[2];
+    v[3] = q0[3];
+    v[4] = q1[0];
+    v[5] = q1[1];
+    v[6] = q1[2];
+    v[7] = q1[3];
+}
+__device__ inline void storeF32x8(float* p, const float (&v)[8]) {
+    *reinterpret_cast<F4*>(p) = F4{v[0], v[1], v[2], v[3]};
+    *reinterpret_cast<F4*>(p + 4) = F4{v[4], v[5], v[6], v[7]};
+}
+__device__ inline void loadAny8(const void* p, int type, I off, float (&v)[8]) {
+    if (type == HIP_R_32F)
+        loadF32x8(static_cast<const float*>(p) + off, v);
+    else if (type == HIP_R_16F)
+        Vec128<F16>::load(static_cast<const F16*>(p) + off, v);
+    else
+        Vec128<BF>::load(static_cast<const BF*>(p) + off, v);
+}
+
+// Autocast pretrain specialization: FP32 residual/sumOut + LowT (BF16/FP16) addend/normOut.
+// Uses W=8 = 2x Float4 (FP32) + 1x Uint4/Half8 (BF16/FP16) for full 128-bit coalesced I/O.
+template <class LowT>
+__global__ void residualRmsNormFwdF32Low(const float* residual, const LowT* addend, const void* w,
+                                         float* sumOut, LowT* normOut, float* rstd, int wType,
+                                         I rows, I n, float eps) {
+    __shared__ float scratch[8];
+    constexpr I W = 8;
+    constexpr int kMaxReg = 24; // 24 floats/thread covers cols <= 6144 (96 B registers).
+    constexpr int kMaxVecIters = kMaxReg / W;
+    bool allAligned = aligned16(residual) && aligned16(addend) && aligned16(sumOut) &&
+                      aligned16(normOut) && (!w || aligned16(w)) && (n % W == 0);
+
+    if (allAligned && n <= kMaxReg * I(block)) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const float* resr = residual + base;
+            const LowT* addr = addend + base;
+            float* sumr = sumOut + base;
+            LowT* normr = normOut + base;
+            float sReg[kMaxReg];
+            float ss = 0.f;
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+                    float rv[W], av[W], sv[W];
+                    loadF32x8(resr + off, rv);
+                    Vec128<LowT>::load(addr + off, av);
+#pragma unroll
+                    for (int k = 0; k < W; ++k) {
+                        float s = rv[k] + av[k];
+                        sv[k] = s;
+                        sReg[iter * W + k] = s;
+                        ss += s * s;
+                    }
+                    storeF32x8(sumr + off, sv);
+                }
+            }
+            float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+            if (!threadIdx.x)
+                rstd[r] = inv;
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+                    float wv[W], ov[W];
+                    if (w)
+                        loadAny8(w, wType, off, wv);
+#pragma unroll
+                    for (int k = 0; k < W; ++k)
+                        ov[k] = sReg[iter * W + k] * inv * (w ? wv[k] : 1.f);
+                    Vec128<LowT>::store(normr + off, ov);
+                }
+            }
+        }
+        return;
+    }
+
+    if (allAligned) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const float* resr = residual + base;
+            const LowT* addr = addend + base;
+            float* sumr = sumOut + base;
+            LowT* normr = normOut + base;
+            float ss = 0.f;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float rv[W], av[W], sv[W];
+                loadF32x8(resr + off, rv);
+                Vec128<LowT>::load(addr + off, av);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float s = rv[k] + av[k];
+                    sv[k] = s;
+                    ss += s * s;
+                }
+                storeF32x8(sumr + off, sv);
+            }
+            float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+            if (!threadIdx.x)
+                rstd[r] = inv;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float sv[W], wv[W];
+                loadF32x8(sumr + off, sv);
+                if (w)
+                    loadAny8(w, wType, off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k)
+                    sv[k] = sv[k] * inv * (w ? wv[k] : 1.f);
+                Vec128<LowT>::store(normr + off, sv);
+            }
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        const float* resr = residual + base;
+        const LowT* addr = addend + base;
+        float* sumr = sumOut + base;
+        LowT* normr = normOut + base;
+        float ss = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float s = resr[j] + float(addr[j]);
+            sumr[j] = s;
+            ss += s * s;
+        }
+        float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+        if (!threadIdx.x)
+            rstd[r] = inv;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = sumr[j] * inv;
+            normr[j] = LowT(z * (w ? readFloat(w, wType, j) : 1.f));
+        }
+    }
+}
+
+template <class LowT>
+__global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNext,
+                                         const float* sumIn, const void* w, const float* rstd,
+                                         float* dsumOut, LowT* daddendOut, float* dw, int wType,
+                                         I rows, I n) {
+    __shared__ float scratch[8];
+    constexpr I W = 8;
+    constexpr int kMaxAcc = 24; // Covers cols <= 6144 with 24 floats/thread (96 B).
+    constexpr int kMaxVecIters = kMaxAcc / W;
+    bool allAligned = aligned16(sumIn) && aligned16(dnorm) && aligned16(dsumOut) &&
+                      (!dsumNext || aligned16(dsumNext)) &&
+                      (!daddendOut || aligned16(daddendOut)) && (!w || aligned16(w)) &&
+                      (n % W == 0);
+
+    if (dw && n <= kMaxAcc * I(block)) {
+        float dwAcc[kMaxAcc] = {};
+        if (allAligned) {
+            I vecCount = n / W;
+            for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+                I base = r * n;
+                const float* xr = sumIn + base;
+                const LowT* dyr = dnorm + base;
+                const float* dnr = dsumNext ? dsumNext + base : nullptr;
+                float* dxr = dsumOut + base;
+                LowT* dar = daddendOut ? daddendOut + base : nullptr;
+                float inv = rstd[r], dot = 0.f;
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W];
+                        loadF32x8(xr + off, xv);
+                        Vec128<LowT>::load(dyr + off, gv);
+                        if (w)
+                            loadAny8(w, wType, off, wv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = xv[k] * inv, g = gv[k];
+                            float v = g * (w ? wv[k] : 1.f);
+                            dot += v * z;
+                            dwAcc[iter * W + k] += g * z;
+                        }
+                    }
+                }
+                float a = fold(dot, scratch) / float(n);
+#pragma unroll
+                for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                    I vj = I(iter) * block + threadIdx.x;
+                    if (vj < vecCount) {
+                        I off = vj * W;
+                        float xv[W], gv[W], wv[W], nv[W];
+                        loadF32x8(xr + off, xv);
+                        Vec128<LowT>::load(dyr + off, gv);
+                        if (w)
+                            loadAny8(w, wType, off, wv);
+                        if (dnr)
+                            loadF32x8(dnr + off, nv);
+#pragma unroll
+                        for (int k = 0; k < W; ++k) {
+                            float z = xv[k] * inv;
+                            float v = gv[k] * (w ? wv[k] : 1.f);
+                            float dx = (v - z * a) * inv;
+                            gv[k] = dnr ? (nv[k] + dx) : dx;
+                        }
+                        storeF32x8(dxr + off, gv);
+                        if (dar)
+                            Vec128<LowT>::store(dar + off, gv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int iter = 0; iter < kMaxVecIters; ++iter) {
+                I vj = I(iter) * block + threadIdx.x;
+                if (vj < vecCount) {
+                    I off = vj * W;
+#pragma unroll
+                    for (int k = 0; k < W; ++k)
+                        atomicAdd(dw + off + k, dwAcc[iter * W + k]);
+                }
+            }
+            return;
+        }
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const float* dnr = dsumNext ? dsumNext + base : nullptr;
+            LowT* dar = daddendOut ? daddendOut + base : nullptr;
+            float inv = rstd[r], dot = 0.f;
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = sumIn[base + j] * inv, g = float(dnorm[base + j]);
+                    float v = g * (w ? readFloat(w, wType, j) : 1.f);
+                    dot += v * z;
+                    dwAcc[iter] += g * z;
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = sumIn[base + j] * inv;
+                    float v = float(dnorm[base + j]) * (w ? readFloat(w, wType, j) : 1.f);
+                    float dx = (v - z * a) * inv;
+                    float out = dnr ? (dnr[j] + dx) : dx;
+                    dsumOut[base + j] = out;
+                    if (dar)
+                        dar[j] = LowT(out);
+                }
+            }
+        }
+        for (int iter = 0; iter < kMaxAcc; ++iter) {
+            I j = I(iter) * block + threadIdx.x;
+            if (j < n)
+                atomicAdd(dw + j, dwAcc[iter]);
+        }
+        return;
+    }
+
+    if (allAligned) {
+        I vecCount = n / W;
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            const float* xr = sumIn + base;
+            const LowT* dyr = dnorm + base;
+            const float* dnr = dsumNext ? dsumNext + base : nullptr;
+            float* dxr = dsumOut + base;
+            LowT* dar = daddendOut ? daddendOut + base : nullptr;
+            float inv = rstd[r], dot = 0.f;
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W];
+                loadF32x8(xr + off, xv);
+                Vec128<LowT>::load(dyr + off, gv);
+                if (w)
+                    loadAny8(w, wType, off, wv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = xv[k] * inv, g = gv[k];
+                    float v = g * (w ? wv[k] : 1.f);
+                    dot += v * z;
+                    if (dw)
+                        atomicAdd(dw + off + k, g * z);
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            for (I vj = threadIdx.x; vj < vecCount; vj += block) {
+                I off = vj * W;
+                float xv[W], gv[W], wv[W], nv[W], dxv[W];
+                loadF32x8(xr + off, xv);
+                Vec128<LowT>::load(dyr + off, gv);
+                if (w)
+                    loadAny8(w, wType, off, wv);
+                if (dnr)
+                    loadF32x8(dnr + off, nv);
+#pragma unroll
+                for (int k = 0; k < W; ++k) {
+                    float z = xv[k] * inv;
+                    float v = gv[k] * (w ? wv[k] : 1.f);
+                    float dx = (v - z * a) * inv;
+                    dxv[k] = dnr ? (nv[k] + dx) : dx;
+                }
+                storeF32x8(dxr + off, dxv);
+                if (dar)
+                    Vec128<LowT>::store(dar + off, dxv);
+            }
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        const float* dnr = dsumNext ? dsumNext + base : nullptr;
+        LowT* dar = daddendOut ? daddendOut + base : nullptr;
+        float inv = rstd[r], dot = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = sumIn[base + j] * inv, g = float(dnorm[base + j]);
+            float v = g * (w ? readFloat(w, wType, j) : 1.f);
+            dot += v * z;
+            if (dw)
+                atomicAdd(dw + j, g * z);
+        }
+        float a = fold(dot, scratch) / float(n);
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = sumIn[base + j] * inv;
+            float v = float(dnorm[base + j]) * (w ? readFloat(w, wType, j) : 1.f);
+            float dx = (v - z * a) * inv;
+            float out = dnr ? (dnr[j] + dx) : dx;
+            dsumOut[base + j] = out;
+            if (dar)
+                dar[j] = LowT(out);
+        }
+    }
+}
+
+// Generic mixed-dtype fused residual add + RMSNorm covering every combination of
+// {FP32, FP16, BF16} for (residualDtype, addendDtype, weightDtype, normOutDtype).
+__global__ void residualRmsNormFwdMixedGeneric(const void* residual, const void* addend,
+                                               const void* w, void* sumOut, void* normOut,
+                                               float* rstd, int resType, int addType, int wType,
+                                               int outType, I rows, I n, float eps) {
+    __shared__ float scratch[8];
+    constexpr int kMaxReg = 24;
+    if (n <= kMaxReg * I(block)) {
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            float sReg[kMaxReg];
+            float ss = 0.f;
+            for (int iter = 0; iter < kMaxReg; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float s = roundToType(readFloat(residual, resType, base + j) +
+                                              readFloat(addend, addType, base + j),
+                                          resType);
+                    writeFloat(sumOut, resType, base + j, s);
+                    sReg[iter] = s;
+                    ss += s * s;
+                }
+            }
+            float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+            if (!threadIdx.x)
+                rstd[r] = inv;
+            for (int iter = 0; iter < kMaxReg; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = sReg[iter] * inv;
+                    writeFloat(normOut, outType, base + j, z * (w ? readFloat(w, wType, j) : 1.f));
+                }
+            }
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        float ss = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float s = roundToType(
+                readFloat(residual, resType, base + j) + readFloat(addend, addType, base + j),
+                resType);
+            writeFloat(sumOut, resType, base + j, s);
+            ss += s * s;
+        }
+        float inv = rsqrtf(fold(ss, scratch) / float(n) + eps);
+        if (!threadIdx.x)
+            rstd[r] = inv;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = readFloat(sumOut, resType, base + j) * inv;
+            writeFloat(normOut, outType, base + j, z * (w ? readFloat(w, wType, j) : 1.f));
+        }
+    }
+}
+
+__global__ void residualRmsNormBwdMixedGeneric(const void* dnorm, const void* dsumNext,
+                                               const void* sumIn, const void* w, const float* rstd,
+                                               void* dsumOut, void* daddendOut, float* dw,
+                                               int resType, int addType, int wType, int dnormType,
+                                               I rows, I n) {
+    __shared__ float scratch[8];
+    constexpr int kMaxAcc = 24;
+    if (dw && n <= kMaxAcc * I(block)) {
+        float dwAcc[kMaxAcc] = {};
+        for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+            I base = r * n;
+            float inv = rstd[r], dot = 0.f;
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = readFloat(sumIn, resType, base + j) * inv;
+                    float g = readFloat(dnorm, dnormType, base + j);
+                    float v = g * (w ? readFloat(w, wType, j) : 1.f);
+                    dot += v * z;
+                    dwAcc[iter] += g * z;
+                }
+            }
+            float a = fold(dot, scratch) / float(n);
+            for (int iter = 0; iter < kMaxAcc; ++iter) {
+                I j = I(iter) * block + threadIdx.x;
+                if (j < n) {
+                    float z = readFloat(sumIn, resType, base + j) * inv;
+                    float v = readFloat(dnorm, dnormType, base + j) *
+                              (w ? readFloat(w, wType, j) : 1.f);
+                    float dx = (v - z * a) * inv;
+                    float out = dsumNext ? (readFloat(dsumNext, resType, base + j) + dx) : dx;
+                    writeFloat(dsumOut, resType, base + j, out);
+                    if (daddendOut)
+                        writeFloat(daddendOut, addType, base + j, out);
+                }
+            }
+        }
+        for (int iter = 0; iter < kMaxAcc; ++iter) {
+            I j = I(iter) * block + threadIdx.x;
+            if (j < n)
+                atomicAdd(dw + j, dwAcc[iter]);
+        }
+        return;
+    }
+
+    for (I r = blockIdx.x; r < rows; r += gridDim.x) {
+        I base = r * n;
+        float inv = rstd[r], dot = 0.f;
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = readFloat(sumIn, resType, base + j) * inv;
+            float g = readFloat(dnorm, dnormType, base + j);
+            float v = g * (w ? readFloat(w, wType, j) : 1.f);
+            dot += v * z;
+            if (dw)
+                atomicAdd(dw + j, g * z);
+        }
+        float a = fold(dot, scratch) / float(n);
+        for (I j = threadIdx.x; j < n; j += block) {
+            float z = readFloat(sumIn, resType, base + j) * inv;
+            float v = readFloat(dnorm, dnormType, base + j) * (w ? readFloat(w, wType, j) : 1.f);
+            float dx = (v - z * a) * inv;
+            float out = dsumNext ? (readFloat(dsumNext, resType, base + j) + dx) : dx;
+            writeFloat(dsumOut, resType, base + j, out);
+            if (daddendOut)
+                writeFloat(daddendOut, addType, base + j, out);
+        }
+    }
+}
+
 __device__ inline float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 
 __device__ inline float actFwdScalar(float z, int kind) {
@@ -1061,14 +1555,6 @@ __global__ void embed(const T* x, const I* ids, T* out, float* grad, I rows, I d
         } else
             out[i] = valid ? x[id * dim + i % dim] : T(0.f);
     }
-}
-
-__device__ inline float readFloat(const void* p, int type, I i) {
-    if (type == HIP_R_32F)
-        return static_cast<const float*>(p)[i];
-    if (type == HIP_R_16F)
-        return float(static_cast<const F16*>(p)[i]);
-    return float(static_cast<const BF*>(p)[i]);
 }
 
 __device__ inline bool alignedGrad4(const void* p, int type) {
@@ -1672,6 +2158,16 @@ template <class T> static const void* floatKernel(Kernel k) {
 const void* kernel(Kernel k, int d) {
     if (k == Convert)
         return (const void*)convert;
+    if (k == ResidualRmsNormMixed)
+        return (const void*)residualRmsNormFwdMixedGeneric;
+    if (k == ResidualRmsNormGradMixed)
+        return (const void*)residualRmsNormBwdMixedGeneric;
+    if (k == ResidualRmsNormF32Low)
+        return d == HIP_R_16F ? (const void*)residualRmsNormFwdF32Low<F16>
+                              : (const void*)residualRmsNormFwdF32Low<BF>;
+    if (k == ResidualRmsNormGradF32Low)
+        return d == HIP_R_16F ? (const void*)residualRmsNormBwdF32Low<F16>
+                              : (const void*)residualRmsNormBwdF32Low<BF>;
     if (k == Fill || k == Copy || k == Where) {
         if (d == AURORA_R_64I)
             return rawKernel<uint64_t>(k);

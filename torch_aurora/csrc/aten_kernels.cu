@@ -130,6 +130,8 @@ void scale_cast(hipStream_t, I, void *, const void *, int);
 void gather(hipStream_t, Args, void *, const void *, const void *, I, I, bool);
 void loss(hipStream_t, Args, void *, const void *, const void *, const void *, void *, const void *, I);
 #ifndef TORCH_AURORA_DECLARATIONS
+#include <aurora/dispatch_hints.h>
+#include <cstdint>
 __device__ inline float load(const void *p, int type, I i) {
     switch (type) {
     case F32:
@@ -230,12 +232,51 @@ __global__ void copy_kernel(Args t, void *dst, const void *src, View out, View i
 using Float4 = float __attribute__((ext_vector_type(4)));
 using Uint4 = unsigned __attribute__((ext_vector_type(4)));
 using Uint2 = unsigned __attribute__((ext_vector_type(2)));
+__global__ void compact_vec16_kernel(Uint4 *dst, const Uint4 *src, unsigned n, Compact v) {
+    EACH(n) {
+        unsigned k = (unsigned)i;
+        I in = 0, out = 0;
+        for (int d = v.rank - 1; d >= 0; --d) {
+            unsigned p = k % v.size[d];
+            k /= v.size[d];
+            in += I(p) * v.src[d];
+            out += I(p) * v.dst[d];
+        }
+        dst[out] = src[in];
+    }
+}
+__global__ void transpose_tile16_u16_kernel(unsigned short *dst, const unsigned short *src,
+                                            unsigned rows, unsigned cols, unsigned dst_ld,
+                                            unsigned src_ld) {
+    __shared__ unsigned short tile[16][17];
+    unsigned c0 = blockIdx.x * 16, r0 = blockIdx.y * 16;
+    unsigned tx = threadIdx.x, ty = threadIdx.y;
+    if (r0 + tx < rows && c0 + ty < cols)
+        tile[tx][ty] = src[I(c0 + ty) * src_ld + (r0 + tx)];
+    __syncthreads();
+    if (r0 + ty < rows && c0 + tx < cols)
+        dst[I(r0 + ty) * dst_ld + (c0 + tx)] = tile[ty][tx];
+}
+__global__ void transpose_tile16_u32_kernel(unsigned *dst, const unsigned *src, unsigned rows,
+                                            unsigned cols, unsigned dst_ld, unsigned src_ld) {
+    __shared__ unsigned tile[16][17];
+    unsigned c0 = blockIdx.x * 16, r0 = blockIdx.y * 16;
+    unsigned tx = threadIdx.x, ty = threadIdx.y;
+    if (r0 + tx < rows && c0 + ty < cols)
+        tile[tx][ty] = src[I(c0 + ty) * src_ld + (r0 + tx)];
+    __syncthreads();
+    if (r0 + ty < rows && c0 + tx < cols)
+        dst[I(r0 + ty) * dst_ld + (c0 + tx)] = tile[ty][tx];
+}
 __device__ inline float unpack(unsigned short x, int type) {
     return type == F16 ? float(__builtin_bit_cast(_Float16, x)) : __uint_as_float(unsigned(x) << 16);
 }
 __device__ inline unsigned short pack(float x, int type) {
     return type == F16 ? __builtin_bit_cast(unsigned short, _Float16(x)) : bf16_bits(x);
 }
+struct Float8 {
+    Float4 lo, hi;
+};
 __device__ inline Float4 read4(const void *p, int type, I i, float scalar = 0) {
     if (type < 0)
         return Float4{scalar, scalar, scalar, scalar};
@@ -252,8 +293,40 @@ __device__ inline void write4(void *p, int type, I i, Float4 v) {
         ((Uint2 *)p)[i] = Uint2{pack(v.x, type) | (unsigned(pack(v.y, type)) << 16),
                                 pack(v.z, type) | (unsigned(pack(v.w, type)) << 16)};
 }
+__device__ inline Float8 read8_16(const void *p, int type, I i, float scalar = 0) {
+    if (type < 0)
+        return {Float4{scalar, scalar, scalar, scalar}, Float4{scalar, scalar, scalar, scalar}};
+    Uint4 v = ((const Uint4 *)p)[i];
+    return {Float4{unpack(v.x, type), unpack(v.x >> 16, type), unpack(v.y, type),
+                   unpack(v.y >> 16, type)},
+            Float4{unpack(v.z, type), unpack(v.z >> 16, type), unpack(v.w, type),
+                   unpack(v.w >> 16, type)}};
+}
+__device__ inline void write8_16(void *p, int type, I i, Float8 v) {
+    ((Uint4 *)p)[i] = Uint4{pack(v.lo.x, type) | (unsigned(pack(v.lo.y, type)) << 16),
+                            pack(v.lo.z, type) | (unsigned(pack(v.lo.w, type)) << 16),
+                            pack(v.hi.x, type) | (unsigned(pack(v.hi.y, type)) << 16),
+                            pack(v.hi.z, type) | (unsigned(pack(v.hi.w, type)) << 16)};
+}
 __global__ void copy16_kernel(Uint4 *dst, const Uint4 *src, I n) {
     EACH(n) dst[i] = src[i];
+}
+__global__ void cast8_kernel(void *dst, const void *src, I n, int out, int in) {
+    EACH(n) {
+        Float8 v;
+        if (in == F32) {
+            v.lo = ((const Float4 *)src)[2 * i];
+            v.hi = ((const Float4 *)src)[2 * i + 1];
+        } else {
+            v = read8_16(src, in, i);
+        }
+        if (out == F32) {
+            ((Float4 *)dst)[2 * i] = v.lo;
+            ((Float4 *)dst)[2 * i + 1] = v.hi;
+        } else {
+            write8_16(dst, out, i, v);
+        }
+    }
 }
 __global__ void cast4_kernel(void *dst, const void *src, I n, int out, int in) {
     EACH(n) write4(dst, out, i, read4(src, in, i));
@@ -315,12 +388,32 @@ __device__ inline float hot_op(const Args &t, float a, float b, float c) {
     return v;
 }
 __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
+    float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
+    int bt = (t.width == 1) ? -1 : t.b;
     EACH(t.n / 4) {
         auto a = read4(pa, t.a, i, t.x);
-        auto b = read4(pb, t.b, i, t.y);
+        auto b = read4(pb, bt, i, bs);
         auto c = read4(pc, t.c, i, t.z);
         write4(dst, t.out, i, Float4{hot_op(t, a.x, b.x, c.x), hot_op(t, a.y, b.y, c.y),
                                      hot_op(t, a.z, b.z, c.z), hot_op(t, a.w, b.w, c.w)});
+    }
+}
+__global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
+    float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
+    int bt = (t.width == 1) ? -1 : t.b;
+    EACH(t.n / 8) {
+        auto a = read8_16(pa, t.a, i, t.x);
+        auto b = read8_16(pb, bt, i, bs);
+        auto c = read8_16(pc, t.c, i, t.z);
+        write8_16(dst, t.out, i,
+                  Float8{Float4{hot_op(t, a.lo.x, b.lo.x, c.lo.x),
+                                hot_op(t, a.lo.y, b.lo.y, c.lo.y),
+                                hot_op(t, a.lo.z, b.lo.z, c.lo.z),
+                                hot_op(t, a.lo.w, b.lo.w, c.lo.w)},
+                         Float4{hot_op(t, a.hi.x, b.hi.x, c.hi.x),
+                                hot_op(t, a.hi.y, b.hi.y, c.hi.y),
+                                hot_op(t, a.hi.z, b.hi.z, c.hi.z),
+                                hot_op(t, a.hi.w, b.hi.w, c.hi.w)}});
     }
 }
 // Keep integer division and the transcendental approximations separate
@@ -1097,9 +1190,140 @@ __global__ void membership_kernel(Args t, unsigned char *out, const void *x, con
     }
 }
 static unsigned blocks(I n) { return n > 65535 * 128 ? 65535 : (unsigned)((n + 127) / 128); }
+static size_t type_bytes(int dt) {
+    switch (dt) {
+    case F32:
+    case I32:
+        return 4;
+    case F16:
+    case BF16:
+        return 2;
+    case I64:
+        return 8;
+    case BOOL:
+    case BYTE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static bool mul_bytes(I n, size_t elem, size_t &out) {
+    if (n <= 0 || !elem)
+        return false;
+    uint64_t un = static_cast<uint64_t>(n);
+    if (un > SIZE_MAX / elem)
+        return false;
+    out = static_cast<size_t>(un * elem);
+    return true;
+}
+static bool mul_i64(I a, I b, I &out) {
+    if (a <= 0 || b <= 0)
+        return false;
+    uint64_t ua = static_cast<uint64_t>(a), ub = static_cast<uint64_t>(b);
+    if (ua > static_cast<uint64_t>(INT64_MAX) / ub)
+        return false;
+    out = static_cast<I>(ua * ub);
+    return true;
+}
+static bool view_bytes(const View &v, I n, int dt, size_t &out) {
+    size_t elem = type_bytes(dt);
+    if (!elem || n <= 0)
+        return false;
+    if (!v.rank)
+        return mul_bytes(n, elem, out);
+    uint64_t max_off = 0;
+    for (int d = 0; d < v.rank; ++d) {
+        if (v.stride[d] < 0 || v.size[d] <= 0)
+            return false;
+        uint64_t span = static_cast<uint64_t>(v.size[d] - 1);
+        uint64_t st = static_cast<uint64_t>(v.stride[d]);
+        if (span && st > (UINT64_MAX - max_off) / span)
+            return false;
+        max_off += span * st;
+    }
+    if (max_off >= UINT64_MAX || (max_off + 1) > SIZE_MAX / elem)
+        return false;
+    out = static_cast<size_t>((max_off + 1) * elem);
+    return true;
+}
+struct HintList {
+    AuroraAccessHint items[16];
+    size_t count = 0;
+    bool valid = true;
+    void add(const void *p, size_t bytes, uint8_t write) {
+        if (!p) {
+            valid = false;
+            return;
+        }
+        if (count >= 16) {
+            valid = false;
+            return;
+        }
+        items[count++] = {p, bytes, write};
+    }
+    void add_elems(const void *p, I n, int dt, uint8_t write) {
+        size_t bytes = 0;
+        if (!p || !mul_bytes(n, type_bytes(dt), bytes)) {
+            valid = false;
+            return;
+        }
+        add(p, bytes, write);
+    }
+    void add_raw(const void *p, I n, size_t elem_bytes, uint8_t write) {
+        size_t bytes = 0;
+        if (!p || !mul_bytes(n, elem_bytes, bytes)) {
+            valid = false;
+            return;
+        }
+        add(p, bytes, write);
+    }
+};
+struct ArmedHints {
+    explicit ArmedHints(const HintList &h) {
+        if (h.valid && h.count > 0)
+            auroraSetNextLaunchAccessHints(h.items, h.count);
+        else
+            auroraClearNextLaunchAccessHints();
+    }
+    ~ArmedHints() { auroraClearNextLaunchAccessHints(); }
+    ArmedHints(const ArmedHints &) = delete;
+    ArmedHints &operator=(const ArmedHints &) = delete;
+};
+static HintList point_hints(const Args &t, void *d, const void *a, const void *b, const void *c,
+                            I elems) {
+    HintList h;
+    h.add_elems(d, elems, t.out, 1);
+    if (t.a >= 0 && a)
+        h.add_elems(a, elems, t.a, 0);
+    if (t.b >= 0 && b) {
+        I b_elems = (t.op == Mul && t.inner > 0) ? (elems + t.inner - 1) / t.inner
+                    : (t.width > 0)              ? t.width
+                                                 : elems;
+        h.add_elems(b, b_elems, t.b, 0);
+    }
+    if (t.c >= 0 && c)
+        h.add_elems(c, elems, t.c, 0);
+    return h;
+}
 void interpolate(hipStream_t s, Resize p, void *dst, const void *src, bool back, bool cubic) {
     if (!p.n)
         return;
+    HintList h;
+    h.add_elems(dst, p.n, p.type, 1);
+    I in_sp = 0, out_sp = 0, dh = 0, odoh = 0;
+    if (mul_i64(p.d, p.h, dh) && mul_i64(dh, p.w, in_sp) && mul_i64(p.od, p.oh, odoh) &&
+        mul_i64(odoh, p.ow, out_sp)) {
+        I dst_sp = back ? in_sp : out_sp;
+        I src_sp = back ? out_sp : in_sp;
+        I src_n = 0;
+        if (dst_sp > 0 && p.n % dst_sp == 0 && mul_i64(p.n / dst_sp, src_sp, src_n))
+            h.add_elems(src, src_n, p.type, 0);
+        else
+            h.valid = false;
+    } else {
+        h.valid = false;
+    }
+    ArmedHints armed(h);
     if (cubic && back)
         bicubic_backward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
     else if (cubic)
@@ -1110,8 +1334,15 @@ void interpolate(hipStream_t s, Resize p, void *dst, const void *src, bool back,
         resize_forward<<<blocks(p.n), 128, 0, s>>>(p, dst, src);
 }
 void membership(hipStream_t s, Args t, void *dst, const void *x, const void *tests) {
-    if (t.n)
-        membership_kernel<<<blocks(t.n), 128, 0, s>>>(t, (unsigned char *)dst, x, tests);
+    if (!t.n)
+        return;
+    HintList h;
+    h.add_elems(dst, t.n, BOOL, 1);
+    h.add_elems(x, t.n, t.a, 0);
+    if (t.width > 0)
+        h.add_elems(tests, t.width, t.a, 0);
+    ArmedHints armed(h);
+    membership_kernel<<<blocks(t.n), 128, 0, s>>>(t, (unsigned char *)dst, x, tests);
 }
 static unsigned groups256(I n) { return n > 65535 * 256 ? 65535 : (unsigned)((n + 255) / 256); }
 static bool aligned(const void *p, int bytes) { return !(reinterpret_cast<uintptr_t>(p) % bytes); }
@@ -1119,20 +1350,46 @@ static bool packed(const void *p, int dt) {
     return dt <= BF16 && aligned(p, dt == F32 ? 16 : 8);
 }
 void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const void *c) {
+    if (!t.n)
+        return;
     if (t.op == BitAnd || t.op == BitOr || t.op == Maximum || t.op == Minimum ||
         t.op == Remainder || t.op == Fmod || t.op == FloorDiv || t.op == Expm1 ||
         t.op == Softplus || t.op == DSoftplus) {
-        if (t.n)
-            math_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b);
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        math_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b);
         return;
     }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
-    if (hot && t.n >= 4 && !t.width && !t.inner && packed(d, t.out) &&
-        (t.a < 0 || (t.a == t.out && packed(a, t.a))) &&
-        (t.b < 0 || (t.b == t.out && packed(b, t.b))) &&
-        (t.c < 0 || (t.c == t.out && packed(c, t.c)))) {
-        point4_kernel<<<groups256(t.n / 4), 256, 0, s>>>(t, d, a, b, c);
-        I done = t.n / 4 * 4;
+    bool b_ok = (t.width == 0 || t.width == 1) && !t.inner;
+    if (hot && b_ok && (t.out == F16 || t.out == BF16) && t.n >= 8 && aligned(d, 16) &&
+        (t.a < 0 || (t.a == t.out && aligned(a, 16))) &&
+        (t.b < 0 || t.width == 1 || (t.b == t.out && aligned(b, 16))) &&
+        (t.c < 0 || (t.c == t.out && aligned(c, 16)))) {
+        I done = (t.n / 8) * 8;
+        {
+            ArmedHints armed(point_hints(t, d, a, b, c, done));
+            point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
+        }
+        if (done == t.n)
+            return;
+        t.n -= done;
+        I bytes = done * 2;
+        d = (char *)d + bytes;
+        if (t.a >= 0)
+            a = (const char *)a + bytes;
+        if (t.b >= 0 && t.width != 1)
+            b = (const char *)b + bytes;
+        if (t.c >= 0)
+            c = (const char *)c + bytes;
+    } else if (hot && b_ok && t.n >= 4 && packed(d, t.out) &&
+               (t.a < 0 || (t.a == t.out && packed(a, t.a))) &&
+               (t.b < 0 || t.width == 1 || (t.b == t.out && packed(b, t.b))) &&
+               (t.c < 0 || (t.c == t.out && packed(c, t.c)))) {
+        I done = (t.n / 4) * 4;
+        {
+            ArmedHints armed(point_hints(t, d, a, b, c, done));
+            point4_kernel<<<groups256(t.n / 4), 256, 0, s>>>(t, d, a, b, c);
+        }
         if (done == t.n)
             return;
         t.n -= done;
@@ -1140,39 +1397,84 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
         d = (char *)d + bytes;
         if (t.a >= 0)
             a = (const char *)a + bytes;
-        if (t.b >= 0)
+        if (t.b >= 0 && t.width != 1)
             b = (const char *)b + bytes;
         if (t.c >= 0)
             c = (const char *)c + bytes;
     }
-    if (t.n)
+    if (t.n) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
         point_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, c);
+    }
 }
 void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
     if (!t.n)
         return;
     if (!out.rank && !in.rank) {
         I done = 0;
+        size_t elem_out = type_bytes(t.out);
+        size_t elem_in = type_bytes(t.a);
         if (t.a == t.out && aligned(d, 16) && aligned(a, 16)) {
             constexpr int lanes[] = {4, 8, 8, 4, 2, 16, 16};
             I groups = t.n / lanes[t.a];
-            if (groups)
+            if (groups) {
+                done = groups * lanes[t.a];
+                HintList h;
+                h.add_elems(d, done, t.out, 1);
+                h.add_elems(a, done, t.a, 0);
+                ArmedHints armed(h);
                 copy16_kernel<<<groups256(groups), 256, 0, s>>>((Uint4 *)d, (const Uint4 *)a, groups);
-            done = groups * lanes[t.a];
+            }
+        } else if (t.a != t.out && t.a <= BF16 && t.out <= BF16 && t.n >= 8 && aligned(d, 16) &&
+                   aligned(a, 16)) {
+            done = (t.n / 8) * 8;
+            HintList h;
+            h.add_elems(d, done, t.out, 1);
+            h.add_elems(a, done, t.a, 0);
+            ArmedHints armed(h);
+            cast8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, t.n / 8, t.out, t.a);
         } else if (t.a != t.out && t.n >= 4 && packed(d, t.out) && packed(a, t.a)) {
+            done = (t.n / 4) * 4;
+            HintList h;
+            h.add_elems(d, done, t.out, 1);
+            h.add_elems(a, done, t.a, 0);
+            ArmedHints armed(h);
             cast4_kernel<<<groups256(t.n / 4), 256, 0, s>>>(d, a, t.n / 4, t.out, t.a);
-            done = t.n / 4 * 4;
         }
-        if (done < t.n)
-            cast_kernel<<<groups256(t.n - done), 256, 0, s>>>(d, a, t.n - done, t.out, t.a, done);
+        if (done < t.n) {
+            I rem = t.n - done;
+            HintList h;
+            size_t off_out = 0, off_in = 0;
+            if (!done) {
+                h.add_elems(d, rem, t.out, 1);
+                h.add_elems(a, rem, t.a, 0);
+            } else if (mul_bytes(done, elem_out, off_out) && mul_bytes(done, elem_in, off_in)) {
+                h.add_elems((const char *)d + off_out, rem, t.out, 1);
+                h.add_elems((const char *)a + off_in, rem, t.a, 0);
+            } else {
+                h.valid = false;
+            }
+            ArmedHints armed(h);
+            cast_kernel<<<groups256(rem), 256, 0, s>>>(d, a, rem, t.out, t.a, done);
+        }
         return;
+    }
+    HintList nh;
+    size_t d_bytes = 0, a_bytes = 0;
+    if (view_bytes(out, t.n, t.out, d_bytes) && view_bytes(in, t.n, t.a, a_bytes)) {
+        nh.add(d, d_bytes, 1);
+        nh.add(a, a_bytes, 0);
+    } else {
+        nh.valid = false;
     }
     Compact v{};
     v.rank = out.rank ? out.rank : in.rank;
     if (t.n <= 0xffffffffLL) {
         unsigned stride = 1;
         for (int i = v.rank - 1; i >= 0; --i) {
-            if (in.stride[i] < 0 || out.stride[i] > 0xffffffffLL || in.stride[i] > 0xffffffffLL) {
+            if (in.stride[i] < 0 || out.stride[i] < 0 || out.stride[i] > 0xffffffffLL ||
+                in.stride[i] > 0xffffffffLL) {
+                ArmedHints armed(nh);
                 copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
                 return;
             }
@@ -1183,55 +1485,224 @@ void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
         }
         v.in = t.a;
         v.out = t.out;
+        size_t elem_bytes = type_bytes(t.a);
+        if (t.a == t.out && v.rank >= 2 && v.src[v.rank - 1] == 1 && v.dst[v.rank - 1] == 1 &&
+            aligned(d, 16) && aligned(a, 16) &&
+            (elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 || elem_bytes == 8)) {
+            unsigned lanes = static_cast<unsigned>(16 / elem_bytes);
+            bool div = (v.size[v.rank - 1] % lanes) == 0;
+            for (int k = 0; div && k < v.rank - 1; ++k)
+                div = (v.src[k] % lanes == 0) && (v.dst[k] % lanes == 0);
+            if (div) {
+                Compact vec = v;
+                vec.size[v.rank - 1] /= lanes;
+                for (int k = 0; k < v.rank - 1; ++k) {
+                    vec.src[k] /= lanes;
+                    vec.dst[k] /= lanes;
+                }
+                unsigned vecN = static_cast<unsigned>(t.n / lanes);
+                ArmedHints armed(nh);
+                compact_vec16_kernel<<<groups256(vecN), 256, 0, s>>>((Uint4 *)d, (const Uint4 *)a,
+                                                                     vecN, vec);
+                return;
+            }
+        }
+        if (t.a == t.out && t.a <= BF16 && d != a && v.rank == 2 && v.src[0] == 1 &&
+            v.dst[1] == 1 && v.src[1] >= v.size[0] && v.dst[0] >= v.size[1] && v.size[0] >= 16 &&
+            v.size[1] >= 16) {
+            unsigned gx = (v.size[1] + 15) / 16;
+            unsigned gy = (v.size[0] + 15) / 16;
+            if (gx <= 65535 && gy <= 65535) {
+                dim3 grid(gx, gy, 1), block(16, 16, 1);
+                ArmedHints armed(nh);
+                if (t.a == F32)
+                    transpose_tile16_u32_kernel<<<grid, block, 0, s>>>(
+                        (unsigned *)d, (const unsigned *)a, v.size[0], v.size[1], v.dst[0],
+                        v.src[1]);
+                else
+                    transpose_tile16_u16_kernel<<<grid, block, 0, s>>>(
+                        (unsigned short *)d, (const unsigned short *)a, v.size[0], v.size[1],
+                        v.dst[0], v.src[1]);
+                return;
+            }
+        }
+        ArmedHints armed(nh);
         compact_kernel<<<blocks(t.n), 128, 0, s>>>(d, a, (unsigned)t.n, v);
-    } else
+    } else {
+        ArmedHints armed(nh);
         copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
+    }
 }
 void reduce(hipStream_t s, Args t, void *d, const void *a, const void *b, void *idx) {
-    if (t.n)
-        reduce_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, idx);
+    if (!t.n)
+        return;
+    HintList h;
+    I total = 0;
+    bool have_total = t.width > 0 && mul_i64(t.n, t.width, total);
+    if (t.op >= Softmax) {
+        if (have_total) {
+            h.add_elems(d, total, t.out, 1);
+            h.add_elems(a, total, t.a, 0);
+            if (t.op == DSoftmax || t.op == DLogSoftmax)
+                h.add_elems(b, total, t.b, 0);
+        } else {
+            h.valid = false;
+        }
+    } else {
+        h.add_elems(d, t.n, t.out, 1);
+        if (t.width > 0) {
+            if (have_total) {
+                I src_n = (t.op == Sum && t.offset > 0 &&
+                           t.offset < static_cast<unsigned long long>(total))
+                              ? I(t.offset)
+                              : total;
+                h.add_elems(a, src_n, t.a, 0);
+            } else {
+                h.valid = false;
+            }
+        }
+        if (t.y)
+            h.add_elems(idx, t.n, I64, 1);
+    }
+    ArmedHints armed(h);
+    reduce_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b, idx);
 }
 void scan(hipStream_t s, Args t, void *dst, const void *src) {
-    if (t.n)
-        scan_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src);
+    if (!t.n)
+        return;
+    HintList h;
+    I total = 0;
+    if (mul_i64(t.n, t.width, total)) {
+        h.add_elems(dst, total, t.out, 1);
+        h.add_elems(src, total, t.out, 0);
+    } else {
+        h.valid = false;
+    }
+    ArmedHints armed(h);
+    scan_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src);
 }
 void indexed(hipStream_t s, Args t, IndexPlan p, void *dst, const void *src,
              const void *const *ids) {
-    if (t.n)
-        indexed_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src, (const I *)ids[0],
-                                                   (const I *)ids[1], (const I *)ids[2],
-                                                   (const I *)ids[3]);
+    if (!t.n)
+        return;
+    HintList h;
+    bool nonneg = true;
+    for (int d = 0; d < p.base.rank; ++d)
+        if (p.base.stride[d] < 0)
+            nonneg = false;
+    for (int r = 0; r < p.count; ++r)
+        if (p.stride[r] < 0)
+            nonneg = false;
+    if (nonneg) {
+        if (!t.op) {
+            h.add_elems(dst, t.n, t.out, 1);
+            h.add(src, 0, 0);
+        } else {
+            h.add(dst, 0, 1);
+            h.add_elems(src, t.n, t.a, 0);
+        }
+        for (int r = 0; r < p.count; ++r)
+            h.add_elems(ids[r], t.width, I64, 0);
+    } else {
+        h.valid = false;
+    }
+    ArmedHints armed(h);
+    indexed_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src, (const I *)ids[0], (const I *)ids[1],
+                                               (const I *)ids[2], (const I *)ids[3]);
 }
 void compact_mask(hipStream_t s, Args t, View v, void *dst, const void *src, const void *prefix,
                   const void *offsets) {
-    if (t.n)
-        compact_mask_kernel<<<blocks(t.n), 128, 0, s>>>(t, v, dst, src, (const I *)prefix,
-                                                        (const I *)offsets);
+    if (!t.n)
+        return;
+    HintList h;
+    h.add(dst, 0, 1);
+    if (t.op == 1)
+        h.add_elems(src, t.n, t.a, 0);
+    else if (t.op == 2)
+        h.add(src, 0, 0);
+    h.add_elems(prefix, t.n, I64, 0);
+    if (t.width > 0)
+        h.add_elems(offsets, (t.n - 1) / t.width + 1, I64, 0);
+    else
+        h.valid = false;
+    ArmedHints armed(h);
+    compact_mask_kernel<<<blocks(t.n), 128, 0, s>>>(t, v, dst, src, (const I *)prefix,
+                                                    (const I *)offsets);
 }
 void order(hipStream_t s, Args t, void *dst, const void *src, void *ids, void *scratch) {
     if (!t.n || !t.inner)
         return;
     if (t.inner == 1) {
-        first_kernel<<<blocks(t.n / t.width), 128, 0, s>>>(t, dst, src, (I *)ids);
+        I rows = t.n / t.width;
+        HintList h;
+        h.add_elems(dst, rows, t.a, 1);
+        h.add_elems(ids, rows, I64, 1);
+        h.add_elems(src, t.n, t.a, 0);
+        ArmedHints armed(h);
+        first_kernel<<<blocks(rows), 128, 0, s>>>(t, dst, src, (I *)ids);
         return;
     }
     I *next = (I *)scratch, *prev = next + t.n;
     for (I run = 1; run < t.width; run *= 2) {
+        HintList h;
+        h.add_elems(next, t.n, I64, 1);
+        h.add_elems(src, t.n, t.a, 0);
+        if (run > 1)
+            h.add_elems(prev, t.n, I64, 0);
+        ArmedHints armed(h);
         merge_kernel<<<blocks(t.n), 128, 0, s>>>(t, run, src, next, prev);
         I *tmp = next;
         next = prev;
         prev = tmp;
     }
+    I orig_n = t.n;
     t.n = t.n / t.width * t.inner;
+    HintList h;
+    h.add_elems(dst, t.n, t.a, 1);
+    h.add_elems(ids, t.n, I64, 1);
+    h.add_elems(src, orig_n, t.a, 0);
+    if (t.width > 1)
+        h.add_elems(prev, orig_n, I64, 0);
+    ArmedHints armed(h);
     take_kernel<<<blocks(t.n), 128, 0, s>>>(t, dst, src, (I *)ids, prev);
 }
 void sample(hipStream_t s, Args t, void *ids, void *weights) {
-    if (t.n)
-        sample_kernel<<<blocks(t.n), 128, 0, s>>>(t, (I *)ids, (float *)weights);
+    if (!t.n)
+        return;
+    HintList h;
+    I ids_n = 0, w_n = 0;
+    if (mul_i64(t.n, t.inner, ids_n) && mul_i64(t.n, t.width, w_n)) {
+        h.add_elems(ids, ids_n, I64, 1);
+        h.add_elems(weights, w_n, F32, (!t.op && t.inner > 1) ? 1 : 0);
+    } else {
+        h.valid = false;
+    }
+    ArmedHints armed(h);
+    sample_kernel<<<blocks(t.n), 128, 0, s>>>(t, (I *)ids, (float *)weights);
 }
 void columns(hipStream_t s, Args t, Conv p, void *dst, const void *src) {
     if (!t.n)
         return;
+    HintList h;
+    h.add_elems(dst, t.n, t.a, 1);
+    I src_n = 0;
+    if (!t.op) {
+        I a = 0, b = 0, c = 0;
+        if (mul_i64(p.batch, p.channels, a) && mul_i64(a, p.d, b) && mul_i64(b, p.h, c) &&
+            mul_i64(c, p.w, src_n))
+            h.add_elems(src, src_n, t.a, 0);
+        else
+            h.valid = false;
+    } else {
+        I a = 0, b = 0, c = 0, e = 0, f = 0, g = 0;
+        if (mul_i64(p.channels, p.kd, a) && mul_i64(a, p.kh, b) && mul_i64(b, p.kw, c) &&
+            mul_i64(c, p.batch, e) && mul_i64(e, p.od, f) && mul_i64(f, p.oh, g) &&
+            mul_i64(g, p.ow, src_n))
+            h.add_elems(src, src_n, t.a, 0);
+        else
+            h.valid = false;
+    }
+    ArmedHints armed(h);
     if (p.d == 1 && p.kd == 1 && p.od == 1 && !p.pd)
         columns_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, dst, src);
     else if (t.op)
@@ -1240,35 +1711,115 @@ void columns(hipStream_t s, Args t, Conv p, void *dst, const void *src) {
         im2col_3d<<<blocks(t.n), 128, 0, s>>>(t.n, t.a, p, dst, src);
 }
 void histc_int(hipStream_t s, I n, const int *src, int *dst, I bins, I lo, I hi) {
-    if (n)
-        histc_int_kernel<<<blocks(n), 128, 0, s>>>(n, src, dst, bins, lo, hi);
+    if (!n)
+        return;
+    HintList h;
+    h.add_elems(dst, bins, I32, 1);
+    h.add_elems(src, n, I32, 0);
+    ArmedHints armed(h);
+    histc_int_kernel<<<blocks(n), 128, 0, s>>>(n, src, dst, bins, lo, hi);
 }
 void unscale(hipStream_t s, Args t, void *grad, void *found, const void *inv) {
-    if (t.n)
-        unscale_kernel<<<blocks(t.n), 128, 0, s>>>(t, grad, (float *)found, (const float *)inv);
+    if (!t.n)
+        return;
+    HintList h;
+    h.add_elems(grad, t.n, t.a, 1);
+    h.add_elems(found, 1, F32, 1);
+    h.add_elems(inv, 1, F32, 0);
+    ArmedHints armed(h);
+    unscale_kernel<<<blocks(t.n), 128, 0, s>>>(t, grad, (float *)found, (const float *)inv);
 }
 void update_scale(hipStream_t s, Args t, void *scale, void *tracker, const void *found) {
+    HintList h;
+    h.add_elems(scale, 1, F32, 1);
+    h.add_elems(tracker, 1, I32, 1);
+    h.add_elems(found, 1, F32, 0);
+    ArmedHints armed(h);
     update_kernel<<<1, 1, 0, s>>>(t, (float *)scale, (int *)tracker, (const float *)found);
 }
 void scale_cast(hipStream_t s, I n, void *dst, const void *src, int mode) {
-    if (n)
-        scale_cast_kernel<<<blocks(n), 128, 0, s>>>(n, dst, src, mode);
+    if (!n)
+        return;
+    HintList h;
+    h.add_raw(dst, n, mode == 1 ? 4 : 8, 1);
+    h.add_raw(src, n, mode == 0 ? 4 : 8, 0);
+    ArmedHints armed(h);
+    scale_cast_kernel<<<blocks(n), 128, 0, s>>>(n, dst, src, mode);
 }
 void scaled_adam(hipStream_t s, Adam t, void *p, void *g, void *m, void *v, const void *step,
                  const void *scale, const void *found) {
-    if (t.n)
-        adam_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, g, m, v, (const float *)step,
-                                                (const float *)scale, (const float *)found);
+    if (!t.n)
+        return;
+    HintList h;
+    h.add_elems(p, t.n, t.param, 1);
+    h.add_elems(g, t.n, t.grad, 1);
+    h.add_elems(m, t.n, t.moment, 1);
+    h.add_elems(v, t.n, t.moment, 1);
+    h.add_elems(step, 1, F32, 0);
+    h.add_elems(scale, 1, F32, 0);
+    h.add_elems(found, 1, F32, 0);
+    ArmedHints armed(h);
+    adam_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, g, m, v, (const float *)step, (const float *)scale,
+                                            (const float *)found);
 }
 void gather(hipStream_t s, Args t, void *d, const void *a, const void *ids, I rows, I pad,
             bool scatter) {
-    if (t.n)
-        index_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, ids, rows, pad, scatter);
+    if (!t.n)
+        return;
+    HintList h;
+    if (scatter) {
+        I dst_n = 0;
+        if (mul_i64(rows, t.inner, dst_n)) {
+            h.add_elems(d, dst_n, F32, 1);
+            h.add_elems(a, t.n, t.a, 0);
+            h.add_elems(ids, t.width, t.b, 0);
+        } else {
+            h.valid = false;
+        }
+    } else {
+        h.add_elems(d, t.n, t.out, 1);
+        h.add_elems(ids, t.width, t.b, 0);
+        I iw = 0, outer_rows = 0, src_n = 0;
+        if (mul_i64(t.inner, t.width, iw) && t.n % iw == 0 &&
+            mul_i64(t.n / iw, rows, outer_rows) && mul_i64(outer_rows, t.inner, src_n))
+            h.add_elems(a, src_n, t.a, 0);
+        else
+            h.valid = false;
+    }
+    ArmedHints armed(h);
+    index_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, ids, rows, pad, scatter);
 }
 void loss(hipStream_t s, Args t, void *d, const void *a, const void *ids, const void *w, void *total,
           const void *grad, I ignore) {
-    if (t.n)
-        nll_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, ids, w, total, grad, ignore);
+    if (!t.n)
+        return;
+    HintList h;
+    I mat_n = 0;
+    bool have_mat = mul_i64(t.n, t.width, mat_n);
+    if (!t.op) {
+        h.add_elems(d, t.n, t.out, 1);
+        h.add_elems(total, t.n, t.out, 1);
+        if (have_mat)
+            h.add_elems(a, mat_n, t.a, 0);
+        else
+            h.valid = false;
+        h.add_elems(ids, t.n, t.b, 0);
+        if (t.c >= 0 && w)
+            h.add_elems(w, t.width, t.c, 0);
+    } else {
+        if (have_mat)
+            h.add_elems(d, mat_n, t.out, 1);
+        else
+            h.valid = false;
+        h.add_elems(ids, t.n, t.b, 0);
+        if (t.c >= 0 && w)
+            h.add_elems(w, t.width, t.c, 0);
+        h.add_elems(grad, t.inner ? 1 : t.n, t.a, 0);
+        if (t.inner == 1)
+            h.add_elems(total, 1, t.out, 0);
+    }
+    ArmedHints armed(h);
+    nll_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, ids, w, total, grad, ignore);
 }
 #endif
 } // namespace ta

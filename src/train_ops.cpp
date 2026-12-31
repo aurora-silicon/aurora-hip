@@ -3,6 +3,7 @@
 // graph never refers to the caller's temporary host size/stride arrays.
 #define AURORA_TRAIN_INTERNAL
 #include <algorithm>
+#include <aurora/dispatch_hints.h>
 #include <aurora/train.h>
 #include <cmath>
 #include <cstring>
@@ -44,12 +45,51 @@ bool shape(I outer, I n, I inner) { return fits(outer, inner) && fits(outer * in
 I groups(I n) { return (n + block - 1) / block; }
 I vecWidth128(int d) { return d == HIP_R_32F ? 4 : 8; }
 I vecGroups(I n, I w) { return groups((n + w - 1) / w); }
+size_t bytesOf(I count, int elemWidth) {
+    if (count <= 0 || elemWidth <= 0)
+        return 0;
+    return size_t(count) * size_t(elemWidth);
+}
+struct HintSet {
+    AuroraAccessHint items[16]{};
+    size_t count = 0;
+    bool overflow = false;
+
+    void add(const void* ptr, size_t bytes, bool write) {
+        if (!ptr || !bytes || overflow)
+            return;
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].ptr == ptr && items[i].bytes == bytes) {
+                if (write)
+                    items[i].write = 1;
+                return;
+            }
+        }
+        if (count < 16)
+            items[count++] = {ptr, bytes, uint8_t(write ? 1 : 0)};
+        else
+            overflow = true;
+    }
+    void read(const void* ptr, size_t bytes) { add(ptr, bytes, false); }
+    void write(const void* ptr, size_t bytes) { add(ptr, bytes, true); }
+};
 template <class... A> E launch(Kernel k, int d, I count, S stream, A... args) {
     if (!count)
         return hipSuccess;
     void* params[] = {&args...};
     return hipLaunchKernel(kernel(k, d), dim3(unsigned(std::min<I>(65535, count))), dim3(block),
                            params, 0, stream);
+}
+template <class... A>
+E launchHinted(const HintSet& hints, Kernel k, int d, I count, S stream, A... args) {
+    if (!count)
+        return hipSuccess;
+    if (hints.count && !hints.overflow) {
+        aurora::ScopedLaunchAccessHints scoped(hints.items, hints.count);
+        return launch(k, d, count, stream, args...);
+    }
+    auroraClearNextLaunchAccessHints();
+    return launch(k, d, count, stream, args...);
 }
 
 bool layoutFor(Layout& l, int rank, const I* sizes, const I* a, const I* b, I n, int bytes,
@@ -82,7 +122,17 @@ E normForward(const void* x, const void* w, const void* b, void* y, float* mean,
               I rows, I n, float eps, S s) {
     if (!fp(d) || !fits(rows, n) || !(eps >= 0) || (rows && (!x || !y || !inv)))
         return invalid;
-    return launch(Norm, d, rows, s, x, w, b, y, mean, inv, rows, n, eps);
+    if (!rows || !n)
+        return hipSuccess;
+    HintSet hints;
+    int wd = width(d);
+    hints.read(x, bytesOf(rows * n, wd));
+    hints.read(w, bytesOf(n, wd));
+    hints.read(b, bytesOf(n, wd));
+    hints.write(y, bytesOf(rows * n, wd));
+    hints.write(mean, bytesOf(rows, sizeof(float)));
+    hints.write(inv, bytesOf(rows, sizeof(float)));
+    return launchHinted(hints, Norm, d, rows, s, x, w, b, y, mean, inv, rows, n, eps);
 }
 E normBackward(const void* dy, const void* x, const void* w, const float* mean, const float* inv,
                void* dx, float* dw, float* db, D d, I rows, I n, S s) {
@@ -93,11 +143,23 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
             if (auto e = auroraFill(p, HIP_R_32F, n, 0, s))
                 return e;
         }
+    if (!rows || !n)
+        return hipSuccess;
     // Cap active workgroups when accumulating parameter gradients so each block
     // reduces multiple rows in registers before issuing one atomicAdd per col.
     I grid = (dw || db) ? std::min<I>(256, rows) : rows;
-    return launch(db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx, dw, db, rows,
-                  n);
+    HintSet hints;
+    int wd = width(d);
+    hints.read(dy, bytesOf(rows * n, wd));
+    hints.read(x, bytesOf(rows * n, wd));
+    hints.read(w, bytesOf(n, wd));
+    hints.read(mean, bytesOf(rows, sizeof(float)));
+    hints.read(inv, bytesOf(rows, sizeof(float)));
+    hints.write(dx, bytesOf(rows * n, wd));
+    hints.write(dw, bytesOf(n, sizeof(float)));
+    hints.write(db, bytesOf(n, sizeof(float)));
+    return launchHinted(hints, db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx,
+                        dw, db, rows, n);
 }
 
 E act(int kind, const void* x, const void* up, const void* dy, void* out, void* dup, D d, I n,
@@ -105,7 +167,16 @@ E act(int kind, const void* x, const void* up, const void* dy, void* out, void* 
     if (!fp(d) || !fits(n) ||
         (n && (!x || !out || (backward && !dy) || (kind == SwiGLU && (!up || (backward && !dup))))))
         return invalid;
-    return launch(Activation, d, vecGroups(n, 4), s, x, up, dy, out, dup, n, kind);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    size_t sz = bytesOf(n, width(d));
+    hints.read(x, sz);
+    hints.read(up, sz);
+    hints.read(dy, sz);
+    hints.write(out, sz);
+    hints.write(dup, sz);
+    return launchHinted(hints, Activation, d, vecGroups(n, 4), s, x, up, dy, out, dup, n, kind);
 }
 E rotate(const void* x, const void* c, const void* sn, void* y, D d, I batch, I heads, I seq, I dim,
          I rot, int pairs, int bshd, float sign, S s) {
@@ -113,13 +184,28 @@ E rotate(const void* x, const void* c, const void* sn, void* y, D d, I batch, I 
         rot > dim || rot % 2 || !flag(pairs) || !flag(bshd) ||
         (batch && (!x || !y || (rot && (!c || !sn)))))
         return invalid;
+    if (!batch || !heads || !seq || !dim)
+        return hipSuccess;
     I halfRot = rot / 2;
     I n = batch * heads * seq * (dim - halfRot);
     I w = vecWidth128(d);
     I grid = (halfRot % w == 0 && dim % w == 0)   ? vecGroups(n, w)
              : (halfRot % 4 == 0 && dim % 4 == 0) ? vecGroups(n, 4)
                                                   : groups(n);
-    return launch(Rope, d, grid, s, x, c, sn, y, n, heads, seq, dim, halfRot, pairs, bshd, sign);
+    if (!grid)
+        return hipSuccess;
+    HintSet hints;
+    int wd = width(d);
+    size_t tensorBytes = bytesOf(batch * heads * seq * dim, wd);
+    hints.read(x, tensorBytes);
+    hints.write(y, tensorBytes);
+    if (halfRot > 0) {
+        size_t tableBytes = bytesOf(seq * halfRot, wd);
+        hints.read(c, tableBytes);
+        hints.read(sn, tableBytes);
+    }
+    return launchHinted(hints, Rope, d, grid, s, x, c, sn, y, n, heads, seq, dim, halfRot, pairs,
+                        bshd, sign);
 }
 
 E embedding(const void* x, const I* ids, void* out, D d, I rows, I dim, I count, I padding,
@@ -131,24 +217,62 @@ E embedding(const void* x, const I* ids, void* out, D d, I rows, I dim, I count,
         if (auto e = auroraFill(out, HIP_R_32F, rows * dim, 0, s))
             return e;
     }
-    return launch(Embed, d, groups(count * dim), s, x, ids, backward ? nullptr : out,
-                  backward ? out : nullptr, rows, dim, count * dim, padding);
+    if (!count || !dim)
+        return hipSuccess;
+    HintSet hints;
+    int wd = width(d);
+    if (backward) {
+        hints.read(x, bytesOf(count * dim, wd));
+        hints.read(ids, bytesOf(count, sizeof(I)));
+        hints.write(out, bytesOf(rows * dim, sizeof(float)));
+    } else {
+        hints.read(x, bytesOf(rows * dim, wd));
+        hints.read(ids, bytesOf(count, sizeof(I)));
+        hints.write(out, bytesOf(count * dim, wd));
+    }
+    return launchHinted(hints, Embed, d, groups(count * dim), s, x, ids, backward ? nullptr : out,
+                        backward ? out : nullptr, rows, dim, count * dim, padding);
 }
 E soft(const void* x, const void* dy, void* out, D d, I outer, I n, I inner, int log, S s) {
     if (!fp(d) || !shape(outer, n, inner) || !flag(log) || (outer && (!x || !out)))
         return invalid;
-    return launch(Softmax, d, outer * inner, s, x, dy, out, outer * inner, n, inner, log);
+    if (!outer || !n || !inner)
+        return hipSuccess;
+    HintSet hints;
+    size_t sz = bytesOf(outer * n * inner, width(d));
+    hints.read(x, sz);
+    hints.read(dy, sz);
+    hints.write(out, sz);
+    return launchHinted(hints, Softmax, d, outer * inner, s, x, dy, out, outer * inner, n, inner,
+                        log);
 }
 } // namespace
 
 extern "C" {
-E auroraCrossEntropyForwardBackward(const void* x, const I* ids, float* loss, void* dx, D d, I rows,
-                                    I n, I ignore, float smooth, float scale, int grad, S s) {
+E auroraCrossEntropyForwardBackwardDevScale(const void* x, const I* ids, float* loss, void* dx,
+                                            D d, I rows, I n, I ignore, float smooth, float scale,
+                                            const float* scaleDev, int grad, S s) {
     if (!fp(d) || !fits(rows, n) || !(smooth >= 0 && smooth <= 1) || !flag(grad) ||
         (rows && (!x || !ids || !loss || (grad && !dx))))
         return invalid;
-    return launch(CE, d, rows, s, x, ids, loss, grad ? dx : nullptr, rows, n, ignore, smooth,
-                  scale);
+    if (!rows || !n)
+        return hipSuccess;
+    const float* activeScaleDev = grad ? scaleDev : nullptr;
+    void* activeDx = grad ? dx : nullptr;
+    HintSet hints;
+    size_t logitsBytes = bytesOf(rows * n, width(d));
+    hints.read(x, logitsBytes);
+    hints.read(ids, bytesOf(rows, sizeof(I)));
+    hints.write(loss, bytesOf(rows, sizeof(float)));
+    hints.write(activeDx, logitsBytes);
+    hints.read(activeScaleDev, sizeof(float));
+    return launchHinted(hints, CE, d, rows, s, x, ids, loss, activeDx, rows, n, ignore, smooth,
+                        scale, activeScaleDev);
+}
+E auroraCrossEntropyForwardBackward(const void* x, const I* ids, float* loss, void* dx, D d, I rows,
+                                    I n, I ignore, float smooth, float scale, int grad, S s) {
+    return auroraCrossEntropyForwardBackwardDevScale(x, ids, loss, dx, d, rows, n, ignore, smooth,
+                                                     scale, nullptr, grad, s);
 }
 
 E auroraRmsNormForward(const void* x, const void* w, void* y, float* inv, D d, I r, I n, float eps,
@@ -173,7 +297,17 @@ E auroraResidualRmsNormForward(const void* residual, const void* addend, const v
         return invalid;
     if (!r || !n)
         return hipSuccess;
-    return launch(ResidualRmsNorm, d, r, s, residual, addend, w, sumOut, normOut, inv, r, n, eps);
+    HintSet hints;
+    int wd = width(d);
+    size_t matBytes = bytesOf(r * n, wd);
+    hints.read(residual, matBytes);
+    hints.read(addend, matBytes);
+    hints.read(w, bytesOf(n, wd));
+    hints.write(sumOut, matBytes);
+    hints.write(normOut, matBytes);
+    hints.write(inv, bytesOf(r, sizeof(float)));
+    return launchHinted(hints, ResidualRmsNorm, d, r, s, residual, addend, w, sumOut, normOut, inv,
+                        r, n, eps);
 }
 E auroraResidualRmsNormBackward(const void* dnorm, const void* dsumNext, const void* sumIn,
                                 const void* w, const float* inv, void* dsumOut, float* dw, D d, I r,
@@ -187,8 +321,100 @@ E auroraResidualRmsNormBackward(const void* dnorm, const void* dsumNext, const v
     if (!r || !n)
         return hipSuccess;
     I grid = dw ? std::min<I>(256, r) : r;
-    return launch(ResidualRmsNormGrad, d, grid, s, dnorm, dsumNext, sumIn, w, inv, dsumOut, dw, r,
-                  n);
+    HintSet hints;
+    int wd = width(d);
+    size_t matBytes = bytesOf(r * n, wd);
+    hints.read(dnorm, matBytes);
+    hints.read(dsumNext, matBytes);
+    hints.read(sumIn, matBytes);
+    hints.read(w, bytesOf(n, wd));
+    hints.read(inv, bytesOf(r, sizeof(float)));
+    hints.write(dsumOut, matBytes);
+    hints.write(dw, bytesOf(n, sizeof(float)));
+    return launchHinted(hints, ResidualRmsNormGrad, d, grid, s, dnorm, dsumNext, sumIn, w, inv,
+                        dsumOut, dw, r, n);
+}
+E auroraResidualRmsNormForwardMixed(const void* residual, const void* addend, const void* weight,
+                                    void* sumOut, void* normOut, float* rstd, D residualDtype,
+                                    D addendDtype, D weightDtype, D normOutDtype, I r, I n,
+                                    float eps, S s) {
+    if (!fp(residualDtype) || !fp(addendDtype) || !fp(weightDtype) || !fp(normOutDtype) ||
+        !fits(r, n) || !(eps >= 0) ||
+        (r && (!n || !residual || !addend || !sumOut || !normOut || !rstd)))
+        return invalid;
+    if (!r || !n)
+        return hipSuccess;
+    if ((sumOut == addend && width(residualDtype) != width(addendDtype)) ||
+        (normOut == sumOut && width(normOutDtype) != width(residualDtype)) ||
+        (normOut == residual && width(normOutDtype) != width(residualDtype)) ||
+        (normOut == addend && width(normOutDtype) != width(addendDtype)))
+        return invalid;
+    if (residualDtype == addendDtype && residualDtype == weightDtype &&
+        residualDtype == normOutDtype) {
+        return auroraResidualRmsNormForward(residual, addend, weight, sumOut, normOut, rstd,
+                                            residualDtype, r, n, eps, s);
+    }
+    HintSet hints;
+    hints.read(residual, bytesOf(r * n, width(residualDtype)));
+    hints.read(addend, bytesOf(r * n, width(addendDtype)));
+    hints.read(weight, bytesOf(n, width(weightDtype)));
+    hints.write(sumOut, bytesOf(r * n, width(residualDtype)));
+    hints.write(normOut, bytesOf(r * n, width(normOutDtype)));
+    hints.write(rstd, bytesOf(r, sizeof(float)));
+    if (residualDtype == HIP_R_32F &&
+        (addendDtype == HIP_R_16BF || addendDtype == HIP_R_16F) && normOutDtype == addendDtype) {
+        return launchHinted(hints, ResidualRmsNormF32Low, addendDtype, r, s, residual, addend,
+                            weight, sumOut, normOut, rstd, int(weightDtype), r, n, eps);
+    }
+    return launchHinted(hints, ResidualRmsNormMixed, HIP_R_32F, r, s, residual, addend, weight,
+                        sumOut, normOut, rstd, int(residualDtype), int(addendDtype),
+                        int(weightDtype), int(normOutDtype), r, n, eps);
+}
+E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, const void* sumIn,
+                                     const void* weight, const float* rstd, void* dSumOut,
+                                     void* dAddendOut, float* dWeight, D residualDtype,
+                                     D addendDtype, D weightDtype, D dNormDtype, I r, I n, S s) {
+    if (!fp(residualDtype) || !fp(addendDtype) || !fp(weightDtype) || !fp(dNormDtype) ||
+        !fits(r, n) || !fits(n) || (r && (!n || !dNorm || !sumIn || !rstd || !dSumOut)))
+        return invalid;
+    if (r && n &&
+        ((dAddendOut && dAddendOut == dNorm && width(addendDtype) != width(dNormDtype)) ||
+         (dAddendOut && dAddendOut == dSumOut && width(addendDtype) != width(residualDtype)) ||
+         (dAddendOut && dSumNext && dAddendOut == dSumNext &&
+          width(addendDtype) != width(residualDtype)) ||
+         (dAddendOut && dAddendOut == sumIn && width(addendDtype) != width(residualDtype)) ||
+         (dSumOut == dNorm && width(residualDtype) != width(dNormDtype))))
+        return invalid;
+    if (residualDtype == weightDtype && residualDtype == dNormDtype && !dAddendOut) {
+        return auroraResidualRmsNormBackward(dNorm, dSumNext, sumIn, weight, rstd, dSumOut,
+                                             dWeight, residualDtype, r, n, s);
+    }
+    if (dWeight) {
+        if (auto e = auroraFill(dWeight, HIP_R_32F, n, 0, s))
+            return e;
+    }
+    if (!r || !n)
+        return hipSuccess;
+    I grid = dWeight ? std::min<I>(256, r) : r;
+    HintSet hints;
+    hints.read(dNorm, bytesOf(r * n, width(dNormDtype)));
+    hints.read(dSumNext, bytesOf(r * n, width(residualDtype)));
+    hints.read(sumIn, bytesOf(r * n, width(residualDtype)));
+    hints.read(weight, bytesOf(n, width(weightDtype)));
+    hints.read(rstd, bytesOf(r, sizeof(float)));
+    hints.write(dSumOut, bytesOf(r * n, width(residualDtype)));
+    hints.write(dAddendOut, bytesOf(r * n, width(addendDtype)));
+    hints.write(dWeight, bytesOf(n, sizeof(float)));
+    if (residualDtype == HIP_R_32F &&
+        (dNormDtype == HIP_R_16BF || dNormDtype == HIP_R_16F) &&
+        (!dAddendOut || addendDtype == dNormDtype)) {
+        return launchHinted(hints, ResidualRmsNormGradF32Low, dNormDtype, grid, s, dNorm, dSumNext,
+                            sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(weightDtype), r,
+                            n);
+    }
+    return launchHinted(hints, ResidualRmsNormGradMixed, HIP_R_32F, grid, s, dNorm, dSumNext,
+                        sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(residualDtype),
+                        int(addendDtype), int(weightDtype), int(dNormDtype), r, n);
 }
 E auroraLayerNormBackward(const void* dy, const void* x, const void* w, const float* mu,
                           const float* inv, void* dx, float* dw, float* db, D d, I r, I n, S s) {
@@ -249,8 +475,16 @@ E auroraAdamWStep(void* p, const void* g, float* m, float* v, float* master, D d
         !(lr >= 0 && b1 >= 0 && b1 < 1 && b2 >= 0 && b2 < 1 && eps >= 0 && wd >= 0 && bc1 > 0 &&
           bc2 > 0))
         return invalid;
-    return launch(Adam, d, vecGroups(n, 4), s, p, g, m, v, master, int(gt), n, lr, b1, b2, eps, wd,
-                  bc1, bc2, scale);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    hints.write(p, bytesOf(n, width(d)));
+    hints.read(g, bytesOf(n, width(gt)));
+    hints.write(m, bytesOf(n, sizeof(float)));
+    hints.write(v, bytesOf(n, sizeof(float)));
+    hints.write(master, bytesOf(n, sizeof(float)));
+    return launchHinted(hints, Adam, d, vecGroups(n, 4), s, p, g, m, v, master, int(gt), n, lr, b1,
+                        b2, eps, wd, bc1, bc2, scale);
 }
 E auroraAdamWMultiTensorStep(const AuroraAdamWTensorDesc* tensors, int count, D d, D gt, float lr,
                              const float* lrDevice, float b1, float b2, float eps, float wd,
@@ -363,22 +597,37 @@ E auroraMultiTensorPointwise(const AuroraMultiTensorItem* items, int count, D d,
 E auroraGradNormSq(const void* x, D d, I n, float* total, S s) {
     if (!fp(d) || !fits(n) || (n && (!x || !total)))
         return invalid;
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    hints.read(x, bytesOf(n, width(d)));
+    hints.write(total, sizeof(float));
     // Cap active workgroups so every core stays saturated via the grid-stride
     // loop without turning the single-float atomicAdd into a 65k-block CAS storm.
-    return launch(NormSq, d, std::min<I>(256, groups(n)), s, x, n, total);
+    return launchHinted(hints, NormSq, d, std::min<I>(256, groups(n)), s, x, n, total);
 }
 E auroraScaleInplace(void* x, D d, I n, const float* total, float limit, S s) {
     if (!fp(d) || !fits(n) || !(limit >= 0) || (n && (!x || !total)))
         return invalid;
-    return launch(Scale, d, vecGroups(n, vecWidth128(d)), s, x, n, total, limit);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    hints.write(x, bytesOf(n, width(d)));
+    hints.read(total, sizeof(float));
+    return launchHinted(hints, Scale, d, vecGroups(n, vecWidth128(d)), s, x, n, total, limit);
 }
 
 E auroraCast(const void* x, void* out, int from, int to, I n, S s) {
     if (!width(from) || !width(to) || !fits(n) || (n && (!x || !out)))
         return invalid;
+    if (!n)
+        return hipSuccess;
     if (from == to)
         return auroraStridedCopy(x, out, from, 0, nullptr, nullptr, nullptr, n, s);
-    return launch(Convert, from, groups(n), s, x, out, from, to, n);
+    HintSet hints;
+    hints.read(x, bytesOf(n, width(from)));
+    hints.write(out, bytesOf(n, width(to)));
+    return launchHinted(hints, Convert, from, groups(n), s, x, out, from, to, n);
 }
 E auroraStridedCopy(const void* x, void* out, int d, int rank, const I* sizes, const I* a,
                     const I* b, I n, S s) {
@@ -386,7 +635,15 @@ E auroraStridedCopy(const void* x, void* out, int d, int rank, const I* sizes, c
     if (!width(d) || !fits(n) || (n && (!x || !out)) ||
         !layoutFor(l, rank, sizes, a, b, n, width(d), true))
         return invalid;
-    return launch(Copy, d, groups(n), s, x, out, l, n);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    if (rank == 0) {
+        size_t sz = bytesOf(n, width(d));
+        hints.read(x, sz);
+        hints.write(out, sz);
+    }
+    return launchHinted(hints, Copy, d, groups(n), s, x, out, l, n);
 }
 E auroraFill(void* out, int d, I n, double scalar, S s) {
     if (!width(d) || !fits(n) || (n && !out))
@@ -413,7 +670,11 @@ E auroraFill(void* out, int d, I n, double scalar, S s) {
             return invalid;
         bits = uint64_t(I(scalar));
     }
-    return launch(Fill, d, groups(n), s, out, n, bits);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    hints.write(out, bytesOf(n, width(d)));
+    return launchHinted(hints, Fill, d, groups(n), s, out, n, bits);
 }
 E auroraBinaryOp(const void* x, const void* y, void* out, D d, int op, float alpha, float scalar,
                  int rank, const I* sizes, const I* a, const I* b, I n, S s) {
@@ -421,23 +682,56 @@ E auroraBinaryOp(const void* x, const void* y, void* out, D d, int op, float alp
     if (!fp(d) || !fits(n) || op < AURORA_ADD || op > AURORA_MIN || (n && (!x || !out)) ||
         (rank && y && !b) || !layoutFor(l, rank, sizes, a, b, n, width(d)))
         return invalid;
-    return launch(Binary, d, groups(n), s, x, y, out, op, alpha, scalar, l, n);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    if (rank == 0) {
+        size_t inSz = bytesOf(n, width(d));
+        int outWd = (op >= AURORA_EQ && op <= AURORA_GE) ? 1 : width(d);
+        hints.read(x, inSz);
+        hints.read(y, inSz);
+        hints.write(out, bytesOf(n, outWd));
+    }
+    return launchHinted(hints, Binary, d, groups(n), s, x, y, out, op, alpha, scalar, l, n);
 }
 E auroraUnaryOp(const void* x, void* out, D d, int op, float lo, float hi, I n, S s) {
     if (!fp(d) || !fits(n) || op < AURORA_NEG || op > AURORA_CLAMP || (n && (!x || !out)))
         return invalid;
-    return launch(Unary, d, groups(n), s, x, out, op, lo, hi, n);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    int outWd = (op == AURORA_ISNAN || op == AURORA_ISINF) ? 1 : width(d);
+    hints.read(x, bytesOf(n, width(d)));
+    hints.write(out, bytesOf(n, outWd));
+    return launchHinted(hints, Unary, d, groups(n), s, x, out, op, lo, hi, n);
 }
 E auroraWhere(const uint8_t* c, const void* x, const void* y, void* out, int d, I n, S s) {
     if (!width(d) || !fits(n) || (n && (!c || !x || !y || !out)))
         return invalid;
-    return launch(Where, d, groups(n), s, c, x, y, out, n);
+    if (!n)
+        return hipSuccess;
+    HintSet hints;
+    size_t sz = bytesOf(n, width(d));
+    hints.read(c, bytesOf(n, sizeof(uint8_t)));
+    hints.read(x, sz);
+    hints.read(y, sz);
+    hints.write(out, sz);
+    return launchHinted(hints, Where, d, groups(n), s, c, x, y, out, n);
 }
 E auroraReduceAxis(const void* x, void* out, I* ids, D d, int op, I outer, I n, I inner, S s) {
     if (!fp(d) || !shape(outer, n, inner) || op < AURORA_SUM || op > AURORA_ARGMAX ||
         (outer && (!x || (op == AURORA_ARGMAX ? !ids : !out))))
         return invalid;
-    return launch(Reduce, d, outer * inner, s, x, out, ids, op, outer * inner, n, inner);
+    if (!outer || !n || !inner)
+        return hipSuccess;
+    HintSet hints;
+    int wd = width(d);
+    hints.read(x, bytesOf(outer * n * inner, wd));
+    hints.write(out, bytesOf(outer * inner, wd));
+    if (op >= AURORA_REDUCE_MAX)
+        hints.write(ids, bytesOf(outer * inner, sizeof(I)));
+    return launchHinted(hints, Reduce, d, outer * inner, s, x, out, ids, op, outer * inner, n,
+                        inner);
 }
 E auroraSoftmaxForward(const void* x, void* y, D d, I outer, I n, I inner, int log, S s) {
     return soft(x, nullptr, y, d, outer, n, inner, log, s);

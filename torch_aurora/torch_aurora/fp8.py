@@ -787,10 +787,10 @@ class FP8Linear(nn.Module):
             x_lora = self.lora_dropout(x_lora)
         a_w = self.lora_A if self.lora_A.dtype == out_dt else self.lora_A.to(out_dt)
         b_w = self.lora_B if self.lora_B.dtype == out_dt else self.lora_B.to(out_dt)
-        lora_out = F.linear(F.linear(x_lora, a_w), b_w)
+        mid = F.linear(x_lora, a_w)
         if self.scaling != 1.0:
-            lora_out = lora_out * self.scaling
-        return base + lora_out
+            mid = mid * self.scaling
+        return base + F.linear(mid, b_w)
 
     @classmethod
     @torch.no_grad()

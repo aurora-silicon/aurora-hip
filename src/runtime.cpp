@@ -3906,6 +3906,89 @@ static hipError_t finishLaunch(Runtime& r, const std::vector<Allocation*>& stage
     return hipSuccess;
 }
 
+namespace {
+constexpr size_t kInlineHintCapacity = 16;
+
+struct ActiveLaunchHint {
+    AuroraAccessHint inlineHints[kInlineHintCapacity]{};
+    const aurora::AccessHint* externalHints{};
+    size_t count{};
+    bool active{};
+
+    AuroraAccessHint at(size_t i) const {
+        if (externalHints) {
+            const auto& h = externalHints[i];
+            return AuroraAccessHint{h.ptr, h.bytes, static_cast<uint8_t>(h.write ? 1u : 0u)};
+        }
+        return inlineHints[i];
+    }
+};
+
+thread_local ActiveLaunchHint gLaunchAccessHint{};
+
+ActiveLaunchHint takeLaunchAccessHint() {
+    const ActiveLaunchHint consumed = gLaunchAccessHint;
+    gLaunchAccessHint = {};
+    return consumed;
+}
+
+aurora::AccessList resolveLaunchAccessHint(
+    Runtime& r, const ActiveLaunchHint& hint, bool allowElision,
+    std::vector<std::pair<uintptr_t, uint64_t>>* captureRefs = nullptr) {
+    if (!allowElision || !hint.active || !hint.count || hint.count > aurora::kMaxTrackedSpans)
+        return aurora::AccessList::opaque();
+    aurora::AccessList resolved{};
+    std::vector<std::pair<uintptr_t, uint64_t>> tmpRefs;
+    if (captureRefs) tmpRefs.reserve(hint.count);
+    for (size_t i = 0; i < hint.count; ++i) {
+        const AuroraAccessHint h = hint.at(i);
+        const void* ptr = h.ptr;
+        if (!ptr)
+            return aurora::AccessList::opaque();
+        if (aurora::resolveVmm(ptr, h.bytes ? h.bytes : 1, h.write != 0) != hipSuccess)
+            return aurora::AccessList::opaque();
+        const auto s = r.find(ptr);
+        if (!s.alloc || !s.alloc->buffer || s.alloc->staging || !s.remaining)
+            return aurora::AccessList::opaque();
+        if (h.bytes && h.bytes > s.remaining)
+            return aurora::AccessList::opaque();
+        if (captureRefs)
+            tmpRefs.emplace_back(s.alloc->key, s.alloc->id);
+        const VkDeviceSize len = h.bytes ? h.bytes : s.remaining;
+        if (s.alloc->externalOwned) {
+            if (h.write)
+                resolved.opaqueWrite = true;
+            else
+                resolved.opaqueRead = true;
+        } else {
+            resolved.add(s.alloc->buffer, s.offset, len, h.write != 0);
+        }
+    }
+    if (captureRefs)
+        captureRefs->insert(captureRefs->end(), tmpRefs.begin(), tmpRefs.end());
+    return resolved;
+}
+} // namespace
+
+extern "C" void auroraSetNextLaunchAccessHints(const AuroraAccessHint* hints, size_t count) {
+    gLaunchAccessHint = {};
+    gLaunchAccessHint.active = true;
+    if (!hints || count == 0 || count > kInlineHintCapacity) {
+        // Invalid or >16 entries: armed as opaque so it never inherits stale hints.
+        return;
+    }
+    std::memcpy(gLaunchAccessHint.inlineHints, hints, count * sizeof(AuroraAccessHint));
+    gLaunchAccessHint.count = count;
+}
+
+extern "C" void auroraClearNextLaunchAccessHints(void) {
+    gLaunchAccessHint = {};
+}
+
+namespace aurora {
+void setNullStorageBuffer(VkBuffer buffer);
+}
+
 static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                           const uint32_t* code, size_t bytes,
                           const std::vector<const void*>& pointers, std::vector<uint32_t> scalars,
@@ -3913,7 +3996,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
                           uint32_t vec2Mask, uint32_t vec4Mask, uint32_t nullMask,
                           const aurora::KernelRegistration* entry = nullptr,
-                          hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
+                          hipEvent_t start = nullptr, hipEvent_t stop = nullptr,
+                          const ActiveLaunchHint& launchHint = {}) {
     if (auto rc = checkLaunch(r, capture, staticBytes, shared, dynamic, needsHalf || halfMask,
                               subgroupOps, minWarpSize, start, stop)) return rc;
     std::vector<std::pair<uintptr_t, uint64_t>> refs;
@@ -3923,6 +4007,7 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
     const size_t scalarCount = scalars.size();
     std::vector<VkDescriptorBufferInfo> buffers;
     buffers.reserve(pointers.size());
+    VkBuffer nullStorageBuf = VK_NULL_HANDLE;
     uint64_t externalMask = 0;
     bool anyHighExternal = false;
     if (subviews)
@@ -3932,7 +4017,8 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
             // A descriptor cannot be null. Bind process-lifetime storage.
             if (auto rc = r.nullStorage ? hipSuccess : allocateSymbol(r, r.nullStorage, 16, nullptr,
                                                                       hipMemoryTypeManaged)) return rc;
-            buffers.push_back({r.find(r.nullStorage).alloc->buffer, 0, 16});
+            nullStorageBuf = r.find(r.nullStorage).alloc->buffer;
+            buffers.push_back({nullStorageBuf, 0, 16});
             scalars.push_back(UINT32_MAX);
             continue;
         }
@@ -4008,6 +4094,11 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
                                                        *entry, grid, block, shared, pointers, scalars);
             }
         }
+        const bool allowHintElision = staged.empty() && textures.empty();
+        const bool hasHintAccess = launchHint.active;
+        const aurora::AccessList hintAccess =
+            hasHintAccess ? resolveLaunchAccessHint(r, launchHint, allowHintElision, &refs)
+                          : aurora::AccessList{};
         // Module handles and wrapper arguments need not survive capture.
         std::vector<uint32_t> words(code, code + bytes / 4);
         const bool gpuOnly = staged.empty() && textures.empty();
@@ -4015,10 +4106,14 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         const uint32_t descBufs = static_cast<uint32_t>(buffers.size());
         auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel, [grid, block, shared,
                                           words = std::move(words), buffers = std::move(buffers),
-                                          scalars = std::move(scalars), externalMask, anyHighExternal](Runtime& ctx, aurora::CompiledGraph* recording) {
+                                          scalars = std::move(scalars), nullStorageBuf, externalMask,
+                                          anyHighExternal, hasHintAccess, hintAccess]
+                                          (Runtime& ctx, aurora::CompiledGraph* recording) {
+            if (nullStorageBuf) aurora::setNullStorageBuffer(nullStorageBuf);
             return aurora::dispatch(ctx.device, ctx.queue, ctx.family, ctx.props.limits, grid, block,
                             words.data(), words.size() * 4, buffers, scalars,
-                            static_cast<uint32_t>(shared / 4), recording, externalMask, anyHighExternal);
+                            static_cast<uint32_t>(shared / 4), recording, externalMask, anyHighExternal,
+                            hasHintAccess ? &hintAccess : nullptr);
         });
         cmd.gpuOnly = gpuOnly;
         cmd.descriptorSets = descSets;
@@ -4034,9 +4129,15 @@ static hipError_t launchLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block
         if (auto rc = recordEvent(r, stream, start)) return rc;
     }
     if (auto rc = prepareLaunch(r, staged, textures)) return rc;
+    const bool allowHintElision = staged.empty() && textures.empty();
+    const bool hasHintAccess = launchHint.active;
+    const aurora::AccessList hintAccess =
+        hasHintAccess ? resolveLaunchAccessHint(r, launchHint, allowHintElision)
+                      : aurora::AccessList{};
+    if (nullStorageBuf) aurora::setNullStorageBuffer(nullStorageBuf);
     auto result = aurora::dispatch(r.device, r.queue, r.family, r.props.limits, grid, block, code,
                            bytes, buffers, scalars, static_cast<uint32_t>(shared / 4), nullptr,
-                           externalMask, anyHighExternal);
+                           externalMask, anyHighExternal, hasHintAccess ? &hintAccess : nullptr);
     if (result) return result;
     r.mark(stream);
     if (auto rc = finishLaunch(r, staged)) return rc;
@@ -4050,6 +4151,7 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
                           bool needsHalf, uint32_t subgroupOps, uint32_t minWarpSize,
                           uint32_t vec2Mask, uint32_t vec4Mask, hipEvent_t start, hipEvent_t stop,
                           uint32_t nullMask) {
+    const ActiveLaunchHint launchHint = takeLaunchAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream))
             return hipErrorInvalidResourceHandle;
@@ -4057,7 +4159,8 @@ hipError_t aurora::launch(dim3 grid, dim3 block, size_t shared, hipStream_t stre
             return e;
         return launchLocked(r, r.capture ? r.capture->data.get() : nullptr, grid, block, shared, stream, code, bytes,
                             pointers, std::move(scalars), staticBytes, dynamic, subviews,
-                            halfMask, needsHalf, subgroupOps, minWarpSize, vec2Mask, vec4Mask, nullMask, nullptr, start, stop);
+                            halfMask, needsHalf, subgroupOps, minWarpSize, vec2Mask, vec4Mask, nullMask, nullptr, start, stop,
+                            launchHint);
     });
 }
 
@@ -4075,66 +4178,28 @@ static bool spirvUsesVulkanMemoryModel(const uint32_t* code, size_t bytes) {
     return false;
 }
 
-namespace {
-struct ActiveBdaHint {
-    const aurora::AccessHint* hints{};
-    size_t count{};
-    bool active{};
-};
-thread_local ActiveBdaHint gBdaAccessHint{};
-
-ActiveBdaHint takeBdaAccessHint() {
-    const ActiveBdaHint consumed = gBdaAccessHint;
-    gBdaAccessHint = {};
-    return consumed;
-}
-
-aurora::AccessList resolveBdaAccessHint(Runtime& r, const ActiveBdaHint& hint, bool allowElision) {
-    if (!allowElision || !hint.active || !hint.hints || !hint.count ||
-        hint.count > aurora::kMaxTrackedSpans)
-        return aurora::AccessList::opaque();
-    aurora::AccessList resolved{};
-    for (size_t i = 0; i < hint.count; ++i) {
-        const auto& h = hint.hints[i];
-        const void* ptr = h.ptr;
-        if (!ptr)
-            return aurora::AccessList::opaque();
-        if (aurora::resolveVmm(ptr, h.bytes ? h.bytes : 1, h.write) != hipSuccess)
-            return aurora::AccessList::opaque();
-        const auto s = r.find(ptr);
-        if (!s.alloc || !s.alloc->buffer || s.alloc->staging || !s.remaining)
-            return aurora::AccessList::opaque();
-        if (h.bytes && h.bytes > s.remaining)
-            return aurora::AccessList::opaque();
-        const VkDeviceSize len = h.bytes ? h.bytes : s.remaining;
-        if (s.alloc->externalOwned) {
-            if (h.write)
-                resolved.opaqueWrite = true;
-            else
-                resolved.opaqueRead = true;
-        } else {
-            resolved.add(s.alloc->buffer, s.offset, len, h.write);
-        }
-    }
-    return resolved;
-}
-} // namespace
-
 aurora::ScopedBdaAccessHint::ScopedBdaAccessHint(const AccessHint* hints, size_t count)
-    : prevHints_(gBdaAccessHint.hints),
-      prevCount_(gBdaAccessHint.count),
-      prevActive_(gBdaAccessHint.active) {
+    : prevExternal_(gLaunchAccessHint.externalHints),
+      prevCount_(gLaunchAccessHint.count),
+      prevActive_(gLaunchAccessHint.active) {
+    if (prevActive_ && !prevExternal_ && prevCount_) {
+        const size_t n = std::min(prevCount_, kInlineCapacity);
+        std::memcpy(prevInline_, gLaunchAccessHint.inlineHints, n * sizeof(AuroraAccessHint));
+    }
+    gLaunchAccessHint = {};
+    gLaunchAccessHint.active = true;
     if (hints && count) {
         if (count <= kInlineCapacity) {
-            std::memcpy(inlineHints_, hints, count * sizeof(AccessHint));
-            gBdaAccessHint = {inlineHints_, count, true};
+            for (size_t i = 0; i < count; ++i) {
+                gLaunchAccessHint.inlineHints[i] = {
+                    hints[i].ptr, hints[i].bytes, static_cast<uint8_t>(hints[i].write ? 1u : 0u)};
+            }
+            gLaunchAccessHint.count = count;
         } else {
             overflow_.assign(hints, hints + count);
-            gBdaAccessHint = {overflow_.data(), overflow_.size(), true};
+            gLaunchAccessHint.externalHints = overflow_.data();
+            gLaunchAccessHint.count = overflow_.size();
         }
-    } else {
-        // Explicit empty scope overrides any outer hint and resolves conservatively to opaque.
-        gBdaAccessHint = {nullptr, 0, true};
     }
 }
 
@@ -4142,13 +4207,18 @@ aurora::ScopedBdaAccessHint::ScopedBdaAccessHint(std::initializer_list<AccessHin
     : ScopedBdaAccessHint(hints.begin(), hints.size()) {}
 
 aurora::ScopedBdaAccessHint::~ScopedBdaAccessHint() {
-    gBdaAccessHint = {prevHints_, prevCount_, prevActive_};
+    gLaunchAccessHint = {};
+    gLaunchAccessHint.active = prevActive_;
+    gLaunchAccessHint.count = prevCount_;
+    gLaunchAccessHint.externalHints = prevExternal_;
+    if (prevActive_ && !prevExternal_ && prevCount_) {
+        const size_t n = std::min(prevCount_, kInlineCapacity);
+        std::memcpy(gLaunchAccessHint.inlineHints, prevInline_, n * sizeof(AuroraAccessHint));
+    }
 }
 
 void aurora::clearBdaAccessHint() {
-    gBdaAccessHint.hints = nullptr;
-    gBdaAccessHint.count = 0;
-    gBdaAccessHint.active = false;
+    auroraClearNextLaunchAccessHints();
 }
 
 static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 block, size_t shared,
@@ -4162,7 +4232,7 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                                   const uint32_t* spillCode = nullptr, size_t spillBytes = 0,
                                   uint32_t spillArgBytes = 0, uint32_t spillScratchOffset = 0,
                                   bool spillIndirectArgs = false,
-                                  ActiveBdaHint bdaHint = {}) {
+                                  const ActiveLaunchHint& bdaHint = {}) {
     if (!r.hasBda || (needsDouble && !r.hasDouble) ||
         (needsAtomics64 && !(r.bufferAtomics64 && r.sharedAtomics64))) return hipErrorNotSupported;
     if ((argBytes && !argData) || (count && !tracked)) return hipErrorInvalidValue;
@@ -4286,6 +4356,9 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
             VkDeviceAddress prealloc{};
             if (auto rc = r.ensureSharedScratch(totalScratch, prealloc)) return rc;
         }
+        const bool allowBdaElision = !useScratch && staged.empty() && textures.empty() && stack.count <= 1;
+        const aurora::AccessList bdaAccess =
+            resolveLaunchAccessHint(r, bdaHint, allowBdaElision, &refs);
         std::vector<uint32_t> words(activeCode, activeCode + activeBytes / 4);
         std::vector<unsigned char> args(activeArgBytes);
         if (argBytes) std::memcpy(args.data(), argData, argBytes);
@@ -4293,7 +4366,7 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
         const bool gpuOnly = staged.empty() && textures.empty();
         auto& cmd = capture->commands.emplace_back(hipGraphNodeTypeKernel,
             [grid, block, activeDynamicWords, activeIndirect, useScratch, totalScratch,
-             patchScratch, stack, words = std::move(words), args = std::move(args),
+             patchScratch, stack, bdaAccess, words = std::move(words), args = std::move(args),
              staged = std::move(staged), textures = std::move(textures)]
             (Runtime& ctx, aurora::CompiledGraph* recording) mutable {
                 if (useScratch && totalScratch) {
@@ -4304,7 +4377,7 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
                 if (auto rc = prepareLaunch(ctx, staged, textures)) return rc;
                 if (auto rc = aurora::dispatchBda(ctx.device, ctx.queue, ctx.family, ctx.props.limits,
                         grid, block, words.data(), words.size() * 4, args.data(), args.size(),
-                        activeIndirect, activeDynamicWords, recording, &stack)) return rc;
+                        activeIndirect, activeDynamicWords, recording, &stack, &bdaAccess)) return rc;
                 return finishLaunch(ctx, staged);
             });
         cmd.gpuOnly = gpuOnly;
@@ -4335,7 +4408,7 @@ static hipError_t launchBdaLocked(Runtime& r, Graph* capture, dim3 grid, dim3 bl
     }
     if (auto rc = prepareLaunch(r, staged, textures)) return rc;
     const bool allowBdaElision = !useScratch && staged.empty() && textures.empty() && stack.count <= 1;
-    const aurora::AccessList bdaAccess = resolveBdaAccessHint(r, bdaHint, allowBdaElision);
+    const aurora::AccessList bdaAccess = resolveLaunchAccessHint(r, bdaHint, allowBdaElision);
     if (auto rc = aurora::dispatchBda(r.device, r.queue, r.family, r.props.limits, grid, block,
                                      activeCode, activeBytes, dispatchData, activeArgBytes,
                                      activeIndirect, activeDynamicWords, nullptr, &stack,
@@ -4354,7 +4427,7 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
                              const uint32_t* spillCode, size_t spillBytes,
                              uint32_t spillArgBytes, uint32_t spillScratchOffset,
                              bool spillIndirectArgs) {
-    const ActiveBdaHint bdaHint = takeBdaAccessHint();
+    const ActiveLaunchHint bdaHint = takeLaunchAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
@@ -4372,7 +4445,7 @@ hipError_t aurora::launchBda(dim3 grid, dim3 block, size_t shared, hipStream_t s
 static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& k, dim3 grid,
                           dim3 block, size_t shared, hipStream_t stream, void** args, void** extra,
                           hipEvent_t start, hipEvent_t stop, const aurora::KernelRegistration* entry,
-                          ActiveBdaHint bdaHint) {
+                          const ActiveLaunchHint& bdaHint) {
     if (!r.hasBda) return hipErrorNotSupported;
     if ((args && extra) || (!args && !extra && k.argSpecCount) || (k.argSpecCount && !k.argSpecs) ||
         (k.ptrPatchCount && !k.ptrPatches) || (k.symbolCount && (!k.symbols || !k.symbolOffsets)))
@@ -4429,7 +4502,7 @@ static hipError_t packBda(Runtime& r, Graph* capture, const aurora::KernelInfo& 
 
 hipError_t aurora::launchModuleBda(const KernelInfo& k, dim3 grid, dim3 block, size_t shared,
                                    hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
-    const ActiveBdaHint bdaHint = takeBdaAccessHint();
+    const ActiveLaunchHint bdaHint = takeLaunchAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) return hipErrorInvalidResourceHandle;
         if (auto rc = r.checkCapture(stream)) return rc;
@@ -4442,29 +4515,26 @@ namespace {
 hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid, dim3 block,
                          void** args, size_t shared, hipStream_t stream,
                          hipFunction_t handle = nullptr, void** extra = nullptr,
-                         hipEvent_t start = nullptr, hipEvent_t stop = nullptr) {
+                         hipEvent_t start = nullptr, hipEvent_t stop = nullptr,
+                         const ActiveLaunchHint& launchHint = {}) {
     auto& table = registry();
     std::lock_guard guard(table.mutex);
     auto* entry = table.head;
     while (entry && (handle ? entry->handle != handle : entry->address != key))
         entry = entry->next;
     if (!entry) {
-        aurora::clearBdaAccessHint();
         return handle ? hipErrorInvalidResourceHandle : hipErrorInvalidDeviceFunction;
     }
     const auto& k = entry->info;
     if (shared > r.sharedLimit(k.bda && (k.spillCode || k.staticSpillBytes))) {
-        aurora::clearBdaAccessHint();
         return hipErrorInvalidValue;
     }
     if (k.maxThreads && !aurora::fitsLaunchBounds(block, k.maxThreads)) {
-        aurora::clearBdaAccessHint();
         return hipErrorInvalidConfiguration;
     }
     if (k.bda)
         return packBda(r, capture, k, grid, block, shared, stream, args, extra, start, stop, entry,
-                       takeBdaAccessHint());
-    aurora::clearBdaAccessHint();
+                       launchHint);
     if (extra && !handle) return hipErrorNotSupported;
     std::vector<const void*> pointers;
     std::vector<uint32_t> scalars;
@@ -4476,26 +4546,25 @@ hipError_t launchAddress(Runtime& r, Graph* capture, const void* key, dim3 grid,
     }
     return launchLocked(r, capture, grid, block, shared, stream, k.code, k.bytes, pointers,
                         std::move(scalars), k.staticBytes, k.dynamic, true, k.halfMask,
-                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, k.nullMask, entry, start, stop);
+                        k.needsHalf, k.subgroupOps, k.minWarpSize, k.vec2Mask, k.vec4Mask, k.nullMask, entry, start, stop,
+                        launchHint);
 }
 } // namespace
 
 hipError_t aurora::launchSymbol(hipFunction_t handle, dim3 grid, dim3 block, size_t shared,
                                 hipStream_t stream, void** args, void** extra, hipEvent_t start, hipEvent_t stop) {
+    const ActiveLaunchHint launchHint = takeLaunchAccessHint();
     if (!handle) {
-        aurora::clearBdaAccessHint();
         return hipErrorInvalidResourceHandle;
     }
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) {
-            aurora::clearBdaAccessHint();
             return hipErrorInvalidValue;
         }
         if (auto rc = r.checkCapture(stream)) {
-            aurora::clearBdaAccessHint();
             return rc;
         }
-        return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, nullptr, grid, block, args, shared, stream, handle, extra, start, stop);
+        return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, nullptr, grid, block, args, shared, stream, handle, extra, start, stop, launchHint);
     });
 }
 
@@ -4515,16 +4584,15 @@ hipError_t hipLaunchKernel(const void* address, dim3 grid, dim3 block, void** ar
                                          unsigned(shared), stream, args, nullptr);
         }
     }
+    const ActiveLaunchHint launchHint = takeLaunchAccessHint();
     return locked([&](Runtime& r) {
         if (!r.valid(stream)) {
-            aurora::clearBdaAccessHint();
             return hipErrorInvalidValue;
         }
         if (auto rc = r.checkCapture(stream)) {
-            aurora::clearBdaAccessHint();
             return rc;
         }
-        return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, address, grid, block, args, shared, stream);
+        return launchAddress(r, r.capture ? r.capture->data.get() : nullptr, address, grid, block, args, shared, stream, nullptr, nullptr, nullptr, nullptr, launchHint);
     });
 }
 
@@ -5989,8 +6057,14 @@ hipError_t prepareReplay(Runtime& r, Executable& instance) {
         if (!generation) generation = std::make_shared<char>();
         next.generations.emplace_back(generation);
     }
+    // Sample once per recording. Keep node order identical for A/B runs.
+    const char* mode = std::getenv("AURORA_HIP_GRAPH_WAVEFRONT_BARRIERS");
+    const bool wavefront = !mode || std::strcmp(mode, "0") != 0;
+    const char* dagMode = std::getenv("AURORA_HIP_GRAPH_DAG_BARRIERS");
+    const bool dagBarriers = wavefront && (!dagMode || std::strcmp(dagMode, "0") != 0);
     auto rc = aurora::beginCompiledGraph(r.device, r.family, plan.argumentBytes,
-                                         plan.descriptorSets, plan.descriptorBuffers, next.recording);
+                                         plan.descriptorSets, plan.descriptorBuffers,
+                                         next.recording, dagBarriers);
     if (rc == hipErrorOutOfMemory) {
         // A large graph may exceed the maximum size of a single buffer.
         // Ordinary replay can still split its arguments across small batches.
@@ -6001,21 +6075,31 @@ hipError_t prepareReplay(Runtime& r, Executable& instance) {
     std::stable_sort(plan.commands.begin(), plan.commands.end(), [](auto& a, auto& b) {
         return std::tie(a.level, a.index) < std::tie(b.level, b.index);
     });
-    // Sample once per recording. Keep node order identical for A/B runs.
-    const char* mode = std::getenv("AURORA_HIP_GRAPH_WAVEFRONT_BARRIERS");
-    const bool wavefront = !mode || std::strcmp(mode, "0");
     size_t previous = SIZE_MAX;
     bool usedScratch = false;
     for (auto [cmd, level, index] : plan.commands) {
         // finishRecording covers the preceding submission. Within a level
         // descriptors and argument slots are private, but spills alias the
         // same slab even when unrelated dispatches intervene.
-        if (previous != SIZE_MAX &&
-            (!wavefront || level != previous || (usedScratch && cmd->scratchBytes))) {
-            aurora::graphBarrier(*next.recording);
-            usedScratch = false;
+        if (previous != SIZE_MAX) {
+            if (!dagBarriers) {
+                if (!wavefront || level != previous || (usedScratch && cmd->scratchBytes)) {
+                    aurora::graphBarrier(*next.recording);
+                    usedScratch = false;
+                }
+            } else {
+                if (level != previous)
+                    aurora::graphAdvanceLevel(*next.recording);
+                if (usedScratch && cmd->scratchBytes) {
+                    aurora::graphBarrier(*next.recording);
+                    usedScratch = false;
+                }
+            }
         }
+        const uint64_t barriersBefore = aurora::recordedGraphBarriers();
         if (auto error = cmd->run(r, next.recording.get())) return error;
+        if (aurora::recordedGraphBarriers() != barriersBefore)
+            usedScratch = false;
         usedScratch |= cmd->scratchBytes != 0;
         previous = level;
     }

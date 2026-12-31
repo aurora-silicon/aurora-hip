@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -23,6 +24,23 @@ namespace {
 #define CHECK(call) do { auto rc = (call); if (rc != hipSuccess) { \
     std::fprintf(stderr, "%s failed: %s\n", #call, hipGetErrorString(rc)); \
     std::exit(1); } } while (0)
+
+struct EnvGuard {
+    const char* name;
+    bool had{};
+    std::string prev;
+    explicit EnvGuard(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) {
+            had = true;
+            prev = v;
+        }
+    }
+    void set(const char* v) const {
+        if (v) setenv(name, v, 1);
+        else unsetenv(name);
+    }
+    ~EnvGuard() { set(had ? prev.c_str() : nullptr); }
+};
 
 template<class T> struct Tensor {
     std::vector<T> host;
@@ -358,9 +376,14 @@ Errors run(Shape s, hipStream_t stream, bool bench = false, int off = 0,
         CHECK(hipGraphDestroy(graph));
         CHECK(hipGraphLaunch(exec, stream));
         download(false);
-        poison();
-        CHECK(hipGraphLaunch(exec, stream));
-        download(true);
+        // Repeat graph replay 5 total iterations on D=128 (S=137 causal and
+        // packed) to catch any M4 G16G non-determinism recurrence.
+        const int extraReplays = ((d == 128 && nq == 137 && causal) || (packed && d == 128)) ? 4 : 1;
+        for (int r = 0; r < extraReplays; ++r) {
+            poison();
+            CHECK(hipGraphLaunch(exec, stream));
+            download(true);
+        }
         CHECK(hipGraphExecDestroy(exec));
     } else {
         forward();
@@ -422,6 +445,46 @@ template<class T> void test(hipStream_t stream, bool bench) {
         // An unaligned left edge and last fragment with a GQA head pair.
         const Packing pack{{0,4096}, {0,4095}, 127};
         merge(worst, run<T>({1,2,1,4096,4095,d,true,0}, stream, false, 0, &pack));
+    }
+    // M5 fwd_m5 coverage: D=64/128/256, GQA (H=16/KV=4 and H=32/KV=8),
+    // non-multiple-of-64 S (80, 96), nq != nk (including nk % 64 == 32 tail),
+    // and sliding window GQA.
+    for (int d : {64, 128, 256}) {
+        for (bool causal : {false, true}) {
+            merge(worst, run<T>({1, 16, 4, 80, 80, d, causal, 0}, stream));
+            merge(worst, run<T>({1, 16, 4, 256, 256, d, causal, 0}, stream));
+            merge(worst, run<T>({1, 32, 8, 256, 256, d, causal, 0}, stream));
+            merge(worst, run<T>({1, 16, 4, 256, 96, d, causal, 0}, stream));
+            merge(worst, run<T>({1, 16, 4, 96, 256, d, causal, 0}, stream));
+        }
+    }
+    merge(worst, run<T>({1, 32, 8, 512, 512, 128, true, 0}, stream));
+    merge(worst, run<T>({2, 8, 2, 128, 128, 256, true, 0}, stream));
+    {
+        const Packing swaPack{{0, 64, 201, 337}, {0, 64, 201, 337}, 64};
+        merge(worst, run<T>({3, 16, 4, 137, 137, 128, true, 0}, stream, false, 0, &swaPack));
+    }
+    // Explicit AURORA_HIP_FA2_FWD_OPT mode parity (0 vs 16x32 vs 64x32 vs 32x64 / 64x64 / 32x32).
+    {
+        EnvGuard guard("AURORA_HIP_FA2_FWD_OPT");
+        for (const char* mode : {"0", "16x32", "64x32", "32x64"}) {
+            guard.set(mode);
+            for (bool causal : {false, true}) {
+                merge(worst, run<T>({1, 16, 4, 256, 256, 128, causal, 0}, stream));
+                merge(worst, run<T>({1, 16, 4, 80, 128, 128, causal, 0}, stream));
+                merge(worst, run<T>({1, 16, 4, 256, 96, 128, causal, 0}, stream));
+            }
+        }
+        for (const char* mode : {"0", "16x32", "32x32", "64x64"}) {
+            guard.set(mode);
+            merge(worst, run<T>({1, 16, 4, 256, 256, 64, true, 0}, stream));
+            merge(worst, run<T>({1, 16, 4, 256, 96, 64, false, 0}, stream));
+        }
+        for (const char* mode : {"0", "16x32", "32x32"}) {
+            guard.set(mode);
+            merge(worst, run<T>({1, 16, 4, 256, 256, 256, true, 0}, stream));
+            merge(worst, run<T>({1, 16, 4, 80, 128, 256, false, 0}, stream));
+        }
     }
     std::printf("%s max abs error", std::is_same_v<T, hip_bfloat16> ? "BF16" : "FP16");
     for (size_t i = 0; i < worst.size(); ++i) std::printf(" %s=%.6g", names[i], worst[i]);

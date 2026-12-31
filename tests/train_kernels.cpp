@@ -5,10 +5,12 @@
 #include <aurora/train.h>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <hip/hip_bfloat16.h>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -126,6 +128,264 @@ template <class T> void ce(I n, bool inplace, float smoothing) {
             check("CE grad", r * n + j, grad[r * n + j], expected,
                   id < 0 ? 0.0 : 2e-6, 4e-5);
         }
+    }
+}
+
+template <class T> void ceDevScale(I n, bool inplace, float smoothing, bool useDev, float devVal) {
+    constexpr I rows = 6;
+    constexpr float hostScale = .625f;
+    auto d = dtype<T>;
+    Buffer<T> x(n * rows), dx(n * rows);
+    Buffer<I> ids(rows);
+    Buffer<float> losses(rows), forward(rows), devScale(1), nanScale(1);
+    x.init(n * rows, 17);
+    dx.init(n * rows, 23, 1.0);
+    x[n + 5] = T(85.f);
+    devScale[0] = devVal;
+    nanScale[0] = NAN;
+    ids[0] = n - 1;
+    ids[1] = 5;
+    ids[2] = -100;
+    ids[3] = 0;
+    ids[4] = -1; // Out-of-range negative != ignoreIndex -> NaN loss, 0 grad.
+    ids[5] = n;  // Out-of-range >= vocab -> NaN loss, 0 grad.
+    std::vector<double> ref(n * rows);
+    for (I i = 0; i < n * rows; ++i)
+        ref[i] = double(x[i]);
+    T* grad = inplace ? x.p : dx.p;
+    const float* scalePtr = useDev ? devScale.p : nullptr;
+    const float* sentinelScale = reinterpret_cast<const float*>(uintptr_t(0x1000));
+    // Verify gradScaleDev is never dereferenced when computeGrad == 0 (both an unmapped
+    // sentinel pointer and a real NaN buffer) and on zero-row calls.
+    const float* fwdScalePtr = useDev ? sentinelScale : nanScale.p;
+    capture([&] {
+        OK(auroraCrossEntropyForwardBackwardDevScale(nullptr, nullptr, nullptr, nullptr, d, 0, n,
+                                                     -100, smoothing, hostScale, sentinelScale, 1,
+                                                     stream));
+        OK(auroraCrossEntropyForwardBackwardDevScale(x.p, ids.p, forward.p, nullptr, d, rows, n,
+                                                     -100, smoothing, hostScale, fwdScalePtr, 0,
+                                                     stream));
+        OK(auroraCrossEntropyForwardBackwardDevScale(x.p, ids.p, losses.p, grad, d, rows, n, -100,
+                                                     smoothing, hostScale, scalePtr, 1, stream));
+    });
+    double effScale = useDev ? double(hostScale) * double(devVal) : double(hostScale);
+    for (I r = 0; r < rows; ++r) {
+        double* z = ref.data() + r * n;
+        double m = *std::max_element(z, z + n), mass = 0, sum = 0;
+        for (I j = 0; j < n; ++j) {
+            mass += std::exp(z[j] - m);
+            sum += z[j];
+        }
+        I id = ids[r];
+        bool ignored = (id == -100);
+        bool outOfRange = !ignored && (id < 0 || id >= n);
+        double loss = ignored      ? 0.0
+                      : outOfRange ? double(NAN)
+                                   : std::log(mass) + m - (1. - smoothing) * z[id] -
+                                         smoothing * sum / n;
+        check("CE devScale loss", r, losses[r], loss, 1e-5);
+        check("CE devScale fwd loss", r, forward[r], loss, 1e-5);
+        for (I j = 0; j < n; ++j) {
+            double expected = (ignored || outOfRange)
+                                  ? 0.0
+                                  : effScale * (std::exp(z[j] - m) / mass -
+                                                (id == j ? 1. - smoothing : 0) -
+                                                double(smoothing) / n);
+            check("CE devScale grad", r * n + j, grad[r * n + j], expected,
+                  (ignored || outOfRange || effScale == 0.0) ? 0.0 : 2e-6, 4e-5);
+        }
+    }
+}
+
+template <class ResT, class AddT, class WT, class NormT>
+void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, bool withDAddend,
+                              bool withDWeight, bool aliasSumToRes, bool aliasDSumToNext,
+                              I alignOff = 0, bool aliasDAddendToDNorm = false) {
+    constexpr float eps = 1e-5f;
+    I total = rows * n;
+    Buffer<ResT> res(total + alignOff), sumOut(total + alignOff), dSumNext(total + alignOff),
+        dSumOut(total + alignOff);
+    Buffer<AddT> addend(total + alignOff), dAddendOut(total + alignOff);
+    Buffer<WT> weight(n + alignOff);
+    Buffer<NormT> normOut(total + alignOff), dNorm(total + alignOff);
+    Buffer<float> rstd(rows), dWeight(n);
+
+    res.init(total + alignOff, 1, .35);
+    addend.init(total + alignOff, 2, -.2);
+    weight.init(n + alignOff, 3, .8);
+    dNorm.init(total + alignOff, 4, .1);
+    dSumNext.init(total + alignOff, 5, -.15);
+
+    ResT* resP = res.p + alignOff;
+    AddT* addP = addend.p + alignOff;
+    WT* wP = withWeight ? weight.p + alignOff : nullptr;
+    ResT* sumP = aliasSumToRes ? resP : sumOut.p + alignOff;
+    NormT* normP = normOut.p + alignOff;
+    NormT* dNormP = dNorm.p + alignOff;
+    ResT* dSumNextP = withDSumNext ? dSumNext.p + alignOff : nullptr;
+    ResT* dSumOutP = (withDSumNext && aliasDSumToNext) ? dSumNextP : dSumOut.p + alignOff;
+    AddT* dAddendP = withDAddend ? dAddendOut.p + alignOff : nullptr;
+    if constexpr (std::is_same_v<AddT, NormT>) {
+        if (withDAddend && aliasDAddendToDNorm)
+            dAddendP = dNormP;
+    } else {
+        REQUIRE(!aliasDAddendToDNorm);
+    }
+    float* dWeightP = withDWeight ? dWeight.p : nullptr;
+
+    std::vector<double> resOrig(total), dSumNextOrig(total), dNormOrig(total);
+    for (I i = 0; i < total; ++i) {
+        resOrig[i] = double(resP[i]);
+        dSumNextOrig[i] = withDSumNext ? double(dSumNextP[i]) : 0.0;
+        dNormOrig[i] = double(dNormP[i]);
+    }
+
+    capture(
+        [&] {
+            OK(auroraResidualRmsNormForwardMixed(
+                resP, addP, wP, sumP, normP, rstd.p, dtype<ResT>, dtype<AddT>, dtype<WT>,
+                dtype<NormT>, rows, n, eps, stream));
+            OK(auroraResidualRmsNormBackwardMixed(
+                dNormP, dSumNextP, sumP, wP, rstd.p, dSumOutP, dAddendP, dWeightP, dtype<ResT>,
+                dtype<AddT>, dtype<WT>, dtype<NormT>, rows, n, stream));
+        },
+        (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2);
+
+    std::vector<double> gw(n, 0.0);
+    for (I r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        std::vector<double> sRow(n);
+        for (I j = 0; j < n; ++j) {
+            I i = r * n + j;
+            ResT sRounded = ResT(float(resOrig[i]) + float(addP[i]));
+            sRow[j] = double(sRounded);
+            check("mixed sumOut", i, sumP[i], sRow[j], 3e-6, 2e-5);
+            ss += sRow[j] * sRow[j] / double(n);
+        }
+        double inv = 1.0 / std::sqrt(ss + double(eps));
+        check("mixed rstd", r, rstd[r], inv, 3e-6, 2e-5);
+        double dot = 0.0;
+        for (I j = 0; j < n; ++j) {
+            I i = r * n + j;
+            double z = sRow[j] * inv;
+            double wv = withWeight ? double(wP[j]) : 1.0;
+            check("mixed normOut", i, normP[i], z * wv, 5e-6, 3e-5);
+            double g = dNormOrig[i];
+            gw[j] += g * z;
+            dot += g * wv * z / double(n);
+        }
+        for (I j = 0; j < n; ++j) {
+            I i = r * n + j;
+            double z = sRow[j] * inv;
+            double wv = withWeight ? double(wP[j]) : 1.0;
+            double dx = (dNormOrig[i] * wv - z * dot) * inv;
+            double expected = dSumNextOrig[i] + dx;
+            check("mixed dSumOut", i, dSumOutP[i], expected, 5e-6, 4e-5);
+            if (withDAddend)
+                check("mixed dAddendOut", i, dAddendP[i], expected, 5e-6, 4e-5);
+        }
+    }
+    if (withDWeight) {
+        double dwAbs = rows > 64 ? 5e-4 : 1e-5;
+        for (I j = 0; j < n; ++j)
+            check("mixed dWeight", j, dWeightP[j], gw[j], dwAbs, 5e-5);
+    }
+}
+
+void residualRmsNormMixedSuite() {
+    std::puts("checking mixed-dtype fused residual + RMSNorm");
+    // Critical autocast combos: FP32 residual + FP32 weight + BF16/FP16 addend & normOut.
+    // Aligned multiples of 8 (768, 4096) + multi-row capped-grid dw (>256 rows).
+    residualRmsNormMixedCase<float, BF, float, BF>(8, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(4, 4096, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(300, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, F16, float, F16>(8, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, F16, float, F16>(4, 4096, true, true, true, true, false, false);
+    // Optional flags & aliasing: dSumNext == nullptr, sumOut == residual, dSumOut == dSumNext,
+    // dAddendOut == dNorm (in-place on F32Low), weight == nullptr, dAddendOut == nullptr,
+    // dWeight == nullptr.
+    residualRmsNormMixedCase<float, BF, float, BF>(6, 768, true, false, true, true, true, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(6, 768, false, true, true, false, true, true);
+    residualRmsNormMixedCase<float, F16, float, F16>(6, 768, true, false, false, true, true, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(8, 768, true, true, true, true, false, false, 0,
+                                                   true);
+    residualRmsNormMixedCase<float, BF, float, BF>(7, 131, true, true, true, true, false, false, 0,
+                                                   true);
+    // Odd / unaligned cols (37, 131) and unaligned pointer offset (+1).
+    residualRmsNormMixedCase<float, BF, float, BF>(7, 37, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(7, 131, true, false, true, true, true, false);
+    residualRmsNormMixedCase<float, F16, float, F16>(7, 37, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(5, 768, true, true, true, true, false, false, 1);
+    // Streaming paths (cols > 6144 = 24 * 256): both F32Low and generic mixed fallback.
+    residualRmsNormMixedCase<float, BF, float, BF>(2, 6400, true, true, true, true, false, false);
+    residualRmsNormMixedCase<F16, BF, float, float>(2, 6400, true, true, true, true, false, false);
+    // Autocast with BF16 weights + generic mixed combinations + same-dtype fast path.
+    residualRmsNormMixedCase<float, BF, BF, BF>(8, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<BF, float, F16, float>(6, 131, true, true, true, true, false, false);
+    residualRmsNormMixedCase<BF, BF, BF, BF>(8, 768, true, true, false, true, true, true);
+
+    // Invalid cross-width same-base aliases must return hipErrorInvalidValue without mutating dWeight.
+    {
+        constexpr I rows = 2, cols = 16;
+        Buffer<float> f32A(rows * cols), f32B(rows * cols), f32C(rows * cols), rstd(rows), dw(cols);
+        Buffer<BF> bfA(rows * cols), bfB(rows * cols);
+        for (I j = 0; j < cols; ++j)
+            dw[j] = 4.25f;
+        REQUIRE(auroraResidualRmsNormForwardMixed(f32A.p, bfA.p, f32B.p, bfA.p, bfB.p, rstd.p,
+                                                  HIP_R_32F, HIP_R_16BF, HIP_R_32F, HIP_R_16BF,
+                                                  rows, cols, 1e-5f, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormForwardMixed(f32A.p, bfA.p, f32B.p, f32C.p, f32C.p, rstd.p,
+                                                  HIP_R_32F, HIP_R_16BF, HIP_R_32F, HIP_R_16BF,
+                                                  rows, cols, 1e-5f, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormForwardMixed(f32A.p, bfA.p, f32B.p, f32C.p, f32A.p, rstd.p,
+                                                  HIP_R_32F, HIP_R_16BF, HIP_R_32F, HIP_R_16BF,
+                                                  rows, cols, 1e-5f, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormForwardMixed(f32A.p, bfA.p, f32B.p, f32C.p, bfA.p, rstd.p,
+                                                  HIP_R_32F, HIP_R_16BF, HIP_R_32F, HIP_R_32F, rows,
+                                                  cols, 1e-5f, stream) == hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormBackwardMixed(bfA.p, f32A.p, f32B.p, f32C.p, rstd.p, f32C.p,
+                                                   bfA.p, dw.p, HIP_R_32F, HIP_R_32F, HIP_R_32F,
+                                                   HIP_R_16BF, rows, cols, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormBackwardMixed(bfA.p, f32A.p, f32B.p, f32C.p, rstd.p, f32C.p,
+                                                   f32C.p, dw.p, HIP_R_32F, HIP_R_16BF, HIP_R_32F,
+                                                   HIP_R_16BF, rows, cols, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormBackwardMixed(bfA.p, f32A.p, f32B.p, f32C.p, rstd.p, f32C.p,
+                                                   f32A.p, dw.p, HIP_R_32F, HIP_R_16BF, HIP_R_32F,
+                                                   HIP_R_16BF, rows, cols, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormBackwardMixed(bfA.p, f32A.p, f32B.p, f32C.p, rstd.p, f32C.p,
+                                                   f32B.p, dw.p, HIP_R_32F, HIP_R_16BF, HIP_R_32F,
+                                                   HIP_R_16BF, rows, cols, stream) ==
+                hipErrorInvalidValue);
+        REQUIRE(auroraResidualRmsNormBackwardMixed(bfA.p, f32A.p, f32B.p, f32C.p, rstd.p, bfA.p,
+                                                   nullptr, dw.p, HIP_R_32F, HIP_R_16BF, HIP_R_32F,
+                                                   HIP_R_16BF, rows, cols, stream) ==
+                hipErrorInvalidValue);
+        for (I j = 0; j < cols; ++j)
+            REQUIRE(dw[j] == 4.25f);
+    }
+
+    // Zero-row backward with dWeight != nullptr must still zero dWeight via auroraFill.
+    {
+        constexpr I cols = 128;
+        Buffer<float> dw(cols);
+        for (I j = 0; j < cols; ++j)
+            dw[j] = 3.5f + float(j);
+        capture([&] {
+            OK(auroraResidualRmsNormForwardMixed(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                 nullptr, HIP_R_32F, HIP_R_16BF, HIP_R_32F,
+                                                 HIP_R_16BF, 0, cols, 1e-5f, stream));
+            OK(auroraResidualRmsNormBackwardMixed(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                  nullptr, nullptr, dw.p, HIP_R_32F, HIP_R_16BF,
+                                                  HIP_R_32F, HIP_R_16BF, 0, cols, stream));
+        });
+        for (I j = 0; j < cols; ++j)
+            check("mixed zero-row dWeight", j, dw[j], 0.0, 0.0, 0.0);
     }
 }
 
@@ -592,6 +852,14 @@ void casting() {
     REQUIRE(auroraSoftmaxForward(src.p, dst.p, HIP_R_32F, INT64_MAX, 2, 3, 0, stream) ==
             hipErrorInvalidValue);
     OK(auroraFill(nullptr, HIP_R_32F, 0, 1, stream));
+    // Zero-work calls with huge non-zero trailing dimensions must return hipSuccess
+    // without overflowing hint size calculations.
+    OK(auroraRopeForward(nullptr, nullptr, nullptr, nullptr, HIP_R_32F, 0, 1, INT64_MAX, 4, 2, 0,
+                         0, stream));
+    OK(auroraRmsNormForward(nullptr, nullptr, nullptr, nullptr, HIP_R_32F, 0, INT64_MAX, 1e-5f,
+                            stream));
+    OK(auroraCrossEntropyForwardBackwardDevScale(nullptr, nullptr, nullptr, nullptr, HIP_R_32F, 0,
+                                                 INT64_MAX, -100, 0.f, 1.f, nullptr, 1, stream));
 }
 
 // Keep the large allocation and timing loop opt-in for parallel CI.
@@ -834,6 +1102,10 @@ template <class T> void suite() {
     ce<T>(31, false, 0);
     ce<T>(151936, true, .1f);
     ce<T>(256003, false, 0);
+    ceDevScale<T>(31, false, 0.f, true, 0.25f);
+    ceDevScale<T>(31, true, 0.1f, true, 0.25f);
+    ceDevScale<T>(257, false, 0.1f, true, 0.0f);
+    ceDevScale<T>(257, true, 0.f, false, 0.0f);
     rotary<T>();
     embedding<T>();
     optimizer<T, float>(true);
@@ -859,6 +1131,7 @@ int main(int argc, char** argv) {
         suite<float>();
         suite<F16>();
         suite<BF>();
+        residualRmsNormMixedSuite();
         casting();
         std::printf("%zu numerical checks passed\n", checks);
     }

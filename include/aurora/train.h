@@ -24,6 +24,13 @@ hipError_t auroraCrossEntropyForwardBackward(const void* logits, const int64_t* 
                                              int64_t rows, int64_t vocab, int64_t ignoreIndex,
                                              float labelSmoothing, float gradScale, int computeGrad,
                                              hipStream_t stream);
+// Same as auroraCrossEntropyForwardBackward, multiplying gradScale by *gradScaleDev
+// on device when gradScaleDev is non-null (eliminates a separate logits.mul_ pass).
+hipError_t auroraCrossEntropyForwardBackwardDevScale(
+    const void* logits, const int64_t* targets, float* losses, void* dLogits,
+    hipDataType dtype, int64_t rows, int64_t vocab, int64_t ignoreIndex,
+    float labelSmoothing, float gradScale, const float* gradScaleDev,
+    int computeGrad, hipStream_t stream);
 
 // Affine inputs and their gradient outputs are independently optional.
 // Backward overwrites parameter gradients as well as dx.
@@ -45,6 +52,33 @@ hipError_t auroraResidualRmsNormBackward(const void* dNorm, const void* dSumNext
                                          const void* sumIn, const void* weight, const float* rstd,
                                          void* dSumOut, float* dWeight, hipDataType dtype,
                                          int64_t rows, int64_t cols, hipStream_t stream);
+// Mixed-dtype fused residual add + RMSNorm:
+//   Forward: sumOut (residualDtype) = residual + addend (addendDtype);
+//            rstd (FP32) = rsqrt(mean(sumOut^2) + eps);
+//            normOut (normOutDtype) = sumOut * rstd * weight (weightDtype, optional).
+//            sumOut may alias residual, or addend only when residualDtype and addendDtype have
+//            the same element width; normOut may alias sumOut (or residual/addend) only when
+//            normOutDtype and the aliased tensor's dtype have the same element width.
+//   Backward: dSumOut (residualDtype) = dSumNext + d_rms_norm_dx(dNorm, sumIn, weight, rstd);
+//             optional dAddendOut (addendDtype) = cast(dSumOut_f32);
+//             optional dWeight (FP32) overwritten with parameter gradient.
+//             dSumOut may alias dSumNext; dAddendOut may alias dNorm only when addendDtype and
+//             dNormDtype have the same element width, and may alias dSumOut (or dSumNext/sumIn)
+//             only when addendDtype and residualDtype have the same element width. Cross-width
+//             same-base aliases return hipErrorInvalidValue.
+hipError_t auroraResidualRmsNormForwardMixed(
+    const void* residual, const void* addend, const void* weight,
+    void* sumOut, void* normOut, float* rstd,
+    hipDataType residualDtype, hipDataType addendDtype,
+    hipDataType weightDtype, hipDataType normOutDtype,
+    int64_t rows, int64_t cols, float eps, hipStream_t stream);
+hipError_t auroraResidualRmsNormBackwardMixed(
+    const void* dNorm, const void* dSumNext, const void* sumIn,
+    const void* weight, const float* rstd,
+    void* dSumOut, void* dAddendOut, float* dWeight,
+    hipDataType residualDtype, hipDataType addendDtype,
+    hipDataType weightDtype, hipDataType dNormDtype,
+    int64_t rows, int64_t cols, hipStream_t stream);
 hipError_t auroraLayerNormForward(const void* x, const void* weight, const void* bias, void* y,
                                   float* mean, float* rstd, hipDataType dtype, int64_t rows,
                                   int64_t cols, float eps, hipStream_t stream);
@@ -249,6 +283,10 @@ enum Kernel {
     NormGradBias,
     ResidualRmsNorm,
     ResidualRmsNormGrad,
+    ResidualRmsNormF32Low,
+    ResidualRmsNormGradF32Low,
+    ResidualRmsNormMixed,
+    ResidualRmsNormGradMixed,
     Activation,
     Rope,
     Embed,

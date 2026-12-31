@@ -692,9 +692,9 @@ hipError_t aurora::decodeArguments(const char* layout, void** args, void** extra
 }
 
 namespace {
-// Clears any armed thread-local ScopedBdaAccessHint on early error or non-BDA
-// exit paths; disarmed only right before delegating to a launch path that will
-// consume or clear it.
+// Clears any armed thread-local launch access hints on early error exit paths;
+// disarmed only right before delegating to a launch path that will consume or
+// clear them.
 struct BdaHintClearGuard {
     bool active = true;
     void disarm() { active = false; }
@@ -743,8 +743,6 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
             return aurora::launchModuleBda(k, {gx, gy, gz}, {bx, by, bz}, shared, stream,
                                            args, extra, start, stop);
         }
-        aurora::clearBdaAccessHint();
-        clearHint.disarm();
         std::vector<const void*> pointers;
         std::vector<uint32_t> scalars;
         if (auto rc = aurora::decodeArguments(fn->layout.c_str(), args, extra, pointers, scalars))
@@ -753,6 +751,7 @@ static hipError_t moduleLaunch(hipFunction_t handle, unsigned gx, unsigned gy, u
             auto image = aurora::boundTexture(address);
             pointers.push_back(image ? image : address);
         }
+        clearHint.disarm();
         return aurora::launch({gx, gy, gz}, {bx, by, bz}, shared, stream, fn->words.data(),
                               fn->words.size() * sizeof(uint32_t), pointers, std::move(scalars),
                               fn->staticBytes, fn->dynamic, fn->subviews, fn->halfMask,
