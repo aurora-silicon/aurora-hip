@@ -1,0 +1,252 @@
+"""GRPO suffix selection must preserve the causal shift and policy gradients."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+@pytest.fixture
+def grpo(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples"))
+    import train_trl_sft_grpo_aurora
+
+    return train_trl_sft_grpo_aurora
+
+
+class FullHead(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(37, 8)
+        self.head = nn.Linear(8, 37, bias=False)
+
+    def forward(self, input_ids, labels=None, use_cache=False, **kwargs):
+        assert not kwargs
+        return SimpleNamespace(logits=self.head(self.embed(input_ids)))
+
+
+class SuffixHead(FullHead):
+    def forward(self, input_ids, labels=None, use_cache=False, logits_to_keep=0):
+        return SimpleNamespace(logits=self.head(self.embed(input_ids)[:, -logits_to_keep:]))
+
+
+@pytest.mark.parametrize("suffix", [False, True])
+@pytest.mark.parametrize("prompt,completion", [(1, 1), (7, 3)])
+def test_completion_scores(grpo, suffix, prompt, completion):
+    torch.manual_seed(709)
+    model = SuffixHead() if suffix else FullHead()
+    ids = torch.randint(37, (2, prompt + completion))
+    lengths = []
+    model.head.register_forward_pre_hook(lambda _, args: lengths.append(args[0].shape[1]))
+    scores = grpo.compute_per_token_logps(model, ids, prompt, grpo.DeviceRuntime("cpu"), "fp32")
+    assert lengths == [completion + 1 if suffix else ids.shape[1]]
+    full = model(input_ids=ids).logits
+    expected = F.log_softmax(full[:, prompt - 1:-1], dim=-1).gather(
+        -1, ids[:, prompt:, None]
+    ).squeeze(-1)
+    torch.testing.assert_close(scores, expected)
+    params = tuple(model.parameters())
+    for got, ref in zip(torch.autograd.grad(scores.sum(), params),
+                        torch.autograd.grad(expected.sum(), params)):
+        torch.testing.assert_close(got, ref)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_peft_rollout(grpo, cache):
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    torch.manual_seed(19)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=37, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2,
+    ))
+    if not grpo._logits_kwargs(model, 1):
+        pytest.skip("Transformers version lacks logits_to_keep")
+    wrapped = peft.get_peft_model(model, peft.LoraConfig(
+        r=4, target_modules=["q_proj"], task_type="CAUSAL_LM"
+    )).eval()
+    lengths = []
+    model.lm_head.register_forward_pre_hook(lambda _, args: lengths.append(args[0].shape[1]))
+    ids = torch.randint(4, 37, (2, 7))
+    inputs = []
+    model.model.embed_tokens.register_forward_pre_hook(lambda _, args: inputs.append(args[0].shape[1]))
+    for _ in range(2):
+        got = grpo.generate_grpo_completions(
+            wrapped, ids, 2, 3, 0.0, grpo.DeviceRuntime("cpu"), "fp32", rollout_cache=cache
+        )
+    assert lengths == [1] * 6
+    assert inputs == ([7, 1, 1] if cache else [7, 8, 9]) * 2
+    ref = ids.repeat_interleave(2, dim=0)
+    for _ in range(3):
+        logits = wrapped(input_ids=ref, use_cache=False).logits
+        ref = torch.cat([ref, logits[:, -1].argmax(-1, keepdim=True)], dim=1)
+    assert torch.equal(got, ref)
+
+
+def test_legacy_cache(grpo):
+    class Legacy(FullHead):
+        def forward(self, input_ids, labels=None, use_cache=False, past_key_values=None):
+            assert use_cache
+            if past_key_values is not None:
+                assert input_ids.shape[1] == 1
+                input_ids = torch.cat([past_key_values, input_ids], dim=1)
+            lengths.append(input_ids.shape[1])
+            result = super().forward(input_ids)
+            result.past_key_values = input_ids
+            return result
+
+    ids = torch.tensor([[2, 3, 4]])
+    lengths = []
+    rt = grpo.DeviceRuntime("cpu")
+    grpo.generate_grpo_completions(Legacy(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
+    assert lengths == [3, 4, 5]
+    lengths.clear()
+    policy = Legacy()
+    grouped = grpo.generate_grpo_completions(policy, ids, 3, 3, 0.0, rt, "fp32", rollout_cache=True)
+    assert lengths == [3, 3, 4, 5]
+    assert torch.equal(grouped, grouped[:1].expand(3, -1))
+    with pytest.raises(RuntimeError, match="KV cache"):
+        grpo.generate_grpo_completions(FullHead(), ids, 1, 3, 0.0, rt, "fp32", rollout_cache=True)
+
+
+@pytest.mark.parametrize("mode", ["pretrain", "lora"])
+def test_grpo_reference_before_hf_patch(grpo, mode):
+    au = pytest.importorskip("torch_aurora")
+    if not au.is_available():
+        pytest.skip("requires Aurora HIP")
+    pytest.importorskip("transformers")
+    if mode == "lora":
+        pytest.importorskip("peft")
+    args = grpo.parse_args(["--task", "grpo", "--mode", mode, "--size", "tiny", "--patch-hf"])
+    rt = grpo.DeviceRuntime("aurora")
+    model, _ = grpo.build_hf_model(
+        "qwen3", "tiny", None, mode, "bf16", 16, 32.0, 0.0, False, 42, None
+    )
+    model.to(rt.device)
+    ref, patch = grpo._prepare_grpo_policy(model, rt, args)
+    assert patch["rms_norm"] > 0
+    if mode == "lora":
+        assert ref is None
+        return
+    assert not ref.training
+    ids = torch.tensor([[4, 5, 6]], device=rt.device)
+    with torch.no_grad():
+        before = ref(input_ids=ids, use_cache=False).logits.detach().cpu()
+        model.get_output_embeddings().weight.zero_()
+        after = ref(input_ids=ids, use_cache=False).logits.detach().cpu()
+        policy = model(input_ids=ids, use_cache=False).logits.detach().cpu()
+    assert torch.count_nonzero(before) > 0
+    torch.testing.assert_close(after, before)
+    assert torch.count_nonzero(policy) == 0
+
+
+@pytest.mark.parametrize("completion", [1, 4])
+def test_group_rollout_shares_prompt_but_samples_independently(grpo, completion):
+    class Cache:
+        def __init__(self, tokens):
+            self.tokens = tokens
+
+        def batch_repeat_interleave(self, repeats):
+            self.tokens = self.tokens.repeat_interleave(repeats, dim=0)
+
+    class Policy(FullHead):
+        def forward(self, input_ids, labels=None, use_cache=False, cache=None):
+            shapes.append(tuple(input_ids.shape))
+            ids = input_ids if cache is None else torch.cat([cache.tokens, input_ids], dim=1)
+            out = super().forward(ids)
+            # Make each prediction depend on the prompt and the sampled prefix.
+            out.logits = out.logits.cumsum(dim=1)
+            out.cache = Cache(ids)
+            return out
+
+    torch.manual_seed(17)
+    model = Policy()
+    ids = torch.tensor([[4, 7, 1], [2, 1, 9]])
+    rt = grpo.DeviceRuntime("cpu")
+    shapes = []
+    torch.manual_seed(559)
+    expected = grpo.generate_grpo_completions(model, ids, 4, completion, 1.0, rt, "fp32")
+    shapes.clear()
+    torch.manual_seed(559)
+    got = grpo.generate_grpo_completions(
+        model, ids, 4, completion, 1.0, rt, "fp32", rollout_cache=True
+    )
+    assert shapes == [(2, 3)] + [(8, 1)] * (completion - 1)
+    assert torch.equal(got, expected)
+    assert got[:4, 3].unique().numel() > 1
+
+
+def test_autocast_is_scoped_to_one_rollout(grpo, monkeypatch):
+    rt = grpo.DeviceRuntime("cpu")
+    model = FullHead()
+    ids = torch.tensor([[2, 7]])
+    scopes = []
+    autocast = rt.autocast_context
+
+    def track(dtype):
+        scopes.append(dtype)
+        return autocast(dtype)
+
+    monkeypatch.setattr(rt, "autocast_context", track)
+    # Changing the winning token between calls catches stale cached weights.
+    with torch.no_grad():
+        model.embed.weight.fill_(1)
+        for token in [3, 5]:
+            model.head.weight.zero_()
+            model.head.weight[token].fill_(1)
+            out = grpo.generate_grpo_completions(model, ids, 1, 4, 0.0, rt, "bf16")
+            assert torch.equal(out[:, 2:], torch.full((1, 4), token))
+    assert scopes == ["bf16", "bf16"]
+
+
+@pytest.mark.parametrize("arch", ["qwen3", "llama"])
+def test_checkpointed_rollout_restores_training(grpo, arch):
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    args = grpo.parse_args([
+        "--task", "grpo", "--arch", arch, "--size", "tiny", "--device", "cpu",
+        "--grad-checkpoint", "--rollout-cache", "--dtype", "fp32", "--steps", "1",
+        "--prompt-len", "3", "--completion-len", "3", "--group-size", "2",
+        "--batch-size", "1", "--grpo-epochs", "1", "--lr", "0.0001",
+    ])
+    model, meta = grpo.build_hf_model(
+        arch, "tiny", None, "lora", "fp32", 4, 8.0, 0.0, True, 42, None
+    )
+    seen = []
+    model.register_forward_pre_hook(
+        lambda m, a, kw: seen.append((kw.get("use_cache"), m.training, torch.is_grad_enabled())),
+        with_kwargs=True,
+    )
+    grpo.run_grpo_train(model, grpo.DeviceRuntime("cpu"), args, meta)
+    assert seen[:3] == [(True, False, False)] * 3
+    assert (False, True, True) in seen
+    assert model.training and model.is_gradient_checkpointing
+
+
+@pytest.mark.parametrize("kind", ["module", "attention"])
+def test_cached_policy_rejects_dropout(grpo, kind):
+    args = grpo.parse_args(["--task", "grpo", "--mode", "lora", "--rollout-cache"])
+    model = FullHead()
+    if kind == "module":
+        model.dropout = nn.Dropout(0.1)
+    else:
+        model.config = SimpleNamespace(attention_dropout=0.1)
+    with pytest.raises(ValueError, match="dropout"):
+        grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+    args.rollout_cache = False
+    grpo._prepare_grpo_policy(model, grpo.DeviceRuntime("cpu"), args)
+
+
+def test_cache_error_restores_mixed_modes(grpo):
+    model = FullHead()
+    model.head.eval()
+    states = [module.training for module in model.modules()]
+    with pytest.raises(RuntimeError, match="KV cache"):
+        grpo.generate_grpo_completions(
+            model, torch.tensor([[4, 7]]), 2, 3, 0.0, grpo.DeviceRuntime("cpu"), "fp32",
+            rollout_cache=True, checkpointed=True,
+        )
+    assert [module.training for module in model.modules()] == states

@@ -2087,7 +2087,8 @@ static std::tuple<Tensor, Tensor> qlora_quantize(Tensor weight, int64_t block_si
 // and repeatedly rounds the input gradient to BF16. With enough memory,
 // use one allocator-owned workspace per invocation. It is recycled on
 // stream order, including within a captured graph, and never saved in ctx.
-static Tensor qlora_workspace(int64_t tokens, int64_t rows, int64_t cols, ScalarType dt) {
+static Tensor qlora_workspace(int64_t tokens, int64_t rows, int64_t cols, ScalarType dt,
+                              bool forward) {
     constexpr int64_t max_elems = (512LL << 20) / 2;
     if (dt != at::kBFloat16 || tokens < 256 || rows <= 0 || cols <= 0 ||
         rows > max_elems / cols || rows * cols <= (32LL << 20) / 2)
@@ -2095,6 +2096,13 @@ static Tensor qlora_workspace(int64_t tokens, int64_t rows, int64_t cols, Scalar
     const char *wide = std::getenv("AURORA_HIP_QLORA_WIDE");
     if (!wide || std::strcmp(wide, "1") != 0)
         return {};
+    // Long down projections reuse the activation tile better with only
+    // 2048 weight rows live at once. A 1024-row multiple keeps even the
+    // final strip above the split-K threshold. Backward must retain the
+    // full workspace to avoid rounding partial input gradients to BF16.
+    if (forward && tokens >= 2048 && tokens % 64 == 0 && rows % 1024 == 0 &&
+        rows > 2048 && rows <= 8192 && cols >= 24576 && cols <= 32768 && cols % 64 == 0)
+        rows = 2048;
     return make({rows, cols}, dt);
 }
 
@@ -2111,7 +2119,7 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         out_shape.back() = out_features;
         auto y = make(out_shape, xc.scalar_type());
         hipblasHandle_t blas = shared_blas_handle(stream());
-        auto workspace = qlora_workspace(tokens, out_features, in_features, xc.scalar_type());
+        auto workspace = qlora_workspace(tokens, out_features, in_features, xc.scalar_type(), true);
         check(auroraQloraLinearForward(
             blas, xc.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
             bc.defined() ? bc.data_ptr() : nullptr, y.data_ptr(), blas_type(xc), tokens,
@@ -2144,7 +2152,7 @@ struct QloraLinearFn : torch::autograd::Function<QloraLinearFn> {
         if (ctx->needs_input_grad(0)) {
             dx = make(x_shape, dt);
             hipblasHandle_t blas = shared_blas_handle(stream());
-            auto workspace = qlora_workspace(tokens, out_features, in_features, dt);
+            auto workspace = qlora_workspace(tokens, out_features, in_features, dt, false);
             check(auroraQloraLinearBackwardInput(
                 blas, dy.data_ptr(), packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
                 dx.data_ptr(), blas_type(dy), tokens, out_features, in_features, int(block_size),

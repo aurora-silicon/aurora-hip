@@ -181,6 +181,13 @@ via `F.scaled_dot_product_attention(..., is_causal=True, enable_gqa=True)`,
 | `7b-lora` | 32 | 4,096 | 32 / 8 | 11,264 | 151,936 | 2,048 | 7.05 B (37.22 M LoRA) | `lora` / `bf16` | 7B Qwen/Llama-scale LoRA on unified memory |
 | `32b-lora` | 64 | 5,120 | 40 / 8 | 25,600 | 151,936 | 2,048 | 30.88 B (127.93 M LoRA) | `lora` / `bf16` | 32B-class LoRA (128 GB M5 Max w/ `--grad-checkpoint --chunked-ce`) |
 
+On M5, dense causal BF16 grouped-query self-attention can split the key and
+value gradients into 32-column slices. Each workgroup still owns a complete
+tile, so backward needs no atomics or device workspace. This path covers
+64- and 128-wide heads with sequence lengths divisible by 32. The different
+FP32 reduction order can change BF16 rounding. To compare against the
+previous 32-row tile on large grids, set `AURORA_HIP_FA2_BWD_OPT=32`.
+
 ### Common commands
 
 #### 1. Numerical parity oracle (CPU twin vs Aurora, strict zero-fallback)
@@ -260,6 +267,26 @@ python3 examples/train_llm_aurora.py \
 
 #### 4. Performance, memory, and graph options
 
+- `--grad-checkpoint` recomputes every decoder layer during backward.
+  Use `--checkpoint-every N` with a positive integer to checkpoint layers
+  0, N, 2N and so on. For example, `--checkpoint-every 2` recomputes the
+  even layers and saves the odd layers' activations. It works with both
+  standard and fused residual paths. Omit both flags to save all layers'
+  activations. The benchmark reports the interval as `checkpoint_every`
+  in JSON, with `null` when disabled. Compare peak memory for your batch
+  and sequence length before choosing an interval. Optimizer state can
+  dominate peak memory even when fewer activations are saved.
+
+  For example, on both M5 Max and M5 Ultra the synthetic BF16
+  `7b-lora` preset peaked at 14.36 GiB with all layers checkpointed,
+  15.97 GiB with alternate layers and 17.81 GiB with none. Checkpointing
+  alternate layers raised throughput about 16% over checkpointing every
+  layer. Saving all activations was fastest. These runs used batch 1,
+  sequence length 1024, `--fused-ops --chunked-ce --strict` and
+  `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1`. We measured six steps after three
+  warmups per process in both orders, using `626911a` for full
+  checkpointing and `916be00` for the other two settings.
+
 - `--chunked-ce` (and `--ce-chunk-size`, default `1024`): computes cross-entropy
   over token chunks via `torch_aurora.chunked_cross_entropy(hidden, lm_head.weight, targets)`
   when present, or a checkpointed Python fallback when absent. Eliminates the
@@ -305,6 +332,19 @@ upstream HuggingFace `transformers` and `peft` models** directly on
 The default runs stock HF. Add `--patch-hf` on Aurora to patch the target
 after PEFT injection. With `--check-parity`, the CPU twin stays unpatched.
 Both runs use all next-token labels. For masked prompts use the SFT example.
+
+The benchmark queues gradient clipping and the optimizer step before reading
+losses back to the host. It keeps one detached loss scalar per microbatch
+until then. The timed step includes those reads and reports the same
+per-microbatch average. The CPU parity loop still reads each loss after backward.
+
+For reproducibility checks, compare two runs of the same model on fixed
+tokens before comparing training paths. A one-bit difference in the FP32
+clipping scale can change later BF16 updates. Aurora limits each FP32
+gradient of up to 262,144 elements to two partial sums in the batched L2
+norm used by `clip_grad_norm_`. This keeps the per-tensor result stable
+for the rank-16 adapters in the 1B and 7B examples. Larger gradients and
+other reductions can still vary with execution order.
 
 ### Common commands
 
@@ -378,7 +418,11 @@ What `patch_hf(model, rms_norm=True, rope=True, swiglu=True, chunked_ce=True, ce
    and both sequence length and width divisible by 64, the patch keeps
    the last hidden row of each sequence with an ignored target. This
    preserves full projection tiles without counting a cross-sequence
-   prediction. Explicit `shift_labels` bypasses both adjustments.
+   prediction. Trainable heads use the same padding at widths of at
+   least 256. They zero the discarded rows in a private copy first so
+   nonfinite values there cannot enter the weight gradient. Changing
+   chunk boundaries can affect the last bits of the gradient.
+   Explicit `shift_labels` bypasses both adjustments.
 5. **PEFT LoRA.** Call `patch_hf` after `get_peft_model` to route eligible
    stock linear layers through `torch.ops.aurora.lora_linear`. The
    `peft_lora` count reports installed wrappers. Each call rechecks the
@@ -404,11 +448,50 @@ as 151,936 on Qwen3-7B save even more VRAM and bandwidth).
 
 ### Training kernel choices
 
+For 128-element BF16 heads with an affine weight, RMSNorm processes
+each aligned row with 32 lanes in forward and 16 lanes in backward when
+the weight is frozen. This covers Qwen3 query and key normalization.
+The input gradient uses explicit FP32 fused multiply-adds before rounding
+to BF16. The last bits can differ from the generic kernel on devices
+that contract a different set of operations.
+
+On Apple GPUs with 32-lane shuffles, standalone RMSNorm reduces
+trainable weight gradients by column for FP32 and BF16 inputs with
+at least 256 rows and a width of at least 256 divisible by eight.
+This changes the FP32 summation order. Aligned BF16 attention heads
+of width 64 or 128 with a trainable affine weight also use column
+reduction at 256 rows or more. They compute the input gradient with
+eight or 16 lanes per row using the explicit fused multiply-adds above.
+On GPUs reporting eight or fewer compute units, only these narrow heads
+use the column reduction. Wider standalone and fused residual layers
+retain the single-pass weight accumulation. LayerNorm is unchanged.
+
+For fused residual RMSNorm with an FP32 residual and BF16 output gradient,
+Apple GPUs with 32-lane shuffles and more than eight compute units
+reduce trainable weight gradients by column before computing the input
+gradients. This replaces a zero fill
+and contended atomic updates, and preserves the original gradient when
+the addend gradient reuses its storage. The weight gradient uses a
+different FP32 summation order. The input gradients use the same
+arithmetic as the original trainable kernel.
+This path requires at least 256 rows, a width of at least 256 divisible
+by eight, and a BF16 addend gradient if requested. Frozen weights skip
+the column reduction.
+
 Chunked cross-entropy with a frozen head computes the input gradient
 while each chunk of logits is live. Backward applies the upstream scale
 and the valid-token count. This saves one vocabulary projection per
 chunk and changes the order of rounding. FP16 stores the unscaled input
 gradient in FP32. Set `AURORA_HIP_DISABLE_CE_PRECOMPUTE=1` to recompute.
+
+For large BF16 linear projections on M5, hipBLAS visits output features
+in order and skips register prefetch. This applies to aligned full tiles
+of `X @ W.T` with at least 1,024 rows in X, both weight dimensions at
+least 8,192, and at least 384 MiB of BF16 weights. It preserves the
+accumulation order and needs no additional workspace. Set
+`AURORA_HIP_GEMM_TN_OPT=0` to compare against the swizzled tile. This
+switch also disables the small-rank TN optimizations. For 70B QLoRA the
+wide workspace option below lets the full MLP weights reach this path.
 
 These experimental options are off by default. Compare each against the
 same inputs and check memory and training parity before enabling it.
@@ -417,7 +500,13 @@ same inputs and check memory and training parity before enabling it.
 |---|---|
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
-| `AURORA_HIP_QLORA_WIDE=1` | Allow a full dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+| `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |
+
+In wide mode, forward uses at most 2,048 weight rows per strip for
+inputs with 24,576–32,768 features, 3,072–8,192 outputs, and at least
+2,048 tokens. Input width and token count must be multiples of 64, and
+output width a multiple of 1,024. This bounds the forward workspace
+at 128 MiB. Other layers and backward can still set the training peak.
 
 For `torch.compile(fn, backend="aurora", options={"native_lora": True,
 "native_swiglu": True})`, the compiler recognizes isolated static
@@ -459,16 +548,37 @@ default (`--no-patch-hf` or `--ab-patch-hf` for A/B comparison):
   `trl.GRPOTrainer` RLVR loop):
   - Generates `G` completions per prompt on GPU via Gumbel-Max temperature
     sampling (mathematically identical to categorical sampling, zero CPU
-    fallbacks).
+    fallbacks). A single autocast scope lets PyTorch reuse converted
+    weights until the rollout ends, before scoring or updating the policy.
+  - When the model exposes `logits_to_keep`, projects just the final position
+    during sampling. Scoring keeps the completion and one preceding position
+    so the last prompt token predicts the first completion token.
+  - With `--rollout-cache`, encodes each prompt once and repeats its
+    key/value cache across the group when the model supports
+    `batch_repeat_interleave`. Older caches without that operation require
+    a second prompt pass on the expanded batch. Each completion gets its
+    own draws from the first token onward. Subsequent steps process one
+    token per completion. Use this with dropout disabled and a model that
+    returns a KV cache. With gradient checkpointing enabled, cached sampling
+    temporarily uses evaluation mode so older Transformers versions keep
+    their KV cache. Training mode is restored before scoring and backward.
+    Each rollout starts with a fresh cache. Policy and
+    reference scoring still use the full input. With dropout off, the
+    first training pass also supplies the old policy's log-probabilities.
+    These are detached before the first update and held fixed for all
+    inner epochs of that rollout, saving one forward pass. Without
+    `--rollout-cache`, the old policy is scored separately. Different
+    matrix sizes can change BF16 rounding and the sampled completions.
   - Scores completions with a deterministic verifiable reward function and
     computes group-normalized advantages $A_i = (r_i - \mu_r) / (\sigma_r + 10^{-4})$.
   - Evaluates per-token policy and frozen reference log-probabilities via fused
     unreduced cross-entropy (`-F.cross_entropy(..., reduction="none")`), reusing
     the frozen base weights via `model.disable_adapter()` in LoRA mode (zero
-    extra reference-model VRAM).
+    extra reference-model VRAM). Full-parameter GRPO creates a separate
+    frozen copy before applying the Hugging Face patches to each model.
   - Minimizes the clipped PPO/GRPO surrogate loss plus unbiased Schulman KL
     penalty across `--grpo-epochs` inner updates, with `--check-parity`
-    verifying exact CPU-vs-Aurora loss, KL, and gradient parity.
+    comparing CPU and Aurora loss, KL, and gradients within dtype tolerances.
 
 ```sh
 # SFT numerical parity (Qwen3 + PEFT LoRA + patch_hf + safetensors roundtrip)
@@ -496,6 +606,12 @@ python3 examples/train_trl_sft_grpo_aurora.py \
   --task grpo --arch qwen3 --size tiny --mode lora --dtype bf16 \
   --patch-hf --device aurora --strict --steps 5 --group-size 4 \
   --prompt-len 32 --completion-len 16
+
+# Share the prompt across four completions on a dropout-free policy.
+python3 examples/train_trl_sft_grpo_aurora.py \
+  --task grpo --arch qwen3 --size 1b --mode lora --dtype bf16 \
+  --batch-size 1 --group-size 4 --prompt-len 256 --completion-len 16 \
+  --grpo-epochs 2 --steps 5 --rollout-cache --strict
 ```
 
 ### Advanced Training Stack Features (QLoRA, MoE, Varlen FlashAttention-2)
@@ -506,6 +622,21 @@ support `every_n_layers`, `--checkpoint-every 2` recomputes layers
 0, 2, 4 and so on. This trades more memory for less recomputation.
 Omit both flags to save every layer's activations.
 
+For example, on M5 Ultra at `53a85a3`, switching from
+`--checkpoint-every 1` to `--checkpoint-every 2` raised synthetic Llama
+70B NF4 throughput from 208 to 248 tokens/s. Peak allocated memory grew
+from 44.55 to 65.23 GiB, with 66.58 GiB reserved at the end of the
+second configuration. Allow room for that increase before reducing
+checkpoint coverage. This comparison used BF16, batch 1, sequence length
+2048 and `AURORA_HIP_QLORA_WIDE=1`, with two warmup and three timed
+steps per process in 1/2/2/1 order.
+
+Keep the default two warmup steps when comparing steady-state allocator
+counts. The first step creates optimizer state. The second step exercises
+the allocator with that state resident. With a single warmup step,
+the reported `hipMalloc` count includes any pool growth on step two.
+The count tracks new device allocations, so it can be zero even when
+PyTorch requests temporary tensors from its cache.
 
 Beyond standard dense pretraining, LoRA SFT, and GRPO, the Aurora HIP training
 stack is structured around three additional large-model post-training primitives:

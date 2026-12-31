@@ -769,12 +769,17 @@ def _causal_loss_rows(hidden, labels, ignore_index, *, frozen=False):
     """Drop the common masked SFT prefix when the collator supplies host labels."""
     targets = labels[..., 1:]
     if (
-        frozen and labels.device.type == "aurora" and labels.dtype == torch.long
+        (frozen or hidden.shape[-1] >= 256)
+        and labels.device.type == "aurora" and labels.dtype == torch.long
         and labels.shape == hidden.shape[:2] and labels.shape[1] >= 256
         and labels.shape[1] % 64 == 0 and hidden.shape[-1] % 64 == 0
     ):
-        # Use the final state as an ignored row. This keeps both vocabulary
-        # GEMMs tiled and avoids copying hidden states across batch boundaries.
+        # Keep full vocabulary tiles without predicting across sequences.
+        # Ignoring the last target is enough for dHidden. For dWeight the
+        # discarded hidden state still enters a GEMM, where 0 * NaN is NaN.
+        if not frozen:
+            hidden = hidden.clone(memory_format=torch.contiguous_format)
+            hidden[:, -1, :].zero_()
         last = torch.full_like(labels[..., :1], ignore_index)
         ids = torch.cat((targets, last), dim=-1)
         return hidden.reshape(-1, hidden.shape[-1]), ids.view(-1)

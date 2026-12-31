@@ -288,6 +288,67 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
     }
 }
 
+// Qwen3 normalizes each query and key head independently. Keep the generic
+// kernel's four-element forward and eight-element backward accumulation
+// order, but give each row just the lanes with data. All XOR partners stay
+// inside the row, including the last partial workgroup.
+__global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows, float eps) {
+    // Preserve the generic kernel's intermediate FP32 rounding before
+    // multiplying by the weight, even when the compiler hoists that load.
+#pragma clang fp contract(off) reassociate(off)
+    I col = (threadIdx.x & 31) * 4;
+    float weight[4];
+    Vec4<BF>::load(w + col, weight);
+    for (I row = first() / 32; row < rows; row += step() / 32) {
+        I off = row * 128 + col;
+        float v[4], ss = 0;
+        Vec4<BF>::load(x + off, v);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            ss += v[k] * v[k];
+#pragma unroll
+        for (int i = 16; i; i >>= 1)
+            ss += __shfl_xor(ss, i, 32);
+        float inv = rsqrtf(ss / 128.f + eps);
+        if (col == 0)
+            rstd[row] = inv;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            v[k] = (v[k] * inv) * weight[k] + 0.f;
+        Vec4<BF>::store(y + off, v);
+    }
+}
+
+template <int Lanes>
+__global__ void rmsHeadDx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
+                             I rows) {
+#pragma clang fp contract(off) reassociate(off)
+    constexpr int width = Lanes * 8;
+    I col = (threadIdx.x % Lanes) * 8;
+    float weight[8];
+    Vec128<BF>::load(w + col, weight);
+    for (I row = first() / Lanes; row < rows; row += step() / Lanes) {
+        I off = row * width + col;
+        float v[8], g[8], dot = 0, inv = rstd[row];
+        Vec128<BF>::load(x + off, v);
+        Vec128<BF>::load(dy + off, g);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v[k] *= inv;
+            g[k] *= weight[k];
+            dot = fmaf(g[k], v[k], dot);
+        }
+#pragma unroll
+        for (int i = Lanes / 2; i; i >>= 1)
+            dot += __shfl_xor(dot, i, Lanes);
+        float a = dot / float(width);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            g[k] = fmaf(-v[k], a, g[k]) * inv;
+        Vec128<BF>::store(dx + off, g);
+    }
+}
+
 template <class T>
 __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, float* rstd, I rows,
                      I n, float eps) {
@@ -363,14 +424,15 @@ __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, fl
 
 template <class T, bool HasBias>
 __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const float* mean,
-                                    const float* rstd, T* dx, float* dw, float* db, I rows, I n) {
+                                    const float* rstd, T* dx, float* dw, float* db, I rows, I n,
+                                    int splitWeight = 0) {
     __shared__ float scratch[8];
     constexpr I W = Vec128<T>::kWidth;
     constexpr int kMaxAcc = 16; // Covers cols <= 4096 with 16 floats/thread (64 B).
     constexpr int kMaxVecIters = kMaxAcc / W;
     bool allAligned = aligned16(x) && aligned16(dy) && aligned16(dx) && (!w || aligned16(w)) &&
                       (n % W == 0);
-    bool accumParams = dw != nullptr || (HasBias && db != nullptr);
+    bool accumParams = splitWeight || dw != nullptr || (HasBias && db != nullptr);
 
     if (accumParams && n <= kMaxAcc * I(block)) {
         float dwAcc[kMaxAcc] = {};
@@ -565,8 +627,8 @@ __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const f
 
 template <class T>
 __global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean, const float* rstd,
-                         T* dx, float* dw, float* db, I rows, I n) {
-    normGradImpl<T, false>(dy, x, w, mean, rstd, dx, dw, db, rows, n);
+                         T* dx, float* dw, float* db, I rows, I n, int splitWeight) {
+    normGradImpl<T, false>(dy, x, w, mean, rstd, dx, dw, db, rows, n, splitWeight);
 }
 
 template <class T>
@@ -1034,7 +1096,7 @@ template <class LowT>
 __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNext,
                                          const float* sumIn, const void* w, const float* rstd,
                                          float* dsumOut, LowT* daddendOut, float* dw, int wType,
-                                         I rows, I n) {
+                                         I rows, I n, int splitWeight) {
     __shared__ float scratch[8];
     constexpr I W = 8;
     constexpr int kMaxAcc = 24; // Covers cols <= 6144 with 24 floats/thread (96 B).
@@ -1044,7 +1106,9 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                       (!daddendOut || aligned16(daddendOut)) && (!w || aligned16(w)) &&
                       (n % W == 0);
 
-    if (dw && n <= kMaxAcc * I(block)) {
+    // Keep the original trainable row arithmetic when dWeight is split.
+    // Using the frozen path can change dX rounding before the BF16 store.
+    if ((dw || splitWeight) && n <= kMaxAcc * I(block)) {
         float dwAcc[kMaxAcc] = {};
         if (allAligned) {
             I vecCount = n / W;
@@ -1101,6 +1165,8 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                     }
                 }
             }
+            if (!dw)
+                return;
 #pragma unroll
             for (int iter = 0; iter < kMaxVecIters; ++iter) {
                 I vj = I(iter) * block + threadIdx.x;
@@ -1141,6 +1207,8 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
                 }
             }
         }
+        if (!dw)
+            return;
         for (int iter = 0; iter < kMaxAcc; ++iter) {
             I j = I(iter) * block + threadIdx.x;
             if (j < n)
@@ -1222,6 +1290,38 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
             if (dar)
                 dar[j] = LowT(out);
         }
+    }
+}
+
+// Reduce eight adjacent feature columns per workgroup. The ordinary
+// backward kernel accumulates dWeight with one global atomic per block
+// per column. For many token rows the blocks contend on the same small
+// vector. Here each column has one writer and needs no initial fill.
+template <class G, class X>
+__global__ void rmsWeight(const G* dy, const X* x, const float* rstd,
+                          float* dw, I rows, I cols) {
+    __shared__ float partial[block];
+    unsigned t = threadIdx.x;
+    for (I base = I(blockIdx.x) * 8; base < cols; base += I(gridDim.x) * 8) {
+        I j = base + (t & 7);
+        float acc = 0.f;
+        for (I r = t / 8; r < rows; r += block / 8) {
+            I i = r * cols + j;
+            acc += float(dy[i]) * (float(x[i]) * rstd[r]);
+        }
+        partial[t] = acc;
+        __syncthreads();
+        if (t < 32) {
+            float sum = partial[t];
+#pragma unroll
+            for (unsigned i = 32; i < block; i += 32)
+                sum += partial[t + i];
+            sum += __shfl_xor(sum, 16, 32);
+            sum += __shfl_xor(sum, 8, 32);
+            if (t < 8)
+                dw[j] = sum;
+        }
+        __syncthreads();
     }
 }
 
@@ -2156,6 +2256,17 @@ template <class T> static const void* floatKernel(Kernel k) {
 }
 
 const void* kernel(Kernel k, int d) {
+    if (k == ResidualRmsWeight)
+        return (const void*)rmsWeight<BF, float>;
+    if (k == RmsWeight)
+        return d == HIP_R_32F ? (const void*)rmsWeight<float, float>
+                              : (const void*)rmsWeight<BF, BF>;
+    if (k == RmsHead128)
+        return (const void*)rmsHead128;
+    if (k == RmsHead128Dx)
+        return (const void*)rmsHeadDx<16>;
+    if (k == RmsHead64Dx)
+        return (const void*)rmsHeadDx<8>;
     if (k == Convert)
         return (const void*)convert;
     if (k == ResidualRmsNormMixed)

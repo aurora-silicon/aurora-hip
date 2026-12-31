@@ -444,6 +444,7 @@ class QloraLinear(nn.Module):
             _get_torch_aurora_op("qlora_linear") if x.device.type == "aurora" else None
         )
 
+        accumulate = False
         if qlora_linear_fn is not None:
             if _is_aurora_autocast_enabled():
                 compute_dt = _get_aurora_autocast_dtype(self.compute_dtype)
@@ -453,11 +454,21 @@ class QloraLinear(nn.Module):
                 compute_dt = x.dtype
 
             x_c = x if x.dtype == compute_dt else x.to(compute_dt)
-            # `QloraLinearFn` in `torch_aurora/csrc/ops.cpp` natively handles
-            # 2D, 3D [B, S, K], and arbitrary ND [..., K] inputs without extra
-            # reshapes by computing `tokens = xc.numel() / in_features`.
+            # Updating a view of the output makes autograd copy the gradient
+            # through CopySlices. Request a matrix directly from the native
+            # projection and restore the batch dimensions after the update.
+            accumulate = (
+                compute_dt == torch.bfloat16
+                and x_c.ndim >= 2
+                and self.r > 0
+                and self.lora_A is not None
+                and self.lora_B is not None
+                and self.scaling != 0.0
+                and math.isfinite(self.scaling)
+                and os.environ.get("AURORA_HIP_QLORA_WIDE") == "1"
+            )
             base = qlora_linear_fn(
-                x_c,
+                x_c.flatten(0, -2) if accumulate else x_c,
                 self.weight_packed,
                 self.weight_scales,
                 self.bias,
@@ -495,18 +506,9 @@ class QloraLinear(nn.Module):
         # The native base returns fresh storage and saves only the packed
         # weights. Accumulate directly into that storage instead of writing
         # and scaling a second [tokens, out_features] activation.
-        if (
-            qlora_linear_fn is not None
-            and out_dt == torch.bfloat16
-            and mid.ndim >= 2
-            and self.scaling != 0.0
-            and math.isfinite(self.scaling)
-            and os.environ.get("AURORA_HIP_QLORA_WIDE") == "1"
-        ):
-            base.view(-1, self.out_features).addmm_(
-                mid.reshape(-1, self.r), b_w.t(), alpha=self.scaling
-            )
-            return base
+        if accumulate:
+            base.addmm_(mid.reshape(-1, self.r), b_w.t(), alpha=self.scaling)
+            return base.view(*x.shape[:-1], self.out_features)
         lora_out = F.linear(mid, b_w)
         if self.scaling != 1.0:
             lora_out = lora_out * self.scaling

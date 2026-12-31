@@ -266,3 +266,40 @@ def test_shift_preserves_device_tiles(batch, ignored):
 
     torch.testing.assert_close(calc(True), calc(False), equal_nan=True)
     assert au.cpu_fallback_count() == before
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("ignored", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_trainable_device_shift(batch, ignored, dtype):
+    from torch_aurora.hf_patch import _causal_loss_rows
+
+    torch.manual_seed(77)
+    # A missing final token cannot contribute even through 0 * NaN in dWeight.
+    source = torch.randn(batch, 256, 256, dtype=dtype)
+    source[:, -1] = float("nan")
+    x = source.to("aurora").requires_grad_()
+    w = (torch.randn(128, 256, dtype=dtype) / 32).to("aurora").requires_grad_()
+    labels = torch.randint(0, 128, (batch, 256))
+    labels[:, :256 if ignored else 21] = -17
+    ids = labels.to("aurora")
+    before = au.cpu_fallback_count()
+    h, targets = _causal_loss_rows(x, ids, -17, frozen=False)
+    assert h.shape == (256 * batch, 256)
+    assert h.view_as(x)[:, -1].cpu().count_nonzero() == 0
+    torch.testing.assert_close(x.cpu(), source, equal_nan=True)
+    torch.testing.assert_close(targets.cpu().view_as(labels), F.pad(labels[:, 1:], (0, 1), value=-17))
+
+    def calc(hidden, y):
+        loss = au.chunked_cross_entropy(hidden, w, y, -17, 0.0, 256)
+        dx, dw = torch.autograd.grad(loss, (x, w))
+        assert dx[:, -1].cpu().count_nonzero() == 0
+        assert torch.isfinite(dw.cpu()).all()
+        return loss.detach().cpu(), dx.cpu().float(), dw.cpu().float()
+
+    got = calc(h, targets)
+    ref = calc(x[:, :-1].reshape(-1, 256), ids[:, 1:].reshape(-1))
+    torch.testing.assert_close(got[0], ref[0], atol=2e-5, rtol=1e-5, equal_nan=True)
+    for a, b in zip(got[1:], ref[1:], strict=True):
+        assert (a - b).norm() <= (2e-5 if dtype == torch.float32 else 0.015) * b.norm()
+    assert au.cpu_fallback_count() == before

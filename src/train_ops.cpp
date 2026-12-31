@@ -35,6 +35,22 @@ int width(int d) {
     }
 }
 
+// Column reduction avoids contention on the same small dWeight vector.
+// On the eight-unit Air the extra read costs more than the atomics for
+// wide layers. Packed attention heads still win there. Cache for Aurora's
+// single device. Borealis can advertise Mesa's Vulkan vendor ID.
+bool preferColumnRmsWeight(bool head = false) {
+    static const int units = [] {
+        hipDeviceProp_t props{};
+        constexpr char apple[] = "Apple ";
+        if (hipGetDeviceProperties(&props, 0) != hipSuccess || !props.hasShuffle ||
+            props.warpSize != 32 || std::strncmp(props.name, apple, sizeof(apple) - 1))
+            return 0;
+        return props.multiProcessorCount;
+    }();
+    return units > 8 || (head && units > 0);
+}
+
 bool flag(int v) { return v == 0 || v == 1; }
 bool fits(I n, I factor = 1, I bytes = 8) {
     return n >= 0 && factor > 0 && bytes > 0 && n <= INT64_MAX / bytes / factor;
@@ -92,6 +108,17 @@ E launchHinted(const HintSet& hints, Kernel k, int d, I count, S stream, A... ar
     return launch(k, d, count, stream, args...);
 }
 
+// Read the original inputs before the row launch can update them in place.
+E reduceRmsWeight(Kernel k, D d, const void* dy, const void* x, const float* inv, float* dw,
+                  I rows, I n, S s) {
+    HintSet hints;
+    hints.read(dy, bytesOf(rows * n, width(d)));
+    hints.read(x, bytesOf(rows * n, k == ResidualRmsWeight ? sizeof(float) : width(d)));
+    hints.read(inv, bytesOf(rows, sizeof(float)));
+    hints.write(dw, bytesOf(n, sizeof(float)));
+    return launchHinted(hints, k, d, n / 8, s, dy, x, inv, dw, rows, n);
+}
+
 bool layoutFor(Layout& l, int rank, const I* sizes, const I* a, const I* b, I n, int bytes,
                bool dest = false) {
     if (rank < 0 || rank > 8 || (rank && (!sizes || !a || (dest && !b))))
@@ -132,12 +159,25 @@ E normForward(const void* x, const void* w, const void* b, void* y, float* mean,
     hints.write(y, bytesOf(rows * n, wd));
     hints.write(mean, bytesOf(rows, sizeof(float)));
     hints.write(inv, bytesOf(rows, sizeof(float)));
+    if (n == 128 && d == HIP_R_16BF && w && !mean && !b &&
+        !((uintptr_t(x) | uintptr_t(w) | uintptr_t(y)) & 7))
+        return launchHinted(hints, RmsHead128, d, groups(rows * 32), s, x, w, y, inv, rows, eps);
     return launchHinted(hints, Norm, d, rows, s, x, w, b, y, mean, inv, rows, n, eps);
 }
 E normBackward(const void* dy, const void* x, const void* w, const float* mean, const float* inv,
                void* dx, float* dw, float* db, D d, I rows, I n, S s) {
     if (!fp(d) || !fits(rows, n) || !fits(n) || (rows && (!dy || !x || !inv || !dx)))
         return invalid;
+    bool head = (n == 64 || n == 128) && d == HIP_R_16BF && w && !mean && !db &&
+                !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(w) | uintptr_t(dx)) & 15);
+    int splitWeight = 0;
+    if (dw && !mean && !db && (d == HIP_R_32F || d == HIP_R_16BF) && rows >= 256 &&
+        (head || n >= 256) && n % 8 == 0 && preferColumnRmsWeight(head)) {
+        if (auto e = reduceRmsWeight(RmsWeight, d, dy, x, inv, dw, rows, n, s))
+            return e;
+        dw = nullptr;
+        splitWeight = 1;
+    }
     for (float* p : {dw, db})
         if (p) {
             if (auto e = auroraFill(p, HIP_R_32F, n, 0, s))
@@ -158,8 +198,15 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
     hints.write(dx, bytesOf(rows * n, wd));
     hints.write(dw, bytesOf(n, sizeof(float)));
     hints.write(db, bytesOf(n, sizeof(float)));
-    return launchHinted(hints, db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx,
-                        dw, db, rows, n);
+    if (head && !dw && (n == 128 || splitWeight)) {
+        Kernel k = n == 128 ? RmsHead128Dx : RmsHead64Dx;
+        return launchHinted(hints, k, d, groups(rows * (n / 8)), s, dy, x, w, inv, dx, rows);
+    }
+    if (db)
+        return launchHinted(hints, NormGradBias, d, grid, s, dy, x, w, mean, inv, dx, dw, db,
+                            rows, n);
+    return launchHinted(hints, NormGrad, d, grid, s, dy, x, w, mean, inv, dx, dw, db, rows, n,
+                        splitWeight);
 }
 
 E act(int kind, const void* x, const void* up, const void* dy, void* out, void* dup, D d, I n,
@@ -389,6 +436,18 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
         return auroraResidualRmsNormBackward(dNorm, dSumNext, sumIn, weight, rstd, dSumOut,
                                              dWeight, residualDtype, r, n, s);
     }
+    int splitWeight = 0;
+    // Read both inputs before the row kernel can overwrite them through
+    // an aliased output. In particular, dAddendOut may be dNorm.
+    if (dWeight && residualDtype == HIP_R_32F && dNormDtype == HIP_R_16BF &&
+        (!dAddendOut || addendDtype == dNormDtype) && r >= 256 && n >= 256 && n % 8 == 0 &&
+        preferColumnRmsWeight()) {
+        if (auto e = reduceRmsWeight(ResidualRmsWeight, dNormDtype, dNorm, sumIn, rstd, dWeight,
+                                     r, n, s))
+            return e;
+        dWeight = nullptr;
+        splitWeight = 1;
+    }
     if (dWeight) {
         if (auto e = auroraFill(dWeight, HIP_R_32F, n, 0, s))
             return e;
@@ -410,7 +469,7 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
         (!dAddendOut || addendDtype == dNormDtype)) {
         return launchHinted(hints, ResidualRmsNormGradF32Low, dNormDtype, grid, s, dNorm, dSumNext,
                             sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(weightDtype), r,
-                            n);
+                            n, splitWeight);
     }
     return launchHinted(hints, ResidualRmsNormGradMixed, HIP_R_32F, grid, s, dNorm, dSumNext,
                         sumIn, weight, rstd, dSumOut, dAddendOut, dWeight, int(residualDtype),
@@ -545,8 +604,14 @@ E auroraMultiTensorNormSq(const AuroraMultiTensorItem* items, int count, D d, fl
             return invalid;
         I chunks = (it.n + baseChunk - 1) / baseChunk;
         I cElems = baseChunk;
-        if (chunks > 128) {
-            cElems = ((it.n + 127) / 128 + w - 1) / w * w;
+        // FP32 adapter gradients through rank 16 x 16384 fit in two
+        // groups. With zero-initialized foreach outputs, adding two
+        // nonnegative partials gives the same result in either order.
+        // More atomics can move the clip scale by an ulp and change
+        // later BF16 updates. Keep large dense reductions parallel.
+        const I limit = d == HIP_R_32F && it.n <= 256 * 1024 ? 2 : 128;
+        if (chunks > limit) {
+            cElems = ((it.n + limit - 1) / limit + w - 1) / w * w;
             chunks = (it.n + cElems - 1) / cElems;
         }
         int idx = batch.count++;

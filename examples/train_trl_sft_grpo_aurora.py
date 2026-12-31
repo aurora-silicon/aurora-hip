@@ -26,8 +26,9 @@ Demonstrates end-to-end post-training workloads using upstream HuggingFace
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
+import inspect
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -629,19 +630,21 @@ def run_sft_step(
     optimizer.zero_grad(set_to_none=True)
     grad_accum = len(batches)
     total_loss = 0.0
-    for input_ids, labels in batches:
+    for index, (input_ids, labels) in enumerate(batches, start=1):
         with runtime.autocast_context(dtype_name):
             out = model(input_ids=input_ids, labels=labels, use_cache=False)
             loss = out.loss
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
+        if index == grad_accum:
+            # Queue clipping and the update before waiting for the last loss.
+            if max_grad_norm > 0.0:
+                trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+                if trainable:
+                    torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+            optimizer.step()
         total_loss += float(loss.detach().cpu().item()) / grad_accum
 
-    if max_grad_norm > 0.0:
-        trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-        if trainable:
-            torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-    optimizer.step()
     return total_loss
 
 
@@ -932,6 +935,18 @@ def run_sft_benchmark(
 # Task 2: GRPO (DeepSeek-R1 / trl.GRPOTrainer RLVR loop)
 # ---------------------------------------------------------------------------
 
+def _logits_kwargs(model: nn.Module, count: int) -> dict[str, int]:
+    # PEFT passes model kwargs through to the underlying causal LM.
+    # A generic **kwargs alone does not establish support on older models.
+    get_base = getattr(model, "get_base_model", None)
+    base = get_base() if callable(get_base) else model
+    try:
+        params = inspect.signature(base.forward).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"logits_to_keep": count} if "logits_to_keep" in params else {}
+
+
 def compute_per_token_logps(
     model: nn.Module,
     full_ids: torch.Tensor,
@@ -945,12 +960,13 @@ def compute_per_token_logps(
     prediction logits so no ``log_softmax`` buffer or ``torch.gather`` op is
     needed, guaranteeing 0 CPU fallbacks on ``device="aurora"``.
     """
-    with runtime.autocast_context(dtype_name):
-        out = model(input_ids=full_ids, labels=None, use_cache=False)
-        logits = out.logits
     comp_len = full_ids.shape[1] - prompt_len
-    # Position `prompt_len - 1 + t` predicts completion token `t`.
-    pred_logits = logits[:, prompt_len - 1 : prompt_len - 1 + comp_len, :].contiguous()
+    # The last prompt position predicts the first completion token. The
+    # last completion position predicts an unused token, so drop that row.
+    keep = _logits_kwargs(model, comp_len + 1)
+    with runtime.autocast_context(dtype_name):
+        out = model(input_ids=full_ids, labels=None, use_cache=False, **keep)
+    pred_logits = out.logits[:, -(comp_len + 1) : -1, :].contiguous()
     targets = full_ids[:, prompt_len:].contiguous()
     vocab = pred_logits.shape[-1]
     nll = F.cross_entropy(
@@ -959,6 +975,30 @@ def compute_per_token_logps(
         reduction="none",
     )
     return (-nll).view(full_ids.shape[0], comp_len).to(torch.float32)
+
+
+def _rollout_cache(output: Any) -> tuple[str, Any]:
+    state = getattr(output, "cache", None)
+    if state is not None:
+        return "cache", state
+    state = getattr(output, "past_key_values", None)
+    if state is None:
+        raise RuntimeError("--rollout-cache requires a model that returns a KV cache")
+    return "past_key_values", state
+
+
+@contextmanager
+def _checkpointed_rollout(model: nn.Module):
+    # Older Transformers suppress KV caching in checkpointed training
+    # even under no_grad. Preserve mixed train/eval states on every exit.
+    training = [module for module in model.modules() if module.training]
+    try:
+        for module in training:
+            module.training = False
+        yield
+    finally:
+        for module in training:
+            module.training = True
 
 
 @torch.no_grad()
@@ -970,6 +1010,9 @@ def generate_grpo_completions(
     temperature: float,
     runtime: DeviceRuntime,
     dtype_name: str,
+    *,
+    rollout_cache: bool = False,
+    checkpointed: bool | None = None,
 ) -> torch.Tensor:
     """Autoregressively generate ``G`` completions per prompt on GPU.
 
@@ -979,17 +1022,45 @@ def generate_grpo_completions(
     """
     # Expand [B_p, L_p] -> [B_p * G, L_p]
     cur = prompt_ids.unsqueeze(1).expand(-1, group_size, -1).reshape(-1, prompt_ids.shape[1]).contiguous()
-    for _ in range(completion_len):
-        with runtime.autocast_context(dtype_name):
-            out = model(input_ids=cur, labels=None, use_cache=False)
+    keep = _logits_kwargs(model, 1)
+    cache = {}
+    # The policy is fixed during generation. Keep autocast's weight casts
+    # for the rollout, then release them before scoring and updates.
+    if checkpointed is None and rollout_cache:
+        checkpointed = getattr(model, "is_gradient_checkpointing", False)
+    mode = _checkpointed_rollout(model) if rollout_cache and checkpointed else nullcontext()
+    with mode, runtime.autocast_context(dtype_name):
+        for step in range(completion_len):
+            shared_prompt = rollout_cache and step == 0 and group_size > 1
+            inputs = cur[:, -1:].contiguous() if cache else cur
+            out = model(
+                input_ids=prompt_ids if shared_prompt else inputs,
+                labels=None, use_cache=rollout_cache, **keep, **cache,
+            )
+            if rollout_cache and step + 1 < completion_len:
+                # Transformers renamed past_key_values to cache. Pass the
+                # returned object back under the matching keyword.
+                key, state = _rollout_cache(out)
+                if shared_prompt:
+                    repeat = getattr(state, "batch_repeat_interleave", None)
+                    if callable(repeat):
+                        repeat(group_size)
+                    else:
+                        # Legacy cache layouts are model-specific.
+                        shared_prompt = False
+                        out = model(input_ids=cur, labels=None, use_cache=True, **keep)
+                        key, state = _rollout_cache(out)
+                cache = {key: state}
             next_logits = out.logits[:, -1, :].to(torch.float32)
-        if temperature > 0.0:
-            u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
-            gumbel = -torch.log(-torch.log(u))
-            next_tok = (next_logits / temperature + gumbel).argmax(dim=-1, keepdim=True)
-        else:
-            next_tok = next_logits.argmax(dim=-1, keepdim=True)
-        cur = torch.cat([cur, next_tok], dim=1)
+            if shared_prompt:
+                next_logits = next_logits.repeat_interleave(group_size, dim=0)
+            if temperature > 0.0:
+                u = torch.empty_like(next_logits).uniform_(1e-6, 1.0 - 1e-6)
+                gumbel = -torch.log(-torch.log(u))
+                next_tok = (next_logits / temperature + gumbel).argmax(dim=-1, keepdim=True)
+            else:
+                next_tok = next_logits.argmax(dim=-1, keepdim=True)
+            cur = torch.cat([cur, next_tok], dim=1)
     return cur
 
 
@@ -1071,6 +1142,30 @@ def grpo_surrogate_loss(
     return loss, kl.mean().detach()
 
 
+def _prepare_grpo_policy(
+    model: nn.Module, runtime: DeviceRuntime, args: argparse.Namespace
+) -> tuple[nn.Module | None, dict[str, Any] | None]:
+    if args.rollout_cache:
+        # Reusing first-epoch scores requires a deterministic policy. Also
+        # cover loaded checkpoints and programmatic callers without CLI flags.
+        config = getattr(model, "config", None)
+        if getattr(config, "attention_dropout", 0) or any(
+            isinstance(module, nn.Dropout) and module.p > 0 for module in model.modules()
+        ):
+            raise ValueError("--rollout-cache requires model and adapter dropout to be disabled")
+    # The HF patch installs bound methods and module references. Copy the
+    # unpatched policy first so the frozen reference owns its own hooks.
+    ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
+    patch_summary = None
+    if args.patch_hf and runtime.device_name == "aurora":
+        import torch_aurora  # type: ignore[import-not-found]
+
+        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
+        if ref_model is not None:
+            torch_aurora.patch_hf(ref_model, ce_chunk_size=args.ce_chunk_size)
+    return ref_model, patch_summary
+
+
 def run_grpo_parity(
     cpu_model: nn.Module,
     target_model: nn.Module,
@@ -1081,14 +1176,8 @@ def run_grpo_parity(
     cpu_rt = DeviceRuntime("cpu")
     tols = parity_tolerances(args.dtype)
 
-    patch_summary = None
-    if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
-
-        patch_summary = torch_aurora.patch_hf(target_model, ce_chunk_size=args.ce_chunk_size)
-
     cpu_ref = None if args.mode == "lora" else copy.deepcopy(cpu_model).eval()
-    tgt_ref = None if args.mode == "lora" else copy.deepcopy(target_model).eval()
+    tgt_ref, patch_summary = _prepare_grpo_policy(target_model, runtime, args)
 
     cpu_params = [(n, p) for n, p in cpu_model.named_parameters() if p.requires_grad]
     tgt_params = [(n, p) for n, p in target_model.named_parameters() if p.requires_grad]
@@ -1147,6 +1236,8 @@ def run_grpo_parity(
             args.temperature,
             runtime,
             args.dtype,
+            rollout_cache=args.rollout_cache,
+            checkpointed=args.grad_checkpoint,
         )
         runtime.synchronize()
 
@@ -1161,9 +1252,12 @@ def run_grpo_parity(
             old_logps_cpu = compute_per_token_logps(
                 cpu_model, full_cpu, args.prompt_len, cpu_rt, args.dtype
             )
-            old_logps_tgt = compute_per_token_logps(
-                target_model, full_tgt, args.prompt_len, runtime, args.dtype
-            )
+            # Keep an independent old-policy pass on the CPU oracle.
+            old_logps_tgt = None
+            if not args.rollout_cache:
+                old_logps_tgt = compute_per_token_logps(
+                    target_model, full_tgt, args.prompt_len, runtime, args.dtype
+                )
         ref_logps_cpu = compute_reference_logps(
             cpu_model, cpu_ref, full_cpu, args.prompt_len, cpu_rt, args.dtype
         )
@@ -1186,6 +1280,8 @@ def run_grpo_parity(
             logps_t = compute_per_token_logps(
                 target_model, full_tgt, args.prompt_len, runtime, args.dtype
             )
+            if old_logps_tgt is None:
+                old_logps_tgt = logps_t.detach()
             loss_t, kl_t = grpo_surrogate_loss(
                 logps_t, old_logps_tgt, ref_logps_tgt, adv_tgt, args.clip_eps, args.kl_beta
             )
@@ -1285,13 +1381,7 @@ def run_grpo_train(
     args: argparse.Namespace,
     meta: dict[str, Any],
 ) -> dict[str, Any]:
-    patch_summary = None
-    if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
-
-        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
-
-    ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
+    ref_model, patch_summary = _prepare_grpo_policy(model, runtime, args)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(trainable, args.optimizer, args.lr, args.weight_decay, runtime.device_name)
 
@@ -1330,22 +1420,31 @@ def run_grpo_train(
             args.temperature,
             runtime,
             args.dtype,
+            rollout_cache=args.rollout_cache,
+            checkpointed=args.grad_checkpoint,
         )
         comp_ids = full_ids[:, args.prompt_len :]
         rewards = verifiable_grpo_reward(prompts, comp_ids, args.group_size, meta["vocab_size"])
         advantages = compute_grpo_advantages(rewards)
 
-        with torch.no_grad():
-            old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+        old_logps = None
+        if not args.rollout_cache:
+            with torch.no_grad():
+                old_logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
         ref_logps = compute_reference_logps(
             model, ref_model, full_ids, args.prompt_len, runtime, args.dtype
         )
 
         last_loss = 0.0
         last_kl = 0.0
-        for _ in range(args.grpo_epochs):
+        for epoch in range(args.grpo_epochs):
             optimizer.zero_grad(set_to_none=True)
             logps = compute_per_token_logps(model, full_ids, args.prompt_len, runtime, args.dtype)
+            # Cached rollouts require dropout off. Before the first update
+            # these are also the old policy's scores. Freeze them once so
+            # later epochs still compare against the original policy.
+            if old_logps is None:
+                old_logps = logps.detach()
             loss, kl = grpo_surrogate_loss(
                 logps, old_logps, ref_logps, advantages, args.clip_eps, args.kl_beta
             )
@@ -1355,8 +1454,10 @@ def run_grpo_train(
                     [p for p in trainable if p.grad is not None], args.max_grad_norm
                 )
             optimizer.step()
-            last_loss = float(loss.detach().cpu().item())
-            last_kl = float(kl.cpu().item())
+            # Only the final epoch contributes metrics to this rollout.
+            if epoch + 1 == args.grpo_epochs:
+                last_loss = float(loss.detach().cpu().item())
+                last_kl = float(kl.cpu().item())
 
         runtime.synchronize()
         elapsed = time.perf_counter() - t0
@@ -1447,6 +1548,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Verify safetensors LoRA adapter save/reload in SFT mode (default: enabled).",
     )
     # GRPO options
+    parser.add_argument(
+        "--rollout-cache", action="store_true",
+        help="Reuse the KV cache within each GRPO rollout. Use with dropout disabled.",
+    )
     parser.add_argument("--group-size", type=int, default=4, help="GRPO completions per prompt (G).")
     parser.add_argument("--prompt-len", type=int, default=32, help="GRPO prompt length.")
     parser.add_argument("--completion-len", type=int, default=16, help="GRPO completion length.")
@@ -1462,6 +1567,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.task == "grpo" and args.rollout_cache and args.mode == "lora" and args.lora_dropout:
+        raise ValueError("--rollout-cache requires --lora-dropout 0")
     if args.batch_size is None:
         if args.task == "grpo":
             args.batch_size = 2

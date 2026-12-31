@@ -2,6 +2,7 @@
 // Double precision references operate on the actual (rounded) inputs.
 // Capture each operation or dependent chain before checking device results.
 #include <algorithm>
+#define AURORA_TRAIN_INTERNAL
 #include <aurora/train.h>
 #include <chrono>
 #include <cmath>
@@ -48,12 +49,29 @@ template <class T> struct Buffer {
     }
 };
 
-template <class F> void capture(F enqueue, int repeats = 1) {
+template <class F> void capture(F enqueue, int repeats = 1, const void* expectedKernel = nullptr) {
     hipGraph_t graph;
     hipGraphExec_t exec;
     OK(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
     enqueue();
     OK(hipStreamEndCapture(stream, &graph));
+    if (expectedKernel) {
+        size_t count = 0;
+        OK(hipGraphGetNodes(graph, nullptr, &count));
+        std::vector<hipGraphNode_t> nodes(count);
+        OK(hipGraphGetNodes(graph, nodes.data(), &count));
+        int found = 0;
+        for (auto node : nodes) {
+            hipGraphNodeType type;
+            OK(hipGraphNodeGetType(node, &type));
+            if (type == hipGraphNodeTypeKernel) {
+                hipKernelNodeParams params{};
+                OK(hipGraphKernelNodeGetParams(node, &params));
+                found += params.func == expectedKernel;
+            }
+        }
+        REQUIRE(found == 1);
+    }
     OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int i = 0; i < repeats; ++i)
         OK(hipGraphLaunch(exec, stream));
@@ -200,7 +218,8 @@ template <class T> void ceDevScale(I n, bool inplace, float smoothing, bool useD
 template <class ResT, class AddT, class WT, class NormT>
 void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, bool withDAddend,
                               bool withDWeight, bool aliasSumToRes, bool aliasDSumToNext,
-                              I alignOff = 0, bool aliasDAddendToDNorm = false) {
+                              I alignOff = 0, bool aliasDAddendToDNorm = false,
+                              const void* expectedKernel = nullptr) {
     constexpr float eps = 1e-5f;
     I total = rows * n;
     Buffer<ResT> res(total + alignOff), sumOut(total + alignOff), dSumNext(total + alignOff),
@@ -249,7 +268,26 @@ void residualRmsNormMixedCase(I rows, I n, bool withWeight, bool withDSumNext, b
                 dNormP, dSumNextP, sumP, wP, rstd.p, dSumOutP, dAddendP, dWeightP, dtype<ResT>,
                 dtype<AddT>, dtype<WT>, dtype<NormT>, rows, n, stream));
         },
-        (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2);
+        (aliasSumToRes || aliasDSumToNext || aliasDAddendToDNorm) ? 1 : 2, expectedKernel);
+
+    // For the full 125M shape, compare both input gradients exactly with
+    // the original trainable kernel. FP32 differences inside tolerance can
+    // cross a BF16 rounding boundary and compound through earlier layers.
+    if (expectedKernel) {
+        REQUIRE(!aliasDSumToNext && !aliasDAddendToDNorm && withDAddend);
+        Buffer<ResT> oldSum(total);
+        Buffer<AddT> oldAdd(total);
+        Buffer<float> oldWeight(n);
+        int wt = dtype<WT>, split = 0;
+        OK(auroraFill(oldWeight.p, HIP_R_32F, n, 0, stream));
+        void* args[] = {&dNormP, &dSumNextP, &sumP, &wP, &rstd.p, &oldSum.p,
+                        &oldAdd.p, &oldWeight.p, &wt, &rows, &n, &split};
+        auto fn = aurora::train::kernel(aurora::train::ResidualRmsNormGradF32Low, HIP_R_16BF);
+        OK(hipLaunchKernel(fn, dim3(256), dim3(aurora::train::block), args, 0, stream));
+        OK(hipStreamSynchronize(stream));
+        REQUIRE(!std::memcmp(oldSum.p, dSumOutP, total * sizeof(ResT)));
+        REQUIRE(!std::memcmp(oldAdd.p, dAddendP, total * sizeof(AddT)));
+    }
 
     std::vector<double> gw(n, 0.0);
     for (I r = 0; r < rows; ++r) {
@@ -299,6 +337,23 @@ void residualRmsNormMixedSuite() {
     residualRmsNormMixedCase<float, BF, float, BF>(8, 768, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(4, 4096, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, BF, float, BF>(300, 768, true, true, true, true, false, false);
+    // Numerical parity alone also passes if the optimized path never runs.
+    hipDeviceProp_t props{};
+    OK(hipGetDeviceProperties(&props, 0));
+    const void* expected = nullptr;
+    if (props.multiProcessorCount > 8 && props.warpSize == 32 && props.hasShuffle &&
+        !std::strncmp(props.name, "Apple ", 6))
+        expected = aurora::train::kernel(aurora::train::ResidualRmsWeight, HIP_R_16BF);
+    residualRmsNormMixedCase<float, BF, float, BF>(2048, 768, true, true, true, true, false, false,
+                                                   0, false, expected);
+    residualRmsNormMixedCase<float, BF, float, BF>(256, 768, true, true, true, false, false, false);
+    // Check the column reduction across partial tiles and ensure the
+    // in-place dNorm update cannot race the read of the original gradients.
+    residualRmsNormMixedCase<float, BF, float, BF>(257, 768, true, true, true, true, false, true,
+                                                   0, true);
+    residualRmsNormMixedCase<float, BF, float, BF>(256, 264, false, false, false, true, false, false, 1);
+    residualRmsNormMixedCase<float, BF, float, BF>(255, 768, true, true, true, true, false, false);
+    residualRmsNormMixedCase<float, BF, float, BF>(257, 769, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, F16, float, F16>(8, 768, true, true, true, true, false, false);
     residualRmsNormMixedCase<float, F16, float, F16>(4, 4096, true, true, true, true, false, false);
     // Optional flags & aliasing: dSumNext == nullptr, sumOut == residual, dSumOut == dSumNext,
@@ -389,7 +444,8 @@ void residualRmsNormMixedSuite() {
     }
 }
 
-template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0) {
+template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0,
+                                      bool frozen = false, const void* expectedKernel = nullptr) {
     constexpr float eps = 1e-5f;
     auto d = dtype<T>;
     Buffer<T> x(rows * n + alignOff), w(n + alignOff), b(n + alignOff), dy(rows * n + alignOff),
@@ -413,10 +469,11 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
                                            stream));
             } else {
                 OK(auroraRmsNormForward(xp, wp, yp, inv.p, d, rows, n, eps, stream));
-                OK(auroraRmsNormBackward(dyp, xp, wp, inv.p, dxp, dw.p, d, rows, n, stream));
+                OK(auroraRmsNormBackward(dyp, xp, wp, inv.p, dxp, frozen ? nullptr : dw.p, d,
+                                          rows, n, stream));
             }
         },
-        2);
+        2, expectedKernel);
     std::vector<double> gw(n), gb(n);
     for (I r = 0; r < rows; ++r) {
         double mu = 0, var = 0, dot = 0, avg = 0;
@@ -444,7 +501,33 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
             check("norm dx", i, dxp[i],
                   s * (g - (layer ? avg : 0) - (double(xp[i]) - mu) * s * dot));
         }
+        // For the BF16 head kernels, reconstruct the device's lanes of
+        // eight products with explicit FP32 rounding. Use its rstd so the
+        // comparison is independent of the hardware reciprocal square root.
+        if (((frozen && n == 128) || (expectedKernel && (n == 64 || n == 128))) &&
+            d == HIP_R_16BF && affine && !alignOff) {
+            float lanes[16] = {};
+            for (int j = 0; j < n; ++j) {
+                I i = r * n + j;
+                float z = float(xp[i]) * inv[r];
+                float v = float(dyp[i]) * float(wp[j]);
+                lanes[j / 8] = std::fma(v, z, lanes[j / 8]);
+            }
+            for (int half = int(n / 16); half; half >>= 1)
+                for (int j = 0; j < half; ++j)
+                    lanes[j] += lanes[j + half];
+            float a = lanes[0] / float(n);
+            for (int j = 0; j < n; ++j) {
+                I i = r * n + j;
+                float z = float(xp[i]) * inv[r];
+                float v = float(dyp[i]) * float(wp[j]);
+                float expected = float(BF(std::fma(-z, a, v) * inv[r]));
+                check("head rms dx", i, float(dxp[i]), expected, 0, 0);
+            }
+        }
     }
+    if (frozen)
+        return;
     double dwAbs = rows > 64 ? 4e-4 : 6e-6;
     for (I j = 0; j < n; ++j) {
         check("norm dw", j, dw[j], gw[j], dwAbs, 4e-5);
@@ -1121,7 +1204,8 @@ int main(int argc, char** argv) {
     std::setbuf(stdout, nullptr);
     hipDeviceProp_t prop{};
     OK(hipGetDeviceProperties(&prop, 0));
-    std::printf("device %s, wave %d\n", prop.name, prop.warpSize);
+    std::printf("device %s, wave %d, compute units %d\n", prop.name, prop.warpSize,
+                prop.multiProcessorCount);
     OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     bool benchOnly = false;
     for (int i = 1; i < argc; ++i)
@@ -1131,6 +1215,28 @@ int main(int argc, char** argv) {
         suite<float>();
         suite<F16>();
         suite<BF>();
+        // Qwen3 query/key heads. Exercise partial groups in both directions
+        // and the unaligned, trainable and unweighted fallback paths.
+        for (I rows : {1, 7, 9, 16, 33, 257})
+            normsWithShape<BF>(rows, 128, false, true, 0, true);
+        normsWithShape<BF>(17, 128, false, true, 1, true);
+        normsWithShape<BF>(17, 128, false, true, 0);
+        normsWithShape<BF>(17, 128, false, false, 0, true);
+        // Trainable Qwen3 heads use the same explicit FMA order as the
+        // frozen path on Apple GPUs, with a separate column reduction.
+        const bool columns = prop.warpSize == 32 && prop.hasShuffle &&
+                             !std::strncmp(prop.name, "Apple ", 6);
+        auto expected = [&](hipDataType d, bool head = false) {
+            if (!columns || (!head && prop.multiProcessorCount <= 8))
+                return static_cast<const void*>(nullptr);
+            return aurora::train::kernel(aurora::train::RmsWeight, d);
+        };
+        normsWithShape<BF>(8192, 64, false, true, 0, false, expected(HIP_R_16BF, true));
+        normsWithShape<BF>(1025, 128, false, true, 0, false, expected(HIP_R_16BF, true));
+        normsWithShape<BF>(257, 64, false, true, 1);
+        normsWithShape<BF>(255, 128, false, true);
+        normsWithShape<float>(2048, 768, false, true, 0, false, expected(HIP_R_32F));
+        normsWithShape<BF>(257, 264, false, true, 1, false, expected(HIP_R_16BF));
         residualRmsNormMixedSuite();
         casting();
         std::printf("%zu numerical checks passed\n", checks);
