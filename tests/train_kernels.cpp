@@ -444,7 +444,7 @@ void residualRmsNormMixedSuite() {
 }
 
 template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I alignOff = 0,
-                                      bool frozen = false) {
+                                      bool frozen = false, const void* expectedKernel = nullptr) {
     constexpr float eps = 1e-5f;
     auto d = dtype<T>;
     Buffer<T> x(rows * n + alignOff), w(n + alignOff), b(n + alignOff), dy(rows * n + alignOff),
@@ -472,7 +472,7 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
                                           rows, n, stream));
             }
         },
-        2);
+        2, expectedKernel);
     std::vector<double> gw(n), gb(n);
     for (I r = 0; r < rows; ++r) {
         double mu = 0, var = 0, dot = 0, avg = 0;
@@ -500,22 +500,23 @@ template <class T> void normsWithShape(I rows, I n, bool layer, bool affine, I a
             check("norm dx", i, dxp[i],
                   s * (g - (layer ? avg : 0) - (double(xp[i]) - mu) * s * dot));
         }
-        // For the frozen BF16 head, reconstruct the device's 16 lanes of
+        // For the BF16 head kernels, reconstruct the device's lanes of
         // eight products with explicit FP32 rounding. Use its rstd so the
         // comparison is independent of the hardware reciprocal square root.
-        if (frozen && n == 128 && d == HIP_R_16BF && affine && !alignOff) {
+        if (((frozen && n == 128) || (expectedKernel && (n == 64 || n == 128))) &&
+            d == HIP_R_16BF && affine && !alignOff) {
             float lanes[16] = {};
-            for (int j = 0; j < 128; ++j) {
+            for (int j = 0; j < n; ++j) {
                 I i = r * n + j;
                 float z = float(xp[i]) * inv[r];
                 float v = float(dyp[i]) * float(wp[j]);
                 lanes[j / 8] = std::fma(v, z, lanes[j / 8]);
             }
-            for (int half = 8; half; half >>= 1)
+            for (int half = int(n / 16); half; half >>= 1)
                 for (int j = 0; j < half; ++j)
                     lanes[j] += lanes[j + half];
-            float a = lanes[0] / 128.f;
-            for (int j = 0; j < 128; ++j) {
+            float a = lanes[0] / float(n);
+            for (int j = 0; j < n; ++j) {
                 I i = r * n + j;
                 float z = float(xp[i]) * inv[r];
                 float v = float(dyp[i]) * float(wp[j]);
@@ -1219,6 +1220,19 @@ int main(int argc, char** argv) {
         normsWithShape<BF>(17, 128, false, true, 1, true);
         normsWithShape<BF>(17, 128, false, true, 0);
         normsWithShape<BF>(17, 128, false, false, 0, true);
+        // Trainable Qwen3 heads use the same explicit FMA order as the
+        // frozen path on Apple GPUs, with a separate column reduction.
+        const bool columns = prop.warpSize == 32 && prop.hasShuffle &&
+                             !std::strncmp(prop.name, "Apple ", 6);
+        auto expected = [columns](hipDataType d) {
+            return columns ? aurora::train::kernel(aurora::train::RmsWeight, d) : nullptr;
+        };
+        normsWithShape<BF>(8192, 64, false, true, 0, false, expected(HIP_R_16BF));
+        normsWithShape<BF>(1025, 128, false, true, 0, false, expected(HIP_R_16BF));
+        normsWithShape<BF>(257, 64, false, true, 1);
+        normsWithShape<BF>(255, 128, false, true);
+        normsWithShape<float>(2048, 768, false, true, 0, false, expected(HIP_R_32F));
+        normsWithShape<BF>(257, 264, false, true, 1, false, expected(HIP_R_16BF));
         residualRmsNormMixedSuite();
         casting();
         std::printf("%zu numerical checks passed\n", checks);

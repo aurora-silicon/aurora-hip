@@ -306,7 +306,9 @@ enum Kernel {
     Softmax,
     RmsHead128,
     RmsHead128Dx,
-    ResidualRmsWeight
+    ResidualRmsWeight,
+    RmsWeight,
+    RmsHead64Dx
 };
 enum ActivationKind { SwiGLU, SiLU, ReLU, Gelu, GeluTanh };
 const void* kernel(Kernel k, int dtype);

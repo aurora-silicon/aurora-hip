@@ -105,6 +105,17 @@ E launchHinted(const HintSet& hints, Kernel k, int d, I count, S stream, A... ar
     return launch(k, d, count, stream, args...);
 }
 
+// Read the original inputs before the row launch can update them in place.
+E reduceRmsWeight(Kernel k, D d, const void* dy, const void* x, const float* inv, float* dw,
+                  I rows, I n, S s) {
+    HintSet hints;
+    hints.read(dy, bytesOf(rows * n, width(d)));
+    hints.read(x, bytesOf(rows * n, k == ResidualRmsWeight ? sizeof(float) : width(d)));
+    hints.read(inv, bytesOf(rows, sizeof(float)));
+    hints.write(dw, bytesOf(n, sizeof(float)));
+    return launchHinted(hints, k, d, n / 8, s, dy, x, inv, dw, rows, n);
+}
+
 bool layoutFor(Layout& l, int rank, const I* sizes, const I* a, const I* b, I n, int bytes,
                bool dest = false) {
     if (rank < 0 || rank > 8 || (rank && (!sizes || !a || (dest && !b))))
@@ -154,6 +165,16 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
                void* dx, float* dw, float* db, D d, I rows, I n, S s) {
     if (!fp(d) || !fits(rows, n) || !fits(n) || (rows && (!dy || !x || !inv || !dx)))
         return invalid;
+    bool head = (n == 64 || n == 128) && d == HIP_R_16BF && w && !mean && !db &&
+                !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(w) | uintptr_t(dx)) & 15);
+    int splitWeight = 0;
+    if (dw && !mean && !db && (d == HIP_R_32F || d == HIP_R_16BF) && rows >= 256 &&
+        (head || n >= 256) && n % 8 == 0 && preferColumnRmsWeight()) {
+        if (auto e = reduceRmsWeight(RmsWeight, d, dy, x, inv, dw, rows, n, s))
+            return e;
+        dw = nullptr;
+        splitWeight = 1;
+    }
     for (float* p : {dw, db})
         if (p) {
             if (auto e = auroraFill(p, HIP_R_32F, n, 0, s))
@@ -174,11 +195,15 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
     hints.write(dx, bytesOf(rows * n, wd));
     hints.write(dw, bytesOf(n, sizeof(float)));
     hints.write(db, bytesOf(n, sizeof(float)));
-    if (n == 128 && d == HIP_R_16BF && w && !mean && !dw && !db &&
-        !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(w) | uintptr_t(dx)) & 15))
-        return launchHinted(hints, RmsHead128Dx, d, groups(rows * 16), s, dy, x, w, inv, dx, rows);
-    return launchHinted(hints, db ? NormGradBias : NormGrad, d, grid, s, dy, x, w, mean, inv, dx,
-                        dw, db, rows, n);
+    if (head && !dw && (n == 128 || splitWeight)) {
+        Kernel k = n == 128 ? RmsHead128Dx : RmsHead64Dx;
+        return launchHinted(hints, k, d, groups(rows * (n / 8)), s, dy, x, w, inv, dx, rows);
+    }
+    if (db)
+        return launchHinted(hints, NormGradBias, d, grid, s, dy, x, w, mean, inv, dx, dw, db,
+                            rows, n);
+    return launchHinted(hints, NormGrad, d, grid, s, dy, x, w, mean, inv, dx, dw, db, rows, n,
+                        splitWeight);
 }
 
 E act(int kind, const void* x, const void* up, const void* dy, void* out, void* dup, D d, I n,
@@ -414,13 +439,8 @@ E auroraResidualRmsNormBackwardMixed(const void* dNorm, const void* dSumNext, co
     if (dWeight && residualDtype == HIP_R_32F && dNormDtype == HIP_R_16BF &&
         (!dAddendOut || addendDtype == dNormDtype) && r >= 256 && n >= 256 && n % 8 == 0 &&
         preferColumnRmsWeight()) {
-        HintSet partial;
-        partial.read(dNorm, bytesOf(r * n, 2));
-        partial.read(sumIn, bytesOf(r * n, sizeof(float)));
-        partial.read(rstd, bytesOf(r, sizeof(float)));
-        partial.write(dWeight, bytesOf(n, sizeof(float)));
-        if (auto e = launchHinted(partial, ResidualRmsWeight, HIP_R_16BF, n / 8, s, dNorm,
-                                  sumIn, rstd, dWeight, r, n))
+        if (auto e = reduceRmsWeight(ResidualRmsWeight, dNormDtype, dNorm, sumIn, rstd, dWeight,
+                                     r, n, s))
             return e;
         dWeight = nullptr;
         splitWeight = 1;

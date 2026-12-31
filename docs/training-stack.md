@@ -409,8 +409,16 @@ each aligned row with 32 lanes in forward and 16 lanes in backward when
 the weight is frozen. This covers Qwen3 query and key normalization.
 The input gradient uses explicit FP32 fused multiply-adds before rounding
 to BF16. The last bits can differ from the generic kernel on devices
-that contract a different set of operations. Weight gradients continue
-to use the generic backward kernel.
+that contract a different set of operations.
+
+On Apple GPUs with 32-lane shuffles, standalone RMSNorm reduces
+trainable weight gradients by column for FP32 and BF16 inputs with
+at least 256 rows and a width of at least 256 divisible by eight.
+This changes the FP32 summation order. Aligned BF16 attention heads
+of width 64 or 128 with a trainable affine weight also use column
+reduction at 256 rows or more. They compute the input gradient with
+eight or 16 lanes per row using the explicit fused multiply-adds above.
+LayerNorm retains its existing reduction.
 
 For fused residual RMSNorm with an FP32 residual and BF16 output gradient,
 Apple GPUs with 32-lane shuffles reduce trainable weight gradients by

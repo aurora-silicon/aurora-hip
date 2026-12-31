@@ -319,14 +319,16 @@ __global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows,
     }
 }
 
-__global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
+template <int Lanes>
+__global__ void rmsHeadDx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
                              I rows) {
 #pragma clang fp contract(off) reassociate(off)
-    I col = (threadIdx.x & 15) * 8;
+    constexpr int width = Lanes * 8;
+    I col = (threadIdx.x % Lanes) * 8;
     float weight[8];
     Vec128<BF>::load(w + col, weight);
-    for (I row = first() / 16; row < rows; row += step() / 16) {
-        I off = row * 128 + col;
+    for (I row = first() / Lanes; row < rows; row += step() / Lanes) {
+        I off = row * width + col;
         float v[8], g[8], dot = 0, inv = rstd[row];
         Vec128<BF>::load(x + off, v);
         Vec128<BF>::load(dy + off, g);
@@ -337,9 +339,9 @@ __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float
             dot = fmaf(g[k], v[k], dot);
         }
 #pragma unroll
-        for (int i = 8; i; i >>= 1)
-            dot += __shfl_xor(dot, i, 16);
-        float a = dot / 128.f;
+        for (int i = Lanes / 2; i; i >>= 1)
+            dot += __shfl_xor(dot, i, Lanes);
+        float a = dot / float(width);
 #pragma unroll
         for (int k = 0; k < 8; ++k)
             g[k] = fmaf(-v[k], a, g[k]) * inv;
@@ -422,14 +424,15 @@ __global__ void norm(const T* x, const T* w, const T* b, T* out, float* mean, fl
 
 template <class T, bool HasBias>
 __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const float* mean,
-                                    const float* rstd, T* dx, float* dw, float* db, I rows, I n) {
+                                    const float* rstd, T* dx, float* dw, float* db, I rows, I n,
+                                    int splitWeight = 0) {
     __shared__ float scratch[8];
     constexpr I W = Vec128<T>::kWidth;
     constexpr int kMaxAcc = 16; // Covers cols <= 4096 with 16 floats/thread (64 B).
     constexpr int kMaxVecIters = kMaxAcc / W;
     bool allAligned = aligned16(x) && aligned16(dy) && aligned16(dx) && (!w || aligned16(w)) &&
                       (n % W == 0);
-    bool accumParams = dw != nullptr || (HasBias && db != nullptr);
+    bool accumParams = splitWeight || dw != nullptr || (HasBias && db != nullptr);
 
     if (accumParams && n <= kMaxAcc * I(block)) {
         float dwAcc[kMaxAcc] = {};
@@ -624,8 +627,8 @@ __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const f
 
 template <class T>
 __global__ void normGrad(const T* dy, const T* x, const T* w, const float* mean, const float* rstd,
-                         T* dx, float* dw, float* db, I rows, I n) {
-    normGradImpl<T, false>(dy, x, w, mean, rstd, dx, dw, db, rows, n);
+                         T* dx, float* dw, float* db, I rows, I n, int splitWeight) {
+    normGradImpl<T, false>(dy, x, w, mean, rstd, dx, dw, db, rows, n, splitWeight);
 }
 
 template <class T>
@@ -1294,8 +1297,9 @@ __global__ void residualRmsNormBwdF32Low(const LowT* dnorm, const float* dsumNex
 // backward kernel accumulates dWeight with one global atomic per block
 // per column. For many token rows the blocks contend on the same small
 // vector. Here each column has one writer and needs no initial fill.
-__global__ void residualRmsWeight(const BF* dy, const float* x, const float* rstd,
-                                  float* dw, I rows, I cols) {
+template <class G, class X>
+__global__ void rmsWeight(const G* dy, const X* x, const float* rstd,
+                          float* dw, I rows, I cols) {
     __shared__ float partial[block];
     unsigned t = threadIdx.x;
     for (I base = I(blockIdx.x) * 8; base < cols; base += I(gridDim.x) * 8) {
@@ -1303,7 +1307,7 @@ __global__ void residualRmsWeight(const BF* dy, const float* x, const float* rst
         float acc = 0.f;
         for (I r = t / 8; r < rows; r += block / 8) {
             I i = r * cols + j;
-            acc += float(dy[i]) * (x[i] * rstd[r]);
+            acc += float(dy[i]) * (float(x[i]) * rstd[r]);
         }
         partial[t] = acc;
         __syncthreads();
@@ -2253,11 +2257,16 @@ template <class T> static const void* floatKernel(Kernel k) {
 
 const void* kernel(Kernel k, int d) {
     if (k == ResidualRmsWeight)
-        return (const void*)residualRmsWeight;
+        return (const void*)rmsWeight<BF, float>;
+    if (k == RmsWeight)
+        return d == HIP_R_32F ? (const void*)rmsWeight<float, float>
+                              : (const void*)rmsWeight<BF, BF>;
     if (k == RmsHead128)
         return (const void*)rmsHead128;
     if (k == RmsHead128Dx)
-        return (const void*)rmsHead128Dx;
+        return (const void*)rmsHeadDx<16>;
+    if (k == RmsHead64Dx)
+        return (const void*)rmsHeadDx<8>;
     if (k == Convert)
         return (const void*)convert;
     if (k == ResidualRmsNormMixed)
