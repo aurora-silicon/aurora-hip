@@ -313,6 +313,11 @@ The default runs stock HF. Add `--patch-hf` on Aurora to patch the target
 after PEFT injection. With `--check-parity`, the CPU twin stays unpatched.
 Both runs use all next-token labels. For masked prompts use the SFT example.
 
+The benchmark queues gradient clipping and the optimizer step before reading
+losses back to the host. It keeps one detached loss scalar per microbatch
+until then. The timed step includes those reads and reports the same
+per-microbatch average. The CPU parity loop still reads each loss after backward.
+
 ### Common commands
 
 ```sh

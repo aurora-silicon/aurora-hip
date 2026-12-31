@@ -511,7 +511,7 @@ def run_hf_step(
     """Run one standard HF CausalLM training step (forward, backward, clip, AdamW)."""
     optimizer.zero_grad(set_to_none=True)
     grad_accum = len(batches)
-    total_loss = 0.0
+    losses: list[torch.Tensor] = []
 
     for input_ids in batches:
         with runtime.autocast_context(dtype_name):
@@ -519,7 +519,7 @@ def run_hf_step(
             loss = out.loss
             scaled_loss = loss / grad_accum
         scaled_loss.backward()
-        total_loss += float(loss.detach().cpu().item()) / grad_accum
+        losses.append(loss.detach())
 
     if max_grad_norm > 0.0:
         trainable = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
@@ -527,6 +527,11 @@ def run_hf_step(
             torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
 
     optimizer.step()
+    # Queue clipping and AdamW before the first device-to-host wait. Keep
+    # the original per-microbatch division and summation in Python precision.
+    total_loss = 0.0
+    for value in losses:
+        total_loss += float(value.cpu().item()) / grad_accum
     return total_loss
 
 
