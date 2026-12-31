@@ -99,6 +99,19 @@ __device__ __attribute__((noinline)) int visit(int n, volatile int* p) {
     __threadfence();
     return v + visit(n - 1, p) + visit(n - 2, p);
 }
+extern "C" __global__ void publish_const(const int** slot, int* out) {
+    static const int lut[4] = {11, 22, 33, 44};
+    if (!threadIdx.x) {
+        *slot = lut;
+        __threadfence();
+    }
+    __syncthreads();
+    out[threadIdx.x] = (*slot)[threadIdx.x & 3];
+}
+extern "C" __global__ void packet(volatile int* out, Large s) {
+    out[0] = s.data[30];
+    __threadfence();
+}
 extern "C" __global__ void mixed(volatile int* out, int n) {
     out[0] = visit(n, out);
 }
@@ -128,6 +141,17 @@ extern "C" __global__ void mixed(volatile int* out, int n) {
                     not any('Volatile' not in line for line in accesses) or
                     any(('Volatile' in line) != ('NonPrivatePointer' in line) for line in accesses)):
                 raise RuntimeError(f'incorrect private frame or shared {op} in recursive kernel')
+
+        _, published = disassemble(rows['publish_const'][-1])
+        stores = [line for line in published.splitlines() if 'OpStore' in line and 'Aligned' in line]
+        if len(stores) < 6 or any('NonPrivatePointer' not in line for line in stores):
+            raise RuntimeError('published constant initialization must remain non-private')
+
+        _, packet = disassemble(rows['packet'][-1])
+        loads = [line for line in packet.splitlines() if 'OpLoad' in line and 'Aligned' in line]
+        if (not loads or any('NonPrivatePointer' in line for line in loads) or
+                not any('OpStore' in line and 'NonPrivatePointer' in line for line in packet.splitlines())):
+            raise RuntimeError('expected private packet loads and a non-private output store')
 
         code, asm = disassemble(fields[-1])
         if (struct.unpack_from('<I', code, 4)[0] != 0x00010500 or

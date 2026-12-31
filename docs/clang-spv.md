@@ -249,7 +249,9 @@ Device fences, ordered global atomics and shared-memory spills select the
 Vulkan memory model with queue-family scope for device synchronization.
 Loads and stores that can communicate between invocations carry
 `NonPrivatePointer`, including spilled shared memory. The immutable launch
-packet and each invocation's own physical stack need no such marking.
+packet and per-invocation frames need no such marking. Initialization of
+a constant global copied into stack storage retains the marking because
+the kernel can publish the copy's address.
 Loading a pointer from a frame does not make its pointee private. Unknown
 addresses, including mixed pointer merges, retain the conservative marking.
 

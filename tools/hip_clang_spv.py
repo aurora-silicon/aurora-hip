@@ -3890,9 +3890,12 @@ class Shader:
             base = self.advance(self.stack_base, offsets[v])
             self.values[v] = base
             if data:
+                # The lane can publish a pointer to a copied constant global.
+                # Other lanes must be able to observe its initialization.
+                npp = '|NonPrivatePointer' if self.use_vmm else ''
                 for i, (word,) in enumerate(struct.iter_unpack('<I', data + bytes(-len(data) % 4))):
                     ptr = self.physical_pointer(self.advance(base, 4 * i).offset, '%u')
-                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned 4')
+                    self.body.append(f'OpStore {ptr} {self.const(word)} Aligned{npp} 4')
         for v, entries in self.stack_tables.items():
             for i, item in enumerate(entries):
                 ptr = self.physical_pointer(self.advance(self.values[v], 8 * i).offset, '%ulong')
