@@ -292,8 +292,10 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
 // kernel's four-element forward and eight-element backward accumulation
 // order, but give each row just the lanes with data. All XOR partners stay
 // inside the row, including the last partial workgroup.
-__global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows, I n,
-                           float eps) {
+__global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows, float eps) {
+    // Preserve the generic kernel's intermediate FP32 rounding before
+    // multiplying by the weight, even when the compiler hoists that load.
+#pragma clang fp contract(off) reassociate(off)
     I col = (threadIdx.x & 31) * 4;
     float weight[4];
     Vec4<BF>::load(w + col, weight);
@@ -307,7 +309,7 @@ __global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows,
 #pragma unroll
         for (int i = 16; i; i >>= 1)
             ss += __shfl_xor(ss, i, 32);
-        float inv = rsqrtf(ss / float(n) + eps);
+        float inv = rsqrtf(ss / 128.f + eps);
         if (col == 0)
             rstd[row] = inv;
 #pragma unroll
@@ -318,7 +320,7 @@ __global__ void rmsHead128(const BF* x, const BF* w, BF* y, float* rstd, I rows,
 }
 
 __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
-                             I rows, I n) {
+                             I rows) {
     I col = (threadIdx.x & 15) * 8;
     float weight[8];
     Vec128<BF>::load(w + col, weight);
@@ -329,14 +331,17 @@ __global__ void rmsHead128Dx(const BF* dy, const BF* x, const BF* w, const float
         Vec128<BF>::load(dy + off, g);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            v[k] *= inv;
+            {
+#pragma clang fp contract(off) reassociate(off)
+                v[k] *= inv;
+            }
             g[k] *= weight[k];
             dot += g[k] * v[k];
         }
 #pragma unroll
         for (int i = 8; i; i >>= 1)
             dot += __shfl_xor(dot, i, 16);
-        float a = dot / float(n);
+        float a = dot / 128.f;
 #pragma unroll
         for (int k = 0; k < 8; ++k)
             g[k] = (g[k] - v[k] * a) * inv;
