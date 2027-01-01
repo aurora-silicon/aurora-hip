@@ -93,6 +93,7 @@ struct Args {
 };
 void point(hipStream_t, Args, void *, const void *, const void *, const void *);
 void strided(hipStream_t, Args, void *, const void *, View, View);
+void sum_columns(hipStream_t, const float *, float *, unsigned, unsigned, unsigned);
 void reduce(hipStream_t, Args, void *, const void *, const void *, void *);
 void scan(hipStream_t, Args, void *, const void *);
 void histc_int(hipStream_t, I, const int *, int *, I, I, I);
@@ -702,6 +703,25 @@ __global__ void row_max_kernel(const float *src, float *dst, I *indices, unsigne
     if (!lane) {
         dst[blockIdx.x] = best;
         indices[blockIdx.x] = at;
+    }
+}
+
+// Each group sums 32 adjacent columns. The eight lanes for a given
+// column own disjoint rows, so no atomic additions or zero fill are needed.
+__global__ void sum_columns_kernel(const float *x, float *out, unsigned rows, unsigned cols) {
+    __shared__ float sums[256];
+    unsigned t = threadIdx.x;
+    unsigned c = blockIdx.x * 32 + (t & 31);
+    float acc = 0.f;
+    for (unsigned r = blockIdx.y * 8 + t / 32; r < rows; r += gridDim.y * 8)
+        acc += x[r * cols + c];
+    sums[t] = acc;
+    __syncthreads();
+    if (t < 32) {
+#pragma unroll
+        for (unsigned i = 32; i < 256; i += 32)
+            acc += sums[t + i];
+        out[blockIdx.y * cols + c] = acc;
     }
 }
 
@@ -1617,6 +1637,14 @@ void strided(hipStream_t s, Args t, void *d, const void *a, View out, View in) {
         ArmedHints armed(nh);
         copy_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, out, in);
     }
+}
+void sum_columns(hipStream_t s, const float *x, float *out, unsigned rows, unsigned cols,
+                 unsigned tiles) {
+    HintList h;
+    h.add_elems(x, I(rows) * cols, F32, 0);
+    h.add_elems(out, I(tiles) * cols, F32, 1);
+    ArmedHints armed(h);
+    sum_columns_kernel<<<dim3(cols / 32, tiles), 256, 0, s>>>(x, out, rows, cols);
 }
 void reduce(hipStream_t s, Args t, void *d, const void *a, const void *b, void *idx) {
     if (!t.n)
