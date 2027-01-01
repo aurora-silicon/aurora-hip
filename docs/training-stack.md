@@ -329,39 +329,88 @@ upstream HuggingFace `transformers` and `peft` models** directly on
   `--check-parity` (seeded CPU twin vs Aurora across loss, grads, and updated
   weights), `--strict`, and `--json`.
 
-The default runs stock HF. Add `--patch-hf` on Aurora to patch the target
-after PEFT injection. With `--check-parity`, the CPU twin stays unpatched.
-Both runs use all next-token labels. For masked prompts use the SFT example.
+### Automatic Qwen3 pretraining
+
+The example selects the fast path when training a dense Qwen3 model on Aurora
+with BF16, full causal SDPA, 64- or 128-wide heads, one microbatch per update,
+at least two warmups and no gradient checkpointing. It checks the loaded model,
+including attention type, dropout, bias and trainable parameters, and probes
+the native BF16 kernel before enabling graph replay. This applies to both
+presets and supported pretrained checkpoints. The choice is local to the
+example. LoRA, parity checks, unsupported devices and other architectures
+retain their existing defaults.
+
+When selected, the example patches HF, packs QKV, uses the fused SwiGLU
+backward where eligible and captures clipping and FP32 master AdamW. Model
+parameters and gradients are BF16. This changes rounding relative to FP32
+parameters with autocast. The example also enables the 64-wide head reduction
+for that head size and requests a bounded saved-logits cache if there is
+memory headroom. Explicit environment settings take precedence. The JSON
+field `auto_fast_path` records the decision.
+
+Use `--no-auto-fast-path` for the previous eager defaults. Explicit
+`--master-adamw`, `--dense-causal` or `--graph` selects manual configuration.
+To compare against eager training with the same optimizer precision use
+`--no-auto-fast-path --master-adamw --dense-causal --patch-hf`.
+On other paths, `--patch-hf` still applies the Aurora kernels after PEFT
+injection. With `--check-parity` the CPU twin stays unpatched.
+
+### Continue pretraining from real data
+
+For example, use an unquantized Qwen3 checkpoint, its tokenizer and separate
+training and validation splits. Each file is a two-dimensional integer NumPy
+array with one unpadded sequence per row. Use the same sequence length in both.
+Each sequence is independent and contributes all next-token labels. For
+masked prompts use the SFT example.
+
+```sh
+python examples/train_hf_peft_aurora.py --mode pretrain --model ./model \
+  --train-tokens train.npy --validation-tokens validation.npy --validate-every 512 \
+  --batch-size 1 --seq-len 1024 --lr 3e-6 --warmup 4 --steps 6000 \
+  --seconds 900 --strict --json result.json
+```
+
+Rows are loaded onto the target before timing. Supply at least
+`(warmup + steps) * batch_size * grad_accum` training rows, even with a
+time limit. The example consumes consecutive training rows once. Warmups update the
+weights. The first completed step that reaches either limit ends timing.
+Validation uses a fixed set of rows before warmup, after each requested
+interval of timed steps and at the end. The reported update number includes
+warmups. Training seconds exclude validation, startup and warmup. The
+allocation counters include intervening validation. The example reports
+loss and throughput and leaves the source checkpoint unchanged. It does
+not save the trained weights. Omit the token files for synthetic input.
+
+### Manual training options
 
 The benchmark queues gradient clipping and the optimizer step before reading
 losses back to the host. It keeps one detached loss scalar per microbatch
 until then. The timed step includes those reads and reports the same
 per-microbatch average. The CPU parity loop still reads each loss after backward.
 
-For synthetic BF16 pretraining on Aurora, `--master-adamw` keeps FP32
+For BF16 pretraining on Aurora, `--master-adamw` keeps FP32
 weights and moments alongside BF16 model parameters. The model computes
 gradients in BF16, including accumulation into tied weights. The benchmark
 computes the global gradient norm in FP32, reads one scalar for clipping,
 then applies the scale in FP32 inside AdamW as it refreshes the BF16 copy.
 Use one microbatch per update. Expect numerical differences from the
-default FP32 model with autocast. This experimental path requires a matching
+eager FP32 model with autocast. This experimental path requires a matching
 torch_aurora extension with libaurora_train.
 
 Use `--fresh-batches` for a distinct seeded batch per update, allocated
-before timing. On synthetic Qwen3 with Transformers 5.27.1 and SDPA,
+before timing. On dense Qwen3 with Transformers 5.27.1 and SDPA,
 `--dense-causal` passes a full-attention mask mapping for unpacked sequences
 and skips automatic segment detection. Causal masking remains active inside
-SDPA. All three flags are benchmark-only and off by default.
+SDPA. Use this option only for full attention without bias or dropout.
 
-For the synthetic BF16 Qwen3 benchmark, combine `--graph` with
+For the BF16 Qwen3 benchmark, combine `--graph` with
 `--master-adamw --dense-causal --patch-hf`, at least two warmup steps
 and no checkpointing. After one eager update the example captures the
 forward and backward passes. Each replay copies the current input into a
-fixed buffer, including when using `--fresh-batches`. By default clipping and
-AdamW run eagerly. The timer includes the input copy and optimizer update.
+fixed buffer, including when using `--fresh-batches`. In manual mode clipping and
+AdamW run eagerly unless you pass `--graph-step`. The timer includes the input copy and optimizer update.
 
-These independent options for the synthetic Qwen3 graph benchmark leave the
-regular Hugging Face training and checkpoint paths unchanged.
+These graph options can also be enabled individually in manual mode.
 
 - `--graph-step` captures clipping and AdamW too. A device counter increments
   once per replay before any parameter updates. The gradient scale stays
@@ -389,7 +438,7 @@ AURORA_HIP_TRAIN_CE_LOGITS=1 AURORA_HIP_TRAIN_CE_WIDE=1 \
 python examples/train_hf_peft_aurora.py --mode pretrain --arch qwen3 \
   --size 1b --dtype bf16 --batch-size 8 --seq-len 1024 --warmup 5 --steps 14 \
   --strict --patch-hf --fresh-batches --master-adamw --dense-causal \
-  --graph --graph-step --packed-qkv
+  --graph --graph-step --packed-qkv --fused-swiglu-down
 ```
 
 Keep batch size fixed to measure the effect of the options. Increasing the
@@ -399,7 +448,7 @@ weights are updated. Compare convergence separately.
 On long BF16 RMSNorm inputs with 64 features and at least 4096 rows,
 `AURORA_HIP_HEAD_WIDE=1` assigns a full workgroup to each weight gradient
 on the existing column reduction path. It changes the FP32 accumulation
-order. Leave the variable unset for the original reduction.
+order. Set the variable to `0` for the original reduction.
 
 For reproducibility checks, compare two runs of the same model on fixed
 tokens before comparing training paths. A one-bit difference in the FP32
@@ -566,8 +615,9 @@ accumulation order and needs no additional workspace. Set
 switch also disables the small-rank TN optimizations. For 70B QLoRA the
 wide workspace option below lets the full MLP weights reach this path.
 
-These experimental options are off by default. Compare each against the
-same inputs and check memory and training parity before enabling it.
+The library leaves these options off by default. The automatic Qwen3
+pretraining example can set the two saved-logits options for its run.
+Compare using the same inputs and check memory and training parity.
 
 | Option | Effect |
 |---|---|
