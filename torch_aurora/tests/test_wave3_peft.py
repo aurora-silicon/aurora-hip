@@ -25,7 +25,7 @@ def _model(*, bias=True, **kwargs):
 @pytest.fixture
 def cpu_patch(monkeypatch):
     # Import just the Python patch so these tests also run without the extension.
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "torch_aurora"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "training" / "aurora_training"))
     import hf_patch
 
     calls = []

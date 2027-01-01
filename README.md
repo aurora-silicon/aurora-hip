@@ -84,29 +84,37 @@ cmake --install build-shared --prefix "$PWD/build-shared/prefix"
 
 ### 2. Native PyTorch Training (`device="aurora"`)
 
-Build a self-contained `torch_aurora` Python wheel (with `torch.autoload` and
-bundled `libaurora_*.so`, zero `LD_LIBRARY_PATH` needed) against any standard
-PyTorch installation (2.5+ recommended), or install via the Arch/Omarchy
-[PKGBUILD](packaging/arch/PKGBUILD):
+The default build produces two wheels. **torch-aurora** registers the native
+PyTorch device and provides tensor operations. **[Aurora Training](training/README.md)**
+adds automatic training optimizations and Hugging Face integrations. Both use
+the same HIP SDK. The [Arch package](packaging/arch/PKGBUILD) installs the SDK
+and libraries separately.
+
+With PyTorch and the model dependencies installed, build and install the pair.
 
 ```sh
 packaging/build-torch-aurora-wheel.sh \
   --prefix "$PWD/build-shared/prefix" \
   --bundle-libs
-pip install --no-deps --force-reinstall dist/torch_aurora-*.whl
+python -m pip install --no-deps --force-reinstall \
+  dist/torch_aurora-*.whl dist/aurora_training-*.whl
 ```
+
+For the native device alone, pass `--backend-only` and install just the
+`torch_aurora` wheel. Existing training users upgrading from the single wheel
+should install both together to retain automatic selection and legacy imports.
 
 Run unmodified PyTorch, HuggingFace `transformers` + `peft`, `trl`, `diffusers`,
 or multi-process `torch.distributed` (`gloo` DDP) directly:
 
 ```python
 import torch  # torch_aurora autoloads via torch.backends entry point
-import torch_aurora
+import aurora_training
 from transformers import AutoModelForCausalLM
 
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.bfloat16)
-torch_aurora.patch_hf(model, qlora=True)  # 1-line 4-bit NF4 QLoRA + fused RMSNorm/RoPE/SwiGLU/chunked-CE
-optimizer = torch_aurora.AdamW8bit(model.parameters(), lr=1e-4)
+aurora_training.patch_hf(model, qlora=True)  # 1-line 4-bit NF4 QLoRA + fused RMSNorm/RoPE/SwiGLU/chunked-CE
+optimizer = aurora_training.AdamW8bit(model.parameters(), lr=1e-4)
 ```
 
 For ordinary training, moving a model to `"aurora"` enables
@@ -163,8 +171,10 @@ Linux with `-DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON` using
 - **PyTorch `PrivateUse1` Stack** ([docs/training-stack.md](docs/training-stack.md)):
   `torch_aurora/` C++20 backend, caching GPU allocator (0 steady-state
   `hipMalloc`s), BF16/FP16 autocast & `GradScaler`, `torch.autoload`,
-  `patch_hf(model)`, `AdamW8bit`, `qlora_linear`, `flash_attn_varlen`,
+  `qlora_linear`, `flash_attn_varlen`,
   `Conv1d`/`Conv2d`, `GroupNorm`, and strict zero-fallback mode.
+- **[Aurora Training](training/README.md)** provides automatic selection,
+  `patch_hf(model)`, QLoRA and `AdamW8bit`.
 - **Training Kernel Libraries**:
   - `libaurora_train` ([include/aurora/train.h](include/aurora/train.h)): 29 fused BDA entry points (chunked CrossEntropy up to 256K vocab, RMSNorm/LayerNorm, SwiGLU/SiLU/GELU, RoPE, Embedding, fused AdamW, grad norm & clip).
   - `libaurora_qlora` ([include/aurora/qlora.h](include/aurora/qlora.h)): exact `bitsandbytes` NF4 & symmetric INT4 blockwise quant/dequant and tiled dequant + CoopMat QLoRA Linear Fwd/Bwd (`≤32 MiB` slab).

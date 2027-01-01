@@ -23,7 +23,14 @@ from pathlib import Path
 import sys
 from typing import Any
 
-import torch
+
+def _autoload() -> None:
+    """Loading this module registers the device."""
+    # A direct import can trigger PyTorch's entry point loader while this
+    # module is only partly initialized. Registration below runs exactly once.
+
+
+import torch  # noqa: E402
 
 
 def _extend_package_path() -> None:
@@ -31,7 +38,7 @@ def _extend_package_path() -> None:
 
     ``torch_aurora/CMakeLists.txt`` copies ``__init__.py`` next to ``_C.*.so``
     in ``build-torch-aurora/torch_aurora/`` while sibling Python modules
-    (``hf_patch.py``, ``optim.py``) live in ``torch_aurora/torch_aurora/``.
+    (``fp8.py``, ``compile.py``) live in ``torch_aurora/torch_aurora/``.
     Conversely, an editable install points at ``torch_aurora/torch_aurora/``
     while ``_C.*.so`` may live in ``build-torch-aurora/torch_aurora/``.
     """
@@ -93,11 +100,6 @@ if getattr(torch, "aurora", None) is not sys.modules[__name__]:
 
 if not hasattr(torch.Tensor, "aurora"):
     torch.utils.generate_methods_for_privateuse1_backend()
-
-
-def _autoload() -> None:
-    """PyTorch ``torch.backends`` autoload entry point."""
-    _register_backend()
 
 
 device_count = _C.device_count
@@ -387,25 +389,7 @@ for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen", "flash_a
     if hasattr(_C, _op_name):
         globals()[_op_name] = getattr(_C, _op_name)
 
-from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
-from .modernbert import modernbert_attention  # noqa: E402
-from .optim import AdamW8bit  # noqa: E402
 from . import profiler  # noqa: E402
-
-try:
-    from .qlora import (
-        QloraLinear,
-        export_peft_adapter,
-        from_pretrained_qlora,
-        load_lora_adapters,
-        load_lora_state_dict,
-        load_peft_adapter,
-        lora_state_dict,
-        quantize_model_qlora,
-        save_lora_adapters,
-    )
-except ImportError:
-    pass
 
 try:
     from .fp8 import (
@@ -544,8 +528,10 @@ def register_distributed_backend() -> None:
     _distributed_library = library
 
 
-if (os.environ.get("TORCH_AURORA_AUTO_TRAINING", "1") != "0"
-        and hasattr(torch.ops.torch_aurora, "_can_swiglu_down")):
-    from . import _training
-    _training.install()
-    _training.install_adamw()
+# Import the optional policy package only after the device is ready. Its
+# initializer attaches the legacy API, even when it was imported first.
+try:
+    import aurora_training as _training_package  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name != "aurora_training":
+        raise

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aurora-training"
+version = "0.1.0"
+description = "Aurora PyTorch training optimizations, Hugging Face integrations, QLoRA, and 8-bit AdamW"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5",
+    "torch-aurora>=0.2.0,<0.3.0",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=4.50",
+    "peft>=0.14",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aurora_training", "aurora_training.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+aurora_training = ["*.pyi", "py.typed"]

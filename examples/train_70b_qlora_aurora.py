@@ -3,7 +3,7 @@
 
 Demonstrates drop-in 4-bit NF4 / INT4 QLoRA training of unmodified HuggingFace
 ``transformers`` models (``LlamaForCausalLM`` / ``Qwen3ForCausalLM``) backed by
-``libaurora_qlora`` (``QloraLinear``), ``torch_aurora.patch_hf`` (fused
+``libaurora_qlora`` (``QloraLinear``), ``aurora_training.patch_hf`` (fused
 RMSNorm, RoPE, SwiGLU, and chunked cross-entropy), and ``AdamW8bit`` on
 ``device="aurora"`` with **zero CPU fallbacks** and **zero steady-state
 ``hipMalloc``s**.
@@ -336,7 +336,7 @@ def _collect_qlora_model_meta(
     init_time_s: float,
     patch_summary: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+    from aurora_training.qlora import QloraLinear  # type: ignore[import-not-found]
 
     quant_linear_bytes = 0
     dense_bf16_linear_bytes = 0
@@ -434,7 +434,7 @@ def build_qlora_model(
     args: argparse.Namespace,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Construct a HuggingFace CausalLM on ``meta`` and stream-quantize layer-by-layer to NF4/INT4."""
-    from torch_aurora.qlora import (  # type: ignore[import-not-found]
+    from aurora_training.qlora import (  # type: ignore[import-not-found]
         DEFAULT_QLORA_TARGET_MODULES,
         quantize_model_qlora,
     )
@@ -471,9 +471,9 @@ def build_qlora_model(
 
     patch_summary: dict[str, Any] | None = None
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        patch_summary = torch_aurora.patch_hf(
+        patch_summary = aurora_training.patch_hf(
             model,
             ce_chunk_size=args.ce_chunk_size,
             qlora=False,  # Already stream-quantized from meta above
@@ -502,7 +502,7 @@ def load_qlora_checkpoint(
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Stream-load a real HuggingFace safetensors checkpoint via ``from_pretrained_qlora``."""
     import transformers
-    from torch_aurora.qlora import from_pretrained_qlora  # type: ignore[import-not-found]
+    from aurora_training.qlora import from_pretrained_qlora  # type: ignore[import-not-found]
 
     compute_dtype = DTYPE_MAP[args.dtype]
     t0 = time.perf_counter()
@@ -623,7 +623,7 @@ def make_optimizer(
     device_name: str,
 ) -> torch.optim.Optimizer:
     if optimizer_name == "adamw8bit":
-        from torch_aurora.optim import AdamW8bit  # type: ignore[import-not-found]
+        from aurora_training import AdamW8bit  # type: ignore[import-not-found]
 
         return AdamW8bit(
             params,
@@ -763,7 +763,7 @@ def _build_dequantized_cpu_twin(
     compute_dtype: torch.dtype,
 ) -> nn.Module:
     """Build a CPU twin with exact dequantized base weights + identical LoRA parameters."""
-    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+    from aurora_training.qlora import QloraLinear  # type: ignore[import-not-found]
 
     cfg, model_cls, _ = _build_hf_config(preset, arch, seq_len, attn_impl)
     ref_model = model_cls(cfg)
@@ -865,7 +865,7 @@ def run_parity_check(
     meta: dict[str, Any],
 ) -> dict[str, Any]:
     """Verify QLoRA forward loss, LoRA dA/dB grads, merge_to_linear, and multi-step trajectory."""
-    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+    from aurora_training.qlora import QloraLinear  # type: ignore[import-not-found]
 
     compute_dtype = DTYPE_MAP[args.dtype]
     cpu_runtime = DeviceRuntime("cpu")
@@ -1109,7 +1109,7 @@ def verify_adapter_roundtrip(
     save_path: str | Path,
 ) -> dict[str, Any]:
     """Save ONLY LoRA weights to ``save_path``, zero them in-place, reload, and verify bit-exact."""
-    from torch_aurora.qlora import (  # type: ignore[import-not-found]
+    from aurora_training.qlora import (  # type: ignore[import-not-found]
         load_lora_adapters,
         lora_state_dict,
         save_lora_adapters,
@@ -1222,7 +1222,7 @@ def _build_dequantized_dense_hf_model(
     compute_dtype: torch.dtype,
 ) -> nn.Module:
     """Build a fresh dense CPU HF model holding exact dequantized base weights (no LoRA)."""
-    from torch_aurora.qlora import QloraLinear  # type: ignore[import-not-found]
+    from aurora_training.qlora import QloraLinear  # type: ignore[import-not-found]
 
     dense_model = model_cls(cfg)
     dense_model.config.use_cache = False
@@ -1278,7 +1278,7 @@ def _run_single_streaming_sharded_case(
 ) -> dict[str, Any]:
     """Run one streaming multi-shard + AdamW8bit + stock PeftModel verification case."""
     from peft import PeftModel
-    from torch_aurora.qlora import (  # type: ignore[import-not-found]
+    from aurora_training.qlora import (  # type: ignore[import-not-found]
         QloraLinear,
         export_peft_adapter,
         from_pretrained_qlora,
@@ -1554,9 +1554,9 @@ def _run_single_streaming_sharded_case(
         )
 
         if args.patch_hf and runtime.device_name == "aurora":
-            import torch_aurora  # type: ignore[import-not-found]
+            import aurora_training  # type: ignore[import-not-found]
 
-            torch_aurora.unpatch_hf(qlora_model)
+            aurora_training.unpatch_hf(qlora_model)
         del qlora_model, peft_model, dequant_base, optimizer
         runtime.empty_cache()
 
@@ -1861,7 +1861,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--patch-hf",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable torch_aurora.patch_hf(model) fused RMSNorm/RoPE/SwiGLU/ChunkedCE (default: ON).",
+        help="Enable aurora_training.patch_hf(model) fused RMSNorm/RoPE/SwiGLU/ChunkedCE (default: ON).",
     )
     parser.add_argument(
         "--ce-chunk-size",
@@ -2021,7 +2021,7 @@ def main(argv: list[str] | None = None) -> int:
             results["adapter"] = verify_adapter_roundtrip(model, runtime, args.save_adapter)
 
     if args.export_peft is not None and exit_code == 0:
-        from torch_aurora.qlora import export_peft_adapter  # type: ignore[import-not-found]
+        from aurora_training.qlora import export_peft_adapter  # type: ignore[import-not-found]
 
         peft_out = export_peft_adapter(
             model,

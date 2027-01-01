@@ -21,6 +21,35 @@ foreach(module IN LISTS package_sources)
   configure_file("${module}" "${module}" COPYONLY)
 endforeach()
 
+# These files were copied by the combined package. A warm build must not
+# keep serving the old implementations after the split.
+foreach(module IN ITEMS _training hf_patch modernbert optim qlora)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/torch_aurora/${module}.py")
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/torch_aurora/${module}.py")
+  endif()
+endforeach()
+
+# Keep the pure Python sources in one place for PYTHONPATH development.
+# The wheel builder stages these independently of the CMake output.
+option(AURORA_BUILD_TRAINING_PACKAGE "Expose aurora_training in the build tree" ON)
+set(training_source "${CMAKE_CURRENT_SOURCE_DIR}/../training/aurora_training")
+set(training_link "${CMAKE_CURRENT_BINARY_DIR}/aurora_training")
+if(IS_SYMLINK "${training_link}")
+  file(READ_SYMLINK "${training_link}" previous_source)
+  if(previous_source STREQUAL training_source)
+    file(REMOVE "${training_link}")
+  endif()
+endif()
+if(AURORA_BUILD_TRAINING_PACKAGE)
+  if(NOT EXISTS "${training_source}/__init__.py")
+    message(FATAL_ERROR "Missing aurora_training sources. Use -DAURORA_BUILD_TRAINING_PACKAGE=OFF for the native backend alone.")
+  endif()
+  if(EXISTS "${training_link}" OR IS_SYMLINK "${training_link}")
+    message(FATAL_ERROR "Cannot stage aurora_training over an existing path: ${training_link}")
+  endif()
+  file(CREATE_LINK "${training_source}" "${training_link}" SYMBOLIC)
+endif()
+
 # Enable fused training kernels and FlashAttention-2 Fwd+Bwd by default when
 # present in the installed AuroraHIP SDK.
 option(AURORA_HAS_TRAIN_LIB "Use the SDK's fused training kernels (libaurora_train)" ON)

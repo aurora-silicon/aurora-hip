@@ -1513,9 +1513,9 @@ def main(argv: list[str] | None = None) -> int:
         if tied and target_model.get_input_embeddings().weight is not target_model.get_output_embeddings().weight:
             target_model.get_output_embeddings().weight = target_model.get_input_embeddings().weight
     if args.patch_hf:
-        import torch_aurora
+        import aurora_training
 
-        results["patch_hf"] = torch_aurora.patch_hf(target_model)
+        results["patch_hf"] = aurora_training.patch_hf(target_model)
         print(f"Applied patch_hf {results['patch_hf']}")
         # Let patch_hf discover the upstream attention module for RoPE before
         # replacing its projections. Packing happens before optimizer setup.

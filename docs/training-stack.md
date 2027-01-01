@@ -11,6 +11,13 @@ For the earlier Python `torch.compile` / `AuroraDeviceTensor` bridge, see
 
 ## Architecture
 
+The HIP SDK builds without PyTorch or Transformers. The native `torch-aurora` wheel
+uses the SDK and owns the PyTorch device, allocator, operator bindings, compiler
+backend and profiler. The optional [Aurora Training](../training/README.md)
+wheel uses those operators to optimize models and optimizers. Only the backend
+registers a PyTorch entry point. No training package is needed for raw tensor
+operations, autograd or graph capture.
+
 ```
 +-----------------------------------------------------------------------------+
 |  Unmodified PyTorch & HF Code (train_llm_aurora.py, train_hf_peft_aurora.py)|
@@ -18,6 +25,12 @@ For the earlier Python `torch.compile` / `AuroraDeviceTensor` bridge, see
 |  F.scaled_dot_product_attention · F.rms_norm · F.cross_entropy · Graph      |
 |  torch.amp.autocast("aurora", dtype=torch.bfloat16) · torch.optim.AdamW     |
 |  torch.utils.checkpoint.checkpoint(..., use_reentrant=False)                |
++--------------------------------------+--------------------------------------+
+                                       |  Optional model and optimizer policies
+                                       v
++-----------------------------------------------------------------------------+
+|  aurora_training (Python)                                                   |
+|  Automatic selection, Hugging Face integration, QLoRA, 8-bit AdamW          |
 +--------------------------------------+--------------------------------------+
                                        |  ATen Dispatcher (PrivateUse1)
                                        v
@@ -104,29 +117,39 @@ On ARM64 Apple Silicon (Aurora Linux / Omarchy with Mesa Borealis), the exact
 same CMake command builds native `aarch64` shared libraries and picks up the
 system Borealis Vulkan ICD automatically.
 
-### 2. Build `torch_aurora` (C++20 `PrivateUse1` extension)
+### 2. Build the PyTorch backend and Aurora Training
 
-Configure `torch_aurora/` against the installed Aurora HIP prefix and your
-Python environment's PyTorch CMake package:
+The default build produces a native backend and a pure Python training wheel.
+Run the builder with the interpreter that has PyTorch installed. Use a fresh
+output directory so the globs select one version of each wheel.
 
 ```sh
-TORCH_CMAKE_PREFIX="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+packaging/build-torch-aurora-wheel.sh --python "$(command -v python3)" \
+  --prefix "$PWD/build-shared/prefix" --bundle-libs
+python3 -m pip install --no-deps --force-reinstall \
+  dist/torch_aurora-*.whl dist/aurora_training-*.whl
+```
 
+Use `--backend-only` to build only the native wheel. Installing the native
+wheel alone does not remove an existing training installation. For an existing
+environment, uninstall `aurora-training` and restart Python to use only the
+device backend. Install both wheels when upgrading from the original combined
+wheel.
+
+For development, use the CMake tree directly. It includes both packages by
+default. Set `-DAURORA_BUILD_TRAINING_PACKAGE=OFF` for the backend alone.
+This controls the Python package independently of the SDK's native training
+kernels. Without installed entry points, import `torch_aurora` explicitly.
+
+```sh
 cmake -S torch_aurora -B build-torch-aurora \
   -DCMAKE_BUILD_TYPE=Release \
   -DAURORA_HIP_PREFIX="$PWD/build-shared/prefix" \
-  -DCMAKE_PREFIX_PATH="$TORCH_CMAKE_PREFIX" \
-  -DPython3_EXECUTABLE="$(which python3)"
-
+  -DCMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')" \
+  -DPython3_EXECUTABLE="$(command -v python3)"
 cmake --build build-torch-aurora --parallel "$(nproc)"
-
-# Option A: Install via pyproject.toml to enable PyTorch `torch.autoload`
-cp build-torch-aurora/torch_aurora/_C*.so torch_aurora/torch_aurora/
-uv pip install --no-build-isolation --no-deps ./torch_aurora
+export PYTHONPATH="$PWD/build-torch-aurora:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="$PWD/build-shared/prefix/lib:${LD_LIBRARY_PATH:-}"
-
-# Option B: Use the CMake build tree directly without installing
-# export PYTHONPATH="$PWD/build-torch-aurora:${PYTHONPATH:-}"
 ```
 
 ### 3. PyTorch `torch.autoload` & Device Ecosystem APIs
@@ -161,15 +184,17 @@ print("OK:", y.device, props.name, f"free={free/1e9:.1f}/{total/1e9:.1f} GB",
 - `get_device_name(device=None)` and `get_device_capability(device=None)`
 - `is_bf16_supported()`
 - `torch.aurora.amp.autocast(...)` and `torch.aurora.amp.GradScaler(...)`
-- Top-level helpers: `torch_aurora.patch_hf`, `torch_aurora.unpatch_hf`, and
-  `torch_aurora.AdamW8bit`
+
+With `aurora-training` installed, use `aurora_training.patch_hf`,
+`aurora_training.unpatch_hf` and `aurora_training.AdamW8bit`. Their original
+`torch_aurora` names remain available for compatibility.
 
 ---
 
 ## Automatic eager training
 
-With a training-enabled wheel, the PyTorch backend entry point installs
-automatic selection at import. Move the model before creating the optimizer.
+With both wheels and native training kernels available, Aurora Training
+installs automatic selection at import. Move the model before creating the optimizer.
 For example, given a model with FP32 parameters and a batch of token IDs:
 
 ```python
@@ -187,7 +212,7 @@ optimizer.step()
 
 The decisions are independent of the model name.
 
-- The backend wraps `nn.Module.to` and `nn.Module.aurora` to discover
+- Aurora Training wraps `nn.Module.to` and `nn.Module.aurora` to discover
   compatible modules on transfer. It compares Python forward implementations
   with a few exact patterns compiled by the running interpreter. A different
   implementation, including an equivalent one, can miss the optimization.
@@ -203,7 +228,7 @@ The decisions are independent of the model name.
   the cooperative matrix layout and the shape must fit its tiles. BF16
   rounding between the original operations is preserved. Hooks, adapters
   and replaced child forwards prevent bypassing those children.
-- The backend wraps PyTorch's functional Adam dispatch where PyTorch
+- Aurora Training wraps PyTorch's functional Adam dispatch where PyTorch
   supplies the decoupled weight decay flag. It selects fused updates for
   compatible dense FP32 or BF16 Aurora groups after PyTorch initializes
   their state. Scalar steps stay on CPU, moment precision is unchanged
@@ -602,13 +627,13 @@ replaces all four hot paths in-place for `Qwen3ForCausalLM`, `Qwen2ForCausalLM`,
 `peft.PeftModel`, whether called before or after `get_peft_model`):
 
 ```python
-import torch, torch_aurora
+import torch, aurora_training
 from transformers import AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model
 
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B", dtype=torch.bfloat16)
 model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, task_type="CAUSAL_LM"))
-summary = torch_aurora.patch_hf(model, ce_chunk_size=1024)
+summary = aurora_training.patch_hf(model, ce_chunk_size=1024)
 # {'rms_norm': 129, 'swiglu': 32, 'rope': True, 'chunked_ce': True}
 model = model.to("aurora")
 ```
