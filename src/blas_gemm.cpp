@@ -3,6 +3,7 @@
 #include <aurora/dispatch_hints.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#include "blas_workspace.hpp"
 #include "gemm_shaders.hpp"
 
 #include <algorithm>
@@ -111,7 +112,7 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     uint32_t beta, void* baseC, unsigned offC, int ldc, long long strideC,
                     int batchCount, hipStream_t stream, bool& handled,
                     auroraGemmEpilogue_t epilogue, const float* bias, unsigned offBias,
-                    float** splitkBuf, size_t* splitkBytes) {
+                    SplitKWorkspace* workspace) {
     handled = false;
     const bool integer = input == HIP_R_8I;
     const bool fused = epilogue != AURORA_EPILOGUE_NONE;
@@ -276,7 +277,7 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                          dim3 block, size_t shared, bool& launched, hipError_t& errOut) -> bool {
         launched = false;
         errOut = hipSuccess;
-        if (!splitKEnabled || !splitkBuf || !splitkBytes || k < 1024) return false;
+        if (!splitKEnabled || !workspace || k < 1024) return false;
         const uint32_t tilesM = uint32_t((m + int(bm) - 1) / int(bm));
         const uint32_t tilesN = uint32_t((n + int(bn) - 1) / int(bn));
         if (tilesM == 0 || tilesN == 0 || tilesM > 65535 || tilesN > 65535) return false;
@@ -308,27 +309,37 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
         if (splitK <= 1) return false;
 
         const size_t neededBytes = size_t(batchCount) * splitK * size_t(sliceElems) * sizeof(float);
-        float* scratch = *splitkBuf;
-        if (!scratch || *splitkBytes < neededBytes) {
-            hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-            if (hipStreamIsCapturing(stream, &capture) != hipSuccess ||
-                capture != hipStreamCaptureStatusNone)
-                return false;
+        float* scratch = workspace->current;
+        const bool grow = workspace->bytes < neededBytes;
+        // Once captured, reuse is independent of stream capture state.
+        // Check only selected split-K launches, never the regular GEMM path.
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if ((grow || !workspace->captured) && hipStreamIsCapturing(stream, &capture) != hipSuccess)
+            return false;
+        if (grow) {
+            if (capture != hipStreamCaptureStatusNone) return false;
             constexpr size_t kGran = 4u << 20;
             size_t allocBytes = std::max(neededBytes, kGran);
             allocBytes = (allocBytes + kGran - 1) & ~(kGran - 1);
-            if (*splitkBytes > 0) allocBytes = std::max(allocBytes, *splitkBytes * 2);
+            if (workspace->bytes > 0) allocBytes = std::max(allocBytes, workspace->bytes * 2);
             allocBytes = std::min(allocBytes, size_t(kMaxScratchBytes));
             if (allocBytes < neededBytes) return false;
-            if (scratch) {
-                if (hipStreamSynchronize(stream) != hipSuccess) return false;
-                if (hipFree(scratch) != hipSuccess) return false;
-                *splitkBuf = nullptr;
-                *splitkBytes = 0;
+            if (workspace->captured && workspace->count == 4) return false;
+            float* next = nullptr;
+            if (hipMalloc(&next, allocBytes) != hipSuccess) return false;
+            if (workspace->captured) {
+                workspace->retained[workspace->count++] = scratch;
+            } else if (scratch) {
+                if (hipStreamSynchronize(stream) != hipSuccess || hipFree(scratch) != hipSuccess) {
+                    hipFree(next);
+                    return false;
+                }
             }
-            if (hipMalloc(&scratch, allocBytes) != hipSuccess) return false;
-            *splitkBuf = scratch;
-            *splitkBytes = allocBytes;
+            workspace->current = scratch = next;
+            workspace->bytes = allocBytes;
+            workspace->captured = false;
+        } else if (capture == hipStreamCaptureStatusActive) {
+            workspace->captured = true;
         }
 
         auto stride = [batchCount](long long s) { return batchCount > 1 ? uint32_t(s) : 0u; };

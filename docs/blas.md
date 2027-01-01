@@ -860,6 +860,17 @@ odd strides and subviews, a broadcast input batch, both pointer modes
 and a cancellation case that distinguishes FP32 from FP16 accumulation.
 Run `ctest --test-dir build -R '^hgemm$' --output-on-failure`.
 
+## Split-K workspace during capture
+
+A split-K GEMM computes partial sums in handle-owned scratch space.
+Warm up the product before capture. If the available space is too
+small during capture, hipBLAS uses a single-pass product instead.
+A subsequent eager product can grow the workspace without invalidating
+a graph that still refers to its old address. Keep the handle alive
+until all its graph replays finish. Captured allocations displaced by
+growth remain live until handle destruction. Doubling from at least
+4 MiB to at most 64 MiB bounds this to four old allocations per handle.
+
 ## Selecting matrix storage with GemmEx
 
 `hipblasGemmEx` and `hipblasGemmStridedBatchedEx` take `hipDataType`

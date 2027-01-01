@@ -32,7 +32,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hp
           "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hpp"
   DEPENDS tools/gemm_shaders.py VERBATIM)
 target_sources(aurora_hipblas PRIVATE src/blas_gemm.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hpp")
-target_include_directories(aurora_hipblas PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(aurora_hipblas PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 aurora_library(rocprim scan rocprim)
 hip_source(primitive_reduce.cpp src/primitive_reduce.hip)
 hip_source(select.cpp src/select.hip)
