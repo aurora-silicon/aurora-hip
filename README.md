@@ -109,6 +109,11 @@ torch_aurora.patch_hf(model, qlora=True)  # 1-line 4-bit NF4 QLoRA + fused RMSNo
 optimizer = torch_aurora.AdamW8bit(model.parameters(), lr=1e-4)
 ```
 
+For ordinary training, moving a model to `"aurora"` enables
+[automatic eager training](docs/training-stack.md#automatic-eager-training)
+for supported RMSNorm and SwiGLU patterns. Default PyTorch AdamW also
+selects fused updates for compatible FP32 and BF16 parameters.
+
 Flagship training & developer examples:
 - [examples/train_70b_qlora_aurora.py](examples/train_70b_qlora_aurora.py) — End-to-end 4-bit NF4 QLoRA fine-tuning (`tiny-qlora`, `7b-qlora`, `32b-qlora`, **`70b-qlora`** `Llama-3-70B` in `42.58 GiB`), streaming sharded `.safetensors` checkpoint loader (`from_pretrained_qlora`), and standard HuggingFace `peft` adapter export (`export_peft_adapter`).
 - [examples/train_fp8_aurora.py](examples/train_fp8_aurora.py) — End-to-end OCP E4M3FN FP8 pretraining & LoRA (`tiny`, `125m`, `1b`, `7b-fp8-lora`, `32b-fp8-lora`, `70b-fp8-lora`) with `--compare-bf16` and `patch_hf(..., fp8=True)`.

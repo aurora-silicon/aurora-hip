@@ -166,6 +166,58 @@ print("OK:", y.device, props.name, f"free={free/1e9:.1f}/{total/1e9:.1f} GB",
 
 ---
 
+## Automatic eager training
+
+With a training-enabled wheel, the PyTorch backend entry point installs
+automatic selection at import. Move the model before creating the optimizer.
+For example, given a model with FP32 parameters and a batch of token IDs:
+
+```python
+import torch
+
+model = model.train().to("aurora")
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+ids = ids.to("aurora")
+optimizer.zero_grad(set_to_none=True)
+with torch.autocast("aurora", dtype=torch.bfloat16):
+    loss = model(input_ids=ids, labels=ids).loss
+loss.backward()
+optimizer.step()
+```
+
+The decisions are independent of the model name.
+
+- The backend wraps `nn.Module.to` and `nn.Module.aurora` to discover
+  compatible modules on transfer. It compares Python forward implementations
+  with a few exact patterns compiled by the running interpreter. A different
+  implementation, including an equivalent one, can miss the optimization.
+  Simply constructing tensors on the device does not run this discovery.
+  For a pretrained Transformers model with default Hub kernels enabled
+  on CPU, the backend resets them before transfer. This lets the model
+  switch between training and evaluation on Aurora. Custom kernel maps
+  are left alone.
+- For the HF normalization pattern, the backend runs unweighted RMSNorm
+  in FP32 and casts before the learned scale. A parallel reduction can change
+  the last digits. For eligible dense SiLU-gated MLPs, the down projection
+  fuses its input gradient with both gate derivatives. The GPU must support
+  the cooperative matrix layout and the shape must fit its tiles. BF16
+  rounding between the original operations is preserved. Hooks, adapters
+  and replaced child forwards prevent bypassing those children.
+- The backend wraps PyTorch's functional Adam dispatch where PyTorch
+  supplies the decoupled weight decay flag. It selects fused updates for
+  compatible dense FP32 or BF16 Aurora groups after PyTorch initializes
+  their state. Scalar steps stay on CPU, moment precision is unchanged
+  and the checkpoint retains the original optimizer options. FP32 updates
+  can differ by floating-point roundoff. Explicit `foreach` or `fused`
+  choices, AMSGrad, tensor learning rates and shared storage keep PyTorch's
+  selection.
+
+Set `TORCH_AURORA_AUTO_TRAINING=0` **before importing torch** to suppress
+these wrappers for debugging or a control run. Backend selection leaves
+logits, attention masks, parameter layout and training-loop control with
+the caller. The example's graph replay, packed QKV and master weights
+are separate choices described below.
+
 ## Flagship Benchmark & Parity Suite (`examples/train_llm_aurora.py`)
 
 `examples/train_llm_aurora.py` implements a modern Llama-3 / Qwen-3 decoder-only
@@ -348,7 +400,8 @@ for that head size and requests a bounded saved-logits cache if there is
 memory headroom. Explicit environment settings take precedence. The JSON
 field `auto_fast_path` records the decision.
 
-Use `--no-auto-fast-path` for the previous eager defaults. Explicit
+Use `--no-auto-fast-path` to skip the example's graph recipe. Backend
+selection still applies unless disabled before importing PyTorch. Explicit
 `--master-adamw`, `--dense-causal` or `--graph` selects manual configuration.
 To compare against eager training with the same optimizer precision use
 `--no-auto-fast-path --master-adamw --dense-causal --patch-hf`.

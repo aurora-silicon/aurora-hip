@@ -802,14 +802,10 @@ extern "C" hipError_t auroraTryLoraGemmBF16(bool forward, int m, int n, int k, c
     return err;
 }
 
-// The down projection's input gradient is consumed only by SwiGLU. Keep
-// that rounded BF16 product in registers and write both gradients directly.
-extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
-                                             const void* gate, const void* up, void* dgate, void* dup,
-                                             hipStream_t stream, bool* launched) {
+extern "C" hipError_t auroraCanSwigluDxBF16(int m, int n, int k, bool* eligible) {
     using namespace aurora;
-    if (!launched || m < 0 || n < 0 || k < 0) return hipErrorInvalidValue;
-    *launched = false;
+    if (!eligible || m < 0 || n < 0 || k < 0) return hipErrorInvalidValue;
+    *eligible = false;
     if (!m || !n || m % 64 || n % 64 || k <= 64 || k % 16 ||
         m / 64 > 65535 || n / 64 > 65535)
         return hipSuccess;
@@ -825,6 +821,23 @@ extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* wei
         props.maxThreadsPerBlock < 64)
         return hipSuccess;
 
+    const size_t largest = std::max({size_t(m) * n, size_t(m) * k, size_t(n) * k});
+    *eligible = largest * 2 + 4096 <= props.memPitch;
+    return hipSuccess;
+}
+
+// The down projection's input gradient is consumed only by SwiGLU. Keep
+// that rounded BF16 product in registers and write both gradients directly.
+static hipError_t trySwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
+                                  const void* gate, const void* up, void* dgate, void* dup,
+                                  hipStream_t stream, bool* launched, bool eager) {
+    using namespace aurora;
+    if (!launched) return hipErrorInvalidValue;
+    *launched = false;
+    bool eligible;
+    if (auto err = auroraCanSwigluDxBF16(m, n, k, &eligible)) return err;
+    if (!eligible) return hipSuccess;
+    const dim3 grid(m / 64, n / 64);
     const size_t span = size_t(m) * n * 2;
     const AuroraAccessHint hints[] = {
         {weight, size_t(m) * k * 2, 0}, {dy, size_t(k) * n * 2, 0},
@@ -832,8 +845,6 @@ extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* wei
     };
     for (const auto& h : hints) {
         if (!h.ptr) return hipErrorInvalidValue;
-        // As in the LoRA path, allow for the descriptor alignment prefix.
-        if (h.bytes + 4096 > props.memPitch) return hipSuccess;
         void* base = nullptr;
         size_t size = 0;
         if (auto err = hipMemGetAddressRange(&base, &size, const_cast<void*>(h.ptr))) return err;
@@ -841,7 +852,7 @@ extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* wei
         if (h.bytes > size || offset > size - h.bytes) return hipErrorInvalidValue;
         if (offset % 16) return hipSuccess;
     }
-    const auto& shader = gemm_spv::bfb_swiglu_dx;
+    const auto& shader = eager ? gemm_spv::bfb_eager_swiglu_dx : gemm_spv::bfb_swiglu_dx;
     ScopedLaunchAccessHints scope(hints, 6);
     auto err = launch(grid, dim3(64), 0, stream, shader.words, shader.bytes,
                       {weight, dy, dgate, gate, up, dup},
@@ -849,4 +860,16 @@ extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* wei
                       0, false, /*subviews=*/true, /*halfMask=*/0x3f);
     *launched = err == hipSuccess;
     return err;
+}
+
+extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
+                                             const void* gate, const void* up, void* dgate, void* dup,
+                                             hipStream_t stream, bool* launched) {
+    return trySwigluDxBF16(m, n, k, weight, dy, gate, up, dgate, dup, stream, launched, false);
+}
+
+extern "C" hipError_t auroraTryEagerSwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
+                                                  const void* gate, const void* up, void* dgate, void* dup,
+                                                  hipStream_t stream, bool* launched) {
+    return trySwigluDxBF16(m, n, k, weight, dy, gate, up, dgate, dup, stream, launched, true);
 }
