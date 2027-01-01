@@ -37,3 +37,29 @@ def test_table_product_replay():
         w.fill_(v + 2)
         graph.replay()
         torch.testing.assert_close(y.cpu(), x.cpu() * w.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width,offset", [(128, 0), (2048, 0), (120, 0), (129, 0), (128, 1)])
+def test_bf16_weight_product(width, offset):
+    rng = torch.Generator().manual_seed(98)
+    x = torch.randn(2, 150, width, generator=rng).bfloat16()
+    w = torch.randn(width + offset, generator=rng).bfloat16()
+    a = x.to("aurora")
+    b = w.to("aurora")[offset:]
+    expected = (x.float() * w[offset:].float()).bfloat16()
+    for y in (a * b, b * a, a.mul_(b)):
+        assert torch.equal(y.cpu(), expected)
+
+
+def test_bf16_weight_product_replay():
+    x = torch.ones(1024, 128, device="aurora", dtype=torch.bfloat16)
+    w = torch.ones(128, device="aurora", dtype=x.dtype)
+    x * w
+    graph = au.Graph()
+    with au.graph(graph):
+        y = x * w
+    for value in (3., -2.5):
+        x.fill_(value)
+        w.fill_(value + 1)
+        graph.replay()
+        assert torch.equal(y.cpu(), x.cpu() * w.cpu())

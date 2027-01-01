@@ -459,6 +459,16 @@ __global__ void mul8_bf16_kernel(void *dst, const void *pa, const void *pb, I n)
         write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
     }
 }
+// Affine normalization repeats its weight over contiguous rows. Each
+// vector stays within one row when the width is a multiple of eight.
+__global__ void mul_rows_bf16_kernel(void *dst, const void *pa, const void *pb,
+                                     unsigned n, unsigned width) {
+    EACH(n) {
+        auto a = read8_16(pa, BF16, i);
+        auto b = read8_16(pb, BF16, unsigned(i) % width);
+        write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
+    }
+}
 // Keep eager SiLU's FP32 division and BF16 rounding before the gated
 // product. A constant operation lets the compiler drop unused operands.
 __global__ void silu8_bf16_kernel(void *dst, const void *src, I n) {
@@ -1532,6 +1542,13 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             fill4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, t.x, t.n / 4);
         else
             neg4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, (const Float4 *)a, t.n / 4);
+        return;
+    }
+    if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
+        t.width >= 8 && !(t.width % 8) && !t.inner && t.n >= 32768 && t.n <= 0x7fffffff &&
+        t.width < t.n && !(t.n % t.width) && aligned(a, 16) && aligned(b, 16) && aligned(d, 16)) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        mul_rows_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8, t.width / 8);
         return;
     }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
