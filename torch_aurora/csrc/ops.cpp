@@ -1867,7 +1867,7 @@ struct SwiGLU : torch::autograd::Function<SwiGLU> {
 // The benchmark keeps the ordinary forward and weight gradient. Report
 // whether this product actually fused so tests can distinguish the fallback.
 static std::tuple<Tensor, Tensor, bool> swiglu_down_backward(
-    Tensor dy, Tensor weight, Tensor gate, Tensor up) {
+    Tensor dy, Tensor weight, Tensor gate, Tensor up, bool eager) {
     for (const auto& t : {dy, weight, gate, up})
         TORCH_CHECK(t.device().type() == key && t.device() == gate.device() &&
                     t.scalar_type() == at::kBFloat16 && t.dim() == 2 && t.is_contiguous(),
@@ -1878,11 +1878,14 @@ static std::tuple<Tensor, Tensor, bool> swiglu_down_backward(
                 "Incompatible SwiGLU down projection shapes");
     auto dg = at::empty_like(gate), du = at::empty_like(up);
     bool launched = false;
-    check(auroraTrySwigluDxBF16(m, n, k, weight.data_ptr(), dy.data_ptr(), gate.data_ptr(),
-                                up.data_ptr(), dg.data_ptr(), du.data_ptr(), stream(), &launched));
+    auto launch = eager ? auroraTryEagerSwigluDxBF16 : auroraTrySwigluDxBF16;
+    check(launch(m, n, k, weight.data_ptr(), dy.data_ptr(), gate.data_ptr(), up.data_ptr(),
+                 dg.data_ptr(), du.data_ptr(), stream(), &launched));
     if (!launched && gate.numel()) {
         auto grad = at::empty_like(gate);
         gemm_into(dy, weight, grad);
+        if (eager)
+            return {at::silu_backward(grad * up, gate), grad * at::silu(gate), false};
         check(auroraSwigluBackward(grad.data_ptr(), gate.data_ptr(), up.data_ptr(), dg.data_ptr(),
                                    du.data_ptr(), HIP_R_16BF, gate.numel(), stream()));
     }
@@ -2636,7 +2639,14 @@ TORCH_LIBRARY(torch_aurora, m) {
           master_adamw);
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
-    m.def("_swiglu_down_backward(Tensor dy, Tensor weight, Tensor gate, Tensor up) "
+    m.def("_can_swiglu_down(int m, int n, int k) -> bool", [](int64_t m, int64_t n, int64_t k) {
+        if (std::min({m, n, k}) <= 0 || std::max({m, n, k}) > INT_MAX)
+            return false;
+        bool eligible;
+        check(auroraCanSwigluDxBF16(m, n, k, &eligible));
+        return eligible;
+    });
+    m.def("_swiglu_down_backward(Tensor dy, Tensor weight, Tensor gate, Tensor up, bool eager=False) "
           "-> (Tensor, Tensor, bool)", swiglu_down_backward);
     m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor",
           [](Tensor gate, Tensor up) { return SwiGLU::apply(gate, up); });
@@ -2679,11 +2689,20 @@ struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
                                    out.data_ptr(), rstd.data_ptr<float>(), blas_type(xc), rows,
                                    cols, float(eps), stream()));
         ctx->save_for_backward({xc, wc, rstd});
+        if (!wc.defined())
+            ctx->saved_data["eps"] = eps;
         return out;
     }
     static Tensors backward(Context *ctx, Tensors grads) {
         auto saved = ctx->get_saved_variables();
         auto xc = saved[0], wc = saved[1], rstd = saved[2];
+        // The unweighted FP32 normalization used by eager training also
+        // supports create_graph. Recompute rstd with its history in this case.
+        if (!wc.defined() && at::GradMode::is_enabled() && xc.scalar_type() == at::kFloat) {
+            auto inv = (xc.square().mean({-1}, true) + ctx->saved_data["eps"].toDouble()).rsqrt();
+            auto cross = (xc * grads[0]).mean({-1}, true);
+            return {(grads[0] - xc * cross * inv.square()) * inv, Tensor(), Tensor()};
+        }
         int64_t cols = xc.size(-1);
         int64_t rows = xc.numel() / cols;
         auto dy = grads[0].contiguous();
@@ -2869,12 +2888,15 @@ static void fused_adamw(const Handle &, Stack *stack) {
     };
     AuroraAdamWTensorDesc buckets[9][AURORA_ADAMW_BATCH_MAX];
     int counts[9] = {};
+    // Default torch.optim.AdamW keeps its step counters on the host. Batch
+    // equal steps without moving state or assuming every parameter had a grad.
+    float host_steps[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
     auto flush = [&](int b) {
         if (!counts[b])
             return;
         check(auroraAdamWMultiTensorStep(buckets[b], counts[b], kDtypes[b / 3], kDtypes[b % 3], lr,
                                          lr_dev_ptr, float(beta1), float(beta2), float(eps),
-                                         float(weight_decay), 1.0f, gscale, stream()));
+                                         float(weight_decay), host_steps[b], gscale, stream()));
         counts[b] = 0;
     };
     for (size_t i = 0; i < params.size(); ++i) {
@@ -2887,17 +2909,37 @@ static void fused_adamw(const Handle &, Stack *stack) {
             continue;
         int pi = fp_bucket(p.scalar_type());
         int gi = fp_bucket(g.scalar_type());
-        bool fast = pi >= 0 && gi >= 0 && p.device().type() == key && g.device().type() == key &&
+        bool dense = pi >= 0 && gi >= 0 && p.device().type() == key && g.device().type() == key &&
                     m.device().type() == key && v.device().type() == key && p.is_contiguous() &&
                     g.is_contiguous() && m.is_contiguous() && v.is_contiguous() &&
                     p.sizes() == g.sizes() && p.sizes() == m.sizes() && p.sizes() == v.sizes() &&
-                    m.scalar_type() == at::kFloat && v.scalar_type() == at::kFloat &&
-                    step_t.device().type() == key && step_t.scalar_type() == at::kFloat &&
+                    (step_t.device().type() == key || step_t.is_cpu()) &&
+                    step_t.scalar_type() == at::kFloat &&
                     step_t.numel() == 1;
-        if (fast) {
+        if (dense && step_t.is_cpu() && !lr_is_tensor && pi == BF16 && gi == BF16 &&
+            m.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16) {
+            const double step = step_t.item<float>();
+            const double rate = s[6].toDouble();
+            EagerAdamBF16 args{p.numel(), float(1 - rate * weight_decay), gscale,
+                               float(1 - beta1), float(beta2), float(1 - beta2),
+                               float(std::sqrt(1 - std::pow(beta2, step))), float(eps),
+                               float(-rate / (1 - std::pow(beta1, step)))};
+            eager_adam_bf16(stream(), args, p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr());
+            check(hipGetLastError());
+        } else if (dense && m.scalar_type() == at::kFloat && v.scalar_type() == at::kFloat) {
             int b = pi * 3 + gi;
+            const float *device_step = nullptr;
+            if (step_t.is_cpu()) {
+                float step = step_t.item<float>();
+                if (step != host_steps[b]) {
+                    flush(b);
+                    host_steps[b] = step;
+                }
+            } else {
+                device_step = step_t.data_ptr<float>();
+            }
             buckets[b][counts[b]++] = {p.data_ptr(), g.data_ptr(), m.data_ptr<float>(),
-                                       v.data_ptr<float>(), nullptr, step_t.data_ptr<float>(),
+                                       v.data_ptr<float>(), nullptr, device_step,
                                        p.numel()};
             if (counts[b] == AURORA_ADAMW_BATCH_MAX)
                 flush(b);

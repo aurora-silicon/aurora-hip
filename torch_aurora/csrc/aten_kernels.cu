@@ -111,6 +111,11 @@ struct Resize {
     int type, linear;
 };
 void interpolate(hipStream_t, Resize, void *, const void *, bool, bool);
+struct EagerAdamBF16 {
+    I n;
+    float decay, sign, delta1, beta2, delta2, correction, eps, step;
+};
+void eager_adam_bf16(hipStream_t, EagerAdamBF16, void *, const void *, void *, void *);
 struct Adam {
     I n;
     int param, grad, moment;
@@ -1054,6 +1059,27 @@ __global__ void scale_cast_kernel(I n, void *dst, const void *src, int mode) {
             ((double *)dst)[i] = 1.0 / ((const double *)src)[i];
     }
 }
+// Default BF16 AdamW keeps both moments in BF16. Match the rounding
+// boundaries of lerp_, mul_, addcmul_, sqrt, div_, add_ and addcdiv_
+// without materializing the intermediate tensors in device memory.
+__device__ inline float rounded_bf16(float x) {
+    return unpack(bf16_bits(x), BF16);
+}
+__global__ void eager_adam_bf16_kernel(EagerAdamBF16 t, void *p, const void *g, void *m, void *v) {
+    EACH(t.n) {
+        float grad = load(g, BF16, i) * t.sign;
+        float first = load(m, BF16, i);
+        first = rounded_bf16(fmaf(t.delta1, grad - first, first));
+        float second = rounded_bf16(load(v, BF16, i) * t.beta2);
+        second = rounded_bf16(fmaf(t.delta2 * grad, grad, second));
+        store(m, BF16, i, first);
+        store(v, BF16, i, second);
+        float denom = rounded_bf16(rounded_bf16(sqrtf(second)) / t.correction);
+        denom = rounded_bf16(denom + t.eps);
+        float x = rounded_bf16(load(p, BF16, i) * t.decay);
+        store(p, BF16, i, x + t.step * first / denom);
+    }
+}
 __global__ void adam_kernel(Adam t, void *p, void *g, void *m, void *v, const float *step,
                             const float *scale, const float *found) {
     if (*found != 0)
@@ -1811,6 +1837,15 @@ void scale_cast(hipStream_t s, I n, void *dst, const void *src, int mode) {
     h.add_raw(src, n, mode == 0 ? 4 : 8, 0);
     ArmedHints armed(h);
     scale_cast_kernel<<<blocks(n), 128, 0, s>>>(n, dst, src, mode);
+}
+void eager_adam_bf16(hipStream_t s, EagerAdamBF16 t, void *p, const void *g, void *m, void *v) {
+    HintList h;
+    h.add_elems(p, t.n, BF16, 1);
+    h.add_elems(g, t.n, BF16, 0);
+    h.add_elems(m, t.n, BF16, 1);
+    h.add_elems(v, t.n, BF16, 1);
+    ArmedHints armed(h);
+    eager_adam_bf16_kernel<<<blocks(t.n), 128, 0, s>>>(t, p, g, m, v);
 }
 void scaled_adam(hipStream_t s, Adam t, void *p, void *g, void *m, void *v, const void *step,
                  const void *scale, const void *found) {

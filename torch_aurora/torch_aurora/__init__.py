@@ -541,3 +541,10 @@ def register_distributed_backend() -> None:
                  "_allgather_base_", "_reduce_scatter_base_"):
         library.impl(name, lambda *args, op=name: stage(op, *args))
     _distributed_library = library
+
+
+if (os.environ.get("TORCH_AURORA_AUTO_TRAINING", "1") != "0"
+        and hasattr(torch.ops.torch_aurora, "_can_swiglu_down")):
+    from . import _training
+    _training.install()
+    _training.install_adamw()
