@@ -179,6 +179,37 @@ static void *ptr(const Tensor &t, const Tensor &dummy) {
     return t.defined() ? t.data_ptr() : dummy.data_ptr();
 }
 static hipDataType blas_type(const Tensor &);
+// RMS weights and rotary tables repeat along leading axes. Read the
+// smaller operand directly and fold a dense head transpose into the load.
+static bool broadcast_mul(const Tensor &a, const Tensor &b, const Tensor &dst) {
+    const auto &x = a.numel() >= b.numel() ? a : b;
+    const auto &w = a.numel() >= b.numel() ? b : a;
+    if (x.numel() != dst.numel() || x.numel() > INT_MAX || w.numel() < 4 ||
+        w.numel() % 4 || w.numel() >= x.numel() || !w.is_contiguous() ||
+        w.scalar_type() != at::kFloat || w.device() != x.device() ||
+        (x.scalar_type() != at::kFloat && x.scalar_type() != at::kBFloat16))
+        return false;
+    auto suffix = w.sizes();
+    while (!suffix.empty() && suffix.front() == 1)
+        suffix = suffix.slice(1);
+    if (suffix.size() > size_t(x.dim()) ||
+        !x.sizes().slice(x.dim() - suffix.size()).equals(suffix))
+        return false;
+    unsigned heads = 0, seq = 0, dim = 0;
+    if (!x.is_contiguous()) {
+        if (x.dim() != 4 || x.size(3) % 4 || !x.transpose(1, 2).is_contiguous())
+            return false;
+        heads = x.size(1);
+        seq = x.size(2);
+        dim = x.size(3);
+    }
+    if (!mul_columns(stream(), x.data_ptr(), w.data_ptr<float>(), dst.data_ptr<float>(),
+                     type(x), x.numel(), w.numel(), heads, seq, dim))
+        return false;
+    check(hipGetLastError());
+    return true;
+}
+
 static void pointwise(const Handle &h, Stack *stack) {
     auto &s = *stack;
     auto name = h.operator_name().name.substr(6);
@@ -406,6 +437,11 @@ static void pointwise(const Handle &h, Stack *stack) {
         } else
             dst = inplace ? s[0].toTensor() : make(shape, dt);
         TORCH_CHECK(dst.sizes().equals(shape), "In-place broadcast would change shape");
+        if (t.op == Mul && !inplace && overload == "Tensor" && dt == at::kFloat &&
+            a.defined() && b.defined() && dst.numel() >= 32768 && broadcast_mul(a, b, dst)) {
+            s = {dst};
+            return;
+        }
         // Scalar tensors and trailing contiguous dimensions can be reused
         // directly, particularly AdamW's scale and the affine norm weights.
         for (auto x : {&a, &b, &c})
