@@ -357,8 +357,36 @@ For the synthetic BF16 Qwen3 benchmark, combine `--graph` with
 `--master-adamw --dense-causal --patch-hf`, at least two warmup steps
 and no checkpointing. After one eager update the example captures the
 forward and backward passes. Each replay copies the current input into a
-fixed buffer, including when using `--fresh-batches`. Clipping and AdamW
-still run eagerly. The timer includes the input copy and optimizer update.
+fixed buffer, including when using `--fresh-batches`. By default clipping and
+AdamW run eagerly. The timer includes the input copy and optimizer update.
+
+Two independent options for this synthetic Qwen3 graph benchmark leave the
+regular Hugging Face training and checkpoint paths unchanged.
+
+- `--graph-step` captures clipping and AdamW too. A device counter increments
+  once per replay before any parameter updates. The gradient scale stays
+  on device and can differ slightly from host arithmetic. The FP32 counter
+  limits the total number of updates to 2²⁴. Rebuild the training library
+  and extension together before using this option.
+- `--packed-qkv` combines the initial query, key and value weights into one
+  trainable matrix per layer before AdamW starts. This uses a different
+  parameter layout inside the benchmark. It requires full causal attention
+  with no dropout, bias or KV cache. The input gradient now rounds once
+  after a single matrix product, so expect differences in BF16 gradients.
+
+For a larger-batch throughput run on M5 Max with Transformers 5.27.1, try
+
+```sh
+AURORA_HIP_TRAIN_CE_LOGITS=1 AURORA_HIP_TRAIN_CE_WIDE=1 \
+python examples/train_hf_peft_aurora.py --mode pretrain --arch qwen3 \
+  --size 1b --dtype bf16 --batch-size 8 --seq-len 1024 --warmup 5 --steps 14 \
+  --strict --patch-hf --fresh-batches --master-adamw --dense-causal \
+  --graph --graph-step --packed-qkv
+```
+
+Keep batch size fixed to measure the effect of the options. Increasing the
+batch spreads the optimizer cost over more tokens and changes how often
+weights are updated. Compare convergence separately.
 
 On long BF16 RMSNorm inputs with 64 features and at least 4096 rows,
 `AURORA_HIP_HEAD_WIDE=1` assigns a full workgroup to each weight gradient
@@ -537,6 +565,7 @@ same inputs and check memory and training parity before enabling it.
 |---|---|
 | `AURORA_HIP_TRAIN_CE_PRECOMPUTE=1` | Also retain the weight gradient for a trainable BF16 head if its width fits within one chunk of token rows. Uses up to one extra chunk of logits worth of storage. |
 | `AURORA_HIP_TRAIN_CE_LOGITS=1` | Retain the BF16 logits for backward when hidden states and head weights both need gradients and the full projection fits in 128 MiB. Larger projections recompute. Eligible gradient precomputation takes priority if both options are enabled. |
+| `AURORA_HIP_TRAIN_CE_WIDE=1` | Raise the saved BF16 logits limit from 128 to 512 MiB per live projection when logits reuse is enabled. At 8,192 positions and vocabulary size 32,000 this retains 500 MiB. |
 | `AURORA_HIP_LORA_FUSED=1` | Fuse rank-16 BF16 updates into eligible 64×64 cooperative-matrix GEMMs in forward and input backward. Unsupported shapes keep the separate GEMMs. |
 | `AURORA_HIP_DECODE4=1` | Opt in to a four-row BF16 projection on 32-lane CoopMat2 devices. Requires contiguous, pair-aligned reduction axes, 512–8192 input channels and at least 256 outputs. The subgroup sum changes FP32 reduction order. Leave unset for the original reduction. |
 | `AURORA_HIP_QLORA_WIDE=1` | Allow a dequantized BF16 workspace for projections over 32 MiB through 512 MiB with at least 256 tokens. Long down projections can use smaller forward strips. Input gradients retain the full workspace. Also accumulate eligible adapter projections into the fresh output. This can change rounding and increase peak memory. |

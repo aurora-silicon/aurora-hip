@@ -151,6 +151,13 @@ hipError_t auroraAdamWMultiTensorStep(const struct AuroraAdamWTensorDesc* tensor
                                       float weightDecay, float fallbackStep, float gradScale,
                                       hipStream_t stream);
 
+// Optional device scale is read at replay time, replacing gradScale.
+hipError_t auroraAdamWMultiTensorStepScaled(const struct AuroraAdamWTensorDesc* tensors, int count,
+                                      hipDataType paramDtype, hipDataType gradDtype, float lr,
+                                      const float* lrDevice, float beta1, float beta2, float eps,
+                                      float weightDecay, float fallbackStep, float gradScale, const float* scaleDevice,
+                                      hipStream_t stream);
+
 // Multi-tensor foreach helpers (up to AURORA_MULTI_TENSOR_MAX contiguous FP32/FP16/BF16
 // tensors per launch, graph-capture safe with zero D2H sync or device allocation).
 enum { AURORA_MULTI_TENSOR_MAX = 64 };

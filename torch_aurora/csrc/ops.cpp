@@ -2069,7 +2069,8 @@ static Tensor chunked_cross_entropy(Tensor hidden, Tensor weight, Tensor targets
             precompute = weight.size(1) <= std::min(chunk, hidden.size(0)) && cache &&
                          std::strcmp(cache, "1") == 0;
             // Bound the extra saved BF16 activation independently of chunk size.
-            constexpr int64_t max_elements = (128LL << 20) / 2;
+            const char* wide = std::getenv("AURORA_HIP_TRAIN_CE_WIDE");
+            const int64_t max_elements = ((wide && std::strcmp(wide, "1") == 0 ? 512LL : 128LL) << 20) / 2;
             if (hidden.size(0) && hidden.size(0) <= max_elements / weight.size(0)) {
                 const char *enabled = std::getenv("AURORA_HIP_TRAIN_CE_LOGITS");
                 save_logits = enabled && std::strcmp(enabled, "1") == 0;
@@ -2563,11 +2564,19 @@ static std::tuple<Tensor, Tensor> fused_residual_rms_norm(Tensor residual, Tenso
 // counter. Keep moments and master weights in FP32 across BF16 model updates.
 static void master_adamw(at::TensorList params, at::TensorList grads, at::TensorList masters,
                          at::TensorList first, at::TensorList second, int64_t step,
-                         double lr, double wd, double scale) {
+                         double lr, double wd, double scale,
+                         Opt step_device, Opt scale_device) {
     const auto n = params.size();
     TORCH_CHECK(n && grads.size() == n && masters.size() == n && first.size() == n &&
                     second.size() == n && step > 0 && lr >= 0 && wd >= 0,
                 "Invalid master AdamW state");
+    auto scalar = [&](const Opt &x) -> const float* {
+        if (!x) return nullptr;
+        TORCH_CHECK(x->device() == params[0].device() && x->scalar_type() == at::kFloat &&
+                    x->numel() == 1, "Expected a single FP32 value on the parameter device");
+        return x->data_ptr<float>();
+    };
+    const float *step_ptr = scalar(step_device), *scale_ptr = scalar(scale_device);
     // Validate the entire list before any batch writes parameters.
     std::vector<AuroraAdamWTensorDesc> items;
     items.reserve(n);
@@ -2584,20 +2593,21 @@ static void master_adamw(at::TensorList params, at::TensorList grads, at::Tensor
         validate(first[i], at::kFloat);
         validate(second[i], at::kFloat);
         items.push_back({p.data_ptr(), grads[i].data_ptr(), first[i].data_ptr<float>(),
-                         second[i].data_ptr<float>(), masters[i].data_ptr<float>(), nullptr,
+                         second[i].data_ptr<float>(), masters[i].data_ptr<float>(), step_ptr,
                          p.numel()});
     }
     for (size_t i = 0; i < n; i += AURORA_ADAMW_BATCH_MAX) {
         int count = int(std::min<size_t>(n - i, AURORA_ADAMW_BATCH_MAX));
-        check(auroraAdamWMultiTensorStep(items.data() + i, count, HIP_R_16BF, HIP_R_16BF,
+        check(auroraAdamWMultiTensorStepScaled(items.data() + i, count, HIP_R_16BF, HIP_R_16BF,
                                          float(lr), nullptr, .9f, .95f, 1.e-8f, float(wd),
-                                         float(step), float(scale), stream()));
+                                         float(step), float(scale), scale_ptr, stream()));
     }
 }
 
 TORCH_LIBRARY(torch_aurora, m) {
     m.def("_master_adamw_(Tensor(a!)[] params, Tensor[] grads, Tensor(b!)[] masters, "
-          "Tensor(c!)[] first, Tensor(d!)[] second, int step, float lr, float wd, float scale) -> ()",
+          "Tensor(c!)[] first, Tensor(d!)[] second, int step, float lr, float wd, float scale, "
+          "Tensor? step_device=None, Tensor? scale_device=None) -> ()",
           master_adamw);
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);

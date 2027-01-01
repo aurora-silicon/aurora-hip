@@ -563,6 +563,12 @@ E auroraAdamWStep(void* p, const void* g, float* m, float* v, float* master, D d
 E auroraAdamWMultiTensorStep(const AuroraAdamWTensorDesc* tensors, int count, D d, D gt, float lr,
                              const float* lrDevice, float b1, float b2, float eps, float wd,
                              float fallbackStep, float scale, S s) {
+    return auroraAdamWMultiTensorStepScaled(tensors, count, d, gt, lr, lrDevice, b1, b2, eps,
+                                             wd, fallbackStep, scale, nullptr, s);
+}
+E auroraAdamWMultiTensorStepScaled(const AuroraAdamWTensorDesc* tensors, int count, D d, D gt, float lr,
+                             const float* lrDevice, float b1, float b2, float eps, float wd,
+                             float fallbackStep, float scale, const float* scaleDevice, S s) {
     if (!fp(d) || !fp(gt) || count < 0 || count > AURORA_ADAMW_BATCH_MAX ||
         (count && !tensors) ||
         !((lrDevice || lr >= 0) && b1 >= 0 && b1 < 1 && b2 >= 0 && b2 < 1 && eps >= 0 && wd >= 0))
@@ -597,7 +603,7 @@ E auroraAdamWMultiTensorStep(const AuroraAdamWTensorDesc* tensors, int count, D 
         batch.chunkEnd[i] = acc;
     }
     return launch(AdamMulti, d, acc, s, batch, int(gt), lr, lrDevice, b1, b2, eps, wd, fallbackStep,
-                  scale);
+                  scale, scaleDevice);
 }
 E auroraMultiTensorNormSq(const AuroraMultiTensorItem* items, int count, D d, float* outSquares,
                           S s) {

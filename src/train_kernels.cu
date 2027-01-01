@@ -1746,7 +1746,10 @@ __global__ void adam(T* p, const void* g, float* m, float* v, float* master, int
 
 template <class T>
 __global__ void adamMulti(AdamWBatch batch, int gt, float lrHost, const float* lrDev, float b1,
-                          float b2, float eps, float wd, float fallbackStep, float scale) {
+                          float b2, float eps, float wd, float fallbackStep, float scale,
+                          const float* scaleDevice) {
+    if (scaleDevice)
+        scale = *scaleDevice;
     I totalChunks = batch.count ? batch.chunkEnd[batch.count - 1] : 0;
     float lr = lrDev ? *lrDev : lrHost;
     float oneMinusB1 = 1.f - b1, oneMinusB2 = 1.f - b2;

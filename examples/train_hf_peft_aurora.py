@@ -500,6 +500,49 @@ def make_synthetic_input_ids(
     return input_ids
 
 
+class _PackedQKV(nn.Module):
+    """One trainable projection for the dense, cache-free Qwen3 benchmark.
+
+    Pack before constructing the optimizer, so it owns a single FP32 master
+    and backward needs only one input gradient. Keep the original norms,
+    rotary implementation, SDPA integration and output projection.
+    """
+
+    def __init__(self, attn):
+        super().__init__()
+        projections = (attn.q_proj, attn.k_proj, attn.v_proj)
+        if any(type(m) is not nn.Linear or m.bias is not None for m in projections):
+            raise ValueError("Packed QKV requires plain, bias-free projections")
+        if attn.attention_dropout or not attn.is_causal or attn.sliding_window is not None:
+            raise ValueError("Packed QKV requires dropout-free full causal attention")
+        self.widths = tuple(m.out_features for m in projections)
+        self.weight = nn.Parameter(torch.cat([m.weight.detach() for m in projections]))
+        self.q_norm, self.k_norm, self.o_proj = attn.q_norm, attn.k_norm, attn.o_proj
+        self.head_dim = attn.head_dim
+        self.num_key_value_groups = attn.num_key_value_groups
+        self.scaling = attn.scaling
+        self.is_causal = True
+
+    def forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+        from transformers.models.qwen3 import modeling_qwen3
+
+        if attention_mask is not None or any(kwargs.get(k) is not None for k in
+                                             ("cache", "past_key_value", "past_key_values")):
+            raise ValueError("Packed QKV requires dense input without a KV cache")
+        shape = hidden_states.shape[:-1]
+        packed = nn.functional.linear(hidden_states, self.weight)
+        q, k, v = (x.contiguous().view(*shape, -1, self.head_dim)
+                   for x in packed.split(self.widths, dim=-1))
+        q, k = modeling_qwen3.apply_rotary_pos_emb(
+            self.q_norm(q).transpose(1, 2), self.k_norm(k).transpose(1, 2), *position_embeddings,
+        )
+        out, weights = sdpa_attention_forward(
+            self, q, k, v.transpose(1, 2), None, scaling=self.scaling, is_causal=True,
+        )
+        return self.o_proj(out.reshape(*shape, -1).contiguous()), weights
+
+
 class _MasterAdamW:
     """Dense benchmark update with BF16 compute and FP32 AdamW state.
 
@@ -529,22 +572,31 @@ class _MasterAdamW:
             p.grad = None
 
     @torch.no_grad()
-    def step(self, max_grad_norm: float):
+    def step(self, max_grad_norm: float, *, counter: torch.Tensor | None = None):
         grads = [p.grad for p in self.params]
         if any(g is None for g in grads):
             raise ValueError("Master AdamW requires a gradient for every parameter")
+        if counter is not None:
+            # Capture this increment once before all descriptor batches.
+            counter.add_(1.)
         scale = 1.0
+        device_scale = None
         if max_grad_norm > 0.0:
-            # Match FP32 clipping without a materialized FP32 gradient or a
-            # rounded BF16 rescale. The kernel scales as it loads each grad.
+            # Clip in FP32 as AdamW loads its gradients. During capture keep
+            # the reduction and scale on device to avoid a host round trip.
             norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
             norm = torch.linalg.vector_norm(torch.stack(norms))
-            scale = min(max_grad_norm / (float(norm.cpu()) + 1e-6), 1.0)
+            if counter is None:
+                scale = min(max_grad_norm / (float(norm.cpu()) + 1e-6), 1.0)
+            else:
+                device_scale = ((norm + 1e-6).reciprocal() * max_grad_norm).clamp_max(1.)
         torch.ops.torch_aurora._master_adamw_(
             self.params, grads, self.masters, self.first, self.second,
             self.steps + 1, self.lr, self.weight_decay, scale,
+            *((counter, device_scale) if counter is not None else ()),
         )
-        self.steps += 1
+        if counter is None:
+            self.steps += 1
 
 
 class _CapturedBackward:
@@ -552,12 +604,15 @@ class _CapturedBackward:
 
     Clear gradients only at capture. With no gradient to accumulate into,
     autograd records writes that replace the entire gradient on each replay.
-    Eager AdamW updates the same parameter storage between replays.
+    With clip set, replay also runs AdamW and increments its device counter.
     """
 
-    def __init__(self, model, optimizer: _MasterAdamW, sample: torch.Tensor):
+    def __init__(self, model, optimizer: _MasterAdamW, sample: torch.Tensor, clip=None):
         import torch_aurora
 
+        self.optimizer = optimizer if clip is not None else None
+        if self.optimizer is not None:
+            self.counter = torch.full((), float(optimizer.steps), device=sample.device, dtype=torch.float32)
         self.input_ids = sample.clone()
         self.graph = torch_aurora.Graph()
         optimizer.zero_grad(set_to_none=True)
@@ -570,10 +625,14 @@ class _CapturedBackward:
             ).loss
             loss.backward()
             self.loss = loss.detach()
+            if self.optimizer is not None:
+                optimizer.step(clip, counter=self.counter)
 
     def replay(self, input_ids):
         self.input_ids.copy_(input_ids)
         self.graph.replay()
+        if self.optimizer is not None:
+            self.optimizer.steps += 1
         return self.loss
 
 
@@ -907,7 +966,8 @@ def run_benchmark(
     def train_step(index):
         if captured is not None:
             loss = captured.replay(batches[index % count][0])
-            optimizer.step(args.max_grad_norm)
+            if not args.graph_step:
+                optimizer.step(args.max_grad_norm)
             return float(loss.cpu())
         return run_hf_step(
             model, optimizer, runtime, batches[index % count], args.dtype,
@@ -917,7 +977,9 @@ def run_benchmark(
     for index in range(args.warmup):
         if index == 1 and args.graph:
             runtime.synchronize()
-            captured = _CapturedBackward(model, optimizer, batches[0][0])
+            captured = _CapturedBackward(
+                model, optimizer, batches[0][0], args.max_grad_norm if args.graph_step else None,
+            )
         train_step(index)
     runtime.synchronize()
 
@@ -1029,6 +1091,8 @@ def run_benchmark(
         "grad_checkpoint": args.grad_checkpoint,
         "master_adamw": args.master_adamw,
         "graph": args.graph,
+        "graph_step": args.graph_step,
+        "packed_qkv": args.packed_qkv,
         "fresh_batches": args.fresh_batches,
         "dense_causal": args.dense_causal,
         "warmup": args.warmup,
@@ -1153,6 +1217,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path (or '-' for stdout) to write structured JSON results.",
     )
+    parser.add_argument("--packed-qkv", action="store_true",
+                        help="Pack dense Qwen3 query, key and value projections before graph capture.")
+    parser.add_argument("--graph-step", action="store_true", help="Capture clipping and AdamW with --graph")
     parser.add_argument("--graph", action="store_true",
                         help="Capture synthetic dense Qwen3 forward/backward after one eager warmup.")
     parser.add_argument("--master-adamw", action="store_true",
@@ -1170,6 +1237,12 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--patch-hf requires --device aurora")
     if args.check_parity and (args.master_adamw or args.fresh_batches or args.dense_causal):
         raise ValueError("Benchmark-only options cannot be combined with --check-parity")
+    if args.packed_qkv and not args.graph:
+        raise ValueError("--packed-qkv requires --graph")
+    if args.graph_step and args.steps + args.warmup > 2**24:
+        raise ValueError("--graph-step requires an exactly representable FP32 step counter")
+    if args.graph_step and not args.graph:
+        raise ValueError("--graph-step requires --graph")
     if args.graph and (
         not args.master_adamw or not args.dense_causal or not args.patch_hf
         or args.grad_checkpoint or args.warmup < 2
@@ -1242,6 +1315,12 @@ def main(argv: list[str] | None = None) -> int:
 
         results["patch_hf"] = torch_aurora.patch_hf(target_model)
         print(f"Applied patch_hf {results['patch_hf']}")
+        # Let patch_hf discover the upstream attention module for RoPE before
+        # replacing its projections. Packing happens before optimizer setup.
+        if args.packed_qkv:
+            for layer in target_model.model.layers:
+                layer.self_attn = _PackedQKV(layer.self_attn)
+            print(f"Packed QKV in {len(target_model.model.layers)} layers")
     runtime.synchronize()
 
     if args.check_parity:
