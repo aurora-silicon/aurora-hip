@@ -221,6 +221,9 @@ void checkTransformerShape(hipblasHandle_t handle, hipDataType input, hipDataTyp
             for (int r = 0; r < m; ++r) {
                 double ref = double(effAlpha) * bSign * dots[c % 5][r % 7];
                 if (effBeta != 0.0f) ref += double(effBeta) * double(float(hC[c0 + size_t(c) * ldc + r]));
+                // Zero tolerance asks for the exact rounded output. These
+                // dyadic inputs and their sums are representable in FP32.
+                if (tol == 0.0) ref = double(float(static_cast<Out>(float(ref))));
                 double actual = double(float(got[c0 + size_t(c) * ldc + r]));
                 if (!(std::isfinite(actual) && std::fabs(actual - ref) <= tol)) {
                     std::fprintf(stderr, "transformer shape %dx%dx%d b=%d (%d,%d): got=%g ref=%g\n",
@@ -527,6 +530,13 @@ int main() {
             checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
                 handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
                 HIPBLAS_OP_N, HIPBLAS_OP_T, 768, 768, 2048, 1, 1.0f, b, 0.25);
+            // BF16 projection stores and their accumulating fallback. The
+            // periodic reference checks every element in both orientations.
+            for (auto opA : {HIPBLAS_OP_N, HIPBLAS_OP_T})
+                for (auto opB : {HIPBLAS_OP_N, HIPBLAS_OP_T})
+                    checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
+                        handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
+                        opA, opB, 768, 2048, 2048, 1, 1.0f, b, 0.0);
             // Unaligned K and odd M/N Split-K (exercises TAIL Split-K + scalar BF16 reduce).
             checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_32F,
                                               HIPBLAS_OP_N, HIPBLAS_OP_T, 515, 19, 2055, 1, 1.0f, b, 0.05);

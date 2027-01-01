@@ -511,6 +511,16 @@ and the valid-token count. This saves one vocabulary projection per
 chunk and changes the order of rounding. FP16 stores the unscaled input
 gradient in FP32. Set `AURORA_HIP_DISABLE_CE_PRECOMPUTE=1` to recompute.
 
+For compact BF16 projections, hipBLAS can store the result directly
+from a cooperative matrix. Products still accumulate in FP32. Converting
+the final fragment to BF16 before the store avoids an 8 KiB workgroup
+buffer and its subgroup barriers. This requires both the FP32 and BF16
+result shapes for 16×16×16 BF16 inputs, 32-lane subgroups and cooperative
+matrix tensor addressing. The path applies to aligned 64×64 output tiles
+with unit product scale, zero output scale and all dimensions at most
+2,048. The reduction length must be a multiple of 16 and at least 128.
+Small-rank and split-K dispatch still take priority.
+
 For large BF16 linear projections on M5, hipBLAS visits output features
 in order and skips register prefetch. This applies to aligned full tiles
 of `X @ W.T` with at least 1,024 rows in X, both weight dimensions at

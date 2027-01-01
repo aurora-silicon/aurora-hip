@@ -223,7 +223,11 @@ layout(binding=1) readonly buffer B { INPUT b[]; };
 #if C_F32
 layout(binding=2) buffer C { float c[]; };
 #elif C_BF16
+#if DIRECT_BF16
+layout(binding=2) buffer C { bfloat16_t c[]; };
+#else
 layout(binding=2) buffer C4 { uvec2 c4[]; };
+#endif
 #else
 layout(binding=2) buffer C { float16_t c[]; };
 #endif
@@ -272,7 +276,7 @@ const float alpha = 1.0, beta = 0.0;
 shared INPUT As[16 * 64];
 shared INPUT Bs[16 * 64];
 shared float Cs[16 * 16];
-#elif C_BF16
+#elif C_BF16 && !DIRECT_BF16
 shared float Cs[SG_M * SG_N * RM * 256];
 uint f32_to_bf16_bits(float v) {
     uint u = floatBitsToUint(v);
@@ -477,7 +481,17 @@ void main() {
     }
 #endif
 
-#if C_BF16
+#if DIRECT_BF16
+    // Keep FP32 accumulation and store a BF16 fragment without a
+    // shared-memory round trip when C needs no scaling or accumulation.
+    #define MBF coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+    for (int j = 0; j < RN; ++j)
+        for (int i = 0; i < RM; ++i) {
+            MBF result = MBF(acc[j * RM + i]);
+            coopMatStore(result, c, c0 + row + i * 16u + (col + j * 16u) * ldc,
+                         ldc, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+#elif C_BF16
     uint base = sg * uint(RM * 256);
 #if LORA16
     // The adapter has the same orientation as the base weight. Load
@@ -2964,6 +2978,8 @@ def main() -> None:
                         specs.append((f"{tag}_tensor_64x16_splitk_{mt}", TENSOR, 'vulkan1.3',
                                       dict(mode, COOP=1, TENSOR=1, SPLITK=1, D=16, SG_M=2, SG_N=1, RM=2, RN=1, WG_SIZE=64)))
                 if tag == 'bfb':
+                    specs.append((f"bfb_direct_{mt}", H_COOP_DIR, 'vulkan1.2',
+                                  dict(mode, SG_M=1, SG_N=2, RM=4, RN=2, PREFETCH=1, DIRECT_BF16=1)))
                     for tname, sgm, sgn, rm, rn, pref in coop_dir_tiles:
                         specs.append((f"bfb_coop_dir_{tname}_{mt}", H_COOP_DIR, 'vulkan1.2',
                                       dict(mode, SG_M=sgm, SG_N=sgn, RM=rm, RN=rn, PREFETCH=pref)))
