@@ -443,6 +443,14 @@ __global__ void add8_bf16_kernel(void *dst, const void *pa, const void *pb, I n)
                                 a.hi.z + b.hi.z, a.hi.w + b.hi.w}});
     }
 }
+// Gated activations use the same BF16 load and store rounding as point8.
+__global__ void mul8_bf16_kernel(void *dst, const void *pa, const void *pb, I n) {
+    EACH(n) {
+        auto a = read8_16(pa, BF16, i);
+        auto b = read8_16(pb, BF16, i);
+        write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
+    }
+}
 __global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -1506,6 +1514,9 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             if (t.op == Add && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
                 t.width == 0 && t.z == 1.f)
                 add8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
+            else if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
+                     t.width == 0)
+                mul8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
             else
                 point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
         }
