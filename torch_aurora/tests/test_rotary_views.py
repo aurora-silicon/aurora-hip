@@ -56,3 +56,40 @@ def test_neg_fill_replay():
         graph.replay()
         assert torch.equal(z.cpu(), -x.cpu())
         assert torch.equal(y.cpu(), torch.full((32768,), -4.))
+
+
+@pytest.mark.parametrize("tail", [0, 3])
+def test_bf16_neg_fill(tail):
+    # Compare every input encoding with an unaligned scalar reference.
+    values = torch.arange(-32768, 32768, dtype=torch.int32).short().view(torch.bfloat16)
+    x = torch.cat((values, values[:tail])).to("aurora")
+    buf = torch.full((x.numel() + 2,), 7., device="aurora", dtype=x.dtype)
+    ref = buf[1:-1]
+    ref.copy_(x)
+
+    def bits(t):
+        return t.cpu().view(torch.int16)
+
+    expected = bits(-ref)
+    assert torch.equal(bits(-x), expected)
+    assert torch.equal(bits(x.neg_()), expected)
+    for value in (0., -0., 1.00390625, 1.01171875, float("inf"), float("nan")):
+        assert torch.equal(bits(x.fill_(value)), bits(ref.fill_(value)))
+        assert buf[0].item() == buf[-1].item() == 7.
+
+
+def test_bf16_neg_fill_replay():
+    x = torch.ones(512, 128, device="aurora", dtype=torch.bfloat16)
+    y = torch.empty_like(x)
+    y.fill_(2.)
+    -x
+    graph = au.Graph()
+    with au.graph(graph):
+        y.fill_(-3.5)
+        z = -x
+    for val in (4., -1.):
+        y.zero_()
+        x.fill_(val)
+        graph.replay()
+        assert torch.equal(y.cpu(), torch.full_like(y.cpu(), -3.5))
+        assert torch.equal(z.cpu(), -x.cpu())
