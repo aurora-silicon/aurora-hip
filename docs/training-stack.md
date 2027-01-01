@@ -218,6 +218,14 @@ logits, attention masks, parameter layout and training-loop control with
 the caller. The example's graph replay, packed QKV and master weights
 are separate choices described below.
 
+Dense tensor kernels also run independently of these wrappers. For example,
+summing the leading dimensions of a contiguous BF16 activation to compute
+a normalization weight gradient can use a two-pass reduction. It accumulates
+both passes in FP32 and rounds once if the requested result is BF16. The
+different addition order can change the last bits. This applies to at least
+1,024 rows with 32 to 4,096 columns in multiples of 32. It leaves parameter
+and optimizer precision under the caller's control.
+
 ## Flagship Benchmark & Parity Suite (`examples/train_llm_aurora.py`)
 
 `examples/train_llm_aurora.py` implements a modern Llama-3 / Qwen-3 decoder-only

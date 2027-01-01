@@ -95,7 +95,7 @@ void point(hipStream_t, Args, void *, const void *, const void *, const void *);
 void strided(hipStream_t, Args, void *, const void *, View, View);
 bool mul_columns(hipStream_t, const void *, const float *, float *, int, unsigned, unsigned,
                  unsigned, unsigned, unsigned);
-void sum_columns(hipStream_t, const float *, float *, unsigned, unsigned, unsigned);
+void sum_columns(hipStream_t, const void *, void *, unsigned, unsigned, unsigned, int, int);
 void reduce(hipStream_t, Args, void *, const void *, const void *, void *);
 void scan(hipStream_t, Args, void *, const void *);
 void histc_int(hipStream_t, I, const int *, int *, I, I, I);
@@ -419,6 +419,27 @@ __global__ void binary4_f32_kernel(Float4 *dst, const void *a, const void *b, in
         dst[i] = add ? x + y : x * y;
     }
 }
+// Rotary embeddings negate one half of each head. Its slice backward
+// also zero-fills a full head before copying the gradient into place.
+__global__ void neg4_kernel(Float4 *dst, const Float4 *src, I n) {
+    EACH(n) dst[i] = -src[i];
+}
+__global__ void fill4_kernel(Float4 *dst, float value, I n) {
+    EACH(n) dst[i] = Float4{value, value, value, value};
+}
+// Use the same BF16 conversion as the ordinary pointwise path so
+// negating a NaN preserves the backend's canonical NaN encoding.
+__global__ void neg8_bf16_kernel(void *dst, const void *src, I n) {
+    EACH(n) {
+        auto a = read8_16(src, BF16, i);
+        write8_16(dst, BF16, i, Float8{-a.lo, -a.hi});
+    }
+}
+__global__ void fill8_bf16_kernel(Uint4 *dst, float value, I n) {
+    unsigned bits = bf16_bits(value);
+    unsigned pair = bits | (bits << 16);
+    EACH(n) dst[i] = Uint4{pair, pair, pair, pair};
+}
 __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -449,6 +470,30 @@ __global__ void mul8_bf16_kernel(void *dst, const void *pa, const void *pb, I n)
         auto a = read8_16(pa, BF16, i);
         auto b = read8_16(pb, BF16, i);
         write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
+    }
+}
+// Affine normalization repeats its weight over contiguous rows. Each
+// vector stays within one row when the width is a multiple of eight.
+__global__ void mul_rows_bf16_kernel(void *dst, const void *pa, const void *pb,
+                                     unsigned n, unsigned width) {
+    EACH(n) {
+        auto a = read8_16(pa, BF16, i);
+        auto b = read8_16(pb, BF16, unsigned(i) % width);
+        write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
+    }
+}
+// Keep eager SiLU's FP32 division and BF16 rounding before the gated
+// product. A constant operation lets the compiler drop unused operands.
+__global__ void silu8_bf16_kernel(void *dst, const void *src, I n) {
+    Args t{};
+    t.op = Silu;
+    EACH(n) {
+        auto a = read8_16(src, BF16, i);
+        write8_16(dst, BF16, i,
+                  Float8{Float4{hot_op(t, a.lo.x, 0, 0), hot_op(t, a.lo.y, 0, 0),
+                                hot_op(t, a.lo.z, 0, 0), hot_op(t, a.lo.w, 0, 0)},
+                         Float4{hot_op(t, a.hi.x, 0, 0), hot_op(t, a.hi.y, 0, 0),
+                                hot_op(t, a.hi.z, 0, 0), hot_op(t, a.hi.w, 0, 0)}});
     }
 }
 __global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
@@ -742,20 +787,21 @@ __global__ void row_max_kernel(const float *src, float *dst, I *indices, unsigne
 
 // Each group sums 32 adjacent columns. The eight lanes for a given
 // column own disjoint rows, so no atomic additions or zero fill are needed.
-__global__ void sum_columns_kernel(const float *x, float *out, unsigned rows, unsigned cols) {
+template <int Input, int Output>
+__global__ void sum_columns_kernel(const void *x, void *out, unsigned rows, unsigned cols) {
     __shared__ float sums[256];
     unsigned t = threadIdx.x;
     unsigned c = blockIdx.x * 32 + (t & 31);
     float acc = 0.f;
     for (unsigned r = blockIdx.y * 8 + t / 32; r < rows; r += gridDim.y * 8)
-        acc += x[r * cols + c];
+        acc += load(x, Input, r * cols + c);
     sums[t] = acc;
     __syncthreads();
     if (t < 32) {
 #pragma unroll
         for (unsigned i = 32; i < 256; i += 32)
             acc += sums[t + i];
-        out[blockIdx.y * cols + c] = acc;
+        store(out, Output, blockIdx.y * cols + c, acc);
     }
 }
 
@@ -1502,6 +1548,22 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             (Float4 *)d, a, b, t.a, t.b, t.n / 4, t.op == Add);
         return;
     }
+    if ((t.op == Fill || (t.op == Neg && t.a == F32 && aligned(a, 16))) &&
+        t.out == F32 && t.n >= 32768 && !(t.n % 4) && aligned(d, 16)) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        if (t.op == Fill)
+            fill4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, t.x, t.n / 4);
+        else
+            neg4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, (const Float4 *)a, t.n / 4);
+        return;
+    }
+    if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
+        t.width >= 8 && !(t.width % 8) && !t.inner && t.n >= 32768 && t.n <= 0x7fffffff &&
+        t.width < t.n && !(t.n % t.width) && aligned(a, 16) && aligned(b, 16) && aligned(d, 16)) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        mul_rows_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8, t.width / 8);
+        return;
+    }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
     bool b_ok = (t.width == 0 || t.width == 1) && !t.inner;
     if (hot && b_ok && (t.out == F16 || t.out == BF16) && t.n >= 8 && aligned(d, 16) &&
@@ -1517,6 +1579,12 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             else if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
                      t.width == 0)
                 mul8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
+            else if (t.op == Fill && t.out == BF16)
+                fill8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>((Uint4 *)d, t.x, t.n / 8);
+            else if (t.op == Neg && t.out == BF16 && t.a == BF16)
+                neg8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, t.n / 8);
+            else if (t.op == Silu && t.out == BF16 && t.a == BF16)
+                silu8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, t.n / 8);
             else
                 point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
         }
@@ -1696,13 +1764,19 @@ bool mul_columns(hipStream_t s, const void *x, const float *w, float *out, int t
         x, (const Float4 *)w, (Float4 *)out, type, n / 4, width / 4, heads, seq, dim / 4);
     return true;
 }
-void sum_columns(hipStream_t s, const float *x, float *out, unsigned rows, unsigned cols,
-                 unsigned tiles) {
+void sum_columns(hipStream_t s, const void *x, void *out, unsigned rows, unsigned cols,
+                 unsigned tiles, int input, int output) {
     HintList h;
-    h.add_elems(x, I(rows) * cols, F32, 0);
-    h.add_elems(out, I(tiles) * cols, F32, 1);
+    h.add_elems(x, I(rows) * cols, input, 0);
+    h.add_elems(out, I(tiles) * cols, output, 1);
     ArmedHints armed(h);
-    sum_columns_kernel<<<dim3(cols / 32, tiles), 256, 0, s>>>(x, out, rows, cols);
+    dim3 grid(cols / 32, tiles);
+    if (input == BF16)
+        sum_columns_kernel<BF16, F32><<<grid, 256, 0, s>>>(x, out, rows, cols);
+    else if (output == BF16)
+        sum_columns_kernel<F32, BF16><<<grid, 256, 0, s>>>(x, out, rows, cols);
+    else
+        sum_columns_kernel<F32, F32><<<grid, 256, 0, s>>>(x, out, rows, cols);
 }
 void reduce(hipStream_t s, Args t, void *d, const void *a, const void *b, void *idx) {
     if (!t.n)

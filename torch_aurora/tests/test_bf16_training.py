@@ -48,3 +48,31 @@ def test_bf16_rope(dim, seq, offset):
     assert torch.equal(out.cpu(), rotate(x, 1))
     assert torch.equal(src.grad.cpu(), rotate(grad, -1))
     assert au.cpu_fallback_count() == before
+
+
+@pytest.mark.parametrize("tail", [0, 5])
+def test_bf16_silu_rounding(tail):
+    # Compare every BF16 encoding to the ordinary scalar path. In particular
+    # retain the exact sign of zero, infinity handling and NaN encoding.
+    values = torch.arange(-32768, 32768, dtype=torch.int32).short().view(torch.bfloat16)
+    inputs = torch.cat((values, values[:tail]))
+    aligned = inputs.to("aurora")
+    misaligned = torch.empty(inputs.numel() + 1, device="aurora", dtype=torch.bfloat16)[1:]
+    misaligned.copy_(aligned)
+    ref = torch.nn.functional.silu(misaligned).cpu().view(torch.int16)
+    for inplace in (False, True):
+        result = torch.nn.functional.silu(aligned, inplace=inplace)
+        assert torch.equal(result.cpu().view(torch.int16), ref)
+
+
+def test_bf16_silu_replay():
+    x = torch.ones(32768, device="aurora", dtype=torch.bfloat16)
+    torch.nn.functional.silu(x)
+    graph = au.Graph()
+    with au.graph(graph):
+        y = torch.nn.functional.silu(x)
+    for value in (-3., 1.25):
+        x.fill_(value)
+        graph.replay()
+        expected = torch.nn.functional.silu(x.cpu().float()).bfloat16()
+        assert torch.equal(y.cpu(), expected)

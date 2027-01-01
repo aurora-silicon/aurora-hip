@@ -53,3 +53,38 @@ def test_column_sum_replay():
         x.fill_(value)
         graph.replay()
         torch.testing.assert_close(out.cpu(), torch.full((128,), 1047 * value), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("shape", [
+    (1023, 128), (1024, 32), (1025, 96), (1, 1024, 2048),
+    (2, 513, 3, 64), (1, 1024, 16, 128), (1024, 4096), (1024, 129),
+])
+def test_bf16_column_sum(shape):
+    rng = torch.Generator().manual_seed(312)
+    x = torch.randint(-32, 33, shape, generator=rng).bfloat16()
+    buf = torch.empty(x.numel() + 1, device="aurora", dtype=x.dtype)
+    gpu = buf[1:].view(shape)
+    gpu.copy_(x)
+    # Sum all but the last dimension, using negative indices in reverse order.
+    axes = tuple(range(-2, -x.ndim - 1, -1))
+    ref = x.double().sum(axes)
+    for dtype in (torch.bfloat16, torch.float32):
+        out = gpu.sum(axes, dtype=dtype, keepdim=True)
+        assert out.dtype == dtype and out.shape == (1,) * (x.ndim - 1) + (shape[-1],)
+        assert torch.equal(out.cpu().view(-1), ref.to(dtype))
+
+
+def test_bf16_column_sum_replay():
+    # At 1024 rows, the first pass uses 32 tiles. Rows 0 and 256
+    # contribute to the same tile. Rounding the partial loses the unit.
+    x = torch.zeros(1024, 128, dtype=torch.bfloat16)
+    x[0], x[256], x[8] = 256., 1., -256.
+    gpu = x.to("aurora")
+    gpu.sum(0)
+    graph = au.Graph()
+    with au.graph(graph):
+        y = gpu.sum(0)
+    for scale in (1., -2.):
+        gpu.copy_(x * scale)
+        graph.replay()
+        assert torch.equal(y.cpu(), torch.full((128,), scale, dtype=x.dtype))

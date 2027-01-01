@@ -567,16 +567,18 @@ static void reduction(const Handle &h, Stack *stack) {
     // Broadcast weight gradients sum all leading axes of [B, S, H, D].
     // Split long columns across blocks without transposing the activation.
     // The second pass has at most 128 rows and a fixed summation order.
-    if (t.op == Sum && a.scalar_type() == at::kFloat && dt == at::kFloat &&
+    // Round BF16 results only once, after both FP32 reduction passes.
+    if (t.op == Sum && ((a.scalar_type() == at::kFloat && dt == at::kFloat) ||
+                        (a.scalar_type() == at::kBFloat16 && (dt == at::kBFloat16 || dt == at::kFloat))) &&
         t.width >= 1024 && t.n >= 32 && t.n <= 4096 && t.n % 32 == 0 &&
         order.size() == 1 && order.front() == a.dim() - 1 && a.is_contiguous() &&
         a.numel() <= INT_MAX) {
         int tiles = std::min<I>(128, (t.width + 31) / 32);
-        auto partial = make({tiles, t.n}, dt);
+        auto partial = make({tiles, t.n}, at::kFloat);
         auto out = make(shape, dt);
-        sum_columns(stream(), a.data_ptr<float>(), partial.data_ptr<float>(), t.width, t.n, tiles);
+        sum_columns(stream(), a.data_ptr(), partial.data_ptr(), t.width, t.n, tiles, type(a), F32);
         check(hipGetLastError());
-        sum_columns(stream(), partial.data_ptr<float>(), out.data_ptr<float>(), tiles, t.n, 1);
+        sum_columns(stream(), partial.data_ptr(), out.data_ptr(), tiles, t.n, 1, F32, type(out));
         check(hipGetLastError());
         s = {out};
         return;
