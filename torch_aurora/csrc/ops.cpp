@@ -179,6 +179,37 @@ static void *ptr(const Tensor &t, const Tensor &dummy) {
     return t.defined() ? t.data_ptr() : dummy.data_ptr();
 }
 static hipDataType blas_type(const Tensor &);
+// RMS weights and rotary tables repeat along leading axes. Read the
+// smaller operand directly and fold a dense head transpose into the load.
+static bool broadcast_mul(const Tensor &a, const Tensor &b, const Tensor &dst) {
+    const auto &x = a.numel() >= b.numel() ? a : b;
+    const auto &w = a.numel() >= b.numel() ? b : a;
+    if (x.numel() != dst.numel() || x.numel() > INT_MAX || w.numel() < 4 ||
+        w.numel() % 4 || w.numel() >= x.numel() || !w.is_contiguous() ||
+        w.scalar_type() != at::kFloat || w.device() != x.device() ||
+        (x.scalar_type() != at::kFloat && x.scalar_type() != at::kBFloat16))
+        return false;
+    auto suffix = w.sizes();
+    while (!suffix.empty() && suffix.front() == 1)
+        suffix = suffix.slice(1);
+    if (suffix.size() > size_t(x.dim()) ||
+        !x.sizes().slice(x.dim() - suffix.size()).equals(suffix))
+        return false;
+    unsigned heads = 0, seq = 0, dim = 0;
+    if (!x.is_contiguous()) {
+        if (x.dim() != 4 || x.size(3) % 4 || !x.transpose(1, 2).is_contiguous())
+            return false;
+        heads = x.size(1);
+        seq = x.size(2);
+        dim = x.size(3);
+    }
+    if (!mul_columns(stream(), x.data_ptr(), w.data_ptr<float>(), dst.data_ptr<float>(),
+                     type(x), x.numel(), w.numel(), heads, seq, dim))
+        return false;
+    check(hipGetLastError());
+    return true;
+}
+
 static void pointwise(const Handle &h, Stack *stack) {
     auto &s = *stack;
     auto name = h.operator_name().name.substr(6);
@@ -406,6 +437,11 @@ static void pointwise(const Handle &h, Stack *stack) {
         } else
             dst = inplace ? s[0].toTensor() : make(shape, dt);
         TORCH_CHECK(dst.sizes().equals(shape), "In-place broadcast would change shape");
+        if (t.op == Mul && !inplace && overload == "Tensor" && dt == at::kFloat &&
+            a.defined() && b.defined() && dst.numel() >= 32768 && broadcast_mul(a, b, dst)) {
+            s = {dst};
+            return;
+        }
         // Scalar tensors and trailing contiguous dimensions can be reused
         // directly, particularly AdamW's scale and the affine norm weights.
         for (auto x : {&a, &b, &c})
@@ -527,6 +563,23 @@ static void reduction(const Handle &h, Stack *stack) {
             if (dims.size() == 1 && d > dims[0])
                 t.inner *= a.size(d);
         }
+    }
+    // Broadcast weight gradients sum all leading axes of [B, S, H, D].
+    // Split long columns across blocks without transposing the activation.
+    // The second pass has at most 128 rows and a fixed summation order.
+    if (t.op == Sum && a.scalar_type() == at::kFloat && dt == at::kFloat &&
+        t.width >= 1024 && t.n >= 32 && t.n <= 4096 && t.n % 32 == 0 &&
+        order.size() == 1 && order.front() == a.dim() - 1 && a.is_contiguous() &&
+        a.numel() <= INT_MAX) {
+        int tiles = std::min<I>(128, (t.width + 31) / 32);
+        auto partial = make({tiles, t.n}, dt);
+        auto out = make(shape, dt);
+        sum_columns(stream(), a.data_ptr<float>(), partial.data_ptr<float>(), t.width, t.n, tiles);
+        check(hipGetLastError());
+        sum_columns(stream(), partial.data_ptr<float>(), out.data_ptr<float>(), tiles, t.n, 1);
+        check(hipGetLastError());
+        s = {out};
+        return;
     }
     if (dims.size() > 1 && dims.size() != size_t(a.dim())) {
         order.insert(order.end(), dims.begin(), dims.end());
