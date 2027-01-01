@@ -459,6 +459,20 @@ __global__ void mul8_bf16_kernel(void *dst, const void *pa, const void *pb, I n)
         write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
     }
 }
+// Keep eager SiLU's FP32 division and BF16 rounding before the gated
+// product. A constant operation lets the compiler drop unused operands.
+__global__ void silu8_bf16_kernel(void *dst, const void *src, I n) {
+    Args t{};
+    t.op = Silu;
+    EACH(n) {
+        auto a = read8_16(src, BF16, i);
+        write8_16(dst, BF16, i,
+                  Float8{Float4{hot_op(t, a.lo.x, 0, 0), hot_op(t, a.lo.y, 0, 0),
+                                hot_op(t, a.lo.z, 0, 0), hot_op(t, a.lo.w, 0, 0)},
+                         Float4{hot_op(t, a.hi.x, 0, 0), hot_op(t, a.hi.y, 0, 0),
+                                hot_op(t, a.hi.z, 0, 0), hot_op(t, a.hi.w, 0, 0)}});
+    }
+}
 __global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -1534,6 +1548,8 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             else if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
                      t.width == 0)
                 mul8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
+            else if (t.op == Silu && t.out == BF16 && t.a == BF16)
+                silu8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, t.n / 8);
             else
                 point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
         }
