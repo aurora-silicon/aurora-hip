@@ -6,7 +6,9 @@ compiled by this interpreter. An unfamiliar implementation simply misses.
 """
 
 import inspect
+import math
 import sys
+import weakref
 from functools import partial, wraps
 from types import FunctionType
 
@@ -72,13 +74,23 @@ class _Down(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        if torch.is_autocast_enabled("aurora"):
+            with torch.autocast("aurora", enabled=False):
+                return _Down._gradients(ctx, dy)
+        return _Down._gradients(ctx, dy)
+
+    @staticmethod
+    def _gradients(ctx, dy):
         gate, up, weight, act = ctx.saved_tensors
         dy = dy.reshape(-1, weight.size(0))
         if torch.is_grad_enabled():
             # Higher derivatives need the activation's history as well.
             grad = (dy @ weight).view_as(gate)
             y = F.silu(gate)
-            dg = torch.ops.aten.silu_backward(grad * up, gate)
+            # Match PyTorch's differentiable SiLU backward. Calling the
+            # first-order aten::silu_backward would break the next derivative.
+            sigmoid = gate.sigmoid()
+            dg = (grad * up) * (sigmoid * (1 + gate * (1 - sigmoid)))
             du, act = grad * y, y * up
         else:
             m = weight.size(1)
@@ -88,10 +100,10 @@ class _Down(torch.autograd.Function):
         return dg.view_as(gate), du.view_as(up), dw
 
 
-def _linear(layer, dtype):
+def _linear(layer, dtypes):
     return (type(layer) is nn.Linear and _can_bypass_child(layer)
             and type(layer.weight) is nn.Parameter and layer.weight.is_contiguous()
-            and layer.weight.device.type == "aurora" and layer.weight.dtype == dtype
+            and layer.weight.device.type == "aurora" and layer.weight.dtype in dtypes
             and layer.weight.ndim == 2 and layer.bias is None)
 
 
@@ -118,9 +130,9 @@ def _can_fuse(mod, x, functional=False):
         if (torch.get_autocast_dtype("aurora") != torch.bfloat16
                 or x.dtype not in (torch.bfloat16, torch.float32)):
             return False
-        dtype = torch.float32
+        dtype = (torch.float32, torch.bfloat16)
     elif x.dtype == torch.bfloat16:
-        dtype = torch.bfloat16
+        dtype = (torch.bfloat16,)
     else:
         return False
     # Check live children on each call. PEFT, hooks and offload can arrive
@@ -130,20 +142,37 @@ def _can_fuse(mod, x, functional=False):
     g, u, d = mod.gate_proj, mod.up_proj, mod.down_proj
     if not (_linear(g, dtype) and _linear(u, dtype) and _linear(d, dtype)):
         return False
+    if not (x.requires_grad or g.weight.requires_grad or u.weight.requires_grad):
+        return False
     m, k = d.weight.size(1), d.weight.size(0)
     n = x.numel() // x.size(-1)
     return (g.weight.shape == u.weight.shape == (m, x.size(-1))
             and torch.ops.torch_aurora._can_swiglu_down(m, n, k))
 
 
-def _project(mod, original, functional, x):
+class _Forward(partial):
+    """Keep the normal call signature without keeping GPU parameters alive."""
+
+    def __new__(cls, fn, mod, *args):
+        return super().__new__(cls, fn, weakref.ref(mod), *args)
+
+    def __reduce__(self):
+        # Copy and pickle resolve the owner through their module memo, so
+        # the new forward refers to the copy even after the original dies.
+        owner, *args = self.args
+        return type(self), (self.func, owner(), *args)
+
+
+def _project(owner, original, functional, x):
+    mod = owner()
     if not _can_fuse(mod, x, functional):
         return original(mod, x)
     gate, up = mod.gate_proj(x), mod.up_proj(x)
     return _Down.apply(gate, up, mod.down_proj.weight.to(gate.dtype))
 
 
-def _normalize(mod, original, hidden_states):
+def _normalize(owner, original, hidden_states):
+    mod = owner()
     x = hidden_states
     if (not _eager(x) or x.ndim < 1 or not x.is_contiguous()
             or x.dtype not in (torch.float32, torch.bfloat16)
@@ -163,11 +192,11 @@ def _prepare(root):
             continue
         fn = inspect.getattr_static(type(mod), "forward", None)
         if _matches(fn, _mlp) or _matches(fn, _direct):
-            mod.forward = partial(_project, mod, fn, False)
+            mod.forward = _Forward(_project, mod, fn, False)
         elif _matches(fn, _functional) and fn.__globals__.get("F") is F:
-            mod.forward = partial(_project, mod, fn, True)
+            mod.forward = _Forward(_project, mod, fn, True)
         elif _matches(fn, _rms) and fn.__globals__.get("torch") is torch:
-            mod.forward = partial(_normalize, mod, fn)
+            mod.forward = _Forward(_normalize, mod, fn)
 
 
 def _before_transfer(root):
@@ -180,8 +209,10 @@ def _before_transfer(root):
         return
     for mod in root.modules():
         if (isinstance(mod, base) and getattr(mod, "use_kernels", False)
-                and getattr(mod, "kernel_config", None) is None and mod.device.type == "cpu"):
-            mod.reset_kernels()
+                and getattr(mod, "kernel_config", None) is None):
+            first = next(mod.parameters(), None)
+            if first is not None and first.device.type == "cpu":
+                mod.reset_kernels()
 
 
 def install():
@@ -191,7 +222,7 @@ def install():
 
     @wraps(original)
     def to(self, *args, **kwargs):
-        device = args[0] if args else kwargs.get("device")
+        device = args[0] if args else kwargs.get("device", kwargs.get("tensor"))
         if isinstance(device, torch.Tensor):
             device = device.device
         if not ((isinstance(device, str) and device in ("aurora", "aurora:0"))
@@ -228,6 +259,7 @@ def _default_adamw(args, opts):
             or opts.get("grad_scale") is not None or opts.get("found_inf") is not None
             or torch.is_grad_enabled() or torch.compiler.is_compiling()
             or any(type(opts.get(k)) not in (int, float)
+                   or not math.isfinite(opts[k]) or opts[k] < 0
                    for k in ("lr", "weight_decay", "beta1", "beta2", "eps"))
             or max(opts["beta1"], opts["beta2"]) >= 1 - 2**-25):
         return False

@@ -1,6 +1,8 @@
 """Exercise automatic selection through public PyTorch operations."""
 
 import copy
+import gc
+import weakref
 from unittest.mock import patch
 
 import pytest
@@ -256,3 +258,68 @@ def test_pretrained_train_eval_roundtrip(tmp_path):
     model.eval()
     with torch.no_grad():
         assert model(input_ids=ids).logits.shape == (1, 256, 1024)
+
+
+def test_transfer_lifetime_and_copy():
+    model = Gated().bfloat16().to("aurora")
+    clone = copy.deepcopy(model)
+    ref = weakref.ref(model)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+    x = torch.randn(256, 256).bfloat16().to("aurora")
+    assert torch.equal(clone(x=x).cpu(), Gated.forward(clone, x).cpu())
+
+
+def test_gated_second_derivatives():
+    torch.manual_seed(812)
+    model = Gated().bfloat16().to("aurora")
+    x = torch.randn(256, 256).bfloat16().to("aurora").requires_grad_()
+
+    def second(y):
+        grad, = torch.autograd.grad(y.sum(), x, create_graph=True)
+        return torch.autograd.grad(grad.sum(), x)[0].cpu()
+
+    out = model(x)
+    if _eligible():
+        assert "_DownBackward" in type(out.grad_fn).__name__
+    torch.testing.assert_close(second(out), second(Gated.forward(model, x)),
+                               rtol=0.02, atol=0.005)
+
+
+@pytest.mark.parametrize("option,value", [("lr", -1e-12), ("weight_decay", -0.1),
+                                           ("eps", -1e-6), ("betas", (float("nan"), 0.9))])
+def test_mutated_adamw_options(option, value):
+    p = nn.Parameter(torch.ones(128, device="aurora"))
+    q = nn.Parameter(p.detach().clone())
+    opt = torch.optim.AdamW([p])
+    ref = torch.optim.AdamW([q], foreach=True)
+    p.grad = q.grad = torch.ones_like(p)
+    with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
+        for optimizer in (opt, ref):
+            optimizer.param_groups[0][option] = value
+            optimizer.step()
+        fused.assert_not_called()
+    torch.testing.assert_close(p.cpu(), q.cpu(), equal_nan=True)
+
+
+def test_autocast_bf16_weights_and_frozen_inputs():
+    model = Gated().bfloat16().to("aurora")
+    x = torch.randn(256, 256).bfloat16().to("aurora")
+    with torch.autocast("aurora", dtype=torch.bfloat16):
+        out = model(x)
+    assert ("_DownBackward" in type(out.grad_fn).__name__) == _eligible()
+    with torch.autocast("aurora", dtype=torch.float16):
+        out.sum().backward()
+    expected, = torch.autograd.grad(Gated.forward(model, x).sum(), model.down_proj.weight)
+    assert torch.equal(model.down_proj.weight.grad.cpu(), expected.cpu())
+    model.gate_proj.requires_grad_(False)
+    model.up_proj.requires_grad_(False)
+    with _capture_dx() as op:
+        model(x).sum().backward()
+        op.assert_not_called()
