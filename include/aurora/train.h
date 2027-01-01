@@ -310,7 +310,9 @@ enum Kernel {
     RmsWeight,
     RmsHead64Dx,
     RmsHead64,
-    RmsWeight64
+    RmsWeight64,
+    RopeFull64,
+    RopeFull128
 };
 enum ActivationKind { SwiGLU, SiLU, ReLU, Gelu, GeluTanh };
 const void* kernel(Kernel k, int dtype);

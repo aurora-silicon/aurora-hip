@@ -1568,7 +1568,7 @@ __global__ void activation(const T* x, const T* up, const T* dy, T* out, T* dup,
         activationKind<T, SiLU>(x, up, dy, out, dup, n);
 }
 
-template <class Vec, class T>
+template <class Vec, bool MaskedSeq = false, class T>
 __device__ inline void ropeVec(const T* x, const T* cs, const T* sn, T* y, I n, I heads, I seq,
                                I dim, I pairs, int interleaved, int bshd, float sign) {
     constexpr I W = Vec::kWidth;
@@ -1583,7 +1583,7 @@ __device__ inline void ropeVec(const T* x, const T* cs, const T* sn, T* y, I n, 
             Vec::load(x + off, xv);
             Vec::store(y + off, xv);
         } else {
-            I pos = (bshd ? row / heads : row) % seq;
+            I pos = MaskedSeq ? row & (seq - 1) : (bshd ? row / heads : row) % seq;
             I tabOff = pos * pairs + jw * W;
             float c[W], s[W];
             Vec::load(cs + tabOff, c);
@@ -1625,6 +1625,13 @@ __device__ inline void ropeVec(const T* x, const T* cs, const T* sn, T* y, I n, 
             }
         }
     }
+}
+
+// Contiguous BHSD with full split-half rotation. Specializing the head
+// width lets the compiler remove the partial and interleaved paths.
+template <int Dim>
+__global__ void ropeFull(const BF* x, const BF* cs, const BF* sn, BF* y, I n, I seq, float sign) {
+    ropeVec<Vec128<BF>, true>(x, cs, sn, y, n, 1, seq, Dim, Dim / 2, 0, 0, sign);
 }
 
 template <class T>
@@ -2275,6 +2282,10 @@ template <class T> static const void* floatKernel(Kernel k) {
 const void* kernel(Kernel k, int d) {
     if (k == ResidualRmsWeight)
         return (const void*)rmsWeight<BF, float>;
+    if (k == RopeFull64)
+        return (const void*)ropeFull<64>;
+    if (k == RopeFull128)
+        return (const void*)ropeFull<128>;
     if (k == RmsWeight64)
         return (const void*)rmsWeight64;
     if (k == RmsWeight)
