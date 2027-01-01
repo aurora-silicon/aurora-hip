@@ -263,6 +263,7 @@ PYBIND11_MODULE(_C, m) {
 #endif
 #ifdef AURORA_HAS_FLASH_ATTN
     m.attr("flash_attn_varlen") = ops.attr("flash_attn_varlen");
+    m.attr("flash_attn_window") = ops.attr("flash_attn_window");
 #endif
 #endif
     // UntypedStorage.to enters the backend's device context during checkpoint

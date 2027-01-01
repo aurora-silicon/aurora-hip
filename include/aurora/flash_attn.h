@@ -33,6 +33,20 @@ extern "C" hipError_t auroraFlashAttentionBackward(
     int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
     float scale, int causal, hipStream_t stream);
 
+// Dense self-attention with headDim=64 and equal Q/KV sequence lengths.
+// Radius is nonnegative and inclusive on both sides (left only if causal).
+// Same layouts, LSE, grouping and disjoint-write rules as dense training.
+extern "C" hipError_t auroraFlashAttentionWindowForward(
+    const void* q, const void* k, const void* v, void* out, float* lse,
+    hipDataType dtype, int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV,
+    int headDim, float scale, int causal, int radius, hipStream_t stream);
+
+extern "C" hipError_t auroraFlashAttentionWindowBackward(
+    const void* q, const void* k, const void* v, const void* out, const void* dOut,
+    const float* lse, void* dQ, void* dK, void* dV, hipDataType dtype,
+    int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
+    float scale, int causal, int radius, hipStream_t stream);
+
 // Packed FP16/BF16 training tensors use [totalQ, heads, headDim] for Q and
 // out, [totalKV, kvHeads, headDim] for K and V, and [totalQ, heads] for
 // optional FP32 lse. Device int32[batch+1] offsets start at zero, never

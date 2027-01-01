@@ -2441,6 +2441,51 @@ static void adamw_8bit_step_op(Tensor param, Tensor grad, Tensor m_quant, Tensor
 #endif
 
 #ifdef AURORA_HAS_FLASH_ATTN
+struct FlashWindow : torch::autograd::Function<FlashWindow> {
+    static Tensor forward(Context *ctx, Tensor q, Tensor k, Tensor v, int64_t radius,
+                          bool causal, double scale) {
+        for (const auto &x : {q, k, v})
+            TORCH_CHECK(x.device().type() == key && x.device() == q.device() &&
+                        x.dtype() == q.dtype() && (x.scalar_type() == at::kBFloat16 ||
+                                                   x.scalar_type() == at::kHalf) &&
+                        x.dim() == 4 && x.size(3) == 64 && x.numel() && x.numel() <= INT_MAX,
+                        "Expected nonempty Aurora FP16 or BF16 [B,H,S,64] tensors");
+        TORCH_CHECK(k.sizes().equals(v.sizes()) && q.size(0) == k.size(0) &&
+                    q.size(2) == k.size(2) && q.size(1) % k.size(1) == 0,
+                    "Incompatible sliding window attention shapes");
+        TORCH_CHECK(radius >= 0 && radius <= INT_MAX && float(scale) > 0 &&
+                    std::isfinite(float(scale)), "Invalid window radius or scale");
+        q = q.contiguous();
+        k = k.contiguous();
+        v = v.contiguous();
+        auto out = at::empty_like(q);
+        auto lse = make(q.sizes().slice(0, 3), at::kFloat);
+        check(auroraFlashAttentionWindowForward(
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), lse.data_ptr<float>(),
+            blas_type(q), q.size(0), q.size(1), k.size(1), q.size(2), k.size(2), q.size(3),
+            scale, causal, radius, stream()));
+        ctx->save_for_backward({q, k, v, out, lse});
+        ctx->saved_data["radius"] = radius;
+        ctx->saved_data["scale"] = scale;
+        ctx->saved_data["causal"] = causal;
+        return out;
+    }
+
+    static Tensors backward(Context *ctx, Tensors grads) {
+        auto saved = ctx->get_saved_variables();
+        auto q = saved[0], k = saved[1], v = saved[2], out = saved[3], lse = saved[4];
+        auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
+        auto dy = grads[0].contiguous();
+        check(auroraFlashAttentionWindowBackward(
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), dy.data_ptr(),
+            lse.data_ptr<float>(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), blas_type(q),
+            q.size(0), q.size(1), k.size(1), q.size(2), k.size(2), q.size(3),
+            ctx->saved_data["scale"].toDouble(), ctx->saved_data["causal"].toBool(),
+            ctx->saved_data["radius"].toInt(), stream()));
+        return {dq, dk, dv, Tensor(), Tensor(), Tensor()};
+    }
+};
+
 struct FlashVarlen : torch::autograd::Function<FlashVarlen> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
@@ -2723,6 +2768,11 @@ TORCH_LIBRARY(torch_aurora, m) {
           adamw_8bit_step_op);
 #endif
 #ifdef AURORA_HAS_FLASH_ATTN
+    m.def("flash_attn_window(Tensor q, Tensor k, Tensor v, int radius, bool causal=False, "
+          "float scale=0.125) -> Tensor",
+          [](Tensor q, Tensor k, Tensor v, int64_t radius, bool causal, double scale) {
+              return FlashWindow::apply(q, k, v, radius, causal, scale);
+          });
     m.def("flash_attn_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens_q, "
           "Tensor cu_seqlens_kv, int max_seqlen_q, int max_seqlen_kv, bool causal=False, "
           "int window_left=-1, float? scale=None) -> Tensor",

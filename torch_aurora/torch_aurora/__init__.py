@@ -383,11 +383,12 @@ def graph(g):
         g.capture_end()
 
 
-for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen", "moe_swiglu"):
+for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen", "flash_attn_window", "moe_swiglu"):
     if hasattr(_C, _op_name):
         globals()[_op_name] = getattr(_C, _op_name)
 
 from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
+from .modernbert import modernbert_attention  # noqa: E402
 from .optim import AdamW8bit  # noqa: E402
 from . import profiler  # noqa: E402
 
