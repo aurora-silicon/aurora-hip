@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -416,6 +417,52 @@ void checkLoraGemm(bool forward, bool eligible) {
     }
 }
 
+// The captured weight gradient uses an 8 MiB split-K allocation. A narrower
+// projection uses more slices and grows the same handle's workspace to 16 MiB.
+// Replay must still target the original allocation, even before the first launch.
+void checkSplitKReplay() {
+    constexpr int m = 768, k = 8192;
+    using T = hipblasBfloat16;
+    DevBuf<T> a(m * k), b(m * k), c(m * m);
+    a.upload(std::vector<T>(m * k, T(1.f)));
+    b.upload(std::vector<T>(m * k, T(1.f / 256)));
+    hipStream_t stream{};
+    hipblasHandle_t h{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    CHECK(hipblasCreate(&h) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipblasSetStream(h, stream) == HIPBLAS_STATUS_SUCCESS);
+    auto run = [&](int n) {
+        float one = 1, zero = 0;
+        CHECK(hipblasGemmEx(h, HIPBLAS_OP_N, HIPBLAS_OP_T, m, n, k, &one,
+                            a.ptr, HIP_R_16BF, m, b.ptr, HIP_R_16BF, n, &zero,
+                            c.ptr, HIP_R_16BF, m, HIPBLAS_COMPUTE_32F,
+                            HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS);
+    };
+    run(m);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal) == hipSuccess);
+    run(m);
+    CHECK(hipStreamEndCapture(stream, &graph) == hipSuccess);
+    size_t nodes = 0;
+    CHECK(hipGraphGetNodes(graph, nullptr, &nodes) == hipSuccess && nodes == 2);
+    CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+    CHECK(hipGraphDestroy(graph) == hipSuccess);
+    run(256);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(hipMemset(c.ptr, 0, c.count * sizeof(T)) == hipSuccess);
+        CHECK(hipGraphLaunch(exec, stream) == hipSuccess);
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        for (T v : c.download()) CHECK(val(v) == 32.);
+    }
+    CHECK(hipGraphExecDestroy(exec) == hipSuccess);
+    CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+    std::puts("split-K replay after workspace growth passed");
+}
+
 } // namespace
 
 int main() {
@@ -521,6 +568,10 @@ int main() {
     CHECK(hipblasDestroy(h) == HIPBLAS_STATUS_SUCCESS);
     auto caps = aurora::coopMatrixCaps();
     constexpr unsigned mask = aurora::CoopMatBF16_16x16x16_F32 | aurora::CoopMat2;
+    const char* splitK = std::getenv("AURORA_HIP_GEMM_SPLITK");
+    if ((caps.mask & mask) == mask && caps.subgroupSize == 32 &&
+        (!splitK || std::string_view(splitK) != "0"))
+        checkSplitKReplay();
     for (bool forward : {false, true})
         checkLoraGemm(forward, (caps.mask & mask) == mask && caps.subgroupSize == 32 &&
                                    props.maxThreadsPerBlock >= 64 && props.sharedMemPerBlock >= 8192);

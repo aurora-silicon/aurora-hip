@@ -356,7 +356,14 @@ def test_trainable_logits_cache_cap_and_priority(monkeypatch):
             au.chunked_cross_entropy(h, w, labels, chunk_size=128)
         return (rows, vocab) in shapes
 
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_WIDE", raising=False)
     assert not cached(1025, 65536)
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_WIDE", "1")
+    assert cached(1025, 65536)
+    assert not cached(4097, 65536)
+    monkeypatch.delenv("AURORA_HIP_TRAIN_CE_LOGITS")
+    assert not cached(1025, 65536)
+    monkeypatch.setenv("AURORA_HIP_TRAIN_CE_LOGITS", "1")
     assert cached(128, 256)
     monkeypatch.setenv("AURORA_HIP_TRAIN_CE_PRECOMPUTE", "1")
     assert not cached(128, 256)

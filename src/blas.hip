@@ -1,3 +1,4 @@
+#include "blas_workspace.hpp"
 #include <hipblas/hipblas.h>
 #include <hip/hip_fp16.h>
 
@@ -24,7 +25,7 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                     int batchCount, hipStream_t stream, bool& handled,
                     auroraGemmEpilogue_t epilogue = AURORA_EPILOGUE_NONE,
                     const float* bias = nullptr, unsigned offBias = 0,
-                    float** splitkBuf = nullptr, size_t* splitkBytes = nullptr);
+                    SplitKWorkspace* workspace = nullptr);
 } // namespace aurora
 
 namespace {
@@ -37,8 +38,7 @@ struct Context {
     bool borrowed = false;
     float* planes = nullptr;
     size_t planeCapacity = 0;
-    float* splitkScratch = nullptr;
-    size_t splitkBytes = 0;
+    aurora::SplitKWorkspace splitk;
     size_t maxStorageRange = 0;
     hipblasPointerMode_t mode = HIPBLAS_POINTER_MODE_HOST;
 };
@@ -1490,7 +1490,7 @@ hipblasStatus_t dispatch_gemm(Kernel kernel, hipblasHandle_t handle, hipblasOper
                                      vb.base, vb.offset, ldb, strideB, aurora::bits(scaleC), vc.base,
                                      vc.offset, ldc, strideC, batchCount, stream, handled,
                                      epilogue, biasView.base, biasView.offset,
-                                     &ctx->splitkScratch, &ctx->splitkBytes);
+                                     &ctx->splitk);
         if (handled || fast != hipSuccess) return status(fast);
         if (epilogue != AURORA_EPILOGUE_NONE) return HIPBLAS_STATUS_NOT_SUPPORTED;
         if constexpr (std::is_same_v<T, Output> &&
@@ -1742,8 +1742,12 @@ hipblasStatus_t hipblasDestroy(hipblasHandle_t handle) {
     auto err = ctx->borrowed ? hipSuccess : hipFree(ctx->workspace);
     auto planes = hipFree(ctx->planes);
     if (err == hipSuccess) err = planes;
-    auto splitk = hipFree(ctx->splitkScratch);
+    auto splitk = hipFree(ctx->splitk.current);
     if (err == hipSuccess) err = splitk;
+    for (unsigned i = 0; i < ctx->splitk.count; ++i) {
+        auto rc = hipFree(ctx->splitk.retained[i]);
+        if (err == hipSuccess) err = rc;
+    }
     delete ctx;
     return status(err);
 }
@@ -1767,7 +1771,7 @@ hipblasStatus_t hipblasSetWorkspace(hipblasHandle_t handle, void* workspace, siz
 hipblasStatus_t hipblasSetStream(hipblasHandle_t handle, hipStream_t stream) {
     if (!handle) return HIPBLAS_STATUS_NOT_INITIALIZED;
     auto ctx = static_cast<Context*>(handle);
-    if (ctx->stream != stream && (ctx->workspace || ctx->planes || ctx->splitkScratch)) {
+    if (ctx->stream != stream && (ctx->workspace || ctx->planes || ctx->splitk.current)) {
         auto err = hipStreamSynchronize(ctx->stream);
         if (err != hipSuccess) return status(err);
     }
