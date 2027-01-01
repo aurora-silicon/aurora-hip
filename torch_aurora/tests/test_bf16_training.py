@@ -1,4 +1,4 @@
-"""Check BF16 residual sums and split-half RoPE against FP32 references."""
+"""Check BF16 residual sums, products and split-half RoPE against FP32 references."""
 
 import pytest
 import torch
@@ -18,6 +18,7 @@ def test_bf16_add(length, offset):
     x, y = (t.to("aurora")[offset:] for t in (a, b))
     a, b = a[offset:].float(), b[offset:].float()
     for actual, expected in [(x + y, a + b), (x + y[3], a + b[3]),
+                             (x * y, a * b), (x * y[3], a * b[3]),
                              (torch.add(x, y, alpha=-2), a - 2 * b), (x.add_(y), a + b)]:
         result = actual.cpu()
         torch.testing.assert_close(result, expected.bfloat16(), rtol=0, atol=0, equal_nan=True)

@@ -409,6 +409,16 @@ __device__ inline float hot_op(const Args &t, float a, float b, float c) {
     }
     return v;
 }
+// Residuals and their gradients combine equally sized dense tensors.
+// Promote BF16 lanes in registers and keep the result in FP32.
+__global__ void binary4_f32_kernel(Float4 *dst, const void *a, const void *b, int at, int bt,
+                                   I n, int add) {
+    EACH(n) {
+        auto x = read4(a, at, i);
+        auto y = read4(b, bt, i);
+        dst[i] = add ? x + y : x * y;
+    }
+}
 __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -431,6 +441,14 @@ __global__ void add8_bf16_kernel(void *dst, const void *pa, const void *pb, I n)
                                 a.lo.z + b.lo.z, a.lo.w + b.lo.w},
                          Float4{a.hi.x + b.hi.x, a.hi.y + b.hi.y,
                                 a.hi.z + b.hi.z, a.hi.w + b.hi.w}});
+    }
+}
+// Gated activations use the same BF16 load and store rounding as point8.
+__global__ void mul8_bf16_kernel(void *dst, const void *pa, const void *pb, I n) {
+    EACH(n) {
+        auto a = read8_16(pa, BF16, i);
+        auto b = read8_16(pb, BF16, i);
+        write8_16(dst, BF16, i, Float8{a.lo * b.lo, a.hi * b.hi});
     }
 }
 __global__ void point8_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
@@ -1476,6 +1494,14 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
         math_kernel<<<blocks(t.n), 128, 0, s>>>(t, d, a, b);
         return;
     }
+    if ((t.op == Mul || (t.op == Add && t.z == 1.f)) && !t.width && !t.inner &&
+        t.out == F32 && (t.a == F32 || t.a == BF16) && (t.b == F32 || t.b == BF16) &&
+        t.n >= 32768 && !(t.n % 4) && aligned(d, 16) && packed(a, t.a) && packed(b, t.b)) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        binary4_f32_kernel<<<groups256(t.n / 4), 256, 0, s>>>(
+            (Float4 *)d, a, b, t.a, t.b, t.n / 4, t.op == Add);
+        return;
+    }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
     bool b_ok = (t.width == 0 || t.width == 1) && !t.inner;
     if (hot && b_ok && (t.out == F16 || t.out == BF16) && t.n >= 8 && aligned(d, 16) &&
@@ -1488,6 +1514,9 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
             if (t.op == Add && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
                 t.width == 0 && t.z == 1.f)
                 add8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
+            else if (t.op == Mul && t.out == BF16 && t.a == BF16 && t.b == BF16 &&
+                     t.width == 0)
+                mul8_bf16_kernel<<<groups256(t.n / 8), 256, 0, s>>>(d, a, b, t.n / 8);
             else
                 point8_kernel<<<groups256(t.n / 8), 256, 0, s>>>(t, d, a, b, c);
         }
