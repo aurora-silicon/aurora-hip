@@ -10,11 +10,12 @@ on ``device="aurora"`` with CPU numerical parity and zero CPU fallbacks.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 from dataclasses import asdict, dataclass
 import json
 import math
+import os
 import resource
 import sys
 import time
@@ -242,6 +243,7 @@ def build_hf_model(
     grad_checkpoint: bool,
     seed: int,
     seq_len_override: int | None,
+    device_name: str | None = None,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Construct an unmodified HuggingFace ``transformers`` + ``peft`` model."""
     try:
@@ -268,6 +270,10 @@ def build_hf_model(
         load_kwargs: dict[str, Any] = {
             "attn_implementation": attn_impl,
         }
+        # Transformers can otherwise install CPU Hub kernels on load, then
+        # try to kernelize an unsupported device on the first train/eval switch.
+        if device_name == "aurora" and hasattr(transformers.PreTrainedModel, "set_use_kernels"):
+            load_kwargs["use_kernels"] = False
         # transformers >=5 prefers `dtype`, older 4.x uses `torch_dtype`.
         try:
             model = AutoModelForCausalLM.from_pretrained(
@@ -689,7 +695,7 @@ def run_hf_step(
     losses: list[torch.Tensor] = []
 
     master = isinstance(optimizer, _MasterAdamW)
-    # Unpadded synthetic sequences have no segment boundaries. Qwen3 can
+    # Unpadded sequences have no segment boundaries. Qwen3 can
     # pass this directly to causal SDPA without examining GPU position IDs.
     mask = {"full_attention": None} if dense_causal else None
     for input_ids in batches:
@@ -964,6 +970,77 @@ def run_parity_check(
 # Benchmark loop & telemetry reporting
 # ---------------------------------------------------------------------------
 
+def _dense_qwen3(model, args) -> bool:
+    """Bypassing mask construction is valid only for these full, unpadded sequences."""
+    cfg = model.config
+    return (
+        cfg.model_type == "qwen3" and args.attn_impl == "sdpa"
+        and getattr(cfg, "_attn_implementation", None) == "sdpa"
+        and getattr(cfg, "layer_types", None) == ["full_attention"] * cfg.num_hidden_layers
+        and not cfg.attention_dropout and not cfg.attention_bias
+        and cfg.hidden_act == "silu" and not getattr(cfg, "quantization_config", None)
+    )
+
+
+def _can_auto_train(args, model, meta, runtime) -> bool:
+    # Explicit tuning flags are a manual configuration, including partial
+    # configurations used to isolate one optimization in an A/B comparison.
+    if (args.no_auto_fast_path or args.check_parity or args.device != "aurora"
+            or args.mode != "pretrain" or args.dtype != "bf16" or args.grad_accum != 1
+            or args.grad_checkpoint or args.warmup < 2 or args.steps + args.warmup > 2**24
+            or args.master_adamw or args.dense_causal or args.graph
+            or not _dense_qwen3(model, args)):
+        return False
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+    if (type(model) is not Qwen3ForCausalLM or meta["head_dim"] not in (64, 128)
+            or meta["seq_len"] < 2 or meta["seq_len"] > model.config.max_position_embeddings
+            or any(not p.requires_grad or p.dtype != torch.float32 or not p.is_contiguous()
+                   for p in model.parameters())):
+        return False
+    ops = torch.ops.torch_aurora
+    if not (hasattr(ops, "_master_adamw_") and hasattr(ops, "_swiglu_down_backward")):
+        return False
+    # Ask the native dispatcher once, outside timing. This also respects
+    # disabled cooperative matrices and older GPUs without the BF16 path.
+    x = torch.zeros((64, 128), dtype=torch.bfloat16, device=runtime.device)
+    w = torch.zeros((128, 128), dtype=x.dtype, device=x.device)
+    return ops._swiglu_down_backward(x, w, x, x)[2]
+
+
+@contextmanager
+def _training_settings(auto, meta, runtime, stats):
+    # The training library reads these at dispatch. Respect existing overrides
+    # and restore the process environment even on capture or validation failure.
+    defaults = {}
+    if auto:
+        free, _ = runtime.ta_mod.mem_get_info()
+        # Allow room for masters, moments, gradients and activations before
+        # retaining up to 512 MiB of logits on top of the graph.
+        if free > 20 * stats.total_params + (2 << 30):
+            defaults.update(AURORA_HIP_TRAIN_CE_LOGITS="1", AURORA_HIP_TRAIN_CE_WIDE="1")
+        if meta["head_dim"] == 64:
+            defaults["AURORA_HIP_HEAD_WIDE"] = "1"
+    added = {key: value for key, value in defaults.items() if key not in os.environ}
+    try:
+        os.environ.update(added)
+        yield
+    finally:
+        for key in added:
+            os.environ.pop(key, None)
+
+
+def _token_rows(path, meta, device):
+    """Load consecutive unpadded token rows. Never silently wrap a short corpus."""
+    import numpy as np
+
+    rows = np.load(path, allow_pickle=False)
+    if (rows.ndim != 2 or rows.shape[1] != meta["seq_len"] or not rows.size
+            or rows.dtype.kind not in "iu" or rows.min() < 0 or rows.max() >= meta["vocab_size"]):
+        raise ValueError("Expected a nonempty integer matrix of in-vocabulary tokens with --seq-len columns")
+    return torch.from_numpy(rows.astype(np.int64, copy=False)).to(device)
+
+
 def run_benchmark(
     model: nn.Module,
     runtime: DeviceRuntime,
@@ -987,17 +1064,51 @@ def run_benchmark(
     if args.strict:
         runtime.set_strict_mode(True)
 
-    count = args.warmup + args.steps if args.fresh_batches else 1
-    batches = [
-        [
-            make_synthetic_input_ids(
-                args.batch_size, meta["seq_len"], meta["vocab_size"],
-                args.seed + 100 + step * args.grad_accum + idx, runtime.device,
-            )
-            for idx in range(args.grad_accum)
+    validation = []
+    if args.validation_tokens:
+        validation = _token_rows(args.validation_tokens, meta, runtime.device).split(1)
+
+    validation_losses = []
+
+    @torch.no_grad()
+    def evaluate(step):
+        model.eval()
+        try:
+            values = []
+            for row in validation:
+                with nullcontext() if args.master_adamw else runtime.autocast_context(args.dtype):
+                    out = model(input_ids=row, labels=row, use_cache=False,
+                                attention_mask={"full_attention": None} if args.dense_causal else None)
+                values.append(float(out.loss.cpu()))
+            loss = math.fsum(values) / len(values)
+            if not math.isfinite(loss):
+                raise ValueError("Non-finite validation loss")
+            validation_losses.append({"updates": step, "loss": loss})
+            print(f"Validation at update {step}: {loss:.7f}", flush=True)
+        finally:
+            model.train()
+
+    count = args.warmup + args.steps if args.fresh_batches or args.train_tokens else 1
+    if args.train_tokens:
+        rows = _token_rows(args.train_tokens, meta, runtime.device)
+        needed = count * args.grad_accum * args.batch_size
+        if len(rows) < needed:
+            raise ValueError(f"Training requires at least {needed} rows including warmup")
+        batches = rows[:needed].reshape(count, args.grad_accum, args.batch_size, meta["seq_len"])
+    else:
+        batches = [
+            [
+                make_synthetic_input_ids(
+                    args.batch_size, meta["seq_len"], meta["vocab_size"],
+                    args.seed + 100 + step * args.grad_accum + idx, runtime.device,
+                )
+                for idx in range(args.grad_accum)
+            ]
+            for step in range(count)
         ]
-        for step in range(count)
-    ]
+
+    if validation:
+        evaluate(0)
 
     captured = None
 
@@ -1026,7 +1137,8 @@ def run_benchmark(
 
     step_times_s: list[float] = []
     losses: list[float] = []
-    t_total_start = time.perf_counter()
+    segment_start = time.perf_counter()
+    elapsed = 0.0
     for index in range(args.steps):
         runtime.synchronize()
         t0 = time.perf_counter()
@@ -1035,7 +1147,20 @@ def run_benchmark(
         t1 = time.perf_counter()
         step_times_s.append(t1 - t0)
         losses.append(loss_val)
-    total_time_s = time.perf_counter() - t_total_start
+        if not math.isfinite(loss_val):
+            raise ValueError(f"Non-finite loss at timed step {index + 1}")
+        total_time_s = elapsed + (t1 - segment_start)
+        if args.seconds and (index + 1) % 100 == 0:
+            print(f"Step {index + 1} at {total_time_s:.2f}s, mean loss {math.fsum(losses[-100:])/100:.5f}",
+                  flush=True)
+        if args.seconds and total_time_s >= args.seconds:
+            break
+        if validation and args.validate_every and (index + 1) % args.validate_every == 0 and index + 1 < args.steps:
+            elapsed = total_time_s
+            evaluate(index + 1 + args.warmup)
+            segment_start = time.perf_counter()
+    if validation:
+        evaluate(len(losses) + args.warmup)
 
     fallbacks_after = runtime.cpu_fallback_count()
     hip_mallocs_after = runtime.hip_malloc_count()
@@ -1060,7 +1185,7 @@ def run_benchmark(
                 f"(steady-state delta={steady_fallbacks})"
             )
 
-    mean_step_s = sum(step_times_s) / len(step_times_s)
+    mean_step_s = total_time_s / len(step_times_s)
     sorted_t = sorted(step_times_s)
     median_step_s = sorted_t[len(sorted_t) // 2]
     tokens_per_sec = stats.tokens_per_step / mean_step_s
@@ -1098,7 +1223,7 @@ def run_benchmark(
     print(f"  Loss (start -> end) : {losses[0]:.4f} -> {losses[-1]:.4f}")
     print(
         f"  Step time           : mean={mean_step_s * 1e3:.2f} ms, "
-        f"median={median_step_s * 1e3:.2f} ms ({args.steps} steps, total={total_time_s:.2f} s)"
+        f"median={median_step_s * 1e3:.2f} ms ({len(losses)} steps, total={total_time_s:.2f} s)"
     )
     print(f"  Throughput          : {tokens_per_sec:,.1f} tokens/s")
     print(
@@ -1135,7 +1260,10 @@ def run_benchmark(
         "fresh_batches": args.fresh_batches,
         "dense_causal": args.dense_causal,
         "warmup": args.warmup,
-        "steps": args.steps,
+        "steps": len(losses),
+        "training_seconds": total_time_s,
+        "validation": validation_losses,
+        "input": "tokens" if args.train_tokens else "synthetic",
         "meta": meta,
         "stats": asdict(stats),
         "loss_first": losses[0],
@@ -1262,18 +1390,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Pack dense Qwen3 query, key and value projections before graph capture.")
     parser.add_argument("--graph-step", action="store_true", help="Capture clipping and AdamW with --graph")
     parser.add_argument("--graph", action="store_true",
-                        help="Capture synthetic dense Qwen3 forward/backward after one eager warmup.")
+                        help="Capture dense Qwen3 forward/backward after one eager warmup.")
     parser.add_argument("--master-adamw", action="store_true",
                         help="Use BF16 parameters and gradients with FP32 master weights and AdamW moments.")
     parser.add_argument("--fresh-batches", action="store_true",
                         help="Prepare a distinct synthetic batch for every warmup and timed update.")
     parser.add_argument("--dense-causal", action="store_true",
-                        help="Pass the full-attention mask mapping for unpadded synthetic Qwen3 SDPA.")
+                        help="Pass the full-attention mask mapping for unpadded Qwen3 SDPA.")
+    parser.add_argument("--no-auto-fast-path", action="store_true",
+                        help="Keep the original eager defaults instead of automatic BF16 Qwen3 training.")
+    parser.add_argument("--train-tokens", help="Unpadded integer .npy rows of --seq-len tokens, consumed once.")
+    parser.add_argument("--validation-tokens", help="Separate .npy rows to score before and after training.")
+    parser.add_argument("--validate-every", type=int, default=0, help="Also validate every N timed steps.")
+    parser.add_argument("--seconds", type=float, help="Stop after this many training seconds or --steps, whichever comes first.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
+        raise ValueError("--seconds must be positive and finite")
+    if args.validate_every < 0 or (args.validate_every and not args.validation_tokens):
+        raise ValueError("--validate-every requires --validation-tokens and a nonnegative interval")
+    if args.validation_tokens and not args.train_tokens:
+        raise ValueError("--validation-tokens requires --train-tokens")
+    if args.train_tokens and args.seq_len is not None and args.seq_len < 2:
+        raise ValueError("Next-token training requires at least two tokens per row")
+    if args.train_tokens and (args.fresh_batches or args.mode != "pretrain"):
+        raise ValueError("--train-tokens requires pretraining without --fresh-batches")
+    if args.check_parity and (args.train_tokens or args.seconds):
+        raise ValueError("Real tokens and time limits cannot be combined with --check-parity")
     if args.patch_hf and args.device != "aurora":
         raise ValueError("--patch-hf requires --device aurora")
     if args.check_parity and (args.master_adamw or args.fresh_batches or args.dense_causal):
@@ -1294,13 +1440,9 @@ def main(argv: list[str] | None = None) -> int:
                          "warmups and checkpointing off")
     if args.master_adamw and (
         args.device != "aurora" or args.mode != "pretrain" or args.dtype != "bf16"
-        or args.grad_accum != 1 or args.model is not None
+        or args.grad_accum != 1
     ):
-        raise ValueError("--master-adamw needs synthetic BF16 Aurora pretraining with --grad-accum 1")
-    if args.dense_causal and (
-        args.arch != "qwen3" or args.model is not None or args.attn_impl != "sdpa"
-    ):
-        raise ValueError("--dense-causal needs synthetic Qwen3 SDPA")
+        raise ValueError("--master-adamw needs BF16 Aurora pretraining with --grad-accum 1")
     if args.steps <= 0:
         raise ValueError("--steps must be >= 1")
     if args.warmup < 0:
@@ -1329,7 +1471,15 @@ def main(argv: list[str] | None = None) -> int:
         grad_checkpoint=args.grad_checkpoint,
         seed=args.seed,
         seq_len_override=args.seq_len,
+        device_name=args.device,
     )
+    if (args.dense_causal or (args.master_adamw and args.model)) and not _dense_qwen3(model, args):
+        raise ValueError("Dense training requires full causal Qwen3 SDPA without bias or dropout")
+    auto = _can_auto_train(args, model, meta, runtime)
+    if auto:
+        args.patch_hf = args.master_adamw = args.dense_causal = True
+        args.graph = args.graph_step = args.packed_qkv = args.fused_swiglu_down = True
+        print("Automatic BF16 graph training with FP32 master AdamW, packed QKV and fused SwiGLU")
     stats = compute_hf_model_stats(
         model=model,
         meta=meta,
@@ -1347,12 +1497,21 @@ def main(argv: list[str] | None = None) -> int:
         f"device={runtime.device_name}"
     )
 
-    results: dict[str, Any] = {}
+    results: dict[str, Any] = {"auto_fast_path": auto}
     exit_code = 0
 
     if args.check_parity:
         cpu_twin = copy.deepcopy(model)
+    training_checkpoint = args.mode == "pretrain" and args.model and not args.check_parity
+    tied = (training_checkpoint and model.get_input_embeddings().weight
+            is model.get_output_embeddings().weight)
     target_model = model.to(runtime.device)
+    if training_checkpoint:
+        # from_pretrained starts in evaluation mode. A device transfer can
+        # also split tied embedding and output Parameters on a new backend.
+        target_model.train()
+        if tied and target_model.get_input_embeddings().weight is not target_model.get_output_embeddings().weight:
+            target_model.get_output_embeddings().weight = target_model.get_input_embeddings().weight
     if args.patch_hf:
         import torch_aurora
 
@@ -1379,7 +1538,8 @@ def main(argv: list[str] | None = None) -> int:
         if not parity_res["passed"]:
             exit_code = 1
     else:
-        bench_res = run_benchmark(target_model, runtime, stats, args, meta)
+        with _training_settings(auto, meta, runtime, stats):
+            bench_res = run_benchmark(target_model, runtime, stats, args, meta)
         results["benchmark"] = bench_res
 
     if args.json is not None:
