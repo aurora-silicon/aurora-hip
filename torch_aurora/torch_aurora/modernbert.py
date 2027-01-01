@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from functools import wraps
+from functools import cached_property, wraps
 
 import torch
 
@@ -13,6 +13,14 @@ import torch
 class _Window:
     # Preserve the original mask factory for calls that need ordinary SDPA.
     kwargs: dict
+
+    @cached_property
+    def dense(self):
+        # HF shares this window across the local layers of one forward pass.
+        # Materialize at most one mask, even for FP32 or dropout training.
+        from transformers.masking_utils import sdpa_mask
+
+        return sdpa_mask(**self.kwargs)
 
 
 def _mask(**kwargs):
@@ -24,7 +32,7 @@ def _mask(**kwargs):
     config = kwargs.get("config")
     if (
         getattr(config, "model_type", None) == "modernbert"
-        and isinstance(size, int)
+        and type(size) is int
         and 0 <= size <= 2**31 - 1
         and size == config.sliding_window
         and kwargs.get("allow_is_bidirectional_skip", False)
@@ -33,7 +41,8 @@ def _mask(**kwargs):
         and getattr(kwargs.get("device"), "type", None) == "aurora"
         and kwargs.get("q_offset", 0) == 0
         and kwargs.get("kv_offset", 0) == 0
-        and kwargs["q_length"] == kwargs["kv_length"]
+        and kwargs.get("q_length") is not None
+        and kwargs["q_length"] == kwargs.get("kv_length")
     ):
         if kwargs.get("attention_mask") is not None:
             # Let HF check for padding once, just as for global attention.
@@ -48,31 +57,38 @@ def _mask(**kwargs):
 
 def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
-    from transformers.masking_utils import sdpa_mask
 
     if isinstance(attention_mask, _Window):
         spec = attention_mask.kwargs
+        causal = kwargs.get("is_causal")
+        if causal is None:
+            causal = module.is_causal
         # ModernBERT passes radius + 1 to flash backends. The mask builder
         # has the actual inclusive distance, including for odd window sizes.
         if (
             query.device.type == "aurora"
+            and query.device == key.device == value.device
+            and type(query) is type(key) is type(value) is torch.Tensor
             and query.dtype in (torch.bfloat16, torch.float16)
             and query.dtype == key.dtype == value.dtype
             and query.shape == key.shape == value.shape
-            and query.ndim == 4 and query.shape[-1] == 64 and query.numel()
+            and query.ndim == 4 and query.shape[-1] == 64 and 0 < query.numel() <= 2**31 - 1
             and query.shape[-2] == spec["q_length"]
             and not dropout
-            and not kwargs.get("is_causal", module.is_causal)
+            and not causal
+            and not torch.jit.is_tracing()
+            and torch.autograd.forward_ad._current_level < 0
+            and not torch._C._are_functorch_transforms_active()
             and kwargs.get("position_bias") is None
             and kwargs.get("softcap") is None
-            and (scaling is None or scaling > 0)
+            and (scaling is None or 2**-149 <= scaling <= torch.finfo(torch.float32).max)
             and hasattr(torch.ops.torch_aurora, "flash_attn_window")
         ):
             out = torch.ops.torch_aurora.flash_attn_window(
                 query, key, value, spec["local_size"], False, 0.125 if scaling is None else scaling
             )
             return out.transpose(1, 2).contiguous(), None
-        attention_mask = sdpa_mask(**spec)
+        attention_mask = attention_mask.dense
     return sdpa_attention_forward(
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
     )

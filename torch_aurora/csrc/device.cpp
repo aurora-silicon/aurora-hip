@@ -261,7 +261,8 @@ PYBIND11_MODULE(_C, m) {
             m.attr(name) = aops.attr(name);
     }
 #endif
-#ifdef AURORA_HAS_FLASH_ATTN
+// Both dispatcher bindings live inside the training library block in ops.cpp.
+#if defined(AURORA_HAS_FLASH_ATTN) && defined(AURORA_HAS_TRAIN_LIB)
     m.attr("flash_attn_varlen") = ops.attr("flash_attn_varlen");
     m.attr("flash_attn_window") = ops.attr("flash_attn_window");
 #endif

@@ -129,6 +129,7 @@ def _native_boundaries():
         "moe_swiglu",
         "qlora_linear",
         "flash_attn_varlen",
+        "flash_attn_window",
     ):
         op = getattr(_C, name, None)
         if op is not None:

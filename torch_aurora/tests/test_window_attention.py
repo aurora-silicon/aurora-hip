@@ -89,13 +89,13 @@ def test_modernbert_backend(monkeypatch):
             assert calls == [64] * count
 
 
-def _config(**kwargs):
+def _config(num_hidden_layers=2, **kwargs):
     from transformers import ModernBertConfig
 
     return ModernBertConfig(
         vocab_size=300, pad_token_id=0, cls_token_id=1, sep_token_id=2,
         bos_token_id=1, eos_token_id=2, hidden_size=128, intermediate_size=192,
-        num_attention_heads=2, num_hidden_layers=2, local_attention=128, **kwargs,
+        num_attention_heads=2, num_hidden_layers=num_hidden_layers, local_attention=128, **kwargs,
     )
 
 
@@ -157,3 +157,45 @@ def test_explicit_sdpa_before_transfer():
     model.set_attn_implementation("sdpa")
     model.to("aurora")
     assert model.config._attn_implementation == "sdpa"
+
+
+@pytest.mark.skipif(not hasattr(au, "compile"), reason="requires the Aurora compiler")
+def test_compiled_window():
+    # Dynamo must graph-break before the native op touches FakeTensor storage.
+    def local(x):
+        return au.flash_attn_window(x, x, x, 7)
+
+    x = torch.randn(1, 2, 32, 64).bfloat16().to("aurora").requires_grad_()
+    ref = local(x)
+    out = au.compile(local)(x)
+    torch.testing.assert_close(out.cpu(), ref.cpu())
+    dy = torch.ones_like(out)
+    grad, = torch.autograd.grad(out, x, dy)
+    expected, = torch.autograd.grad(ref, x, dy)
+    torch.testing.assert_close(grad.cpu(), expected.cpu())
+
+
+@pytest.mark.skipif(not hasattr(au, "_training"), reason="automatic training disabled")
+def test_fp32_mask_reused(monkeypatch):
+    pytest.importorskip("transformers")
+    from transformers import ModernBertModel, masking_utils
+
+    model = ModernBertModel(_config(num_hidden_layers=3)).eval().to("aurora")
+    assert model.config._attn_implementation == "aurora_modernbert"
+    assert model.config.layer_types.count("sliding_attention") == 2
+    masks = []
+    real = masking_utils.sdpa_mask
+
+    def trace(**kwargs):
+        mask = real(**kwargs)
+        if kwargs.get("local_size") is not None:
+            masks.append(mask)
+        return mask
+
+    monkeypatch.setattr(masking_utils, "sdpa_mask", trace)
+    with torch.no_grad():
+        for step in (1, 2):
+            ids = torch.randint(300, (1, 192)).to("aurora")
+            model(ids)
+            assert len(masks) == step
+            assert masks[-1] is not None
