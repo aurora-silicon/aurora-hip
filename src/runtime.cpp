@@ -1151,10 +1151,12 @@ struct Runtime {
                                     if (bfloat.shaderBFloat16Type && bfloat.shaderBFloat16CooperativeMatrix &&
                                         !s.saturatingAccumulation && s.MSize == 16 && s.NSize == 16 && s.KSize == 16 &&
                                         s.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
-                                        s.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
-                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                                        s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
-                                        detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
+                                        s.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR && s.CType == s.ResultType) {
+                                        if (s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                            detectedCoopMask |= aurora::CoopMatBF16_16x16x16_F32;
+                                        if (s.CType == VK_COMPONENT_TYPE_BFLOAT16_KHR)
+                                            detectedCoopMask |= aurora::CoopMatBF16_16x16x16_BF16;
+                                    }
                                     if (bfloat.shaderBFloat16Type && bfloat.shaderBFloat16CooperativeMatrix &&
                                         !s.saturatingAccumulation && s.MSize == 8 && s.NSize == 8 && s.KSize == 8 &&
                                         s.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
@@ -1180,6 +1182,10 @@ struct Runtime {
                             }
                         }
                     }
+                    // Direct stores require both the FP32 accumulation shape and
+                    // the matching BF16 result shape. Only advertise the pair.
+                    if (!(detectedCoopMask & aurora::CoopMatBF16_16x16x16_F32))
+                        detectedCoopMask &= ~aurora::CoopMatBF16_16x16x16_BF16;
                     if (detectedCoopMask) {
                         enableVmm = true;
                         coopFeat.cooperativeMatrixRobustBufferAccess = VK_FALSE;

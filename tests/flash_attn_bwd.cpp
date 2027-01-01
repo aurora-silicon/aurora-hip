@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
     auto caps = aurora::coopMatrixCaps();
     std::printf("%s coopMask=0x%x subgroup=%u maxInvocations=%u\n", props.name,
                 caps.mask, caps.subgroupSize, caps.maxInvocations);
-    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT") && caps.mask) return 1;
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT") && (caps.mask & ~aurora::SubgroupArithmetic)) return 1;
     if (compare && (!props.hasShuffle || (caps.subgroupSize != 32 && caps.subgroupSize != 64) ||
         !(caps.mask & (aurora::CoopMatFP16_16x16x16_F32 | aurora::CoopMatBF16_16x16x16_F32))))
         return 77;

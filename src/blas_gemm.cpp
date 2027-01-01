@@ -412,6 +412,13 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                         if (tnOpt && bfb && n >= 1024 && std::min(m, k) >= 8192 &&
                             uint64_t(m) * k >= (192ull << 20))
                             return launchTile(bfb_coop_dir_4x2_2sg_linear_tn, 64, 64, dim3(64), 8192);
+                        // Short projections spend a larger fraction of each tile
+                        // staging FP32 results through shared memory. Keep the
+                        // original epilogue for scaled or accumulating products.
+                        if (bfb && hasCm2 && (caps.mask & CoopMatBF16_16x16x16_BF16) &&
+                            alpha == bits(1.0f) && beta == 0 && k >= 128 &&
+                            std::max({m, n, k}) <= 2048)
+                            return launchTile(bfb_direct[mode], 64, 64, dim3(64), 0);
                         const auto* dir = bfb ? bfb_coop_dir_4x2_2sg : bf ? bf_coop_dir_4x2_2sg :
                                           isHalfOut ? h_coop_dir_4x2_2sg : hf_coop_dir_4x2_2sg;
                         return launchTile(dir[mode], 64, 64, dim3(64), bfb ? 8192 : 0);
