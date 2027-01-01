@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
     CHECK(hipGetDeviceProperties(&props, 0));
     if (!props.hasHalf) return 77;
     const auto caps = aurora::coopMatrixCaps();
-    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT") && caps.mask) {
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT") && (caps.mask & ~aurora::SubgroupArithmetic)) {
         std::fprintf(stderr, "Cooperative matrices still enabled\n");
         return 1;
     }

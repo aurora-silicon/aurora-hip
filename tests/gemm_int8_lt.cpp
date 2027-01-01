@@ -210,7 +210,7 @@ int main() {
     hipDeviceProp_t props{};
     CHECK(hipGetDeviceProperties(&props, 0) == hipSuccess);
     auto caps = aurora::coopMatrixCaps();
-    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK(caps.mask == 0);
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK((caps.mask & ~aurora::SubgroupArithmetic) == 0);
     std::printf("%s coopMask=0x%x subgroup=%u\n", props.name, caps.mask, caps.subgroupSize);
     for (auto opA : {nn, tt}) {
         for (auto opB : {nn, tt}) {

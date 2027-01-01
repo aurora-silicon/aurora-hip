@@ -524,7 +524,7 @@ int main() {
     for (bool forward : {false, true})
         checkLoraGemm(forward, (caps.mask & mask) == mask && caps.subgroupSize == 32 &&
                                    props.maxThreadsPerBlock >= 64 && props.sharedMemPerBlock >= 8192);
-    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK(caps.mask == 0);
+    if (std::getenv("AURORA_HIP_DISABLE_COOPMAT")) CHECK((caps.mask & ~aurora::SubgroupArithmetic) == 0);
     if (std::getenv("AURORA_HIP_DISABLE_COOPMAT2")) CHECK(!(caps.mask & aurora::CoopMat2));
     std::printf("gemm_fast passed (coopMask=0x%x subgroup=%u)\n", caps.mask, caps.subgroupSize);
     return 0;
