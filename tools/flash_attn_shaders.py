@@ -68,6 +68,9 @@ layout(push_constant) uniform Params {
     uint heads, kvHeads, saveLse, window;
 #else
     uint tiles, total, saveLse;
+#if DENSE_WINDOW
+    uint window;
+#endif
 #endif
     uint q0, k0, v0, o0, l0;
 #if BACKWARD
@@ -192,7 +195,7 @@ bool locate(out uint first, out uint qHead, out uint kHead) {
 // Transposing the mask for dKV swaps the left and right radii. Stream
 // from the first visible token, including for unaligned window sizes.
 uint lower(uint pos) {
-#if VARLEN
+#if VARLEN || DENSE_WINDOW
     uint radius = KV != 0 && causal != 0 ? 0 : window;
     return pos - min(pos, radius);
 #else
@@ -200,7 +203,7 @@ uint lower(uint pos) {
 #endif
 }
 uint upper(uint pos) {
-#if VARLEN
+#if VARLEN || DENSE_WINDOW
     uint radius = KV == 0 && causal != 0 ? 0 : window;
     return min(KV != 0 ? nq : nk, pos + radius);
 #else
@@ -212,14 +215,14 @@ uint upper(uint pos) {
 FORWARD = r"""
 const float masked = -3.40282346e38;
 bool interior(uint first, uint j) {
-#if VARLEN
+#if VARLEN || DENSE_WINDOW
     return j >= lower(first + BQ - 1) && j + BK <= upper(first + 1);
 #else
     return false; // Dense rows only need a single upper-bound comparison.
 #endif
 }
 float weight(float score, float peak) {
-#if VARLEN
+#if VARLEN || DENSE_WINDOW
     // A row may not see a key until a later tile, or at all.
     if (score == masked) return 0;
 #endif
@@ -307,6 +310,11 @@ void main() {
     // Stream only tiles intersecting the union of these rows. Dense
     // direct workgroups cover just 16 queries, tightening the causal end.
     uint begin = lower(first), end = upper(min(nq, first + BQ));
+#if DENSE_WINDOW && DIRECT
+    // Direct loads read complete fragments. Round down the first tile so
+    // the final load stays inside the aligned sequence, even for odd radii.
+    begin -= begin % BK;
+#endif
     uint left = lower(first + row), limit = upper(first + row + 1);
 #if !DIRECT
     for (uint i = t; i < BQ * (D/8); i += NT)
@@ -811,6 +819,11 @@ void main() {
     uint first, qHead, kHead;
     if (!locate(first, qHead, kHead)) return;
     uint begin = lower(first), end = upper(min(KV != 0 ? nk : nq, first + BQ));
+#if DENSE_WINDOW && DIRECT
+    // Direct loads read complete fragments. Round down the first tile so
+    // the final load stays inside the aligned sequence, even for odd radii.
+    begin -= begin % BQ;
+#endif
 #if KV
 #define FIXED_X k
 #define FIXED_X0 k0
@@ -1895,16 +1908,16 @@ def main():
              "#include <cstdint>", "#include <cstddef>", "namespace aurora::flash_spv {",
              "struct Shader { const uint32_t* words; size_t bytes, shared; unsigned rows, threads; };"]
     tables = []
-    for prefix, mode in product(('', 'var_'), ('fwd', 'dkv', 'dq')):
+    for prefix, mode in product(('', 'var_', 'window_'), ('fwd', 'dkv', 'dq')):
         entries = []
         for bf in (0, 1):
-            for d in (64, 128, 256):
+            for d in ((64,) if prefix == 'window_' else (64, 128, 256)):
                 for sg, fast in ((0, False), (32, False), (64, False), (32, True), (64, True)):
                     # On RADV, reloading both orientations from storage loses
                     # to reuse in shared memory for wide heads and wave32 dKV.
                     # Keep the subgroup row reduction in those staged kernels.
-                    direct = fast and not prefix and (
-                        mode == 'fwd' or (d < 256 and (mode == 'dq' or sg == 64)))
+                    dense_direct = mode == 'fwd' or (d < 256 and (mode == 'dq' or sg == 64))
+                    direct = fast and (prefix == 'window_' or (not prefix and dense_direct))
                     source, bq, bk, threads, shared = shader(d, sg, bf, mode, fast, direct)
                     name = f'{prefix}{mode}_bf{bf}_d{d}_sg{sg}' + ('_fast' if fast else '')
                     if shared > 32768:
@@ -1914,7 +1927,8 @@ def main():
                            f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
                            f'-DBACKWARD={int(mode != "fwd")}', f'-DKV={int(mode == "dkv")}',
                            f'-DDIRECT={int(direct)}', f'-DFAST={int(fast)}',
-                           f'-DVARLEN={int(bool(prefix))}', '-o', '-', '-']
+                           f"-DVARLEN={int(prefix == 'var_')}",
+                           f"-DDENSE_WINDOW={int(prefix == 'window_')}", '-o', '-', '-']
                     binary = subprocess.check_output(cmd, input=(HEADER + source).encode())
                     subprocess.run(['spirv-val', '--target-env', env, '-'], input=binary, check=True)
                     if not sg:

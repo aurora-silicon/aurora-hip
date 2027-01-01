@@ -13,7 +13,7 @@ Provides a PyTorch-ergonomic profiler (``torch_aurora.profiler``) that captures:
   autograd ``grad_fn`` hooks (capturing ``AutogradPrivateUse1`` and custom
   ``torch_aurora::*`` fused ops such as ``rms_norm``,
   ``scaled_dot_product_attention``, ``fused_rope``, ``fused_swiglu``,
-  ``chunked_cross_entropy``, ``qlora_linear``, and ``flash_attn_varlen`` across
+  ``chunked_cross_entropy``, ``qlora_linear``, ``flash_attn_varlen``, and ``flash_attn_window`` across
   both forward and backward passes).
 - **Pure metadata/view classification** so zero-kernel ops (``aten::view``,
   ``aten::transpose``, ``aten::slice``, ``aten::empty``, etc.) do not inject
@@ -199,6 +199,7 @@ def _build_autograd_func_map() -> dict[Any, str]:
             "qlora_linear",
             "qlora_quantize",
             "flash_attn_varlen",
+            "flash_attn_window",
             "adamw_8bit_step",
             "moe_forward",
         ):

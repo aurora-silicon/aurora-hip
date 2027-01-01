@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.modules import module as hooks
 
+from . import modernbert
 from .hf_patch import _can_bypass_child
 
 
@@ -190,6 +191,8 @@ def _prepare(root):
         if ("forward" in vars(mod) or mod._compiled_call_impl is not None
                 or type(mod).__getattribute__ is not nn.Module.__getattribute__):
             continue
+        if type(mod).__module__ == modernbert._MODELING:
+            modernbert.prepare(mod)
         fn = inspect.getattr_static(type(mod), "forward", None)
         if _matches(fn, _mlp) or _matches(fn, _direct):
             mod.forward = _Forward(_project, mod, fn, False)
@@ -218,6 +221,8 @@ def _before_transfer(root):
 def install():
     if getattr(nn.Module.to, "_aurora_training", False):
         return
+    if hasattr(torch.ops.torch_aurora, "flash_attn_window"):
+        modernbert.install()
     original = nn.Module.to
 
     @wraps(original)

@@ -186,7 +186,11 @@ struct Attention {
         // device and can change on replay, so their kernels handle tails.
         // Each shape has portable, legacy SG32/64 and optimized SG32/64.
         const int shape = (dtype == HIP_R_16BF ? 3 : 0) + (dim == 64 ? 0 : dim == 128 ? 1 : 2);
-        const auto* variants = table + 5 * shape;
+        // Fixed-length D=64 window kernels have one shape per dtype. They
+        // share the dense layout and carry the radius as a push constant.
+        const bool local = !packed && windowLeft >= 0;
+        if (local) table = forward ? window_fwd : kv ? window_dkv : window_dq;
+        const auto* variants = table + 5 * (local ? int(dtype == HIP_R_16BF) : shape);
         const auto sg = caps.subgroupSize;
         const char* legacy = std::getenv("AURORA_FA2_LEGACY_COOP");
         const bool fast = props.hasShuffle && (!legacy || std::strcmp(legacy, "1")) &&
@@ -197,7 +201,7 @@ struct Attention {
         // kernels (multi-subgroup BQ tiles with 0 WG barriers at D=64/128,
         // 4-subgroup D-split at D=256 with 0 spills, 2-pass log2 SMEM softmax,
         // LPT + GQA scheduling). RADV (!CoopMat2) keeps the existing table.
-        if (!packed && forward && fast && sg == 32 && props.hasVote &&
+        if (!packed && !local && forward && fast && sg == 32 && props.hasVote &&
             (caps.mask & aurora::CoopMat2)) {
             const char* fwdOptEnv = std::getenv("AURORA_HIP_FA2_FWD_OPT");
             if (!fwdOptEnv || std::strcmp(fwdOptEnv, "0") != 0) {
@@ -243,7 +247,7 @@ struct Attention {
         // BQ=32/BK=16 (or 32x32 at D=64) for 2x L1/L2 reuse & 0.5x rowStats,
         // and BQ=16/BK=32 for smaller grids or odd-16 lengths. RADV (!CoopMat2)
         // keeps the existing staged/direct wave32/64 table unchanged.
-        if (!packed && !forward && fast && sg == 32 && (caps.mask & aurora::CoopMat2)) {
+        if (!packed && !local && !forward && fast && sg == 32 && (caps.mask & aurora::CoopMat2)) {
             const char* bwdOptEnv = std::getenv("AURORA_HIP_FA2_BWD_OPT");
             if (!bwdOptEnv || std::strcmp(bwdOptEnv, "0") != 0) {
                 const Shader* m5Table = kv ? dkv_m5 : dq_m5;
@@ -312,6 +316,7 @@ struct Attention {
             const uint32_t x = std::min(total, uint32_t(props.maxGridSize[0]));
             grid = dim3(x, (total + x - 1) / x);
             params.insert(params.end(), {tiles, total, save});
+            if (local) params.push_back(uint32_t(windowLeft));
         }
         // Bind Q as an unused descriptor for inference. Its prefix is in
         // half units even on a two-byte subview. No null storage allocation.
@@ -381,6 +386,27 @@ extern "C" hipError_t auroraFlashAttentionBackward(
     int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
     float scale, int causal, hipStream_t stream) {
     Attention a{dtype, batch, heads, kvHeads, seqLenQ, seqLenKV, headDim, scale, causal, stream};
+    return backward(a, q, k, v, out, dOut, lse, dQ, dK, dV);
+}
+
+extern "C" hipError_t auroraFlashAttentionWindowForward(
+    const void* q, const void* k, const void* v, void* out, float* lse, hipDataType dtype,
+    int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
+    float scale, int causal, int radius, hipStream_t stream) {
+    if (radius < 0 || headDim != 64 || seqLenQ != seqLenKV) return hipErrorInvalidValue;
+    Attention a{dtype, batch, heads, kvHeads, seqLenQ, seqLenKV, headDim, scale, causal, stream,
+                false, radius};
+    return forward(a, q, k, v, out, lse);
+}
+
+extern "C" hipError_t auroraFlashAttentionWindowBackward(
+    const void* q, const void* k, const void* v, const void* out, const void* dOut,
+    const float* lse, void* dQ, void* dK, void* dV, hipDataType dtype,
+    int batch, int heads, int kvHeads, int seqLenQ, int seqLenKV, int headDim,
+    float scale, int causal, int radius, hipStream_t stream) {
+    if (radius < 0 || headDim != 64 || seqLenQ != seqLenKV) return hipErrorInvalidValue;
+    Attention a{dtype, batch, heads, kvHeads, seqLenQ, seqLenKV, headDim, scale, causal, stream,
+                false, radius};
     return backward(a, q, k, v, out, dOut, lse, dQ, dK, dV);
 }
 
