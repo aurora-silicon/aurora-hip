@@ -207,6 +207,11 @@ E normBackward(const void* dy, const void* x, const void* w, const float* mean, 
     hints.write(dx, bytesOf(rows * n, wd));
     hints.write(dw, bytesOf(n, sizeof(float)));
     hints.write(db, bytesOf(n, sizeof(float)));
+    if ((n == 128 || n == 64) && d == HIP_R_32F && !w && !dw && !mean && !db &&
+        !((uintptr_t(dy) | uintptr_t(x) | uintptr_t(dx)) & 15)) {
+        Kernel k = n == 128 ? RmsHead128Dx : RmsHead64Dx;
+        return launchHinted(hints, k, d, groups(rows * (n / 4)), s, dy, x, w, inv, dx, rows);
+    }
     if (head && !dw && (n == 128 || splitWeight)) {
         Kernel k = n == 128 ? RmsHead128Dx : RmsHead64Dx;
         return launchHinted(hints, k, d, groups(rows * (n / 8)), s, dy, x, w, inv, dx, rows);

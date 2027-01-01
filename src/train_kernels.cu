@@ -289,7 +289,7 @@ __global__ void crossEntropy(const T* x, const I* target, float* loss, T* dx, I 
 }
 
 // Qwen3 normalizes each query and key head independently. Keep the generic
-// kernel's four-element forward and eight-element backward accumulation
+// kernel's four-element forward and 16-byte backward accumulation
 // order, but give each row just the lanes with data. All XOR partners stay
 // inside the row, including the last partial workgroup.
 template <int Lanes>
@@ -320,33 +320,44 @@ __global__ void rmsHead(const BF* x, const BF* w, BF* y, float* rstd, I rows, fl
     }
 }
 
-template <int Lanes>
-__global__ void rmsHeadDx(const BF* dy, const BF* x, const BF* w, const float* rstd, BF* dx,
-                             I rows) {
+template <int Lanes, class T = BF>
+__global__ void rmsHeadDx(const T* dy, const T* x, const T* w, const float* rstd, T* dx,
+                          I rows) {
 #pragma clang fp contract(off) reassociate(off)
-    constexpr int width = Lanes * 8;
-    I col = (threadIdx.x % Lanes) * 8;
-    float weight[8];
-    Vec128<BF>::load(w + col, weight);
+    // The unweighted FP32 path leaves the affine multiply to PyTorch so
+    // autocast can round the normalized input before promoting the result.
+    constexpr int W = Vec128<T>::kWidth;
+    constexpr int width = Lanes * W;
+    I col = (threadIdx.x % Lanes) * W;
+    float weight[W];
+    if constexpr (W == 8)
+        Vec128<T>::load(w + col, weight);
     for (I row = first() / Lanes; row < rows; row += step() / Lanes) {
         I off = row * width + col;
-        float v[8], g[8], dot = 0, inv = rstd[row];
-        Vec128<BF>::load(x + off, v);
-        Vec128<BF>::load(dy + off, g);
+        float v[W], g[W], dot = 0, inv = rstd[row];
+        Vec128<T>::load(x + off, v);
+        Vec128<T>::load(dy + off, g);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            v[k] *= inv;
-            g[k] *= weight[k];
-            dot = fmaf(g[k], v[k], dot);
+        for (int k = 0; k < W; ++k) {
+            float z = v[k] * inv;
+            if constexpr (W == 8) {
+                v[k] = z;
+                g[k] *= weight[k];
+            }
+            dot = fmaf(g[k], z, dot);
         }
 #pragma unroll
         for (int i = Lanes / 2; i; i >>= 1)
             dot += __shfl_xor(dot, i, Lanes);
         float a = dot / float(width);
+        // Match the generic FP32 kernel's row-wise product. Rounding x*inv
+        // here instead can flip BF16 values when the gradient is cast back.
+        if constexpr (W == 4)
+            a *= inv;
 #pragma unroll
-        for (int k = 0; k < 8; ++k)
+        for (int k = 0; k < W; ++k)
             g[k] = fmaf(-v[k], a, g[k]) * inv;
-        Vec128<BF>::store(dx + off, g);
+        Vec128<T>::store(dx + off, g);
     }
 }
 
@@ -2299,9 +2310,11 @@ const void* kernel(Kernel k, int d) {
     if (k == RmsHead64)
         return (const void*)rmsHead<16>;
     if (k == RmsHead128Dx)
-        return (const void*)rmsHeadDx<16>;
+        return d == HIP_R_32F ? (const void*)rmsHeadDx<32, float>
+                              : (const void*)rmsHeadDx<16>;
     if (k == RmsHead64Dx)
-        return (const void*)rmsHeadDx<8>;
+        return d == HIP_R_32F ? (const void*)rmsHeadDx<16, float>
+                              : (const void*)rmsHeadDx<8>;
     if (k == Convert)
         return (const void*)convert;
     if (k == ResidualRmsNormMixed)
