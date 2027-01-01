@@ -419,6 +419,14 @@ __global__ void binary4_f32_kernel(Float4 *dst, const void *a, const void *b, in
         dst[i] = add ? x + y : x * y;
     }
 }
+// Rotary embeddings negate one half of each head. Its slice backward
+// also zero-fills a full head before copying the gradient into place.
+__global__ void neg4_kernel(Float4 *dst, const Float4 *src, I n) {
+    EACH(n) dst[i] = -src[i];
+}
+__global__ void fill4_kernel(Float4 *dst, float value, I n) {
+    EACH(n) dst[i] = Float4{value, value, value, value};
+}
 __global__ void point4_kernel(Args t, void *dst, const void *pa, const void *pb, const void *pc) {
     float bs = (t.b >= 0 && t.width == 1) ? load(pb, t.b, 0) : t.y;
     int bt = (t.width == 1) ? -1 : t.b;
@@ -1500,6 +1508,15 @@ void point(hipStream_t s, Args t, void *d, const void *a, const void *b, const v
         ArmedHints armed(point_hints(t, d, a, b, c, t.n));
         binary4_f32_kernel<<<groups256(t.n / 4), 256, 0, s>>>(
             (Float4 *)d, a, b, t.a, t.b, t.n / 4, t.op == Add);
+        return;
+    }
+    if ((t.op == Fill || (t.op == Neg && t.a == F32 && aligned(a, 16))) &&
+        t.out == F32 && t.n >= 32768 && !(t.n % 4) && aligned(d, 16)) {
+        ArmedHints armed(point_hints(t, d, a, b, c, t.n));
+        if (t.op == Fill)
+            fill4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, t.x, t.n / 4);
+        else
+            neg4_kernel<<<groups256(t.n / 4), 256, 0, s>>>((Float4 *)d, (const Float4 *)a, t.n / 4);
         return;
     }
     bool hot = (t.op >= Fill && t.op <= Div) || t.op == Neg || (t.op >= Addcmul && t.op <= Relu);
