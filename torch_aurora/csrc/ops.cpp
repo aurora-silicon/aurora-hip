@@ -1864,6 +1864,31 @@ struct SwiGLU : torch::autograd::Function<SwiGLU> {
     }
 };
 
+// The benchmark keeps the ordinary forward and weight gradient. Report
+// whether this product actually fused so tests can distinguish the fallback.
+static std::tuple<Tensor, Tensor, bool> swiglu_down_backward(
+    Tensor dy, Tensor weight, Tensor gate, Tensor up) {
+    for (const auto& t : {dy, weight, gate, up})
+        TORCH_CHECK(t.device().type() == key && t.device() == gate.device() &&
+                    t.scalar_type() == at::kBFloat16 && t.dim() == 2 && t.is_contiguous(),
+                    "Expected contiguous BF16 matrices on one Aurora device");
+    const auto m = gate.size(1), n = gate.size(0), k = dy.size(1);
+    TORCH_CHECK(std::max({m, n, k}) <= INT_MAX && dy.size(0) == n && weight.size(0) == k &&
+                weight.size(1) == m && up.sizes().equals(gate.sizes()),
+                "Incompatible SwiGLU down projection shapes");
+    auto dg = at::empty_like(gate), du = at::empty_like(up);
+    bool launched = false;
+    check(auroraTrySwigluDxBF16(m, n, k, weight.data_ptr(), dy.data_ptr(), gate.data_ptr(),
+                                up.data_ptr(), dg.data_ptr(), du.data_ptr(), stream(), &launched));
+    if (!launched && gate.numel()) {
+        auto grad = at::empty_like(gate);
+        gemm_into(dy, weight, grad);
+        check(auroraSwigluBackward(grad.data_ptr(), gate.data_ptr(), up.data_ptr(), dg.data_ptr(),
+                                   du.data_ptr(), HIP_R_16BF, gate.numel(), stream()));
+    }
+    return {dg, du, launched};
+}
+
 struct Rope : torch::autograd::Function<Rope> {
     static Tensor rotate(Tensor x, Tensor cos, Tensor sin, bool pairs, bool bshd, bool back) {
         auto out = make(x.sizes(), x.scalar_type());
@@ -2611,6 +2636,8 @@ TORCH_LIBRARY(torch_aurora, m) {
           master_adamw);
     m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) -> Tensor",
           fused_rope);
+    m.def("_swiglu_down_backward(Tensor dy, Tensor weight, Tensor gate, Tensor up) "
+          "-> (Tensor, Tensor, bool)", swiglu_down_backward);
     m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor",
           [](Tensor gate, Tensor up) { return SwiGLU::apply(gate, up); });
     m.def("fused_residual_rms_norm(Tensor residual, Tensor addend, Tensor? weight=None, "

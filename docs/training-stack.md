@@ -360,7 +360,7 @@ forward and backward passes. Each replay copies the current input into a
 fixed buffer, including when using `--fresh-batches`. By default clipping and
 AdamW run eagerly. The timer includes the input copy and optimizer update.
 
-Two independent options for this synthetic Qwen3 graph benchmark leave the
+These independent options for the synthetic Qwen3 graph benchmark leave the
 regular Hugging Face training and checkpoint paths unchanged.
 
 - `--graph-step` captures clipping and AdamW too. A device counter increments
@@ -368,6 +368,14 @@ regular Hugging Face training and checkpoint paths unchanged.
   on device and can differ slightly from host arithmetic. The FP32 counter
   limits the total number of updates to 2²⁴. Rebuild the training library
   and extension together before using this option.
+- `--fused-swiglu-down` computes the down projection input gradient and
+  both SwiGLU gradients in one kernel on eligible BF16 tiles. It rounds
+  the FP32 product to BF16 before applying the derivative. The forward
+  projection and down weight gradient use the regular matrix multiply.
+  Unaligned views, incomplete tiles, small grids eligible for split-K and
+  devices without the required cooperative matrix features use separate
+  kernels. Rebuild hipBLAS and the PyTorch extension together. This option
+  supports first-order gradients only.
 - `--packed-qkv` combines the initial query, key and value weights into one
   trainable matrix per layer before AdamW starts. This uses a different
   parameter layout inside the benchmark. It requires full causal attention

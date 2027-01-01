@@ -298,6 +298,13 @@ hipblasStatus_t auroraGemmFusedEx(
     const void* b, hipDataType bType, int ldb, const void* beta, void* c, hipDataType cType,
     int ldc, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo,
     auroraGemmEpilogue_t epilogue, const float* bias);
+// Dense column-major BF16 weight[m,k] times dy[k,n], rounded to BF16
+// before SwiGLU backward. Gate, up and both disjoint outputs have shape
+// [m,n]. On success with *launched=false use separate kernels.
+hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
+                                 const void* gate, const void* up, void* dgate, void* dup,
+                                 hipStream_t stream, bool* launched);
+
 // Try C[m,n] = BF16(op(W) X) + op(adapter) mid with dense column-major
 // BF16 storage, X[k,n], mid[16,n] already scaled and a disjoint output.
 // Forward transposes W[k,m] and adapter[16,m]. Input gradient uses W[m,k]
