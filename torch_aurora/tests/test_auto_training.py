@@ -316,7 +316,12 @@ def test_autocast_bf16_weights_and_frozen_inputs():
     assert ("_DownBackward" in type(out.grad_fn).__name__) == _eligible()
     with torch.autocast("aurora", dtype=torch.float16):
         out.sum().backward()
-    expected, = torch.autograd.grad(Gated.forward(model, x).sum(), model.down_proj.weight)
+    # The fused gradient uses the saved BF16 inputs. On unsupported devices
+    # stock linear backward instead follows the active autocast context.
+    with torch.autocast("aurora", dtype=torch.bfloat16):
+        ref = Gated.forward(model, x)
+    with torch.autocast("aurora", dtype=torch.float16, enabled=not _eligible()):
+        expected, = torch.autograd.grad(ref.sum(), model.down_proj.weight)
     assert torch.equal(model.down_proj.weight.grad.cpu(), expected.cpu())
     model.gate_proj.requires_grad_(False)
     model.up_proj.requires_grad_(False)
