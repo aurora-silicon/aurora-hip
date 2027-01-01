@@ -228,18 +228,17 @@ and optimizer precision under the caller's control.
 
 ## ModernBERT sliding-window training
 
-For unpadded batches, select the Aurora attention backend when loading the
-model. This uses the Transformers attention and mask registries (tested with
-Transformers 5.27.1). Other models keep their selected backend.
+Moving a stock Hugging Face ModernBERT model to Aurora with `.to("aurora")`
+or `.aurora()` selects fused sliding-window attention automatically when the
+model uses the default attention implementation and 64-wide heads. Load
+normally and use BF16 autocast for training.
 
 ```python
 import torch
-import torch_aurora as au
 from transformers import AutoModelForMaskedLM
 
 model = AutoModelForMaskedLM.from_pretrained(
     "answerdotai/ModernBERT-base", dtype=torch.float32,
-    attn_implementation=au.modernbert_attention(),
 ).to("aurora").train()
 model.tie_weights()
 # input_ids and labels are unpadded [batch, sequence] Aurora tensors.
@@ -256,10 +255,21 @@ side. The operator uses FP16 or BF16 tensors shaped `[B, H, S, 64]`. It
 saves FP32 log-sum-exp values and recomputes probabilities in the query and
 key/value gradient passes. No full score or mask matrix is needed.
 
-Global attention stays on SDPA. Explicit padding or custom masks, attention
-dropout and unsupported input types also use SDPA and can require much more
-memory at long sequence lengths. Omit the mask only when every token is valid.
-The backend does not infer a window from an arbitrary mask tensor.
+An omitted mask and a two-dimensional mask of all ones both qualify.
+Global attention stays on SDPA. Padding, custom masks, active attention
+dropout and unsupported input types keep SDPA and can require much more
+memory at long sequence lengths. The backend never infers a window from
+an arbitrary mask tensor.
+
+Transformers resolves its default to `sdpa` at construction. Aurora observes
+the standard ModernBERT module import to remember whether the choice was
+explicit, then uses the Transformers attention and mask registries on
+transfer. An explicit `attn_implementation="sdpa"`, `"eager"` or another
+backend takes precedence. Set `TORCH_AURORA_AUTO_TRAINING=0` before
+importing PyTorch to disable automatic selection. The explicit
+`attn_implementation=torch_aurora.modernbert_attention()` option remains
+available for setups without transfer-time discovery. Tested with
+Transformers 5.27.1.
 
 ## Flagship Benchmark & Parity Suite (`examples/train_llm_aurora.py`)
 

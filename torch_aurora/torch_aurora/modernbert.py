@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from functools import wraps
 
 import torch
 
@@ -27,11 +29,19 @@ def _mask(**kwargs):
         and size == config.sliding_window
         and kwargs.get("allow_is_bidirectional_skip", False)
         and not kwargs.get("use_vmap", False)
-        and kwargs.get("attention_mask") is None
+        and not kwargs.get("allow_is_causal_skip", True)
+        and getattr(kwargs.get("device"), "type", None) == "aurora"
         and kwargs.get("q_offset", 0) == 0
         and kwargs.get("kv_offset", 0) == 0
         and kwargs["q_length"] == kwargs["kv_length"]
     ):
+        if kwargs.get("attention_mask") is not None:
+            # Let HF check for padding once, just as for global attention.
+            # local_size controls the skip decision. The mask function still
+            # includes the window if HF needs to materialize a padded mask.
+            mask = sdpa_mask(**{**kwargs, "local_size": None})
+            if mask is not None:
+                return mask
         return _Window(kwargs)
     return sdpa_mask(**kwargs)
 
@@ -69,7 +79,7 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
 
 
 def modernbert_attention() -> str:
-    """Register and return the opt-in Transformers attention implementation name."""
+    """Register and return the Transformers attention implementation name."""
     from transformers.masking_utils import AttentionMaskInterface
     from transformers.modeling_utils import AttentionInterface
 
@@ -77,3 +87,81 @@ def modernbert_attention() -> str:
     AttentionMaskInterface.register(name, _mask)
     AttentionInterface.register(name, _attention)
     return name
+
+
+_MODELING = "transformers.models.modernbert.modeling_modernbert"
+
+
+def _observe_default(module):
+    """Record the choice before HF normalizes both None and explicit SDPA to 'sdpa'."""
+    base = getattr(module, "ModernBertPreTrainedModel", None)
+    choose = getattr(base, "get_correct_attn_implementation", None)
+    set_backend = getattr(base, "set_attn_implementation", None)
+    masks = sys.modules.get("transformers.masking_utils")
+    if (choose is None or set_backend is None or not getattr(base, "_supports_attention_backend", False)
+            or not hasattr(module, "create_bidirectional_sliding_window_mask")
+            or not hasattr(masks, "AttentionMaskInterface")
+            or not hasattr(masks, "sdpa_mask")
+            or "set_attn_implementation" in vars(base)
+            or "get_correct_attn_implementation" in vars(base)):
+        return
+
+    @wraps(choose)
+    def select(self, requested_attention, *args, **kwargs):
+        result = choose(self, requested_attention, *args, **kwargs)
+        if (requested_attention is None and result == "sdpa"
+                and type(self).__module__ == _MODELING):
+            self._aurora_default_sdpa = True
+        return result
+
+    @wraps(set_backend)
+    def override(self, *args, **kwargs):
+        # Even setting "sdpa" while it is already the default is an opt-out.
+        result = set_backend(self, *args, **kwargs)
+        vars(self).pop("_aurora_default_sdpa", None)
+        return result
+
+    base.get_correct_attn_implementation = select
+    base.set_attn_implementation = override
+
+
+def install():
+    """Observe only the optional ModernBERT import, never import HF during torch startup."""
+    from importlib.machinery import PathFinder, SourceFileLoader
+
+    if _MODELING in sys.modules:
+        _observe_default(sys.modules[_MODELING])
+        return
+    if PathFinder not in sys.meta_path:
+        return
+
+    class Loader(SourceFileLoader):
+        def exec_module(self, module):
+            super().exec_module(module)
+            _observe_default(module)
+            if finder in sys.meta_path:
+                sys.meta_path.remove(finder)
+
+    class Finder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != _MODELING:
+                return None
+            spec = PathFinder.find_spec(fullname, path, target)
+            if spec is not None and type(spec.loader) is SourceFileLoader:
+                spec.loader = Loader(fullname, spec.origin)
+            return spec
+
+    finder = Finder()
+    sys.meta_path.insert(sys.meta_path.index(PathFinder), finder)
+
+
+def prepare(model):
+    """Select once on transfer, leaving explicit choices and custom kernels alone."""
+    if not vars(model).pop("_aurora_default_sdpa", False):
+        return
+    config = model.config
+    if (config._attn_implementation != "sdpa" or getattr(model, "kernel_config", None) is not None
+            or config.hidden_size != 64 * config.num_attention_heads
+            or "sliding_attention" not in (getattr(config, "layer_types", None) or ())):
+        return
+    model.set_attn_implementation(modernbert_attention())
