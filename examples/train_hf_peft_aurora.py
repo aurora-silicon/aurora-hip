@@ -500,6 +500,44 @@ def make_synthetic_input_ids(
     return input_ids
 
 
+class _SwigluDown(torch.autograd.Function):
+    """Keep the normal down projection and fuse only its input gradient."""
+
+    @staticmethod
+    def forward(ctx, gate, up, weight):
+        import torch_aurora
+
+        act = torch_aurora.fused_swiglu(gate, up)
+        ctx.save_for_backward(gate, up, weight, act)
+        return nn.functional.linear(act, weight)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dy):
+        gate, up, weight, act = ctx.saved_tensors
+        k, m = weight.shape
+        dy = dy.contiguous().view(-1, k)
+        dg, du, _ = torch.ops.torch_aurora._swiglu_down_backward(
+            dy, weight, gate.view(-1, m), up.view(-1, m),
+        )
+        dw = dy.t() @ act.view(-1, m)
+        return dg.view_as(gate), du.view_as(up), dw
+
+
+class _SwigluMLP(nn.Module):
+    """Preserve the original parameters and their order for master AdamW."""
+
+    def __init__(self, mlp):
+        super().__init__()
+        projections = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+        if any(type(m) is not nn.Linear or m.bias is not None for m in projections):
+            raise ValueError("Fused SwiGLU requires plain, bias-free projections")
+        self.gate_proj, self.up_proj, self.down_proj = projections
+
+    def forward(self, x):
+        return _SwigluDown.apply(self.gate_proj(x), self.up_proj(x), self.down_proj.weight)
+
+
 class _PackedQKV(nn.Module):
     """One trainable projection for the dense, cache-free Qwen3 benchmark.
 
@@ -1093,6 +1131,7 @@ def run_benchmark(
         "graph": args.graph,
         "graph_step": args.graph_step,
         "packed_qkv": args.packed_qkv,
+        "fused_swiglu_down": args.fused_swiglu_down,
         "fresh_batches": args.fresh_batches,
         "dense_causal": args.dense_causal,
         "warmup": args.warmup,
@@ -1217,6 +1256,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path (or '-' for stdout) to write structured JSON results.",
     )
+    parser.add_argument("--fused-swiglu-down", action="store_true",
+                        help="Fuse the down projection input gradient with SwiGLU backward in --graph.")
     parser.add_argument("--packed-qkv", action="store_true",
                         help="Pack dense Qwen3 query, key and value projections before graph capture.")
     parser.add_argument("--graph-step", action="store_true", help="Capture clipping and AdamW with --graph")
@@ -1237,6 +1278,8 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--patch-hf requires --device aurora")
     if args.check_parity and (args.master_adamw or args.fresh_batches or args.dense_causal):
         raise ValueError("Benchmark-only options cannot be combined with --check-parity")
+    if args.fused_swiglu_down and not args.graph:
+        raise ValueError("--fused-swiglu-down requires --graph")
     if args.packed_qkv and not args.graph:
         raise ValueError("--packed-qkv requires --graph")
     if args.graph_step and args.steps + args.warmup > 2**24:
@@ -1317,6 +1360,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Applied patch_hf {results['patch_hf']}")
         # Let patch_hf discover the upstream attention module for RoPE before
         # replacing its projections. Packing happens before optimizer setup.
+        if args.fused_swiglu_down:
+            layers = target_model.model.layers
+            if results["patch_hf"]["swiglu"] != len(layers):
+                raise ValueError("Expected a SwiGLU MLP in every Qwen3 layer")
+            for layer in layers:
+                layer.mlp = _SwigluMLP(layer.mlp)
+            print(f"Enabled SwiGLU down projection backward in {len(layers)} layers")
         if args.packed_qkv:
             for layer in target_model.model.layers:
                 layer.self_attn = _PackedQKV(layer.self_attn)

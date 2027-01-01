@@ -801,3 +801,52 @@ extern "C" hipError_t auroraTryLoraGemmBF16(bool forward, int m, int n, int k, c
     *launched = err == hipSuccess;
     return err;
 }
+
+// The down projection's input gradient is consumed only by SwiGLU. Keep
+// that rounded BF16 product in registers and write both gradients directly.
+extern "C" hipError_t auroraTrySwigluDxBF16(int m, int n, int k, const void* weight, const void* dy,
+                                             const void* gate, const void* up, void* dgate, void* dup,
+                                             hipStream_t stream, bool* launched) {
+    using namespace aurora;
+    if (!launched || m < 0 || n < 0 || k < 0) return hipErrorInvalidValue;
+    *launched = false;
+    if (!m || !n || m % 64 || n % 64 || k <= 64 || k % 16 ||
+        m / 64 > 65535 || n / 64 > 65535)
+        return hipSuccess;
+    const dim3 grid(m / 64, n / 64);
+    // Leave small grids eligible for split-K on the original reduction path.
+    if (k >= 1024 && grid.x * grid.y < 256) return hipSuccess;
+    const char* disabled = std::getenv("AURORA_HIP_DISABLE_COOPMAT");
+    if (disabled && std::strcmp(disabled, "0") != 0) return hipSuccess;
+    hipDeviceProp_t props{};
+    if (auto err = hipGetDeviceProperties(&props, 0)) return err;
+    constexpr unsigned required = CoopMatBF16_16x16x16_F32 | CoopMatBF16_16x16x16_BF16 | CoopMat2;
+    if ((props.coopMatMask & required) != required || props.warpSize != 32 ||
+        props.maxThreadsPerBlock < 64)
+        return hipSuccess;
+
+    const size_t span = size_t(m) * n * 2;
+    const AuroraAccessHint hints[] = {
+        {weight, size_t(m) * k * 2, 0}, {dy, size_t(k) * n * 2, 0},
+        {dgate, span, 1}, {gate, span, 0}, {up, span, 0}, {dup, span, 1},
+    };
+    for (const auto& h : hints) {
+        if (!h.ptr) return hipErrorInvalidValue;
+        // As in the LoRA path, allow for the descriptor alignment prefix.
+        if (h.bytes + 4096 > props.memPitch) return hipSuccess;
+        void* base = nullptr;
+        size_t size = 0;
+        if (auto err = hipMemGetAddressRange(&base, &size, const_cast<void*>(h.ptr))) return err;
+        const size_t offset = uintptr_t(h.ptr) - uintptr_t(base);
+        if (h.bytes > size || offset > size - h.bytes) return hipErrorInvalidValue;
+        if (offset % 16) return hipSuccess;
+    }
+    const auto& shader = gemm_spv::bfb_swiglu_dx;
+    ScopedLaunchAccessHints scope(hints, 6);
+    auto err = launch(grid, dim3(64), 0, stream, shader.words, shader.bytes,
+                      {weight, dy, dgate, gate, up, dup},
+                      {unsigned(k), unsigned(m), unsigned(k), unsigned(m), grid.x, grid.y},
+                      0, false, /*subviews=*/true, /*halfMask=*/0x3f);
+    *launched = err == hipSuccess;
+    return err;
+}
