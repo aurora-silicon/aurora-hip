@@ -229,10 +229,12 @@ def test_ordinary_compile_shifted_chunk_positions():
     assert torch.equal(actual.cpu(), expected)
 
 
-@pytest.mark.parametrize("kind", [
-    "positional", "autocast", "long", "offset", "expanded", "window", "restricted", "chunk", "break",
+@pytest.mark.parametrize("kind,fullgraph", [
+    ("positional", False), ("autocast", False), ("long", False),
+    ("positional", True), ("autocast", True), ("long", True), ("offset", True),
+    ("expanded", False), ("window", False), ("restricted", False), ("chunk", False), ("break", False),
 ])
-def test_generated_mask_lowering(kind, monkeypatch):
+def test_generated_mask_lowering(kind, fullgraph, monkeypatch):
     """Observe the forward operator. Offset positions have identical causal numerics."""
     hf = pytest.importorskip("transformers", minversion="5.27.1")
     pytest.importorskip("aurora_training")
@@ -277,7 +279,7 @@ def test_generated_mask_lowering(kind, monkeypatch):
 
     # Ordinary compilation uses a runtime packing check for offset positions.
     # Fullgraph keeps the explicit mask so we can test its rejection directly.
-    run = torch.compile(attend, backend="aurora", dynamic=False, fullgraph=kind == "offset")
+    run = torch.compile(attend, backend="aurora", dynamic=False, fullgraph=fullgraph)
     dtype = torch.float32 if kind == "autocast" else torch.bfloat16
     xs = tuple(_au(2, 2, 32, 64, dtype=dtype, requires_grad=False) for _ in range(3))
     with torch.autocast("aurora", dtype=torch.bfloat16, enabled=kind == "autocast"):
@@ -288,3 +290,33 @@ def test_generated_mask_lowering(kind, monkeypatch):
     assert (torch.ops.aurora._sdpa_forward.default in targets) == (not masked)
     tol = 1e-2 if masked else 0
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=tol, rtol=tol)
+
+
+def test_causal_mask_scale_underflow():
+    """An explicit scale rounding to zero is not the native default-scale sentinel."""
+    hf = pytest.importorskip("transformers", minversion="5.27.1")
+    from transformers.masking_utils import create_causal_mask
+
+    cfg = hf.LlamaConfig(attn_implementation="sdpa")
+
+    def attend(q, k, v):
+        ids = (torch.arange(q.shape[2], device=q.device) + 0).unsqueeze(0)
+        mask = create_causal_mask(config=cfg, inputs_embeds=q[:, 0], attention_mask=None,
+                                  cache=None, position_ids=ids)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1e-50)
+
+    def reference(q, k, v):
+        scores = (q @ k.transpose(-1, -2)).float() * 1e-50
+        blocked = torch.ones(2, 2, device=q.device, dtype=torch.bool).triu(1)
+        return scores.masked_fill(blocked, -torch.inf).softmax(-1).to(q.dtype) @ v
+
+    q = torch.ones(1, 1, 2, 64, dtype=torch.bfloat16, device="aurora")
+    k = q.clone()
+    k[:, :, 0] = 0
+    xs = tuple(t.requires_grad_() for t in (q, k, k.clone()))
+    dy = torch.ones_like(q)
+    expected = _eval(reference, xs, dy)
+    assert expected[0][0, 0, 1, 0] == 0.5
+    actual = _eval(torch.compile(attend, backend="aurora", fullgraph=True, dynamic=False), xs, dy)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
