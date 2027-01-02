@@ -197,8 +197,9 @@ def install_aurora_hooks(
                     backend_fn, tx, args, kwargs, device_type=device_type
                 ):
                     selected = fn
-                    if specialize is not None and "attn_mask" in kwargs:
-                        proxy = getattr(kwargs["attn_mask"], "proxy", None)
+                    if specialize is not None:
+                        mask = args[3] if len(args) > 3 else kwargs.get("attn_mask")
+                        proxy = getattr(mask, "proxy", None)
                         if isinstance(proxy, torch.fx.Proxy):
                             selected = specialize(proxy.node)
                     return user_fn_var_cls(selected).call_function(tx, list(args), kwargs)

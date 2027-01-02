@@ -205,3 +205,71 @@ def test_ordinary_compile_generated_positions(batch):
         for a, b in zip(actual, ref, strict=True):
             torch.testing.assert_close(a, b, atol=tol, rtol=tol)
     assert _AU.cpu_fallback_count() == fallback
+
+
+def test_ordinary_compile_shifted_chunk_positions():
+    """A write through a view changes which keys belong to the first chunk."""
+    hf = pytest.importorskip("transformers", minversion="5.27.1")
+    pytest.importorskip("aurora_training")
+    from transformers.masking_utils import create_chunked_causal_mask
+
+    cfg = hf.LlamaConfig(attn_implementation="sdpa")
+    cfg.attention_chunk_size = 4
+
+    def build(x):
+        pos = (torch.arange(8, device=x.device) + 0).unsqueeze(0)
+        pos[:, :].add_(1)
+        return create_chunked_causal_mask(config=cfg, inputs_embeds=x, attention_mask=None,
+                                          cache=None, position_ids=pos)
+
+    x = _au(1, 8, 64, requires_grad=False)
+    expected = build(x).cpu()
+    assert expected[0, 0, 3, 0]
+    actual = torch.compile(build, backend="aurora", dynamic=False)(x)
+    assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.parametrize("kind", ["positional", "autocast", "long", "offset"])
+def test_generated_mask_lowering(kind, monkeypatch):
+    """Observe the forward operator. Offset positions have identical causal numerics."""
+    hf = pytest.importorskip("transformers", minversion="5.27.1")
+    pytest.importorskip("aurora_training")
+    from transformers.masking_utils import create_causal_mask
+    from importlib import import_module
+
+    compiler = import_module("torch_aurora.compile")
+
+    cfg = hf.LlamaConfig(attn_implementation="sdpa")
+    targets = set()
+    lower = compiler._lower
+
+    def observe(gm, *args, **kwargs):
+        targets.update(n.target for n in gm.graph.nodes if n.op == "call_function")
+        return lower(gm, *args, **kwargs)
+
+    monkeypatch.setattr(compiler, "_lower", observe)
+
+    def attend(q, k, v):
+        if kind == "long":
+            ids = torch.arange(q.shape[2], device=q.device, dtype=torch.long)
+        else:
+            ids = torch.arange(q.shape[2], device=q.device)
+        pos = (ids + (3 if kind == "offset" else 0)).unsqueeze(0)
+        mask = create_causal_mask(config=cfg, inputs_embeds=q[:, 0], attention_mask=None,
+                                  cache=None, position_ids=pos)
+        if kind == "positional":
+            return F.scaled_dot_product_attention(q, k, v, mask, is_causal=mask is None)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+
+    # Ordinary compilation uses a runtime packing check for offset positions.
+    # Fullgraph keeps the explicit mask so we can test its rejection directly.
+    run = torch.compile(attend, backend="aurora", dynamic=False, fullgraph=kind == "offset")
+    dtype = torch.float32 if kind == "autocast" else torch.bfloat16
+    xs = tuple(_au(2, 2, 32, 64, dtype=dtype, requires_grad=False) for _ in range(3))
+    with torch.autocast("aurora", dtype=torch.bfloat16, enabled=kind == "autocast"):
+        expected = F.scaled_dot_product_attention(*xs, is_causal=True)
+        actual = run(*xs)
+    assert targets
+    assert (torch.ops.aurora._sdpa_forward.default in targets) == (kind != "offset")
+    tol = 1e-2 if kind == "offset" else 0
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=tol, rtol=tol)

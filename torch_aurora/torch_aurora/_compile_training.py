@@ -119,14 +119,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
 
 def _causal_sdpa(query, key, value, attn_mask=None, dropout_p=0.0,
                  is_causal=False, *, scale=None, enable_gqa=False):
-    if (not is_causal and not dropout_p and query.ndim == key.ndim == value.ndim == 4
+    # Match the input conversions in scaled_dot_product_attention before
+    # deciding whether the proven mask can use the native causal kernel.
+    if torch.is_autocast_enabled("aurora"):
+        supported = (torch.get_autocast_dtype("aurora") in (torch.bfloat16, torch.float16)
+                     and query.dtype in _floats and key.dtype in _floats and value.dtype in _floats)
+    else:
+        supported = query.dtype == key.dtype == value.dtype and query.dtype in (torch.bfloat16, torch.float16)
+    if (supported and not is_causal and not dropout_p and query.ndim == key.ndim == value.ndim == 4
             and query.device.type == "aurora" and attn_mask.dtype == torch.bool
             and query.device == key.device == value.device == attn_mask.device
             and query.numel() and key.numel()
             and (query.shape[1] == key.shape[1] or (enable_gqa and query.shape[1] % key.shape[1] == 0))
             and query.shape[0] == key.shape[0] and key.shape == value.shape
             and query.shape[-2:] == key.shape[-2:] and query.shape[-1] in (64, 128, 256)
-            and query.dtype == key.dtype == value.dtype and query.dtype in (torch.bfloat16, torch.float16)
             and attn_mask.shape == (query.shape[0], 1, query.shape[2], query.shape[2])
             and (scale is None or scale > 0)):
         attn_mask, is_causal = None, True

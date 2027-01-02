@@ -47,6 +47,9 @@ def is_static_causal(mask: fx.Node) -> bool:
 
     def take(target, *args, **kwargs):
         n = next(nodes, None)
+        # All matched ranges have integral bounds and default to int64.
+        if target is torch.arange and n is not None and "dtype" in n.kwargs:
+            kwargs["dtype"] = torch.long
         kind = "call_method" if isinstance(target, str) else "call_function"
         if (n is None or n.op != kind or n.target != target or not _same(n.args, args)
                 or n.kwargs.keys() != kwargs.keys()
