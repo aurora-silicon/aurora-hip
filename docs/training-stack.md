@@ -118,6 +118,12 @@ checks how the mask was built without reading its values. Supplied positions,
 padding, sliding windows, changed masks and unfamiliar constructions keep
 their regular masked attention path.
 
+With the training package installed, ordinary compilation can keep the
+Transformers packing check in the graph for statically generated positions.
+For caller-provided positions, compilation that allows graph breaks keeps
+the runtime check so a change in packing is observed on subsequent batches.
+The mask still has to pass the independent causal check before fusion.
+
 The Aurora compiler also recognizes the BF16 RMSNorm expression used by
 Qwen3. For a static contiguous FP32 conversion followed by an unshared
 last-axis mean of squares, constant epsilon and reciprocal square root,

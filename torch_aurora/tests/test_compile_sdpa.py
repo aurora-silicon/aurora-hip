@@ -157,3 +157,47 @@ def test_transformers_mask_causality(kind, batch):
     assert _AU.cpu_fallback_count() == fallback
     if kind == "dense":
         assert _AU.compile_stats()["graph_replays"] == before["graph_replays"] + 4
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_ordinary_compile_generated_positions(batch):
+    """Ordinary compilation must not split the graph to read static positions."""
+    hf = pytest.importorskip("transformers", minversion="5.27.1")
+    pytest.importorskip("aurora_training")
+    from transformers.masking_utils import create_causal_mask
+
+    cfg = hf.LlamaConfig(hidden_size=128, num_attention_heads=2, num_key_value_heads=2,
+                         num_hidden_layers=1, head_dim=64, attn_implementation="sdpa")
+
+    def attend(q, k, v, positions):
+        if positions is None:
+            positions = (torch.arange(q.shape[2], device=q.device) + 0).unsqueeze(0)
+        mask = create_causal_mask(config=cfg, inputs_embeds=q[:, 0], attention_mask=None,
+                                  cache=None, position_ids=positions)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+
+    torch.manual_seed(906)
+    inputs = tuple(_au(batch, 2, 32, 64) for _ in range(3))
+    dy = _au(batch, 2, 32, 64, requires_grad=False)
+    run = torch.compile(attend, backend="aurora", dynamic=False, options={"cudagraphs": True})
+    before = _AU.compile_stats()
+    fallback = _AU.cpu_fallback_count()
+    for _ in range(4):
+        actual = _eval(lambda *xs: run(*xs, None), inputs, dy)
+        ref = _eval(lambda *xs: F.scaled_dot_product_attention(*xs, is_causal=True), inputs, dy)
+        for a, b in zip(actual, ref, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert _AU.compile_stats()["graph_captures"] - before["graph_captures"] == 2
+    assert _AU.compile_stats()["graph_replays"] - before["graph_replays"] == 4
+
+    # The same compiled callable must follow changing user-provided boundaries.
+    for split in (32, 7, 12, 32):
+        positions = torch.arange(32)
+        positions[split:] -= split
+        ids = positions.unsqueeze(0).to("aurora")
+        actual = _eval(lambda *xs: run(*xs, ids), inputs, dy)
+        ref = _eval(lambda *xs: attend(*xs, ids), inputs, dy)
+        tol = 0 if split == 32 else 1e-2
+        for a, b in zip(actual, ref, strict=True):
+            torch.testing.assert_close(a, b, atol=tol, rtol=tol)
+    assert _AU.cpu_fallback_count() == fallback
