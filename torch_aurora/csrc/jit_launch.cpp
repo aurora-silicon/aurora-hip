@@ -167,7 +167,8 @@ fs::path cache_file(const fs::path& tool, const std::string& key) {
         return {};
     std::ostringstream tag;
     tag << "aurora-jit-v1:" << tool << ':' << stamp.time_since_epoch().count();
-    for (auto helper : {"hipvk.py", "hip_clang_spv.py", "hip_spv_wmma.py"}) {
+    for (auto helper : {"hipvk.py", "hip_clang_spv.py", "hip_spv_ir.py", "hip_spv_wmma.py",
+                        "hip_spv_recursion.py"}) {
         auto time = fs::last_write_time(tool.parent_path() / helper, ec);
         if (!ec)
             tag << ':' << helper << ':' << time.time_since_epoch().count();

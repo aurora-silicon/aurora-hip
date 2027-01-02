@@ -210,6 +210,17 @@ done
 
 ## Translation
 
+The installed `hip_spv_ir.py` owns LLVM bindings, type and pointer queries,
+and control-flow analysis. The Clang frontend and SPIR-V emitter in
+`hip_clang_spv.py` share those queries with the recursion and matrix
+lowering code. Keep the helper modules beside the driver when staging a
+standalone SDK. The PyTorch JIT includes their timestamps in its cache key.
+
+The ahead-of-time GLSL generators use `tools/shader_build.py` for compilation,
+validation and shared-memory reflection. Each generator still owns the
+specializations and their order in the dispatch table. This helper runs
+at build time and is independent of the installed HIP compiler.
+
 Clang compiles the device side for gfx1151 with optimization and inlining.
 The gfx1151 target supplies LLVM IR on both host architectures. Aurora's
 device header preserves subgroup width, votes, ballots and shuffle

@@ -468,7 +468,7 @@ function(aurora_kernel_library name host)
             "${PROJECT_SOURCE_DIR}/tools/hipcc" --clang-spv -x c++ -fPIC -O3 -c
             "${PROJECT_SOURCE_DIR}/${source}" -o "${object}"
     DEPENDS "${source}" "include/aurora/${name}.h" ${ARGN}
-            tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
+            tools/hipcc tools/hip_clang_spv.py tools/hip_spv_ir.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
             include/hip/aurora_device_runtime.h include/hip/hip_bfloat16.h
             include/hip/hip_runtime.h include/hip/library_types.h
     VERBATIM)
@@ -558,7 +558,7 @@ install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hi
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)
 install(DIRECTORY include/ DESTINATION include)
-install(FILES tools/hip_spv_wmma.py tools/hip_spv_recursion.py DESTINATION bin)
+install(FILES tools/hip_spv_ir.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py DESTINATION bin)
 install(PROGRAMS tools/hipcc tools/hipvk.py tools/hip_clang_spv.py tools/hiprtc-compile DESTINATION bin)
 
 # Keep the core SDK independent of framework wheels. PyTorch and Triton
