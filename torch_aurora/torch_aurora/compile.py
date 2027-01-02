@@ -866,9 +866,41 @@ def _fusion(inputs, group, outputs):
     return fused
 
 
+def _restore_bool_writes(graph):
+    # Functionalization writes a modified expand back as base + (new - base).
+    # Boolean addition cannot clear bits. For a shape-preserving expand the
+    # new scatter already is the complete updated value.
+    aten = torch.ops.aten
+    changed = False
+    for add in list(graph.nodes):
+        if add.target != aten.add.Tensor or add.kwargs or len(add.args) != 2:
+            continue
+        base, sub = add.args
+        if (not isinstance(base, fx.Node) or not isinstance(sub, fx.Node)
+                or sub.target != aten.sub.Tensor or sub.kwargs or len(sub.users) != 1
+                or len(sub.args) != 2 or sub.args[1] is not base):
+            continue
+        new = sub.args[0]
+        if (not isinstance(new, fx.Node) or new.target != aten.select_scatter.default
+                or len(new.users) != 1):
+            continue
+        view = new.args[0]
+        if (view.target != aten.expand.default or view.args[0] is not base
+                or not all(_capturable_tensor(_val(n)) and _val(n).dtype == torch.bool
+                           for n in (base, new, add)) or _val(base).shape != _val(new).shape):
+            continue
+        add.replace_all_uses_with(new)
+        graph.erase_node(add)
+        graph.erase_node(sub)
+        changed = True
+    return changed
+
+
 def _lower(gm, example_inputs, capture=False):
     from torch._functorch.aot_autograd import make_boxed_func
 
+    if _restore_bool_writes(gm.graph):
+        gm.recompile()
     graph = fx.Graph()
     env = {}
     # AOT inserts detach views for saved tensors. Keep the view and its

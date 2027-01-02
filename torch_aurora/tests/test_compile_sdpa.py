@@ -85,3 +85,19 @@ def test_math_and_masked_sdpa_fullgraph(kind):
     mask = mask.to("aurora").requires_grad_(kind == "additive_masked")
     out, *_ = _check(lambda qi, ki, vi, mi: F.scaled_dot_product_attention(qi, ki, vi, attn_mask=mi), (q, k, v, mask), dy, tol=tol)
     assert torch.equal(out[:, :, 3, :], torch.zeros_like(out[:, :, 3, :]))
+
+
+def test_clear_expanded_mask_column():
+    """Clearing a key must also work after AOT rewrites the view mutation."""
+    def attend(q, k, v, valid):
+        mask = valid.clone().expand(2, 1, 32, 32)
+        mask[:, :, :, 0] = False
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+    torch.manual_seed(904)
+    q, k, v = (_au(2, 2, 32, 64) for _ in range(3))
+    dy = _au(2, 2, 32, 64, requires_grad=False)
+    mask = torch.ones(2, 1, 32, 32, dtype=torch.bool).tril().to("aurora")
+    out, _, _, dv = _check(attend, (q, k, v, mask), dy, tol=1e-2)
+    assert torch.count_nonzero(out[:, :, 0]) == 0
+    assert torch.count_nonzero(dv[:, :, 0]) == 0
