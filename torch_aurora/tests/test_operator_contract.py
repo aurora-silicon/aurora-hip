@@ -563,6 +563,31 @@ def test_meta_sdpa_validation_errors():
         torch.ops.aurora._sdpa_backward(q, q, k, v, non_contig, lse, 0.0, False)
 
 
+def test_meta_split_rotary_contract():
+    x = torch.empty((2, 8, 4, 64), device="meta", dtype=torch.bfloat16).transpose(1, 2)
+    c = torch.empty((1, 1, 8, 64), device="meta", dtype=torch.bfloat16)
+    s = torch.empty_like(c)
+    y = torch.ops.aurora._split_rotary(x.requires_grad_(), c, s)
+    _assert_canonical_contiguous(y)
+    (dx,) = torch.autograd.grad(y, (x,), torch.empty_like(x))
+    _assert_canonical_contiguous(dx)
+    for op in (torch.ops.aurora._split_rotary, torch.ops.aurora._split_rotary_grad):
+        for args in (
+            (x[0], c, s), (x[..., :32], c, s), (x.float(), c, s),
+            (x, c[:, :, :4], s), (x, c, s.float()), (x, c, s.detach().requires_grad_()),
+        ):
+            with pytest.raises(ValueError, match="Aurora BF16"):
+                op(*args)
+
+
+def test_split_rotary_unused_input_grad():
+    from torch_aurora import _rotary
+
+    for needed, grad in ((True, None), (False, torch.empty((), device="meta"))):
+        ctx = types.SimpleNamespace(needs_input_grad=(needed, False, False))
+        assert _rotary._backward(ctx, grad) == (None, None, None)
+
+
 def test_meta_swiglu_and_rope_canonical_contiguity_and_partial_grads():
     if _compiler_ops.has_compiler_op("fused_swiglu"):
         raw = torch.empty((4, 32), device="meta", dtype=torch.bfloat16)
@@ -613,6 +638,12 @@ def test_aurora_opcheck_all_consolidated_primitives():
         dy = _au_tensor(2, 8, 4, 16, dtype=torch.float32, requires_grad=False).transpose(1, 2)
         check(torch.ops.aurora.fused_rope.default, (x, c, s, False, False))
         check(torch.ops.aurora._fused_rope_backward.default, (dy, c, s, False, False))
+
+    x = _au_tensor(2, 8, 4, 64, dtype=torch.bfloat16, requires_grad=False).transpose(1, 2)
+    c = _au_tensor(1, 1, 8, 64, dtype=torch.bfloat16, requires_grad=False)
+    s = _au_tensor(1, 1, 8, 64, dtype=torch.bfloat16, requires_grad=False)
+    check(torch.ops.aurora._split_rotary.default, (x, c, s))
+    check(torch.ops.aurora._split_rotary_grad.default, (x, c, s))
 
     if _compiler_ops.has_compiler_op("flash_attn_window"):
         q = _au_tensor(2, 16, 4, 64, dtype=torch.bfloat16, requires_grad=False).transpose(1, 2)

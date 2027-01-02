@@ -46,15 +46,19 @@ def _kernel(wide):
     return _C.jit_compile(_prelude + f"using Index = {index};\n" + _source, "split_rotary")
 
 
-def _run(x, c, s, backward):
+def _check_inputs(x, c, s):
     if not (
-        x.device.type == "aurora" and x.ndim == 4 and x.size(-1) == 64
+        x.device.type in ("aurora", "meta") and x.ndim == 4 and x.size(-1) == 64
         and all(t.device == x.device and t.dtype == torch.bfloat16 and t.layout == torch.strided
                 for t in (x, c, s))
         and c.shape == s.shape == (1, 1, x.size(2), 64)
         and not (c.requires_grad or s.requires_grad)
     ):
         raise ValueError("Expected Aurora BF16 [B,H,S,64] and constant [1,1,S,64] tables")
+
+
+def _run(x, c, s, backward):
+    _check_inputs(x, c, s)
     y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     if x.numel():
         x, c, s = x.resolve_neg(), c.resolve_neg(), s.resolve_neg()
@@ -79,6 +83,7 @@ def _grad(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
 
 
 def _fake(x, c, s):
+    _check_inputs(x, c, s)
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
@@ -87,6 +92,8 @@ def _save(ctx, inputs, output):
 
 
 def _backward(ctx, grad):
+    if grad is None or not ctx.needs_input_grad[0]:
+        return None, None, None
     return torch.ops.aurora._split_rotary_grad.default(grad, *ctx.saved_tensors), None, None
 
 
