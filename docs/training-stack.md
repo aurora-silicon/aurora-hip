@@ -72,6 +72,43 @@ and paired wheels across PyTorch and Transformers versions.
 +-----------------------------------------------------------------------------+
 ```
 
+### Package boundaries and graph ownership
+
+An optional extension that fails during discovery or import emits a warning.
+Inspect `torch_aurora.extension_load_errors()` and
+`torch_aurora.loaded_extensions()` for details. The backend rolls back its
+compatibility aliases and compiler callback on failure. It cannot undo
+arbitrary Python side effects inside another package. Installing both wheels
+still enables automatic model transfer and optimizer policies. Set
+`TORCH_AURORA_AUTO_TRAINING=0` before starting Python to disable those policies.
+The training package observes ModernBERT's initial attention choice so an
+explicit request for SDPA survives the transfer.
+
+The compiler uses the `torch.ops.aurora` operator catalog for fake kernels,
+first-order autograd, capture eligibility and legacy operator redirects.
+The PyTorch backend owns the Dynamo adapter. The optional training package
+loads its Transformers tracing rules when the compiler requests them.
+The native fused AdamW implementation updates PyTorch version counters so
+backward detects an optimizer step that changed a saved tensor. This also
+covers explicit `fused=True` with the backend installed alone.
+
+Aurora streams share a bounded pool of 32 HIP streams per priority,
+created on demand. Priority is a hint on the single Vulkan queue.
+The default stream has a separate identity. Two logical streams can share a
+pool slot after wraparound. Use events for ordering. Use `torch.aurora.Graph`
+for capture so the pool can exclude participating streams.
+
+With `torch.compile(backend="aurora", options={"cudagraphs": True})`, the
+backend warms up twice. A graph can read stable, read-only inputs directly
+while their original storage, address and layout still match. An in-place
+weight update is visible at that address. Replacing a weight moves the slot
+to a private staging buffer on recapture. Changing inputs use private copies,
+and graph-owned results are cloned so a later replay cannot overwrite a live
+result. Compare `graph_input_copies`, `graph_input_copies_skipped` and
+`graph_recaptures` in `torch_aurora.compile_stats()` before and after a step.
+These counters describe compiler-managed graphs. The manual training example
+below manages its own buffers.
+
 ### Key design properties
 
 - **Zero custom wrappers:** Models use plain `torch.nn.Module`, `nn.Linear`,
