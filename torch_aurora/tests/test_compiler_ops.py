@@ -1,11 +1,21 @@
 """Check the installed Aurora schemas, autograd formulas and device kernels."""
 
+import gc
+
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
 _AU = pytest.importorskip("torch_aurora")
 _AURORA_AVAILABLE = _AU.is_available()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_graphs():
+    yield
+    # AOT graph modules form reference cycles holding replay buffers. Release
+    # them before other tests inspect the process-wide allocator.
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -15,7 +25,8 @@ def _reset_dynamo():
     torch.compiler.reset()
 
 
-def test_meta_and_fake_shapes_strides_and_validation():
+@pytest.mark.skipif(not hasattr(_AU, "fused_swiglu"), reason="requires libaurora_train")
+def test_meta_activation_shapes_strides_and_validation():
     # SwiGLU: non-contiguous inputs still produce contiguous output on meta.
     raw = torch.empty((4, 32), device="meta", dtype=torch.bfloat16, requires_grad=True)
     g, u = raw.chunk(2, dim=-1)
@@ -44,6 +55,9 @@ def test_meta_and_fake_shapes_strides_and_validation():
     with pytest.raises(RuntimeError):
         torch.ops.aurora.fused_rope(x, torch.empty((4, 32), device="meta", dtype=torch.float16), torch.empty((4, 32), device="meta", dtype=torch.float16))
 
+
+@pytest.mark.skipif(not hasattr(_AU, "flash_attn_window"), reason="requires window attention")
+def test_meta_window_shapes_strides_and_validation():
     # FlashWindow: GQA shapes and float32 LSE.
     q = torch.empty((2, 16, 4, 64), device="meta", dtype=torch.bfloat16).transpose(1, 2).requires_grad_()
     k = torch.empty((2, 16, 2, 64), device="meta", dtype=torch.bfloat16).transpose(1, 2).requires_grad_()

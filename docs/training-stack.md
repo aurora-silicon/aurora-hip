@@ -15,8 +15,12 @@ The HIP SDK builds without PyTorch or Transformers. The native `torch-aurora` wh
 uses the SDK and owns the PyTorch device, allocator, operator bindings, compiler
 backend and profiler. The optional [Aurora Training](../training/README.md)
 wheel uses those operators to optimize models and optimizers. Only the backend
-registers a PyTorch entry point. No training package is needed for raw tensor
-operations, autograd or graph capture.
+registers a PyTorch device. It discovers training policies through the
+`torch_aurora.extensions.v1` entry point group. Raw tensor operations,
+autograd and graph capture work with the backend alone.
+
+Use the [compatibility matrix](compatibility-matrix.md) to check standalone
+and paired wheels across PyTorch and Transformers versions.
 
 ```
 +-----------------------------------------------------------------------------+
@@ -786,6 +790,10 @@ output width a multiple of 1,024. This bounds the forward workspace
 at 128 MiB. Other layers and backward can still set the training peak.
 
 ### Compiling training operations
+
+Place the SDK's `bin` directory on `PATH` so HIPRTC can find `hiprtc-compile`
+and its Python helpers for runtime pointwise fusion. Bundling shared libraries
+in the wheel does not include the compiler tools.
 
 With the corresponding native libraries installed, `torch.ops.aurora.fused_swiglu`,
 `torch.ops.aurora.fused_rope` and `torch.ops.aurora.flash_attn_window` support
