@@ -17,7 +17,7 @@ when M5 matrix support is enabled. Its flexible dimension limit is 256 to
 avoid spilling large accumulator tiles. This is driver source evidence.
 Check the installed driver at runtime.
 
-- Extend [device discovery](../src/runtime.cpp) with the NV feature and property
+- Extend [device discovery](../src/vk_device.cpp) with the NV feature and property
   chains. Enumerate flexible dimension tuples by scope, types, M/N/K granularity
   and invocation count. Gate tensor addressing, per-element operations,
   conversions and reductions independently. Keep KHR and portable fallbacks.

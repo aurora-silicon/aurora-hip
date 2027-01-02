@@ -22,7 +22,7 @@ class Wmma:
         self.types = {}
         self.inputs = set()
         # Reserve the upper bits of the native bundle's subgroup mask for
-        # the exact device shapes required by this kernel (see runtime.cpp).
+        # the exact device shapes required by this kernel (see vk_device.cpp).
         self.required = 0
         shader.min_warp = max(shader.min_warp, 32)
         shader.subgroup_ops |= 1
