@@ -492,3 +492,27 @@ def test_replay_bounded_recaptures():
         torch.testing.assert_close(compiled(*tensors).cpu(), sum6(*tensors).cpu(), rtol=1e-5, atol=1e-6)
     assert au.compile_stats()["graph_recaptures"] == mid["graph_recaptures"]
     assert au.cpu_fallback_count() == before_fb
+
+
+@pytest.mark.parametrize("reason", ["stride", "capture_error"])
+def test_capture_fallback_preserves_grad_mode(reason):
+    from torch_aurora._replay import replay
+
+    def fn(x):
+        if reason == "capture_error" and not torch.is_grad_enabled():
+            raise RuntimeError("cannot capture")
+        return (x * 2,)
+
+    stats = {}
+    run = replay(fn, stats)
+    with torch.enable_grad():
+        for _ in range(3):
+            x = _au_tensor(16)
+            if reason == "stride":
+                # A fresh sliced view needs a copy whose clone loses its stride.
+                x = x[::2]
+            x.requires_grad_()
+            (y,) = run(x)
+            (dx,) = torch.autograd.grad(y, x, torch.ones_like(y))
+            torch.testing.assert_close(dx.cpu(), torch.full(x.shape, 2.0))
+    assert stats["graph_captures"] == 0

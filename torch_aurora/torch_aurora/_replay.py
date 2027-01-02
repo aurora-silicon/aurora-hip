@@ -175,31 +175,32 @@ def replay(fn, stats: dict[str, int]):
             demoted[:] = [True] * n_args
 
         new_direct, direct_ids, new_copies, new_bufs, cap_in = [], set(), [], [], []
-        with no_grad():
-            for i, x in enumerate(args):
-                if not demoted[i] and x.numel() > 0 and x.data_ptr() != 0:
-                    new_direct.append(_Guard(i, x))
-                    direct_ids.add(i)
-                    cap_in.append(x.detach())
-                    new_bufs.append(None)
-                else:
-                    buf = x.detach().clone()
-                    if buf.stride() != x.stride():
-                        disabled = True
-                        _clear()
-                        return fn(*args)
-                    cap_in.append(buf)
-                    new_bufs.append(buf)
-                    if buf.numel() > 0:
-                        new_copies.append((i, buf))
-            candidate = torch.aurora.Graph()
-            try:
-                with torch.aurora.graph(candidate):
-                    result = fn(*cap_in)
-            except RuntimeError:
-                disabled = True
-                _clear()
-                return fn(*args)
+        # Inputs are detached below. Restrict no_grad to capture itself so
+        # an eager retry always inherits the caller's grad mode.
+        for i, x in enumerate(args):
+            if not demoted[i] and x.numel() > 0 and x.data_ptr() != 0:
+                new_direct.append(_Guard(i, x))
+                direct_ids.add(i)
+                cap_in.append(x.detach())
+                new_bufs.append(None)
+            else:
+                buf = x.detach().clone()
+                if buf.stride() != x.stride():
+                    disabled = True
+                    _clear()
+                    return fn(*args)
+                cap_in.append(buf)
+                new_bufs.append(buf)
+                if buf.numel() > 0:
+                    new_copies.append((i, buf))
+        candidate = torch.aurora.Graph()
+        try:
+            with no_grad(), torch.aurora.graph(candidate):
+                result = fn(*cap_in)
+        except RuntimeError:
+            disabled = True
+            _clear()
+            return fn(*args)
 
         plan = _plan_outputs(cap_in, direct_ids, result)
         del result, cap_in

@@ -15,11 +15,14 @@
 namespace ta {
 using namespace c10;
 const Device dev(kPrivateUse1, 0);
-void check(hipError_t e) {
-    // This error is being raised to Python now. Leaving it pending would
-    // make the next successful launch fail its hipGetLastError() check.
+// Errors already reported to Python or handled during graph cleanup must
+// not fail the next unrelated launch's hipGetLastError() check.
+static void consume_error(hipError_t e) noexcept {
     if (e != hipSuccess && hipPeekAtLastError() == e)
         hipGetLastError();
+}
+void check(hipError_t e) {
+    consume_error(e);
     TORCH_CHECK(e == hipSuccess, "Aurora HIP: ", hipGetErrorString(e), " (", int(e), ")");
 }
 void register_allocator();
@@ -350,7 +353,7 @@ struct Graph {
             pins = begin_pool(owner);
         } catch (...) {
             hipGraph_t discarded = nullptr;
-            hipStreamEndCapture(owner, &discarded);
+            consume_error(hipStreamEndCapture(owner, &discarded));
             if (discarded)
                 hipGraphDestroy(discarded);
             pools.active_captures.fetch_sub(1, std::memory_order_acq_rel);
@@ -376,7 +379,7 @@ struct Graph {
         if (capturing) {
             capturing = false;
             end_pool(owner);
-            hipStreamEndCapture(owner, &graph);
+            consume_error(hipStreamEndCapture(owner, &graph));
             stream_pools().active_captures.fetch_sub(1, std::memory_order_acq_rel);
         }
         if (exec)

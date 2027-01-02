@@ -518,6 +518,18 @@ class StreamPoolTest(unittest.TestCase):
         gc.collect()
         self.assertEqual(au._C.stream_pool_stats()["active_captures"], 0)
 
+        # 4) EndCapture itself fails for an abandoned, invalidated graph.
+        # Its destructor must not leave that error for the next launch.
+        with au.stream(s_cap):
+            g4 = au.Graph()
+            g4.capture_begin()
+            with self.assertRaises(RuntimeError):
+                s_cap.synchronize()
+            del g4
+            gc.collect()
+            x.add_(1.0)
+        self.assertEqual(au._C.stream_pool_stats()["active_captures"], 0)
+
         # s_cap is completely usable after all error/abandonment paths.
         with au.stream(s_cap):
             x.zero_()
