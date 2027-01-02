@@ -11,7 +11,7 @@ add_custom_command(OUTPUT aten_kernels.o
           -o aten_kernels.o
   DEPENDS csrc/aten_kernels.cu "${HIPCC}" VERBATIM)
 Python3_add_library(_C MODULE csrc/device.cpp csrc/allocator.cpp csrc/ops.cpp csrc/jit_launch.cpp
-                   csrc/ane_ops.cpp csrc/gdn_ops.cpp
+                   csrc/ane_ops.cpp csrc/gdn_ops.cpp csrc/expert_ops.cpp
                    ${CMAKE_CURRENT_BINARY_DIR}/aten_kernels.o)
 target_compile_features(_C PRIVATE cxx_std_20)
 target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} AuroraHIP::runtime AuroraHIP::blas)
