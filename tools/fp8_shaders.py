@@ -7,7 +7,8 @@ component types in SPIR-V. No assembler or new build dependency is needed.
 import argparse
 from pathlib import Path
 import struct
-import subprocess
+
+from shader_build import compile_glsl, validate_spirv
 
 SOURCE = r'''#version 460
 #extension GL_EXT_control_flow_attributes : require
@@ -241,15 +242,12 @@ def main():
                     shared = 0 if mode == 'direct' else threads*32
                     defines = dict(DIRECT=int(mode == 'direct'), BLOCK=int(mode == 'block'),
                                    TA=ta, TB=tb, THREADS=threads, SG=sg, RM=rm, RN=rn)
-                    cmd = [args.glslc, '-O', '-fshader-stage=compute', '--target-env=vulkan1.2',
-                           *(f'-D{k}={v}' for k, v in defines.items()), '-o', '-', '-']
-                    blob = subprocess.check_output(cmd, input=source.encode())
+                    blob = compile_glsl(args.glslc, source, 'vulkan1.2', defines)
                     for pair in [(0, 0), (0, 1), (1, 0), (1, 1)]:
                         data = specialize(blob, pair)
                         if args.validate:
                             for env in ('vulkan1.2', 'vulkan1.3'):
-                                subprocess.run(['spirv-val', '--target-env', env, '-'],
-                                               input=data, check=True)
+                                validate_spirv(data, env)
                         name = f'code{len(entries)}'
                         print(f'static constexpr uint32_t {name}[] = {{', file=out)
                         print(','.join(map(str, words(data))), '};', file=out)

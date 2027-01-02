@@ -5,9 +5,10 @@
 # ggml-vulkan/vulkan-shaders/flash_attn_cm2.comp (MIT).
 from itertools import product
 import struct
-import subprocess
 import sys
 from pathlib import Path
+
+from shader_build import compile_glsl, validate_spirv, workgroup_bytes
 
 
 HEADER = r"""#version 460
@@ -1876,30 +1877,6 @@ def shader(d, sg, bf, mode, fast, direct):
     return FORWARD + (COOP if sg else PORTABLE), bq, bk, threads, shared
 
 
-def workgroup_bytes(binary):
-    """Reflect the fixed scalar/vector arrays that survived optimization."""
-    words = struct.unpack(f'<{len(binary)//4}I', binary)
-    sizes, constants = {}, {}
-    total, pos = 0, 5  # Skip the SPIR-V module header.
-    while pos < len(words):
-        size, op = divmod(words[pos], 65536)
-        args = words[pos+1:pos+size]
-        if op in (21, 22):  # OpTypeInt, OpTypeFloat
-            sizes[args[0]] = args[1] // 8
-        elif op == 23:  # OpTypeVector
-            sizes[args[0]] = sizes[args[1]] * args[2]
-        elif op == 43:  # OpConstant
-            constants[args[1]] = args[2]
-        elif op == 28 and args[1] in sizes and args[2] in constants:  # OpTypeArray
-            sizes[args[0]] = sizes[args[1]] * constants[args[2]]
-        elif op == 32 and args[1] == 4:  # OpTypePointer Workgroup
-            sizes[args[0]] = sizes[args[2]]
-        elif op == 59 and args[2] == 4:  # OpVariable Workgroup
-            total += sizes[args[0]]
-        pos += size
-    return total
-
-
 def main():
     if len(sys.argv) != 3:
         sys.exit(f"usage: {sys.argv[0]} <glslc> <output.hpp>")
@@ -1923,16 +1900,13 @@ def main():
                     if shared > 32768:
                         sys.exit(f"{name} uses {shared} bytes of shared memory")
                     env = 'vulkan1.2' if sg else 'vulkan1.1'
-                    cmd = [glslc, '-fshader-stage=compute', f'--target-env={env}', '-O',
-                           f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
-                           f'-DBACKWARD={int(mode != "fwd")}', f'-DKV={int(mode == "dkv")}',
-                           f'-DDIRECT={int(direct)}', f'-DFAST={int(fast)}',
-                           f"-DVARLEN={int(prefix == 'var_')}",
-                           f"-DDENSE_WINDOW={int(prefix == 'window_')}", '-o', '-', '-']
-                    binary = subprocess.check_output(cmd, input=(HEADER + source).encode())
-                    subprocess.run(['spirv-val', '--target-env', env, '-'], input=binary, check=True)
+                    defines = dict(D=d, SG=sg, BQ=bq, BK=bk, BF=bf,
+                                   BACKWARD=int(mode != "fwd"), KV=int(mode == "dkv"),
+                                   DIRECT=int(direct), FAST=int(fast), VARLEN=int(prefix == 'var_'),
+                                   DENSE_WINDOW=int(prefix == 'window_'))
+                    binary = compile_glsl(glslc, HEADER + source, env, defines, validate=True)
                     if not sg:
-                        subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                        validate_spirv(binary, 'vulkan1.2')
                     reflected = workgroup_bytes(binary)
                     if reflected != shared:
                         sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
@@ -1968,12 +1942,9 @@ def main():
                 name = f'fwd_m5_bf{bf}_d{d}_q{bq}_k{bk}'
                 if shared > 32768:
                     sys.exit(f"{name} uses {shared} bytes of shared memory")
-                cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.2', '-O',
-                       f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
-                       f'-DPARTS={parts}', '-DBACKWARD=0', '-DKV=0', '-DDIRECT=1',
-                       '-DFAST=1', '-DVARLEN=0', '-DFWD_OPT=1', '-o', '-', '-']
-                binary = subprocess.check_output(cmd, input=(HEADER + FWD_OPT_SHADER).encode())
-                subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                defines = dict(D=d, SG=sg, BQ=bq, BK=bk, BF=bf, PARTS=parts, BACKWARD=0, KV=0, DIRECT=1, FAST=1,
+                               VARLEN=0, FWD_OPT=1)
+                binary = compile_glsl(glslc, HEADER + FWD_OPT_SHADER, 'vulkan1.2', defines, validate=True)
                 reflected = workgroup_bytes(binary)
                 if reflected != shared:
                     sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
@@ -2014,12 +1985,9 @@ def main():
                     name = f'{mode}_m5_bf{bf}_d{d}_q{bq}_k{bk}_c{cols}'
                     if shared > 32768:
                         sys.exit(f"{name} uses {shared} bytes of shared memory")
-                    cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.2', '-O',
-                           f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBK={bk}', f'-DBF={bf}',
-                           '-DBACKWARD=1', f'-DKV={kv}', '-DDIRECT=1', '-DFAST=1',
-                           '-DVARLEN=0', '-DBWD_OPT=1', f'-DPART_COLS={cols}', '-o', '-', '-']
-                    binary = subprocess.check_output(cmd, input=(HEADER + BACKWARD).encode())
-                    subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                    defines = dict(D=d, SG=sg, BQ=bq, BK=bk, BF=bf, BACKWARD=1, KV=kv, DIRECT=1, FAST=1, VARLEN=0,
+                                   BWD_OPT=1, PART_COLS=cols)
+                    binary = compile_glsl(glslc, HEADER + BACKWARD, 'vulkan1.2', defines, validate=True)
                     reflected = workgroup_bytes(binary)
                     if reflected != shared:
                         sys.exit(f"{name} uses {reflected} bytes of shared memory, expected {shared}")
@@ -2041,11 +2009,9 @@ def main():
                 bq = 8 if sg == 32 else 4
                 threads = 128
                 name = f'var_swa_bf{bf}_d{d}_sg{sg}'
-                cmd = [glslc, '-fshader-stage=compute', '--target-env=vulkan1.1', '-O',
-                       f'-DD={d}', f'-DSG={sg}', f'-DBQ={bq}', f'-DBF={bf}', '-o', '-', '-']
-                binary = subprocess.check_output(cmd, input=SWA_ROW_OWN.encode())
-                subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', '-'], input=binary, check=True)
-                subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', '-'], input=binary, check=True)
+                defines = dict(D=d, SG=sg, BQ=bq, BF=bf)
+                binary = compile_glsl(glslc, SWA_ROW_OWN, 'vulkan1.1', defines, validate=True)
+                validate_spirv(binary, 'vulkan1.2')
                 reflected = workgroup_bytes(binary)
                 if reflected != 0:
                     sys.exit(f"{name} uses {reflected} bytes of shared memory, expected 0")
