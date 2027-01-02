@@ -117,6 +117,14 @@ checks how the mask was built without reading its values. Supplied positions,
 padding, sliding windows, changed masks and unfamiliar constructions keep
 their regular masked attention path.
 
+The Aurora compiler also recognizes the BF16 RMSNorm expression used by
+Qwen3. For a static contiguous FP32 conversion followed by an unshared
+last-axis mean of squares, constant epsilon and reciprocal square root,
+it uses the native unweighted RMSNorm forward and backward. The reduction
+order can change. The result still rounds to BF16 before multiplication
+by the original weight, including when that weight is FP32. Other
+reduction axes and shared intermediate results keep the original operations.
+
 ### Key design properties
 
 - **Zero custom wrappers:** Models use plain `torch.nn.Module`, `nn.Linear`,
