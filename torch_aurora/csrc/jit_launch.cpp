@@ -1,7 +1,10 @@
 // HIPRTC modules stay loaded for the lifetime of compiled graphs (including
 // captured replays). Only the GIL-owning Python entry points access this cache.
 #include "jit_launch.hpp"
+#include <ATen/ATen.h>
 #include <array>
+#include <c10/util/SmallVector.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -9,10 +12,25 @@
 #include <fstream>
 #include <hip/hip_runtime.h>
 #include <hip/hiprtc.h>
+#include <memory>
 #include <pybind11/stl.h>
 #include <sstream>
 #include <string_view>
 #include <torch/csrc/autograd/python_variable.h>
+#if __has_include(<torch/csrc/stable/c/shim.h>) && \
+    __has_include(<torch/csrc/inductor/aoti_torch/utils.h>)
+#include <torch/csrc/inductor/aoti_torch/utils.h>
+#include <torch/csrc/stable/c/shim.h>
+#if defined(TORCH_FEATURE_VERSION) && defined(TORCH_VERSION_2_14_0) &&                             \
+    TORCH_FEATURE_VERSION >= TORCH_VERSION_2_14_0
+#define TA_HAS_STABLE_PYOBJECT_SHIM 1
+#endif
+#endif
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+#include <iterator>
+#include <torch/custom_class.h>
+#include <torch/library.h>
+#endif
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -279,90 +297,306 @@ size_t compile(const std::string& source, const std::string& name,
 }
 
 using Dim = std::array<unsigned, 3>;
+
+union Slot {
+    void* ptr;
+    int64_t integer;
+    float real;
+};
+
+bool is_real_strided_tensor(const at::Tensor& t) {
+    return t.defined() && t.layout() == at::kStrided && t.has_storage() && !t.is_conj() &&
+           !t.is_neg() && !t._is_zerotensor() && !t.unsafeGetTensorImpl()->is_python_dispatch();
+}
+
+void parse_scalar(char spec, PyObject* arg, size_t index, Slot& out) {
+    out = Slot{};
+    if (PyFloat_Check(arg) && spec == 's') {
+        out.real = static_cast<float>(PyFloat_AS_DOUBLE(arg));
+    } else {
+        TORCH_CHECK(PyLong_Check(arg), "Expected integer kernel argument at index ", index);
+        out.integer = PyLong_AsLongLong(arg);
+        if (PyErr_Occurred())
+            throw py::error_already_set();
+    }
+}
+
 void launch(PyTypeObject* tensor, size_t handle, Dim grid, Dim block, unsigned shared,
             py::list args) {
     TORCH_CHECK(handle && handle <= kernels.size(), "Invalid Aurora kernel handle");
     const Kernel& k = kernels[handle - 1];
     TORCH_CHECK(args.size() == k.layout.size(), "Expected ", k.layout.size(), " kernel arguments");
-    union Slot {
-        void* ptr;
-        int64_t integer;
-        float real;
-    } slots[max_args];
+    Slot slots[max_args];
     void* params[max_args];
     for (size_t i = 0; i < args.size(); ++i) {
         auto* arg = PyList_GET_ITEM(args.ptr(), i);
         if (k.layout[i] == 'p') {
             TORCH_CHECK(PyObject_TypeCheck(arg, tensor), "Expected tensor at index ", i);
             const auto& t = THPVariable_Unpack(arg);
-            TORCH_CHECK(t.device().type() == at::kPrivateUse1, "Expected an Aurora tensor");
+            TORCH_CHECK(t.defined() && t.device().type() == at::kPrivateUse1,
+                        "Expected an Aurora tensor");
+            TORCH_CHECK(is_real_strided_tensor(t), "Expected dense Aurora tensor at index ", i);
             slots[i].ptr = t.data_ptr();
-        } else if (PyFloat_Check(arg) && k.layout[i] == 's') {
-            slots[i].real = static_cast<float>(PyFloat_AS_DOUBLE(arg));
         } else {
-            TORCH_CHECK(PyLong_Check(arg), "Expected integer kernel argument at index ", i);
-            slots[i].integer = PyLong_AsLongLong(arg);
-            if (PyErr_Occurred())
-                throw py::error_already_set();
+            parse_scalar(k.layout[i], arg, i, slots[i]);
         }
         params[i] = &slots[i];
     }
     check(hipModuleLaunchKernel(k.fn, grid[0], grid[1], grid[2], block[0], block[1], block[2],
                                 shared, stream(), args.empty() ? nullptr : params, nullptr));
 }
+
 // Cache the argument layout, never tensor references. Dynamo can reuse a
 // graph for a different batch, stride or storage offset. Fall back to the
 // Python indexer on a mismatch, including misaligned vector loads.
 struct TensorSpec {
-    std::vector<int64_t> sizes, strides;
+    c10::SmallVector<int64_t, 8> sizes;
+    c10::SmallVector<int64_t, 8> strides;
+    c10::Device device;
     at::ScalarType type;
+
     explicit TensorSpec(const at::Tensor& t)
-        : sizes(t.sizes().vec()), strides(t.strides().vec()), type(t.scalar_type()) {}
+        : sizes(t.sizes().begin(), t.sizes().end()),
+          strides(t.strides().begin(), t.strides().end()), device(t.device()),
+          type(t.scalar_type()) {}
+
     bool matches(const at::Tensor& t, bool packed) const {
-        return t.device().type() == at::kPrivateUse1 && t.scalar_type() == type &&
-               t.sizes().equals(sizes) && t.strides().equals(strides) &&
-               (!packed || reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
+        if (!is_real_strided_tensor(t) || t.device() != device || t.scalar_type() != type)
+            return false;
+        if (!t.sizes().equals(sizes) || !t.strides().equals(strides))
+            return false;
+        return !packed || (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15u) == 0;
+    }
+};
+
+struct OutputSpec {
+    c10::SmallVector<int64_t, 8> int_sizes;
+    c10::SmallVector<c10::SymInt, 8> sizes;
+    at::TensorOptions options;
+    c10::Device device;
+    at::ScalarType type;
+
+    explicit OutputSpec(const at::Tensor& t)
+        : int_sizes(t.sizes().begin(), t.sizes().end()), options(at::TensorOptions()
+                                                                     .device(t.device())
+                                                                     .dtype(t.scalar_type())
+                                                                     .layout(at::kStrided)
+                                                                     .requires_grad(false)),
+          device(t.device()), type(t.scalar_type()) {
+        sizes.reserve(int_sizes.size());
+        for (int64_t d : int_sizes)
+            sizes.emplace_back(d);
+    }
+};
+
+#if defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+// Wrap a natively allocated ATen tensor via PyTorch's libtorch Python interop
+// shim (implemented in libtorch_python through a vtable registered at import
+// time), keeping _C free of libtorch_python linkage and avoiding Python
+// torch.empty dispatch on every invocation.
+PyObject* wrap_tensor(at::Tensor& t) {
+    void* raw = nullptr;
+    auto err = torch_tensor_to_pyobject(torch::aot_inductor::tensor_pointer_to_tensor_handle(&t),
+                                        nullptr, &raw);
+    if (err != AOTI_TORCH_SUCCESS || !raw) {
+        if (PyErr_Occurred())
+            throw py::error_already_set();
+        const char* msg = torch_exception_get_what();
+        TORCH_CHECK(false, "Aurora JIT: failed to wrap output tensor",
+                    msg && *msg ? std::string(": ") + msg : std::string());
+    }
+    return static_cast<PyObject*>(raw);
+}
+#endif
+} // namespace
+
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+// Fallback for PyTorch < 2.14 where torch_tensor_to_pyobject is unavailable.
+// Uses a libtorch-only torch::class_ bridge (no libtorch_python linkage) so
+// all native ATen outputs wrap in a single C++->Python transition via
+// libtorch_python's IValue converter rather than calling Python torch.empty
+// per output or routing through c10::Dispatcher/autograd.
+struct JitTensorBridge : torch::CustomClassHolder {
+    static thread_local std::vector<at::Tensor>* pending;
+
+    std::vector<at::Tensor> take() {
+        std::vector<at::Tensor> out;
+        if (pending)
+            out.swap(*pending);
+        return out;
+    }
+};
+
+thread_local std::vector<at::Tensor>* JitTensorBridge::pending = nullptr;
+
+TORCH_LIBRARY_FRAGMENT(torch_aurora, m) {
+    m.class_<JitTensorBridge>("_JitTensorBridge")
+        .def(torch::init<>())
+        .def("take", &JitTensorBridge::take);
+}
+#endif
+
+namespace {
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+struct PendingOutputsGuard {
+    std::vector<at::Tensor>* previous;
+    explicit PendingOutputsGuard(std::vector<at::Tensor>* current)
+        : previous(JitTensorBridge::pending) {
+        JitTensorBridge::pending = current;
+    }
+    ~PendingOutputsGuard() { JitTensorBridge::pending = previous; }
+};
+#endif
+
+struct Plan {
+    PyTypeObject* tensor = nullptr;
+    hipFunction_t fn = nullptr;
+    unsigned blocks = 0;
+    bool packed = false;
+    std::vector<TensorSpec> inputs;
+    std::vector<OutputSpec> outputs;
+    size_t total_args = 0;
+    std::array<Slot, max_args> template_slots{};
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+    py::object bridge_take;
+#endif
+
+    py::object run(py::tuple actual) const {
+        const size_t n_inputs = inputs.size();
+        if (static_cast<size_t>(PyTuple_GET_SIZE(actual.ptr())) != n_inputs)
+            return py::none();
+
+        Slot slots[max_args];
+        void* params[max_args];
+
+        for (size_t i = 0; i < n_inputs; ++i) {
+            PyObject* arg = PyTuple_GET_ITEM(actual.ptr(), static_cast<Py_ssize_t>(i));
+            if (!PyObject_TypeCheck(arg, tensor))
+                return py::none();
+            const auto& t = THPVariable_Unpack(arg);
+            if (!inputs[i].matches(t, packed))
+                return py::none();
+            slots[i].ptr = t.data_ptr();
+            params[i] = &slots[i];
+        }
+
+        const size_t n_outputs = outputs.size();
+        c10::SmallVector<at::Tensor, 8> out_tensors;
+        out_tensors.reserve(n_outputs);
+        for (size_t j = 0; j < n_outputs; ++j) {
+            const auto& spec = outputs[j];
+            // Allocate natively via ATen so AuroraCachingAllocator, the active
+            // Aurora stream, HIP graph capture pools, inference_mode, and
+            // explicit device/dtype metadata are preserved without Python
+            // torch.empty dispatch.
+            at::Tensor out = at::empty_symint(spec.sizes, spec.options);
+            if (!is_real_strided_tensor(out) || !out.is_contiguous() ||
+                out.device() != spec.device || out.scalar_type() != spec.type ||
+                !out.sizes().equals(spec.int_sizes) ||
+                (packed && (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0)) {
+                return py::none();
+            }
+            slots[n_inputs + j].ptr = out.data_ptr();
+            params[n_inputs + j] = &slots[n_inputs + j];
+            out_tensors.push_back(std::move(out));
+        }
+
+        const size_t scalar_base = n_inputs + n_outputs;
+        for (size_t k = scalar_base; k < total_args; ++k) {
+            slots[k] = template_slots[k];
+            params[k] = &slots[k];
+        }
+
+        check(hipModuleLaunchKernel(fn, blocks, 1, 1, 256, 1, 1, 0, stream(),
+                                    total_args ? params : nullptr, nullptr));
+
+        if (!n_outputs)
+            return py::tuple(0);
+#if defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+        py::tuple values(n_outputs);
+        for (size_t j = 0; j < n_outputs; ++j) {
+            PyTuple_SET_ITEM(values.ptr(), static_cast<Py_ssize_t>(j), wrap_tensor(out_tensors[j]));
+        }
+        return values;
+#else
+        std::vector<at::Tensor> boxed(std::make_move_iterator(out_tensors.begin()),
+                                      std::make_move_iterator(out_tensors.end()));
+        py::object py_list;
+        {
+            PendingOutputsGuard guard(&boxed);
+            py_list = bridge_take();
+        }
+        TORCH_CHECK(PyList_CheckExact(py_list.ptr()) &&
+                        static_cast<size_t>(PyList_GET_SIZE(py_list.ptr())) == n_outputs,
+                    "Aurora JIT: unexpected output wrapper result");
+        PyObject* tup = PyList_AsTuple(py_list.ptr());
+        if (!tup)
+            throw py::error_already_set();
+        return py::reinterpret_steal<py::tuple>(tup);
+#endif
     }
 };
 
 py::object plan(PyTypeObject* tensor, size_t handle, unsigned blocks, py::tuple args,
-                py::list results, py::list scalars, bool packed) {
-    std::vector<TensorSpec> inputs;
-    for (auto t : args) {
-        TORCH_CHECK(PyObject_TypeCheck(t.ptr(), tensor), "Expected tensor");
-        inputs.emplace_back(THPVariable_Unpack(t.ptr()));
+                py::list results, py::list scalars, bool packed
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+                ,
+                py::object bridge_take
+#endif
+) {
+    TORCH_CHECK(handle && handle <= kernels.size(), "Invalid Aurora kernel handle");
+    const Kernel& k = kernels[handle - 1];
+    const size_t n_inputs = static_cast<size_t>(PyTuple_GET_SIZE(args.ptr()));
+    const size_t n_outputs = static_cast<size_t>(PyList_GET_SIZE(results.ptr()));
+    const size_t n_scalars = static_cast<size_t>(PyList_GET_SIZE(scalars.ptr()));
+    TORCH_CHECK(n_inputs <= k.layout.size() && n_outputs <= k.layout.size() - n_inputs &&
+                    n_scalars == k.layout.size() - n_inputs - n_outputs,
+                "Expected ", k.layout.size(), " kernel arguments");
+
+    auto p = std::make_shared<Plan>();
+    p->tensor = tensor;
+    p->fn = k.fn;
+    p->blocks = blocks;
+    p->packed = packed;
+    p->total_args = k.layout.size();
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+    p->bridge_take = std::move(bridge_take);
+#endif
+    p->inputs.reserve(n_inputs);
+    p->outputs.reserve(n_outputs);
+
+    for (size_t i = 0; i < n_inputs; ++i) {
+        TORCH_CHECK(k.layout[i] == 'p', "Expected pointer kernel argument at index ", i);
+        PyObject* item = PyTuple_GET_ITEM(args.ptr(), static_cast<Py_ssize_t>(i));
+        TORCH_CHECK(PyObject_TypeCheck(item, tensor), "Expected tensor at index ", i);
+        const auto& t = THPVariable_Unpack(item);
+        TORCH_CHECK(t.defined() && t.device().type() == at::kPrivateUse1,
+                    "Expected an Aurora tensor");
+        TORCH_CHECK(is_real_strided_tensor(t), "Expected dense Aurora tensor at index ", i);
+        p->inputs.emplace_back(t);
     }
-    // The extension links libtorch without libtorch_python. Reuse the Python
-    // allocation recipe to wrap each new output in the current interpreter.
-    py::object empty = py::module_::import("torch").attr("empty");
-    std::vector<std::pair<py::tuple, py::dict>> outputs;
-    for (auto t : results) {
-        py::dict options;
-        options["device"] = t.attr("device");
-        options["dtype"] = t.attr("dtype");
-        outputs.emplace_back(py::make_tuple(t.attr("shape")), options);
+
+    for (size_t j = 0; j < n_outputs; ++j) {
+        const size_t idx = n_inputs + j;
+        TORCH_CHECK(k.layout[idx] == 'p', "Expected pointer kernel argument at index ", idx);
+        PyObject* item = PyList_GET_ITEM(results.ptr(), static_cast<Py_ssize_t>(j));
+        TORCH_CHECK(PyObject_TypeCheck(item, tensor), "Expected tensor at index ", idx);
+        const auto& t = THPVariable_Unpack(item);
+        TORCH_CHECK(t.defined() && t.device().type() == at::kPrivateUse1,
+                    "Expected an Aurora tensor");
+        TORCH_CHECK(is_real_strided_tensor(t), "Expected dense Aurora tensor at index ", idx);
+        p->outputs.emplace_back(t);
     }
-    return py::cpp_function([=](py::tuple actual) -> py::object {
-        if (actual.size() != inputs.size())
-            return py::none();
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            auto* arg = PyTuple_GET_ITEM(actual.ptr(), i);
-            if (!PyObject_TypeCheck(arg, tensor) ||
-                !inputs[i].matches(THPVariable_Unpack(arg), packed))
-                return py::none();
-        }
-        py::list params(actual);
-        py::tuple values(outputs.size());
-        for (size_t i = 0; i < outputs.size(); ++i) {
-            const auto& [shape, options] = outputs[i];
-            values[i] = empty(*shape, **options);
-            params.append(values[i]);
-        }
-        for (auto s : scalars)
-            params.append(s);
-        launch(tensor, handle, {blocks, 1, 1}, {256, 1, 1}, 0, params);
-        return values;
-    });
+
+    for (size_t m = 0; m < n_scalars; ++m) {
+        const size_t idx = n_inputs + n_outputs + m;
+        TORCH_CHECK(k.layout[idx] != 'p', "Expected tensor at index ", idx);
+        PyObject* item = PyList_GET_ITEM(scalars.ptr(), static_cast<Py_ssize_t>(m));
+        parse_scalar(k.layout[idx], item, idx, p->template_slots[idx]);
+    }
+
+    return py::cpp_function(
+        [p = std::move(p)](py::tuple actual) -> py::object { return p->run(actual); });
 }
 } // namespace
 
@@ -376,11 +610,26 @@ void register_jit_module(py::module_& m) {
     m.def("jit_compile", &compile, py::arg("source"), py::arg("kernel_name"),
           py::arg("extra_opts") = std::vector<std::string>{});
     auto tensor = py::module_::import("torch").attr("Tensor").cast<py::object>();
+    TORCH_CHECK(PyType_Check(tensor.ptr()), "Expected torch.Tensor type");
+#if !defined(TA_HAS_STABLE_PYOBJECT_SHIM)
+    auto bridge = py::module_::import("torch")
+                      .attr("classes")
+                      .attr("torch_aurora")
+                      .attr("_JitTensorBridge")();
+    auto bridge_take = bridge.attr("take");
+    m.def("jit_plan",
+          [tensor, bridge, bridge_take](size_t handle, unsigned blocks, py::tuple args,
+                                        py::list results, py::list scalars, bool packed) {
+              return plan(reinterpret_cast<PyTypeObject*>(tensor.ptr()), handle, blocks, args,
+                          results, scalars, packed, bridge_take);
+          });
+#else
     m.def("jit_plan", [tensor](size_t handle, unsigned blocks, py::tuple args, py::list results,
                                py::list scalars, bool packed) {
         return plan(reinterpret_cast<PyTypeObject*>(tensor.ptr()), handle, blocks, args, results,
                     scalars, packed);
     });
+#endif
     m.def(
         "jit_launch",
         [tensor](size_t handle, Dim grid, Dim block, unsigned shared, py::list args) {
