@@ -1,4 +1,4 @@
-"""Exercise the Dynamo boundary and native training rewrite on real Aurora tensors."""
+"""Exercise the Dynamo boundary, compiler-native ops, and native training rewrites on Aurora."""
 
 import pytest
 import torch
@@ -21,7 +21,7 @@ def _input(*shape, dtype=torch.float32):
 
 def _run(fn, inputs, dy):
     y = fn(*inputs)
-    grads = torch.autograd.grad(y, inputs, dy)
+    grads = torch.autograd.grad(y, tuple(x for x in inputs if x.requires_grad), dy)
     outputs = y if isinstance(y, tuple) else (y,)
     return tuple(t.detach().cpu() for t in (*outputs, *grads))
 
@@ -46,12 +46,29 @@ def test_lora_native_boundary(overload):
     torch.testing.assert_close(_run(compiled, inputs, dy), _run(model, inputs, dy), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(au, "chunked_cross_entropy"), reason="requires libaurora_train")
+def test_chunked_loss_still_requires_a_graph_break():
+    x = _input(4, 16)
+    lm_w = _input(16, 16)
+    targets = torch.randint(0, 16, (4,)).to("aurora")
+    with pytest.raises(torch._dynamo.exc.Unsupported, match="Native Aurora autograd kernel"):
+        torch.compile(
+            lambda h, wt, t: au.chunked_cross_entropy(h, wt, t) + 1.0,
+            backend="aurora",
+            fullgraph=True,
+        )(x, lm_w, targets)
+
+
 def _swiglu(gate, up):
     return F.silu(gate) * up
 
 
 def _mlp(x, gate, up, down):
     return F.linear(F.silu(F.linear(x, gate)) * F.linear(x, up), down)
+
+
+def _residual_mlp(x, gate, up, down):
+    return x + F.linear(F.silu(F.linear(x, gate)) * F.linear(x, up), down)
 
 
 def _shared(gate, up):
@@ -61,10 +78,28 @@ def _shared(gate, up):
 
 @pytest.mark.skipif(not hasattr(au, "fused_swiglu"), reason="requires libaurora_train")
 @pytest.mark.parametrize(
-    "case", ["activation", "mlp", "disabled", "broadcast", "bf16", "shared", "dynamic", "strided"]
+    "case",
+    [
+        "activation",
+        "mlp",
+        "residual_mlp",
+        "cudagraph",
+        "disabled",
+        "broadcast",
+        "bf16",
+        "shared",
+        "dynamic",
+        "strided",
+    ],
 )
 def test_swiglu_dispatch_and_gradients(case):
+    from torch_aurora import _compiler_ops
+
     torch.manual_seed(34)
+    has_compiler_swiglu = _compiler_ops.has_compiler_op("fused_swiglu")
+    if case in ("residual_mlp", "cudagraph") and not has_compiler_swiglu:
+        pytest.skip("requires compiler-native aurora::fused_swiglu")
+
     dtype = torch.bfloat16 if case == "bf16" else torch.float32
     model = _swiglu
     inputs = (_input(8, 32, dtype=dtype), _input(1 if case == "broadcast" else 8, 32, dtype=dtype))
@@ -72,28 +107,90 @@ def test_swiglu_dispatch_and_gradients(case):
     if case == "mlp":
         model = _mlp
         inputs = (_input(8, 32), _input(48, 32), _input(48, 32), _input(32, 48))
+    elif case in ("residual_mlp", "cudagraph"):
+        model = _residual_mlp
+        inputs = (_input(8, 32), _input(48, 32), _input(48, 32), _input(32, 48))
     elif case == "strided":
         inputs = (_input(32, 8).t(), inputs[1])
     elif case == "shared":
         model = _shared
         dy = (dy, -dy)
 
+    options = {} if case == "disabled" else {"native_swiglu": True}
+    if case == "cudagraph":
+        options["cudagraphs"] = True
+
     compiled = torch.compile(
         model,
         backend="aurora",
         fullgraph=True,
         dynamic=case == "dynamic",
-        options={} if case == "disabled" else {"native_swiglu": True},
+        options=options,
     )
     expected = _run(model, inputs, dy)
+    before_fallbacks = au.cpu_fallback_count()
+    before_stats = au.compile_stats()
     _run(compiled, inputs, dy)
-    # Observe the dispatcher on a cached invocation, including the MLP where
-    # the final projection hides the native activation's autograd node.
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+    if case == "cudagraph":
+        # Two warmups + capture + replay.
+        _run(compiled, inputs, dy)
+        _run(compiled, inputs, dy)
+        after_capture = au.compile_stats()
+        assert after_capture["graph_captures"] > before_stats["graph_captures"]
         actual = _run(compiled, inputs, dy)
-    calls = sum(e.count for e in prof.key_averages() if e.key == "torch_aurora::fused_swiglu")
-    assert calls == int(case in ("activation", "mlp"))
+        after_replay = au.compile_stats()
+        assert after_replay["graph_replays"] > after_capture["graph_replays"]
+    else:
+        # Observe the dispatcher on a cached invocation, including MLPs where
+        # the final projection hides the native activation's autograd node.
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            actual = _run(compiled, inputs, dy)
+        avgs = prof.key_averages()
+        if has_compiler_swiglu:
+            fwd_calls = sum(e.count for e in avgs if e.key == "aurora::fused_swiglu")
+            bwd_calls = sum(e.count for e in avgs if e.key == "aurora::_fused_swiglu_backward")
+            expect_native = int(case in ("activation", "mlp", "residual_mlp"))
+            assert fwd_calls == expect_native
+            assert bwd_calls == expect_native
+        else:
+            calls = sum(e.count for e in avgs if e.key == "torch_aurora::fused_swiglu")
+            assert calls == int(case in ("activation", "mlp"))
+    assert au.cpu_fallback_count() == before_fallbacks
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not hasattr(au, "fused_swiglu"), reason="requires libaurora_train")
+def test_legacy_op_redirect_fullgraph():
+    from torch_aurora import _compiler_ops
+
+    if not (_compiler_ops.has_compiler_op("fused_swiglu") and _compiler_ops.has_compiler_op("fused_rope")):
+        pytest.skip("requires compiler-native aurora ops")
+
+    torch.manual_seed(36)
+    g = _input(2, 4, 8, 64, dtype=torch.bfloat16)
+    u = _input(2, 4, 8, 64, dtype=torch.bfloat16)
+    cos = (torch.randn(8, 32) * 0.25).to("aurora", torch.bfloat16)
+    sin = (torch.randn(8, 32) * 0.25).to("aurora", torch.bfloat16)
+    dy = _input(2, 4, 8, 64, dtype=torch.bfloat16).detach()
+
+    def legacy_fn(gate, up, c, s):
+        act = torch.ops.torch_aurora.fused_swiglu(gate, up)
+        return torch.ops.torch_aurora.fused_rope(act, c, s, interleaved=False, bshd=False) + gate
+
+    expected = _run(legacy_fn, (g, u, cos, sin), dy)
+    compiled = torch.compile(legacy_fn, backend="aurora", fullgraph=True)
+    before = au.cpu_fallback_count()
+    _run(compiled, (g, u, cos, sin), dy)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        actual = _run(compiled, (g, u, cos, sin), dy)
+    keys = {e.key: e.count for e in prof.key_averages()}
+    assert keys.get("aurora::fused_swiglu", 0) == 1
+    assert keys.get("aurora::_fused_swiglu_backward", 0) == 1
+    assert keys.get("aurora::fused_rope", 0) == 1
+    assert keys.get("aurora::_fused_rope_backward", 0) == 1
+    assert au.cpu_fallback_count() == before
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("case", ["fp32", "bf16", "scaled", "disabled", "shared", "broadcast", "other_input"])
@@ -129,3 +226,52 @@ def test_plain_lora_dispatch_and_gradients(case):
             assert (got.float() - ref.float()).norm() <= 0.008 * ref.float().norm()
     else:
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+def test_swiglu_does_not_move_past_gate_mutation():
+    def model(g, up):
+        gate = g.clone()
+        act = F.silu(gate)
+        gate.add_(1)
+        return act * up + gate
+
+    inputs = (_input(8, 32).detach(), _input(8, 32))
+    dy = _input(8, 32).detach()
+    compiled = torch.compile(model, backend="aurora", fullgraph=True,
+                             options={"native_swiglu": True})
+    torch.testing.assert_close(_run(compiled, inputs, dy), _run(model, inputs, dy))
+
+
+def test_training_autocast_transitions():
+    def model(x, t, q):
+        return F.cross_entropy(x, t), F.scaled_dot_product_attention(q, q, q)
+
+    x = _input(8, 16, dtype=torch.bfloat16)
+    t = torch.arange(8).to("aurora")
+    q = _input(1, 2, 8, 64)
+    compiled = torch.compile(model, backend="aurora", fullgraph=True)
+    for dtype in (None, torch.bfloat16, torch.float16, None):
+        with torch.autocast("aurora", dtype=dtype or torch.bfloat16, enabled=dtype is not None):
+            expected = model(x, t, q)
+            actual = compiled(x, t, q)
+        for got, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got.cpu(), ref.cpu())
+
+
+def test_weighted_ce_eager_boundary():
+    def model(x, t, w):
+        return F.cross_entropy(x + 1, t, weight=w) * 2
+
+    inputs = (_input(8, 16), torch.arange(8).to("aurora"), torch.ones(16, device="aurora"))
+    compiled = torch.compile(model, backend="aurora", fullgraph=False)
+    torch.testing.assert_close(_run(compiled, inputs, None), _run(model, inputs, None))
+
+
+def test_half_subnormal_rounding_between_fused_ops():
+    # The product is halfway between FP16 subnormals. A single FMA rounds differently.
+    x = torch.full((2048,), -503 * 2**-24, dtype=torch.float16).to("aurora")
+
+    def model(a):
+        return a + a * 0.5
+
+    compiled = torch.compile(model, backend="aurora", fullgraph=True)
+    torch.testing.assert_close(compiled(x).cpu(), model(x).cpu(), rtol=0, atol=0)

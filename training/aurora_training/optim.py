@@ -9,7 +9,7 @@ Reduces optimizer state memory by ~4x compared to standard FP32 ``AdamW``
   ``uint8`` (``0..255``) with one FP32 scale per block, providing uniform
   resolution directly in AdamW's ``sqrt(v)`` denominator.
 
-When the native C++ kernel ``_C.adamw_8bit_step`` (``auroraAdamW8bitStep``) is
+When the native C++ kernel ``torch_aurora.adamw_8bit_step`` (``auroraAdamW8bitStep``) is
 available, steps dispatch directly to it; otherwise a zero-fallback GPU
 PyTorch implementation executes entirely on ``device="aurora"`` (or CPU/CUDA).
 """
@@ -17,7 +17,6 @@ PyTorch implementation executes entirely on ``device="aurora"`` (or CPU/CUDA).
 from __future__ import annotations
 
 import math
-import sys
 from typing import Any, Callable, Iterable
 
 import torch
@@ -25,12 +24,9 @@ from torch.optim import Optimizer
 
 
 def _get_native_8bit_kernel():
-    ta = sys.modules.get("torch_aurora")
-    if ta is not None:
-        c_mod = getattr(ta, "_C", None)
-        if c_mod is not None and hasattr(c_mod, "adamw_8bit_step"):
-            return getattr(c_mod, "adamw_8bit_step")
-    return None
+    import torch_aurora
+
+    return getattr(torch_aurora, "adamw_8bit_step", None)
 
 
 class AdamW8bit(Optimizer):

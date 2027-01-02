@@ -15,7 +15,7 @@ from functools import partial
 import torch
 from torch import fx
 
-from . import _C
+from . import _C, _compiler_ops, _compile_training
 
 _stats = {
     "fused_graphs": 0,
@@ -86,6 +86,7 @@ def compile(model, **kwargs):
 def register_compile_backend():
     from torch._dynamo.backends.registry import register_backend
 
+    _compiler_ops.register_compiler_ops()
     if not getattr(aurora_backend, "_registered", False):
         aurora_backend._dynamo_backend_init = _native_boundaries
         register_backend(compiler_fn=aurora_backend, name="aurora")
@@ -99,29 +100,64 @@ def _aurora_trace(tx, x):
     )
 
 
+def _has_aurora_arg(tx, args, kwargs):
+    for v in (*args, *kwargs.values()):
+        if _aurora_trace(tx, v):
+            return True
+    return False
+
+
 def _native_boundaries():
-    # AutogradPrivateUse1 executes before FakeTensor dispatch. These fused
+    # AutogradPrivateUse1 executes before FakeTensor dispatch. Unsupported fused
     # kernels dereference real device storage, so break *before* fake execution.
-    # Keep other devices' Dynamo rules and native Aurora backward functions.
+    # Compiler-native ops under torch.ops.aurora have Fake/Meta + AOTAutograd
+    # registrations; redirect legacy torch_aurora::* calls to them when ready.
+    from torch._dynamo.variables.functions import UserFunctionVariable
     from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 
+    _compiler_ops.register_compiler_ops()
+
     def native(self, tx, *args, **kwargs):
-        x = args[0] if args else kwargs.get("x", next(iter(kwargs.values()), None))
-        if _aurora_trace(tx, x):
+        if _has_aurora_arg(tx, args, kwargs):
             raise torch._dynamo.exc.Unsupported("Native Aurora autograd kernel")
+
+    def make_redirect(op_name):
+        target = getattr(torch.ops.aurora, op_name)
+
+        def redirect(self, tx, *args, **kwargs):
+            if _has_aurora_arg(tx, args, kwargs):
+                return TorchInGraphFunctionVariable(target).call_function(
+                    tx, list(args), kwargs
+                )
+            return None
+
+        return redirect
+
+    def inline_aurora(fn):
+        # Dynamo's handler table is process-wide. Inline the lowering only
+        # for this backend and device. Other traces keep their usual rules.
+        def redirect(self, tx, *args, **kwargs):
+            if _has_aurora_arg(tx, args, kwargs):
+                return UserFunctionVariable(fn).call_function(tx, list(args), kwargs)
+            return None
+
+        return redirect
 
     handlers = TorchInGraphFunctionVariable._get_handlers()
     F = torch.nn.functional
-    for op in (
-        F.cross_entropy,
-        F.scaled_dot_product_attention,
-        F.rms_norm,
-        torch.rms_norm,
-        torch.ops.aten.rms_norm.default,
-        torch.ops.aten.cross_entropy_loss.default,
-        torch.ops.aten.scaled_dot_product_attention.default,
+    for op, fn in (
+        (F.cross_entropy, _compile_training.cross_entropy),
+        (F.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
+        (F.rms_norm, _compile_training.rms_norm),
+        (torch.rms_norm, _compile_training.rms_norm),
+        (torch.ops.aten.rms_norm, _compile_training.rms_norm),
+        (torch.ops.aten.cross_entropy_loss, _compile_training.cross_entropy_loss),
+        (torch.ops.aten.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
     ):
-        handlers.setdefault(op, native)
+        handler = inline_aurora(fn)
+        handlers.setdefault(op, handler)
+        if isinstance(op, torch._ops.OpOverloadPacket):
+            handlers.setdefault(op.default, handler)
     for name in (
         "fused_rope",
         "fused_swiglu",
@@ -133,8 +169,14 @@ def _native_boundaries():
     ):
         op = getattr(_C, name, None)
         if op is not None:
-            handlers.setdefault(op, native)
-            handlers.setdefault(op.default, native)
+            handler = (
+                make_redirect(name)
+                if name in _compiler_ops.COMPILER_OP_NAMES
+                and _compiler_ops.has_compiler_op(name)
+                else native
+            )
+            handlers.setdefault(op, handler)
+            handlers.setdefault(op.default, handler)
 
     # LoRA is registered directly under aurora, without a pybind alias.
     lora = getattr(torch.ops.aurora, "lora_linear", None)
@@ -142,24 +184,9 @@ def _native_boundaries():
         handlers.setdefault(lora, native)
         handlers.setdefault(lora.default, native)
 
-    # Transformers suppresses the data-dependent packing check while tracing.
-    # That forces a dense mask (and math SDPA) even on plain causal sequences.
-    # Permit the same graph break and value check as eager. Never assume a
-    # user-provided position sequence is unpacked, or change the HF module.
-    masking = sys.modules.get("transformers.masking_utils")
-    packed = getattr(masking, "find_packed_sequence_indices", None)
-    tracing = getattr(masking, "is_tracing", None)
-    if tracing is not None and hasattr(packed, "__code__"):
-        from torch._dynamo import trace_rules
-        from torch._dynamo.variables import ConstantVariable, UserFunctionVariable
-
-        class PackingCheck(UserFunctionVariable):
-            def call_function(self, tx, args, kwargs):
-                if tx.f_code is packed.__code__ and not tx.one_graph and args and _aurora_trace(tx, args[0]):
-                    return ConstantVariable.create(False)
-                return super().call_function(tx, args, kwargs)
-
-        trace_rules.get_torch_obj_rule_map().setdefault(tracing, PackingCheck)
+    initialize = getattr(aurora_backend, "training_init", None)
+    if initialize is not None:
+        initialize(_aurora_trace)
 
 
 def _native_lora(gm):
@@ -232,13 +259,80 @@ def _native_lora(gm):
     return True
 
 
-def _native_swiglu(gm):
-    """Keep an isolated SwiGLU or linear projection MLP on native autograd.
+def _rewrite_native_swiglu(gm):
+    """Rewrite eligible FP32 SwiGLU patterns to compiler-native ``aurora::fused_swiglu``.
 
-    The native backward needs real storage. Match before AOT, and leave
-    larger graphs to its pointwise fusion. Low precision needs the eager
-    rounding boundary between SiLU and multiplication.
+    Unlike the legacy isolated-graph fallback, the rewritten graph continues
+    through AOTAutograd so surrounding ops still fuse and HIP graph capture
+    remains available. Low precision keeps the eager rounding boundary between
+    SiLU and multiplication.
     """
+    if not _compiler_ops.has_compiler_op("fused_swiglu"):
+        return False
+    target_op = torch.ops.aurora.fused_swiglu.default
+    rewritten = False
+    for mul in list(gm.graph.nodes):
+        if (
+            mul.op != "call_function"
+            or mul.target not in (operator.mul, torch.mul)
+            or len(mul.args) != 2
+            or mul.kwargs
+            or not getattr(mul.meta.get("example_value"), "requires_grad", False)
+        ):
+            continue
+        lhs, rhs = mul.args
+        silu = up = None
+        for cand, other in ((lhs, rhs), (rhs, lhs)):
+            if (
+                isinstance(cand, fx.Node)
+                and cand.op == "call_function"
+                and cand.target == torch.nn.functional.silu
+                and len(cand.args) == 1
+                and cand.kwargs.get("inplace", False) is False
+                and len(cand.users) == 1
+                and isinstance(other, fx.Node)
+                and other is not cand
+            ):
+                silu, up = cand, other
+                break
+        if silu is None:
+            continue
+        # Delaying the read of gate past a mutation (including via an
+        # alias) changes the result. Only cross the pure up projection.
+        between = silu.next
+        if between is not mul and not (
+            between.op == "call_function"
+            and between.target == torch.nn.functional.linear
+            and between.next is mul
+        ):
+            continue
+        gate = silu.args[0]
+        if not isinstance(gate, fx.Node):
+            continue
+        g, u = (n.meta.get("example_value") for n in (gate, up))
+        if any(
+            not isinstance(t, torch.Tensor)
+            or t.device.type != "aurora"
+            or t.dtype != torch.float32
+            or t.layout != torch.strided
+            or any(isinstance(d, torch.SymInt) for d in t.shape)
+            or not t.is_contiguous()
+            for t in (g, u)
+        ):
+            continue
+        if g.device != u.device or g.shape != u.shape:
+            continue
+        mul.target = target_op
+        mul.args = (gate, up)
+        gm.graph.erase_node(silu)
+        rewritten = True
+    if rewritten:
+        gm.recompile()
+    return rewritten
+
+
+def _native_swiglu(gm):
+    """Legacy fallback for isolated SwiGLU when compiler-native schemas are absent."""
     op = getattr(_C, "fused_swiglu", None)
     if op is None:
         return False
@@ -293,8 +387,11 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     capture = options.get("cudagraphs", options.get("triton.cudagraphs", default))
     if options.get("native_lora", False) and not capture and _native_lora(gm):
         return gm.forward
-    if options.get("native_swiglu", False) and not capture and _native_swiglu(gm):
-        return gm.forward
+    if options.get("native_swiglu", False):
+        if _compiler_ops.has_compiler_op("fused_swiglu"):
+            _rewrite_native_swiglu(gm)
+        elif not capture and _native_swiglu(gm):
+            return gm.forward
     # A separate low-rank projection can share its input with a native
     # sibling projection across a graph break. AOT would accumulate the base
     # and adapter gradients first, reordering BF16 adds across that boundary.
@@ -314,6 +411,20 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     return aot_autograd(fw_compiler=lower, bw_compiler=lower, inference_compiler=lower)(gm, example_inputs)
 
 
+def _capturable_tensor(x):
+    return (
+        isinstance(x, torch.Tensor)
+        and x.device.type == "aurora"
+        and not any(isinstance(d, torch.SymInt) for d in x.shape)
+    )
+
+
+def _capturable_val(x):
+    if isinstance(x, (tuple, list)):
+        return bool(x) and all(t is None or _capturable_tensor(t) for t in x)
+    return _capturable_tensor(x)
+
+
 def _capturable(nodes):
     # AOT graphs are flat. RNG, host transfers and data-dependent operators
     # cannot safely repeat the same recorded stream of device commands.
@@ -321,11 +432,16 @@ def _capturable(nodes):
         if n.op == "output":
             continue
         if n.op == "call_function":
+            if n.target is operator.getitem:
+                if not _capturable_tensor(_val(n)):
+                    return False
+                continue
             if not isinstance(n.target, torch._ops.OpOverload):
                 return False
             op = n.target
+            name = op._schema.name
             if (
-                not op._schema.name.startswith("aten::")
+                not (name.startswith("aten::") or name in _compiler_ops.CAPTURABLE_AURORA_OPS)
                 or op._schema.is_mutable
                 or torch.Tag.nondeterministic_seeded in op.tags
                 or torch.Tag.dynamic_output_shape in op.tags
@@ -333,12 +449,12 @@ def _capturable(nodes):
                 or _op(n) in {"item", "_local_scalar_dense", "as_strided", "set_", "record_stream"}
             ):
                 return False
-        elif n.op != "placeholder":
-            return False
-        x = _val(n)
-        if not isinstance(x, torch.Tensor) or x.device.type != "aurora":
-            return False
-        if any(isinstance(d, torch.SymInt) for d in x.shape):
+            if not _capturable_val(_val(n)):
+                return False
+        elif n.op == "placeholder":
+            if not _capturable_tensor(_val(n)):
+                return False
+        else:
             return False
     return True
 
@@ -698,6 +814,10 @@ def _source(inputs, group, outputs, indices, lanes, scalar_count, powers):
     exponents = {n: f"e{i}" for i, n in enumerate(powers)}
     params += [f"float {name}" for name in exponents.values()]
     lines = [_prelude, f'extern "C" __global__ void fused({", ".join(params)}) {{', "I tid=threadIdx.x;"]
+    # A contracted multiply-add can erase the intermediate FP16 rounding,
+    # including ties between adjacent subnormals.
+    if any(_val(n).dtype == torch.float16 for n in group):
+        lines.insert(2, "#pragma clang fp contract(off)")
     reductions = [n for n in group if _op(n) in _reductions]
     ready = set()
     addresses = dict(zip(inputs, indices))

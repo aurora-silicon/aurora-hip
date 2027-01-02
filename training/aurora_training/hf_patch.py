@@ -1,6 +1,7 @@
 """Liger-Kernel-style 1-line HuggingFace ``transformers`` accelerator for Aurora HIP.
 
-Calling ``torch_aurora.patch_hf(model)`` replaces unfused Python hot paths in
+Calling ``aurora_training.patch_hf(model)`` (also aliased at
+``torch_aurora.patch_hf``) replaces unfused Python hot paths in
 upstream HuggingFace causal language models (``Qwen3ForCausalLM``,
 ``Qwen2ForCausalLM``, ``LlamaForCausalLM``, ``MistralForCausalLM``, both raw
 and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
@@ -15,7 +16,7 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
    LM-head cross-entropy in token chunks when ``labels is not None`` and
    keeps only one chunk of logits by default).
 5. Optional 4-bit QLoRA (``qlora=True``) -> replaces target ``nn.Linear``
-   projections with :class:`torch_aurora.qlora.QloraLinear` backed by
+   projections with :class:`aurora_training.qlora.QloraLinear` backed by
    ``libaurora_qlora`` NF4/INT4 kernels and trainable LoRA adapters.
 6. Qwen3MoE and Mixtral sparse blocks -> GPU routing and grouped expert GEMMs
    with the model's original parameters and optimizer state.
@@ -24,13 +25,14 @@ and wrapped in ``peft.PeftModel``) with Aurora HIP's fused BDA training kernels:
 8. Stock PEFT LoRA linear layers -> ``torch.ops.aurora.lora_linear`` for
    a single active vanilla adapter and inactive dropout.
 
-Calling ``torch_aurora.unpatch_hf(model)`` cleanly restores every patched
+Calling ``aurora_training.unpatch_hf(model)`` cleanly restores every patched
 module method, modeling-module function, and merged QLoRA or FP8 linear layer.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib
 import inspect
 import math
 import sys
@@ -1000,7 +1002,7 @@ def patch_hf(
     PEFT arithmetic or higher-order gradients.
 
     When ``qlora=True``, matching ``nn.Linear`` projections are quantized in-place
-    to 4-bit :class:`torch_aurora.qlora.QloraLinear` layers with trainable LoRA
+    to 4-bit :class:`aurora_training.qlora.QloraLinear` layers with trainable LoRA
     adapters and frozen base weights (including streaming materialization from
     ``torch.device("meta")`` models).
 
@@ -1017,18 +1019,20 @@ def patch_hf(
         raise ValueError("ane cannot be combined with qlora or fp8")
     if fp8:
         try:
-            from .fp8 import FP8Linear, convert_model_fp8
+            from torch_aurora.fp8 import FP8Linear
         except ImportError as exc:
             raise ImportError("patch_hf(fp8=True) requires torch_aurora.fp8") from exc
+        from .fp8 import convert_model_fp8
     if ane:
         if ane_mode not in ("inference", "lora"):
             raise ValueError(
                 f"Unsupported ane_mode {ane_mode!r}; expected 'inference' or 'lora'"
             )
         try:
-            from .ane import patch_model_ane
+            importlib.import_module("torch_aurora.ane")
         except ImportError as exc:
             raise ImportError("patch_hf(ane=True) requires torch_aurora.ane") from exc
+        from .ane import patch_model_ane
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
 

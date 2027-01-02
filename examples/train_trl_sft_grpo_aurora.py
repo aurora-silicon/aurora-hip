@@ -4,11 +4,11 @@
 Demonstrates end-to-end post-training workloads using upstream HuggingFace
 ``transformers`` (``Qwen3ForCausalLM`` / ``LlamaForCausalLM``) and ``peft``
 (``LoraConfig`` / ``get_peft_model``) accelerated with 1-line
-``torch_aurora.patch_hf(model)``:
+``aurora_training.patch_hf(model)``:
 
 1. ``--task sft``: Chat-formatted Supervised Fine-Tuning with prompt tokens
    masked to ``-100`` in labels (loss computed solely on assistant response
-   tokens), optional ``torch_aurora.patch_hf(model)`` acceleration (default ON,
+   tokens), optional ``aurora_training.patch_hf(model)`` acceleration (default ON,
    ``--no-patch-hf`` for A/B comparison, or ``--ab-patch-hf`` for an
    interleaved A/B benchmark), ``safetensors`` LoRA adapter save/reload
    verification, and CPU numerical parity (``--check-parity``).
@@ -403,7 +403,7 @@ def make_optimizer(
     device_name: str,
 ) -> torch.optim.Optimizer:
     if optimizer_name == "adamw8bit":
-        from torch_aurora.optim import AdamW8bit  # type: ignore[import-not-found]
+        from aurora_training import AdamW8bit  # type: ignore[import-not-found]
 
         return AdamW8bit(
             params,
@@ -660,9 +660,9 @@ def run_sft_parity(
 
     patch_summary = None
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        patch_summary = torch_aurora.patch_hf(target_model, ce_chunk_size=args.ce_chunk_size)
+        patch_summary = aurora_training.patch_hf(target_model, ce_chunk_size=args.ce_chunk_size)
 
     cpu_params = [(n, p) for n, p in cpu_model.named_parameters() if p.requires_grad]
     tgt_params = [(n, p) for n, p in target_model.named_parameters() if p.requires_grad]
@@ -830,9 +830,9 @@ def run_sft_benchmark(
 ) -> dict[str, Any]:
     patch_summary = None
     if enable_patch and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
+        patch_summary = aurora_training.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(trainable, args.optimizer, args.lr, args.weight_decay, runtime.device_name)
@@ -1342,11 +1342,11 @@ def _prepare_grpo_policy(
     ref_model = None if args.mode == "lora" else copy.deepcopy(model).eval()
     patch_summary = None
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        patch_summary = torch_aurora.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
+        patch_summary = aurora_training.patch_hf(model, ce_chunk_size=args.ce_chunk_size)
         if ref_model is not None:
-            torch_aurora.patch_hf(ref_model, ce_chunk_size=args.ce_chunk_size)
+            aurora_training.patch_hf(ref_model, ce_chunk_size=args.ce_chunk_size)
     return ref_model, patch_summary
 
 
@@ -1706,7 +1706,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--patch-hf",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable torch_aurora.patch_hf(model) acceleration (default: enabled).",
+        help="Enable aurora_training.patch_hf(model) acceleration (default: enabled).",
     )
     parser.add_argument(
         "--ab-patch-hf",

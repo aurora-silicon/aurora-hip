@@ -7,28 +7,19 @@ external interop capability introspection.
 When ``libaurora_ane`` or ``/dev/accel/accel*`` is unavailable, every module
 transparently falls back to standard GPU ``F.linear`` execution so model code
 stays portable across M4 (H16), M5 (H17), M1–M3, and AMD RADV systems.
+Whole-model ANE selection and patching live in :mod:`aurora_training.ane`.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Sequence
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import _C
-
-DEFAULT_ANE_TARGET_MODULES: tuple[str, ...] = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-)
 
 _FP_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _VALID_QUANTS = ("fp16", "int8", "int4")
@@ -137,14 +128,31 @@ def ane_unpack_surface(
     )
 
 
-def _parse_quant(quant: str) -> str:
+def ane_surface_alloc_bytes(channels: int, chunk_m: int) -> int:
+    """Return the byte size required for an ANE ``[1, channels, 1, chunk_m]`` FP16 surface."""
+    return int(
+        _require_ane_binding("ane_surface_alloc_bytes")(int(channels), int(chunk_m))
+    )
+
+
+def ane_shared_surfaces_available() -> bool:
+    """Return ``True`` if reusable external ANE surfaces can be allocated on this device."""
+    return (
+        ane_available()
+        and bool(ane_device_info().get("supports_external_surfaces", False))
+        and hasattr(_C, "AneSharedSurface")
+        and callable(getattr(_C, "ane_surface_alloc_bytes", None))
+    )
+
+
+def parse_ane_quant(quant: str) -> str:
     q = quant.strip().lower()
     if q not in _VALID_QUANTS:
         raise ValueError(f"Unsupported ANE quant {quant!r}; expected one of {_VALID_QUANTS}")
     return q
 
 
-def _parse_split(split: str | float) -> tuple[str, float]:
+def parse_ane_split(split: str | float) -> tuple[str, float]:
     if isinstance(split, (int, float)) and not isinstance(split, bool):
         share = float(split)
         if not (0.0 <= share <= 1.0):
@@ -321,8 +329,8 @@ class AneLinear(nn.Module):
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        self.quant = _parse_quant(quant)
-        self.split_policy, self.explicit_ane_share = _parse_split(split)
+        self.quant = parse_ane_quant(quant)
+        self.split_policy, self.explicit_ane_share = parse_ane_split(split)
         self.chunk_m = int(chunk_m)
         self.min_tokens = int(min_tokens)
         self.keep_gpu_weight = bool(keep_gpu_weight)
@@ -666,7 +674,7 @@ class _AneSubgraphMLPBase(nn.Module):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
-        self.quant = _parse_quant(quant)
+        self.quant = parse_ane_quant(quant)
         self.chunk_m = int(chunk_m)
         self.min_tokens = int(min_tokens)
 
@@ -1245,8 +1253,8 @@ class AneFrozenLoraLinear(nn.Module):
         self.lora_alpha = float(lora_alpha)
         self.scaling = self.lora_alpha / self.r
         self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
-        self.quant = _parse_quant(quant)
-        self.split_policy, self.explicit_ane_share = _parse_split(split)
+        self.quant = parse_ane_quant(quant)
+        self.split_policy, self.explicit_ane_share = parse_ane_split(split)
         self.chunk_m = int(chunk_m)
         self.min_tokens = int(min_tokens)
         self.compile_backward_transpose = bool(compile_backward_transpose)
@@ -1397,135 +1405,43 @@ class AneFrozenLoraLinear(nn.Module):
         return base + lora_out
 
 
-def patch_model_ane(
-    model: nn.Module,
-    *,
-    target_modules: Sequence[str] | None = None,
-    mode: str = "auto",
-    quant: str = "int8",
-    split: str | float = "auto",
-    chunk_m: int = 256,
-    min_tokens: int = 32,
-    lora_r: int = 16,
-    lora_alpha: float = 32.0,
-    lora_dropout: float = 0.0,
-    keep_gpu_weight: bool = True,
-    skip_modules: Sequence[nn.Module] | None = None,
-    exclude_predicate: Callable[[nn.Module, str, nn.Module], bool] | None = None,
-    shared_surfaces: bool = True,
-) -> tuple[dict[str, Any], list[tuple[nn.Module, str, nn.Module]]]:
-    """Replace matching ``nn.Linear`` layers with ``AneLinear`` or ``AneFrozenLoraLinear``.
-
-    When ``shared_surfaces=True`` and the device supports external ANE surfaces,
-    pools one reusable :class:`AneSharedSurface` per distinct input/output
-    surface byte size across patched ``AneLinear`` layers.
-
-    Returns ``(summary, restores)`` where ``restores`` can be passed directly to
-    :func:`unpatch_model_ane`.
-    """
-    if mode not in ("auto", "inference", "lora"):
-        raise ValueError(f"Unsupported ANE patch mode {mode!r} (expected auto, inference, or lora)")
-    targets = set(DEFAULT_ANE_TARGET_MODULES if target_modules is None else target_modules)
-    skipped_ids: set[int] = set()
-    if skip_modules is not None:
-        for skipped in skip_modules:
-            for sub in skipped.modules():
-                skipped_ids.add(id(sub))
-    restores: list[tuple[nn.Module, str, nn.Module]] = []
-    compiled_count = 0
-
-    alloc_bytes_fn = getattr(_C, "ane_surface_alloc_bytes", None)
-    use_shared_surfaces = (
-        bool(shared_surfaces)
-        and ane_available()
-        and bool(ane_device_info().get("supports_external_surfaces", False))
-        and hasattr(_C, "AneSharedSurface")
-        and callable(alloc_bytes_fn)
-    )
-    input_surface_pool: dict[int, AneSharedSurface] = {}
-    output_surface_pool: dict[int, AneSharedSurface] = {}
-
-    def _get_pooled_surface(pool: dict[int, AneSharedSurface], channels: int) -> AneSharedSurface | None:
-        if not use_shared_surfaces or channels <= 0 or chunk_m <= 0:
-            return None
-        size_bytes = int(alloc_bytes_fn(int(channels), int(chunk_m)))
-        if size_bytes <= 0:
-            return None
-        surf = pool.get(size_bytes)
-        if surf is None:
-            try:
-                surf = AneSharedSurface(size_bytes)
-                pool[size_bytes] = surf
-            except RuntimeError:
-                return None
-        return surf
-
-    for parent in list(model.modules()):
-        if id(parent) in skipped_ids:
-            continue
-        for name, child in list(parent.named_children()):
-            if name not in targets or type(child) is not nn.Linear:
-                continue
-            if id(child) in skipped_ids:
-                continue
-            if exclude_predicate is not None and exclude_predicate(parent, name, child):
-                continue
-            use_lora = mode == "lora" or (
-                mode == "auto" and (child.training and child.weight.requires_grad)
-            )
-            if use_lora:
-                new_mod: nn.Module = AneFrozenLoraLinear.from_linear(
-                    child,
-                    r=lora_r,
-                    lora_alpha=lora_alpha,
-                    lora_dropout=lora_dropout,
-                    quant=quant,
-                    split=split,
-                    chunk_m=chunk_m,
-                    min_tokens=min_tokens,
-                    keep_gpu_weight=keep_gpu_weight,
-                )
-            else:
-                si = _get_pooled_surface(input_surface_pool, child.in_features)
-                so = _get_pooled_surface(output_surface_pool, child.out_features)
-                new_mod = AneLinear.from_linear(
-                    child,
-                    quant=quant,
-                    split=split,
-                    chunk_m=chunk_m,
-                    min_tokens=min_tokens,
-                    keep_gpu_weight=keep_gpu_weight,
-                    shared_input=si,
-                    shared_output=so,
-                )
-            new_mod.train(child.training)
-            setattr(parent, name, new_mod)
-            restores.append((parent, name, new_mod))
-            if getattr(new_mod, "uses_ane", False):
-                compiled_count += 1
-
-    summary = {
-        "replaced": len(restores),
-        "compiled": compiled_count,
-        "quant": _parse_quant(quant),
-        "ane_available": ane_available(),
-        "shared_surfaces": len(input_surface_pool) + len(output_surface_pool),
+_TRAINING_ATTRS = frozenset(
+    {
+        "DEFAULT_ANE_TARGET_MODULES",
+        "patch_model_ane",
+        "unpatch_model_ane",
     }
-    return summary, restores
+)
 
 
-def unpatch_model_ane(restores: Sequence[tuple[nn.Module, str, nn.Module]]) -> int:
-    """Restore ``nn.Linear`` layers previously replaced by :func:`patch_model_ane`."""
-    restored = 0
-    for parent, name, mod in restores:
-        if getattr(parent, name, None) is not mod:
-            continue
-        if isinstance(mod, AneFrozenLoraLinear):
-            lin = mod.merge_to_linear().train(mod.training)
-            setattr(parent, name, lin)
-            restored += 1
-        elif isinstance(mod, AneLinear):
-            lin = mod.to_linear().train(mod.training)
-            setattr(parent, name, lin)
-            restored += 1
-    return restored
+def __getattr__(name: str) -> Any:
+    if name in _TRAINING_ATTRS:
+        raise AttributeError(
+            f"{__name__}.{name} requires aurora-training. Install both matching "
+            "wheels or torch-aurora[hf], then restart Python."
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "AneFrozenLoraLinear",
+    "AneGeGLU",
+    "AneGeluMLP",
+    "AneLinear",
+    "AneMultiLinear",
+    "AneSharedSurface",
+    "AneSwiGLU",
+    "ane_available",
+    "ane_clear_calibration_cache",
+    "ane_default_channel_share",
+    "ane_default_token_share",
+    "ane_device_info",
+    "ane_pack_surface",
+    "ane_shared_surfaces_available",
+    "ane_solve_two_point_split",
+    "ane_surface_alloc_bytes",
+    "ane_unpack_surface",
+    "parse_ane_quant",
+    "parse_ane_split",
+    "interop_caps",
+]

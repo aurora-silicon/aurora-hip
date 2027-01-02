@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torch-aurora"
-version = "0.1.0"
+version = "0.2.0"
 description = "Aurora HIP native PyTorch PrivateUse1 accelerator backend"
 requires-python = ">=3.10"
 dependencies = [
@@ -12,21 +12,28 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Upgrade bridge for existing `torch-aurora[hf]` installs: opts into the
+# compatible `aurora-training[hf]` distribution, which owns the HF extras.
 hf = [
-    "transformers>=4.50",
-    "peft>=0.14",
-    "safetensors>=0.4",
+    "aurora-training[hf]>=0.1.0,<0.2.0",
 ]
 dev = [
     "pytest>=8.0",
+    "tomli>=2.0; python_version < '3.11'",
+    "setuptools>=70.1",
+    "wheel",
 ]
 
 [project.entry-points."torch.backends"]
 aurora = "torch_aurora:_autoload"
 
 [tool.setuptools]
-packages = ["torch_aurora"]
 include-package-data = true
 
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["torch_aurora", "torch_aurora.*"]
+namespaces = false
+
 [tool.setuptools.package-data]
-torch_aurora = ["*.so", "*.pyd", "*.dylib", "*.pyi"]
+torch_aurora = ["*.so", "*.pyd", "*.dylib", "*.pyi", "py.typed"]

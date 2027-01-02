@@ -34,6 +34,43 @@ class Functional(Gated):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class _RenamedLocalGated(Gated):
+    def forward(self, x):
+        out = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return out
+
+
+class _RenamedLocalFunctional(Gated):
+    def forward(self, x):
+        result = self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return result
+
+
+class _RMSBase(nn.Module):
+    def __init__(self, dim=256, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.variance_epsilon = eps
+
+
+class _RenamedLocalRMS(_RMSBase):
+    def forward(self, hidden_states):
+        orig_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        var = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(var + self.variance_epsilon)
+        return self.weight * hidden_states.to(orig_dtype)
+
+
+class _SeparateLocalRMS(_RMSBase):
+    def forward(self, hidden_states):
+        orig_dtype = hidden_states.dtype
+        fp32 = hidden_states.to(torch.float32)
+        var = fp32.pow(2).mean(-1, keepdim=True)
+        fp32 = fp32 * torch.rsqrt(var + self.variance_epsilon)
+        return self.weight * fp32.to(orig_dtype)
+
+
 class Residual(Gated):
     def forward(self, x):
         return x + self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
@@ -48,7 +85,7 @@ def _capture_dx():
     return patch.object(ops, "_swiglu_down_backward", wraps=ops._swiglu_down_backward)
 
 
-@pytest.mark.parametrize("layer", [Gated, Functional])
+@pytest.mark.parametrize("layer", [Gated, Functional, _RenamedLocalGated, _RenamedLocalFunctional])
 def test_ordinary_mlp(layer):
     torch.manual_seed(191)
     model = layer().bfloat16()
@@ -328,3 +365,59 @@ def test_autocast_bf16_weights_and_frozen_inputs():
     with _capture_dx() as op:
         model(x).sum().backward()
         op.assert_not_called()
+
+
+def test_recognition_rejects_false_positives():
+    called = []
+
+    class RenamedParamMLP(Gated):
+        def forward(self, hidden_states):
+            out = self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
+            return out
+
+    class RenamedParamRMS(_RMSBase):
+        def forward(self, x):
+            orig_dtype = x.dtype
+            x = x.to(torch.float32)
+            var = x.pow(2).mean(-1, keepdim=True)
+            x = x * torch.rsqrt(var + self.variance_epsilon)
+            return self.weight * x.to(orig_dtype)
+
+    class SideEffectMLP(Gated):
+        def forward(self, x):
+            called.append(True)
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class FloatPowRMS(_RMSBase):
+        def forward(self, hidden_states):
+            orig_dtype = hidden_states.dtype
+            hidden_states = hidden_states.to(torch.float32)
+            var = hidden_states.pow(2.0).mean(-1, keepdim=True)
+            hidden_states = hidden_states * torch.rsqrt(var + self.variance_epsilon)
+            return self.weight * hidden_states.to(orig_dtype)
+
+    for cls in (RenamedParamMLP, RenamedParamRMS, SideEffectMLP, FloatPowRMS):
+        mod = cls()
+        au._training._prepare(mod)
+        assert "forward" not in vars(mod)
+    assert not called
+
+
+@pytest.mark.parametrize("layer", [_RenamedLocalRMS, _SeparateLocalRMS])
+def test_renamed_local_rms_fuses_on_aurora(layer):
+    torch.manual_seed(203)
+    norm = layer().to("aurora")
+    assert "forward" in vars(norm)
+    x = torch.randn(2, 128, 256).bfloat16().to("aurora").requires_grad_()
+    for dtype in (torch.bfloat16, torch.float32):
+        norm.to(dtype)
+        with patch.object(F, "rms_norm", wraps=F.rms_norm) as rms:
+            y = norm(hidden_states=x)
+            assert rms.call_count == 1
+        ref = layer.forward(norm, x)
+        assert y.dtype == ref.dtype
+        torch.testing.assert_close(y.cpu(), ref.cpu(), atol=0.002, rtol=0.01)
+        dy = torch.randn_like(y)
+        for a, b in zip(torch.autograd.grad(y, (x, norm.weight), dy),
+                        torch.autograd.grad(ref, (x, norm.weight), dy)):
+            torch.testing.assert_close(a.cpu(), b.cpu(), atol=0.005, rtol=0.02)

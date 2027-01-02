@@ -6,7 +6,7 @@
 pkgname=aurora-hip-git
 pkgver=0.1.0.r0.gc68a08f
 pkgrel=1
-pkgdesc="HIP, ROCm-compatible GPU libraries, and PyTorch training stack over Vulkan"
+pkgdesc="HIP SDK and GPU compute and training libraries over Vulkan"
 arch=('aarch64' 'x86_64')
 url="https://github.com/aurora-silicon/aurora-hip"
 license=('MIT')
@@ -27,7 +27,7 @@ optdepends=(
   'clang: required for hipcc --clang-spv, hiprtc Clang backend, and compiling .cu/.hip kernels'
   'lily-ane-ffi: Apple Neural Engine H16/H17 HWX compiler and ABI v3 runtime for libaurora_ane'
   'llvm: libLLVM bitcode/SPIR-V lowering for hipcc --clang-spv'
-  'python-pytorch: PyTorch PrivateUse1 training backend (torch_aurora wheel)'
+  'python-pytorch: PyTorch for the optional torch-aurora and aurora-training wheels'
   'spirv-tools: SPIR-V validation and disassembly (spirv-val / spirv-dis)'
   'vulkan-aurora: Mesa Borealis Vulkan driver for Apple Silicon (Aurora Linux)'
   'vulkan-radeon: Mesa RADV Vulkan driver for AMD GPUs'

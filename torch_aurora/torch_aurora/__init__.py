@@ -23,7 +23,14 @@ from pathlib import Path
 import sys
 from typing import Any
 
-import torch
+
+def _autoload() -> None:
+    """Loading this module registers the device."""
+    # A direct import can trigger PyTorch's entry point loader while this
+    # module is only partly initialized. Registration below runs exactly once.
+
+
+import torch  # noqa: E402
 
 
 def _extend_package_path() -> None:
@@ -31,7 +38,7 @@ def _extend_package_path() -> None:
 
     ``torch_aurora/CMakeLists.txt`` copies ``__init__.py`` next to ``_C.*.so``
     in ``build-torch-aurora/torch_aurora/`` while sibling Python modules
-    (``hf_patch.py``, ``optim.py``) live in ``torch_aurora/torch_aurora/``.
+    (``fp8.py``, ``compile.py``) live in ``torch_aurora/torch_aurora/``.
     Conversely, an editable install points at ``torch_aurora/torch_aurora/``
     while ``_C.*.so`` may live in ``build-torch-aurora/torch_aurora/``.
     """
@@ -93,11 +100,6 @@ if getattr(torch, "aurora", None) is not sys.modules[__name__]:
 
 if not hasattr(torch.Tensor, "aurora"):
     torch.utils.generate_methods_for_privateuse1_backend()
-
-
-def _autoload() -> None:
-    """PyTorch ``torch.backends`` autoload entry point."""
-    _register_backend()
 
 
 device_count = _C.device_count
@@ -383,34 +385,15 @@ def graph(g):
         g.capture_end()
 
 
-for _op_name in ("qlora_quantize", "qlora_linear", "flash_attn_varlen", "flash_attn_window", "moe_swiglu"):
+for _op_name in ("adamw_8bit_step", "qlora_quantize", "qlora_linear", "flash_attn_varlen", "flash_attn_window", "moe_swiglu"):
     if hasattr(_C, _op_name):
         globals()[_op_name] = getattr(_C, _op_name)
 
-from .hf_patch import patch_hf, unpatch_hf  # noqa: E402
-from .modernbert import modernbert_attention  # noqa: E402
-from .optim import AdamW8bit  # noqa: E402
 from . import profiler  # noqa: E402
-
-try:
-    from .qlora import (
-        QloraLinear,
-        export_peft_adapter,
-        from_pretrained_qlora,
-        load_lora_adapters,
-        load_lora_state_dict,
-        load_peft_adapter,
-        lora_state_dict,
-        quantize_model_qlora,
-        save_lora_adapters,
-    )
-except ImportError:
-    pass
 
 try:
     from .fp8 import (
         FP8Linear,
-        convert_model_fp8,
         fp8_capabilities,
         fp8_dequantize_e4m3,
         fp8_linear,
@@ -433,8 +416,6 @@ try:
         ane_clear_calibration_cache,
         ane_device_info,
         interop_caps,
-        patch_model_ane,
-        unpatch_model_ane,
     )
 except ImportError:
     pass
@@ -544,8 +525,50 @@ def register_distributed_backend() -> None:
     _distributed_library = library
 
 
-if (os.environ.get("TORCH_AURORA_AUTO_TRAINING", "1") != "0"
-        and hasattr(torch.ops.torch_aurora, "_can_swiglu_down")):
-    from . import _training
-    _training.install()
-    _training.install_adamw()
+# The backend owns compatibility aliases. A policy package can provide old
+# import paths without changing the set of device operations or registering
+# another PyTorch backend.
+def register_training_api(package, *, modules, extensions, compiler_init):
+    """Publish legacy training names, keeping native submodules intact."""
+    if "register_compile_backend" in globals():
+        from .compile import aurora_backend
+
+        aurora_backend.training_init = compiler_init
+    for name in package.__all__:
+        globals()[name] = getattr(package, name)
+    for module in modules:
+        name = module.__name__.rsplit(".", 1)[1]
+        sys.modules[f"{__name__}.{name}"] = globals()[name] = module
+    for extension in extensions:
+        name = extension.__name__.rsplit(".", 1)[1]
+        native = sys.modules.get(f"{__name__}.{name}")
+        if native is None:
+            continue
+        for attr in extension.__all__:
+            setattr(native, attr, getattr(extension, attr))
+            if attr not in native.__all__:
+                native.__all__.append(attr)
+
+
+def __getattr__(name):
+    if name in {"patch_hf", "unpatch_hf", "modernbert_attention", "AdamW8bit",
+                "QloraLinear", "quantize_model_qlora", "from_pretrained_qlora",
+                "convert_model_fp8", "patch_model_ane", "unpatch_model_ane"}:
+        raise AttributeError(
+            f"{__name__}.{name} requires aurora-training. Install both matching "
+            "wheels or torch-aurora[hf], then restart Python."
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _load_extensions():
+    from importlib.metadata import entry_points
+
+    # Module-only entries register on import. If the extension imported us
+    # first it will finish registration itself after torch is ready.
+    for entry in entry_points(group="torch_aurora.extensions.v1"):
+        if entry.module not in sys.modules:
+            entry.load()
+
+
+_load_extensions()

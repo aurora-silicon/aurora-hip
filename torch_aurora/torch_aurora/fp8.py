@@ -1,8 +1,8 @@
-"""OCP E4M3FN FP8 training & LoRA module for Aurora HIP (``device="aurora"``).
+"""OCP E4M3FN FP8 primitives and :class:`FP8Linear` for Aurora HIP (``device="aurora"``).
 
 Wraps ``libaurora_fp8`` (native hardware FP8 CoopMat GEMMs on Apple M5 Max
 Borealis AND tiled-dequant FP8 GEMMs on RADV) via ``torch.ops.aurora.fp8_*`` in
-a drop-in :class:`FP8Linear` ``nn.Module`` supporting two training modes:
+a reusable :class:`FP8Linear` ``nn.Module`` supporting two training modes:
 
 1. **Full FP8 pretraining (``mode="pretrain"``):** keeps a trainable master
    ``weight`` (BF16/FP16/FP32) + optional ``bias`` and runs
@@ -17,11 +17,11 @@ a drop-in :class:`FP8Linear` ``nn.Module`` supporting two training modes:
 Key properties:
 - **Zero CPU fallbacks** and **zero steady-state ``hipMalloc``s** on
   ``device="aurora"``.
-- **Streaming meta-device initialization** (``FP8Linear.from_empty`` and
-  ``convert_model_fp8(..., from_meta_init=True)``): materializes one layer at a
-  time on GPU, quantizes immediately to FP8 E4M3FN, and releases the temporary
-  dense weight so a 70.5B ``Llama-3-70B`` initializes in ~73 GiB instead of
-  140+ GiB (fitting cleanly on a 128 GB M5 Max).
+- **Streaming single-layer initialization** (``FP8Linear.from_empty``; whole-model
+  selection and conversion live in :mod:`aurora_training.fp8`): materializes one
+  layer at a time on GPU, quantizes immediately to FP8 E4M3FN, and releases the
+  temporary dense weight so a 70.5B ``Llama-3-70B`` initializes in ~73 GiB
+  instead of 140+ GiB (fitting cleanly on a 128 GB M5 Max).
 - **Always prefers native C++ ``torch.ops.aurora.fp8_*`` ops** when registered,
   with an exact zero-fallback pure-PyTorch Aurora/CPU fallback when run on CPU
   or before native ops are linked.
@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import struct
 import sys
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -41,16 +41,6 @@ import torch.nn.functional as F
 FP8_E4M3_MAX: float = 448.0
 _FP8_MIN_POSITIVE_F32: float = 1.401298464324817e-45  # FLT_TRUE_MIN
 _INV_LN2: float = 1.0 / math.log(2.0)
-
-DEFAULT_FP8_TARGET_MODULES: tuple[str, ...] = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-)
 
 
 def _decode_e4m3_byte(byte: int) -> float:
@@ -104,16 +94,6 @@ def _get_fp8_op(name: str):
     return None
 
 
-def _get_torch_aurora_helper(name: str):
-    ta = sys.modules.get("torch_aurora")
-    if ta is not None and hasattr(ta, name):
-        return getattr(ta, name)
-    ta_ns = getattr(torch, "aurora", None)
-    if ta_ns is not None and hasattr(ta_ns, name):
-        return getattr(ta_ns, name)
-    return None
-
-
 def has_native_fp8_ops() -> bool:
     """Return True if all five native ``torch.ops.aurora.fp8_*`` C++ ops are registered."""
     return all(
@@ -163,7 +143,7 @@ def fp8_capabilities() -> dict[str, Any]:
     }
 
 
-def _validate_fp8_block_size(block_size: int) -> int:
+def validate_fp8_block_size(block_size: int) -> int:
     bs = int(block_size)
     if bs not in (0, 128):
         raise ValueError(
@@ -177,7 +157,7 @@ def _validate_fp8_shape(out_features: int, in_features: int, block_size: int) ->
         raise ValueError(
             f"FP8Linear requires positive dimensions, got ({out_features}, {in_features})"
         )
-    _validate_fp8_block_size(block_size)
+    validate_fp8_block_size(block_size)
 
 
 def _scales_shape(rows: int, cols: int, block_size: int) -> tuple[int, ...]:
@@ -208,12 +188,6 @@ def _make_generator(device: torch.device, seed: int | None) -> torch.Generator |
     return gen
 
 
-def _aurora_empty_cache() -> None:
-    fn = _get_torch_aurora_helper("empty_cache")
-    if callable(fn):
-        fn()
-
-
 def _fp8_quantize_e4m3_reference(
     src: torch.Tensor,
     block_size: int = 128,
@@ -225,7 +199,7 @@ def _fp8_quantize_e4m3_reference(
     """
     if src.dim() != 2:
         raise ValueError(f"Expected 2D tensor for FP8 quantization, got shape {tuple(src.shape)}")
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
     rows, cols = int(src.shape[0]), int(src.shape[1])
     x_f = src.detach().to(torch.float32).contiguous()
 
@@ -296,7 +270,7 @@ def _fp8_dequantize_e4m3_reference(
         raise ValueError(
             f"Expected 2D packed_u8 tensor for FP8 dequantize, got shape {tuple(packed_u8.shape)}"
         )
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
     rows, cols = int(packed_u8.shape[0]), int(packed_u8.shape[1])
 
     lut = _get_e4m3_lut(packed_u8.device)
@@ -327,7 +301,7 @@ def fp8_quantize_e4m3(
     """Quantize a 2D dense tensor to OCP E4M3FN ``(packed_u8, scales_f32)``."""
     if src.dim() != 2:
         raise ValueError(f"Expected 2D tensor for fp8_quantize_e4m3, got shape {tuple(src.shape)}")
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
     rows, cols = int(src.shape[0]), int(src.shape[1])
 
     if src.device.type == "aurora":
@@ -352,7 +326,7 @@ def fp8_dequantize_e4m3(
         raise ValueError(
             f"Expected 2D tensor for fp8_dequantize_e4m3, got shape {tuple(packed_u8.shape)}"
         )
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
 
     if packed_u8.device.type == "aurora":
         native_op = _get_fp8_op("fp8_dequantize_e4m3")
@@ -473,7 +447,7 @@ def fp8_linear(
     block_size: int = 128,
 ) -> torch.Tensor:
     """Functional FP8 frozen-weight linear projection supporting arbitrary ``[..., K]`` inputs."""
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
     out_features, in_features = int(w_fp8.shape[0]), int(w_fp8.shape[1])
     if x.shape[-1] != in_features:
         raise ValueError(
@@ -505,7 +479,7 @@ def fp8_linear_train(
     block_size: int = 128,
 ) -> torch.Tensor:
     """Functional full-FP8 trainable linear projection supporting arbitrary ``[..., K]`` inputs."""
-    bs = _validate_fp8_block_size(block_size)
+    bs = validate_fp8_block_size(block_size)
     out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
     if x.shape[-1] != in_features:
         raise ValueError(
@@ -1078,358 +1052,32 @@ class FP8Linear(nn.Module):
         return base
 
 
-def _matches_target(full_name: str, child_name: str, target_set: set[str]) -> bool:
-    if child_name in target_set or full_name in target_set:
-        return True
-    for t in target_set:
-        if "." in t and full_name.endswith(f".{t}"):
-            return True
-    return False
+_TRAINING_ATTRS = frozenset(
+    {
+        "DEFAULT_FP8_TARGET_MODULES",
+        "convert_model_fp8",
+        "fp8_lora_state_dict",
+    }
+)
 
 
-@torch.no_grad()
-def _materialize_rotary_embedding(mod: nn.Module, target_device: torch.device) -> bool:
-    """Recompute real RoPE ``inv_freq`` buffers when materializing from ``meta``."""
-    cls_name = type(mod).__name__
-    if "RotaryEmbedding" not in cls_name:
-        return False
-
-    rope_init_fn = getattr(mod, "rope_init_fn", None)
-    cfg = getattr(mod, "config", None)
-    if callable(rope_init_fn) and cfg is not None:
-        inv_freq, attn_scale = rope_init_fn(cfg, device="cpu")
-        inv_freq_dev = inv_freq.to(device=target_device, dtype=torch.float32).contiguous()
-        non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
-        mod.register_buffer(
-            "inv_freq",
-            inv_freq_dev,
-            persistent=("inv_freq" not in non_persistent),
+def __getattr__(name: str) -> Any:
+    if name in _TRAINING_ATTRS:
+        raise AttributeError(
+            f"{__name__}.{name} requires aurora-training. Install both matching "
+            "wheels or torch-aurora[hf], then restart Python."
         )
-        if hasattr(mod, "original_inv_freq"):
-            mod.original_inv_freq = inv_freq_dev.clone()
-        if hasattr(mod, "attention_scaling"):
-            mod.attention_scaling = attn_scale
-        return True
-
-    if cfg is not None:
-        try:
-            fresh = type(mod)(config=cfg)
-        except Exception:
-            return False
-        non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
-        for buf_name, buf in fresh.named_buffers(recurse=False):
-            if buf is not None:
-                mod.register_buffer(
-                    buf_name,
-                    buf.detach().to(device=target_device).contiguous(),
-                    persistent=(buf_name not in non_persistent),
-                )
-        if hasattr(fresh, "original_inv_freq") and hasattr(mod, "original_inv_freq"):
-            mod.original_inv_freq = fresh.original_inv_freq.detach().to(target_device)
-        if hasattr(fresh, "attention_scaling") and hasattr(mod, "attention_scaling"):
-            mod.attention_scaling = fresh.attention_scaling
-        return True
-    return False
-
-
-@torch.no_grad()
-def _materialize_meta_module(
-    mod: nn.Module,
-    target_device: torch.device,
-    compute_dtype: torch.dtype,
-    init_std: float,
-    seed: int | None,
-    *,
-    requires_grad: bool,
-    skip_weight: bool = False,
-) -> None:
-    """Materialize direct meta parameters and buffers of a non-FP8 module."""
-    if _materialize_rotary_embedding(mod, target_device):
-        return
-
-    cls_name = type(mod).__name__
-    is_norm = "Norm" in cls_name
-    gen = _make_generator(target_device, seed)
-
-    for pname, param in list(mod._parameters.items()):
-        if param is None or not param.is_meta:
-            continue
-        if skip_weight and pname == "weight":
-            continue
-        dt = compute_dtype if param.is_floating_point() else param.dtype
-        data = torch.empty(param.shape, dtype=dt, device=target_device)
-        if pname == "bias":
-            data.zero_()
-        elif is_norm and pname == "weight":
-            data.fill_(1.0)
-        elif data.is_floating_point():
-            if gen is not None:
-                data.normal_(0.0, float(init_std), generator=gen)
-            else:
-                data.normal_(0.0, float(init_std))
-        else:
-            data.zero_()
-        mod._parameters[pname] = nn.Parameter(
-            data, requires_grad=(requires_grad and data.is_floating_point())
-        )
-
-    non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
-    for bname, buf in list(mod._buffers.items()):
-        if buf is None or not buf.is_meta:
-            continue
-        data = torch.zeros(buf.shape, dtype=buf.dtype, device=target_device)
-        mod.register_buffer(bname, data, persistent=(bname not in non_persistent))
-
-
-@torch.no_grad()
-def _convert_model_fp8_impl(
-    model: nn.Module,
-    *,
-    mode: str = "lora",
-    target_modules: Sequence[str] = DEFAULT_FP8_TARGET_MODULES,
-    r: int = 16,
-    lora_alpha: float = 32.0,
-    lora_dropout: float = 0.0,
-    block_size: int = 128,
-    compute_dtype: torch.dtype = torch.bfloat16,
-    lora_dtype: torch.dtype = torch.float32,
-    device: str | torch.device = "aurora",
-    from_meta_init: bool = False,
-    init_std: float = 0.02,
-    seed: int | None = None,
-    release_temp_cache: bool = True,
-) -> tuple[nn.Module, list[tuple[nn.Module, str, FP8Linear]]]:
-    mode_norm = str(mode).strip().lower()
-    if mode_norm not in ("lora", "pretrain"):
-        raise ValueError(f"convert_model_fp8 mode must be 'lora' or 'pretrain', got {mode!r}")
-    bs = _validate_fp8_block_size(block_size)
-    target_device = torch.device(device)
-    target_set = set(target_modules)
-
-    has_meta = (
-        from_meta_init
-        or any(p.is_meta for p in model.parameters())
-        or any(b.is_meta for b in model.buffers())
-    )
-    tie_embeddings = bool(
-        getattr(getattr(model, "config", None), "tie_word_embeddings", False)
-    )
-
-    replaced: list[tuple[nn.Module, str, FP8Linear]] = []
-    seed_cursor = 0 if seed is None else int(seed)
-
-    def _next_seed() -> int | None:
-        nonlocal seed_cursor
-        if seed is None:
-            return None
-        val = seed_cursor
-        seed_cursor += 1
-        return val
-
-    def _walk(parent: nn.Module, prefix: str) -> None:
-        for child_name, child in list(parent._modules.items()):
-            if child is None:
-                continue
-            full_name = f"{prefix}.{child_name}" if prefix else child_name
-            if (
-                type(child) is nn.Linear
-                and _matches_target(full_name, child_name, target_set)
-                and (bs == 0 or child.in_features % bs == 0)
-            ):
-                if child.weight.is_meta:
-                    fp8_mod = FP8Linear.from_empty(
-                        child.in_features,
-                        child.out_features,
-                        bias=(child.bias is not None),
-                        mode=mode_norm,
-                        r=r,
-                        lora_alpha=lora_alpha,
-                        lora_dropout=lora_dropout,
-                        block_size=bs,
-                        compute_dtype=compute_dtype,
-                        lora_dtype=lora_dtype,
-                        device=target_device,
-                        std=init_std,
-                        seed=_next_seed(),
-                    )
-                else:
-                    fp8_mod = FP8Linear.from_linear(
-                        child,
-                        mode=mode_norm,
-                        r=r,
-                        lora_alpha=lora_alpha,
-                        lora_dropout=lora_dropout,
-                        block_size=bs,
-                        compute_dtype=compute_dtype,
-                        lora_dtype=lora_dtype,
-                        device=target_device,
-                        lora_seed=_next_seed(),
-                    )
-                    # Immediately release dense weight & bias to keep peak VRAM bounded.
-                    child._parameters.clear()
-                setattr(parent, child_name, fp8_mod)
-                replaced.append((parent, child_name, fp8_mod))
-                continue
-
-            if isinstance(child, FP8Linear):
-                continue
-
-            if has_meta:
-                skip_w = tie_embeddings and child_name == "lm_head"
-                _materialize_meta_module(
-                    child,
-                    target_device,
-                    compute_dtype,
-                    init_std,
-                    _next_seed(),
-                    requires_grad=(mode_norm == "pretrain"),
-                    skip_weight=skip_w,
-                )
-            else:
-                for pname, param in list(child._parameters.items()):
-                    if param is None:
-                        continue
-                    dt = (
-                        compute_dtype
-                        if (param.is_floating_point() and compute_dtype is not None)
-                        else param.dtype
-                    )
-                    if param.device != target_device or param.dtype != dt:
-                        child._parameters[pname] = nn.Parameter(
-                            param.detach().to(device=target_device, dtype=dt),
-                            requires_grad=param.requires_grad,
-                        )
-                non_persistent = getattr(child, "_non_persistent_buffers_set", set())
-                for bname, buf in list(child._buffers.items()):
-                    if buf is None:
-                        continue
-                    if buf.device != target_device:
-                        child.register_buffer(
-                            bname,
-                            buf.detach().to(device=target_device),
-                            persistent=(bname not in non_persistent),
-                        )
-
-            _walk(child, full_name)
-
-    if has_meta:
-        _materialize_meta_module(
-            model,
-            target_device,
-            compute_dtype,
-            init_std,
-            _next_seed(),
-            requires_grad=(mode_norm == "pretrain"),
-        )
-    _walk(model, "")
-
-    if tie_embeddings and hasattr(model, "tie_weights"):
-        model.tie_weights()
-
-    if has_meta:
-        meta_params = [n for n, p in model.named_parameters() if p.is_meta]
-        meta_bufs = [n for n, b in model.named_buffers() if b.is_meta]
-        if meta_params or meta_bufs:
-            raise RuntimeError(
-                f"Unmaterialized meta tensors remain after FP8 init: "
-                f"params={meta_params[:5]}, buffers={meta_bufs[:5]}"
-            )
-
-    if mode_norm == "lora":
-        lora_param_ids: set[int] = set()
-        for mod in model.modules():
-            if isinstance(mod, FP8Linear) and mod.mode == "lora" and mod.r > 0:
-                if mod.lora_A is not None:
-                    mod.lora_A.requires_grad_(True)
-                    lora_param_ids.add(id(mod.lora_A))
-                if mod.lora_B is not None:
-                    mod.lora_B.requires_grad_(True)
-                    lora_param_ids.add(id(mod.lora_B))
-        for p in model.parameters():
-            if id(p) not in lora_param_ids:
-                p.requires_grad_(False)
-    else:
-        for p in model.parameters():
-            if p.is_floating_point():
-                p.requires_grad_(True)
-
-    if release_temp_cache and target_device.type == "aurora":
-        _aurora_empty_cache()
-
-    return model, replaced
-
-
-def convert_model_fp8(
-    model: nn.Module,
-    *,
-    mode: str = "lora",
-    target_modules: Sequence[str] = DEFAULT_FP8_TARGET_MODULES,
-    r: int = 16,
-    lora_alpha: float = 32.0,
-    lora_dropout: float = 0.0,
-    block_size: int = 128,
-    compute_dtype: torch.dtype = torch.bfloat16,
-    lora_dtype: torch.dtype = torch.float32,
-    device: str | torch.device = "aurora",
-    from_meta_init: bool = False,
-    init_std: float = 0.02,
-    seed: int | None = None,
-    release_temp_cache: bool = True,
-) -> nn.Module:
-    """Replace matching ``nn.Linear`` layers in ``model`` with :class:`FP8Linear`.
-
-    - Replaces matching ``nn.Linear`` modules whose ``in_features % block_size == 0``
-      (when ``block_size > 0``) with :class:`FP8Linear`.
-    - Supports streaming ``torch.device("meta")`` initialization
-      (``from_meta_init=True`` or meta parameters detected automatically),
-      recomputing real HuggingFace RoPE ``inv_freq`` buffers and quantizing one
-      layer at a time.
-    - In ``mode="lora"``, freezes all non-LoRA parameters and leaves only
-      ``lora_A`` and ``lora_B`` trainable.
-    - In ``mode="pretrain"``, leaves all model parameters trainable.
-    """
-    model, _ = _convert_model_fp8_impl(
-        model,
-        mode=mode,
-        target_modules=target_modules,
-        r=r,
-        lora_alpha=lora_alpha,
-        lora_dropout=lora_dropout,
-        block_size=block_size,
-        compute_dtype=compute_dtype,
-        lora_dtype=lora_dtype,
-        device=device,
-        from_meta_init=from_meta_init,
-        init_std=init_std,
-        seed=seed,
-        release_temp_cache=release_temp_cache,
-    )
-    return model
-
-
-def fp8_lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Extract ONLY trainable LoRA adapter tensors from an FP8-LoRA model."""
-    state: dict[str, torch.Tensor] = {}
-    for mod_name, mod in model.named_modules():
-        if isinstance(mod, FP8Linear) and mod.mode == "lora" and mod.r > 0:
-            prefix = f"{mod_name}." if mod_name else ""
-            if mod.lora_A is not None:
-                state[f"{prefix}lora_A"] = mod.lora_A.detach()
-            if mod.lora_B is not None:
-                state[f"{prefix}lora_B"] = mod.lora_B.detach()
-    return state
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
-    "DEFAULT_FP8_TARGET_MODULES",
     "FP8_E4M3_MAX",
     "FP8Linear",
-    "convert_model_fp8",
     "fp8_capabilities",
     "fp8_dequantize_e4m3",
     "fp8_linear",
     "fp8_linear_train",
-    "fp8_lora_state_dict",
     "fp8_quantize_e4m3",
     "has_native_fp8_ops",
+    "validate_fp8_block_size",
 ]

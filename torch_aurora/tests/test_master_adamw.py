@@ -1,5 +1,6 @@
 """Check the benchmark's BF16 update against separate FP32 AdamW and weight casts."""
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,10 @@ def test_master_update(monkeypatch, clip, capture):
     assert opt.steps == (0 if capture else 4)
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("aurora_training") is None,
+    reason="requires aurora-training",
+)
 def test_graph_replaces_gradients_after_weight_and_batch_changes(monkeypatch):
     pytest.importorskip("transformers")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples"))

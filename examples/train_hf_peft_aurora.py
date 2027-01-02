@@ -989,7 +989,8 @@ def _can_auto_train(args, model, meta, runtime) -> bool:
             or args.mode != "pretrain" or args.dtype != "bf16" or args.grad_accum != 1
             or args.grad_checkpoint or args.warmup < 2 or args.steps + args.warmup > 2**24
             or args.master_adamw or args.dense_causal or args.graph
-            or not _dense_qwen3(model, args)):
+            or not _dense_qwen3(model, args)
+            or not hasattr(runtime.ta_mod, "patch_hf")):
         return False
     from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
@@ -1513,9 +1514,9 @@ def main(argv: list[str] | None = None) -> int:
         if tied and target_model.get_input_embeddings().weight is not target_model.get_output_embeddings().weight:
             target_model.get_output_embeddings().weight = target_model.get_input_embeddings().weight
     if args.patch_hf:
-        import torch_aurora
+        import aurora_training
 
-        results["patch_hf"] = torch_aurora.patch_hf(target_model)
+        results["patch_hf"] = aurora_training.patch_hf(target_model)
         print(f"Applied patch_hf {results['patch_hf']}")
         # Let patch_hf discover the upstream attention module for RoPE before
         # replacing its projections. Packing happens before optimizer setup.

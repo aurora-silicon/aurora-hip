@@ -58,6 +58,7 @@ def test_invalid_inputs():
 
 
 def test_modernbert_backend(monkeypatch):
+    pytest.importorskip("aurora_training")
     pytest.importorskip("transformers")
     from transformers import ModernBertConfig, ModernBertModel
 

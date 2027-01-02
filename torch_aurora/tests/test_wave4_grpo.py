@@ -1,5 +1,6 @@
 """GRPO suffix selection must preserve the causal shift and policy gradients."""
 
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -117,6 +118,8 @@ def test_grpo_reference_before_hf_patch(grpo, mode):
     au = pytest.importorskip("torch_aurora")
     if not au.is_available():
         pytest.skip("requires Aurora HIP")
+    if importlib.util.find_spec("aurora_training") is None:
+        pytest.skip("requires aurora-training")
     pytest.importorskip("transformers")
     if mode == "lora":
         pytest.importorskip("peft")
