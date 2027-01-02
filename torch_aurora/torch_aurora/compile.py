@@ -908,11 +908,14 @@ def _fusion(inputs, group, outputs):
     vector = not reductions and len(dtypes) == 1 and torch.bool not in dtypes
     fixed = all(d.isdecimal() for d in full[1:])
     variants = {}
-    plan = None
+    # A rotating set of batch or sequence lengths would miss a single
+    # last-plan cache on every step. Each native plan owns metadata only
+    # and validates the incoming layout and alignment before launching.
+    plans = ()
 
     def fused(*args):
-        nonlocal plan
-        if plan is not None:
+        nonlocal plans
+        for plan in plans:
             values = plan(args)
             if values is not None:
                 _stats["cache_hits"] += 1
@@ -973,6 +976,7 @@ def _fusion(inputs, group, outputs):
         params = [count, width, *scalars, *powers.values()]
         _C.jit_launch(handle, (blocks, 1, 1), (256, 1, 1), 0, [*args, *results, *params])
         plan = _C.jit_plan(handle, blocks, args, results, params, lanes > 1)
+        plans = (plan, *plans[:3])
         return tuple(results)
 
     return fused
