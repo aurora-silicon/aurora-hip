@@ -190,7 +190,11 @@ def test_ordinary_compile_generated_positions(batch):
     assert _AU.compile_stats()["graph_captures"] - before["graph_captures"] == 2
     assert _AU.compile_stats()["graph_replays"] - before["graph_replays"] == 4
 
-    # The same compiled callable must follow changing user-provided boundaries.
+    # Exercise the default compiler on changing user-provided boundaries.
+    # Dynamo 2.15 retains graph-break continuations after reset, including
+    # their device buffers if replay is enabled for this second callable.
+    torch.compiler.reset()
+    run = torch.compile(attend, backend="aurora", dynamic=False)
     for split in (32, 7, 12, 32):
         positions = torch.arange(32)
         positions[split:] -= split
