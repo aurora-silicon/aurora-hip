@@ -109,6 +109,31 @@ result. Compare `graph_input_copies`, `graph_input_copies_skipped` and
 These counters describe compiler-managed graphs. The manual training example
 below manages its own buffers.
 
+For full-sequence transformer training, the compiler recognizes the dense
+causal mask generated from sequential positions by Transformers 5.27.1,
+including a single sequence without a batch expansion.
+Eligible FP16 and BF16 attention uses the same fused causal operator as an
+explicit causal call. This can change floating-point rounding. The compiler
+checks how the mask was built without reading its values. Supplied positions,
+padding, sliding windows, changed masks and unfamiliar constructions keep
+their regular masked attention path.
+
+With the training package installed, ordinary compilation recognizes an
+unmodified range of sequential positions and returns the same unpacked
+result as the eager Transformers packing check. Transformers still decides
+whether windows, chunks and overlays need an explicit mask. Caller-provided
+positions and ranges with other consumers keep the runtime check when
+graph breaks are allowed. Fullgraph compilation preserves the traced mask
+and requires the independent causal check before fusion.
+
+The Aurora compiler also recognizes the BF16 RMSNorm expression used by
+Qwen3. For a static contiguous FP32 conversion followed by an unshared
+last-axis mean of squares, constant epsilon and reciprocal square root,
+it uses the native unweighted RMSNorm forward and backward. The reduction
+order can change. The result still rounds to BF16 before multiplication
+by the original weight, including when that weight is FP32. Other
+reduction axes and shared intermediate results keep the original operations.
+
 ### Key design properties
 
 - **Zero custom wrappers:** Models use plain `torch.nn.Module`, `nn.Linear`,

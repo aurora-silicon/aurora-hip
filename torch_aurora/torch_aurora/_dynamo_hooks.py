@@ -152,6 +152,7 @@ def install_aurora_hooks(
     backend_fn: Any,
     *,
     inline_lowerings: Iterable[tuple[Any, Callable[..., Any]]] = (),
+    mask_lowerings: dict[Callable, Callable] | None = None,
     op_redirects: Iterable[tuple[Any, Any]] = (),
     native_boundaries: Iterable[tuple[Any, str]] = (),
     handlers: dict[Any, Any] | None = None,
@@ -189,13 +190,19 @@ def install_aurora_hooks(
             )
         seen[key] = hook_key
 
-    def make_inline(fn: Callable[..., Any]):
+    def make_inline(fn: Callable[..., Any], specialize):
         def build(wrapped: Callable[..., Any] | None) -> Callable[..., Any]:
             def handler(self: Any, tx: Any, *args: Any, **kwargs: Any) -> Any:
                 if has_backend_device_arg(
                     backend_fn, tx, args, kwargs, device_type=device_type
                 ):
-                    return user_fn_var_cls(fn).call_function(tx, list(args), kwargs)
+                    selected = fn
+                    if specialize is not None:
+                        mask = args[3] if len(args) > 3 else kwargs.get("attn_mask")
+                        proxy = getattr(mask, "proxy", None)
+                        if isinstance(proxy, torch.fx.Proxy):
+                            selected = specialize(proxy.node)
+                    return user_fn_var_cls(selected).call_function(tx, list(args), kwargs)
                 if wrapped is not None:
                     return wrapped(self, tx, *args, **kwargs)
                 return None
@@ -238,8 +245,9 @@ def install_aurora_hooks(
 
     inline_targets: list[Any] = []
     for source_op, lowering_fn in inline_lowerings:
-        hook_key = ("inline", backend_fn, device_type, lowering_fn)
-        builder = make_inline(lowering_fn)
+        specialize = (mask_lowerings or {}).get(lowering_fn)
+        hook_key = ("inline", backend_fn, device_type, lowering_fn, specialize)
+        builder = make_inline(lowering_fn, specialize)
         for key in _expand_targets(source_op):
             record(key, hook_key)
             _install_handler(handlers, key, hook_key, builder)

@@ -76,6 +76,11 @@ def cross_entropy_loss(self, target, weight=None, reduction=1, ignore_index=-100
                             label_smoothing, torch.is_autocast_enabled("aurora"))[0]
 
 
+def _native_scale(scale):
+    # Zero after FP32 conversion means "use the default" to the kernel.
+    return scale is None or _compiler_ops._F32_MIN_POS <= scale <= _compiler_ops._F32_MAX
+
+
 def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                                  is_causal=False, *, scale=None, enable_gqa=False):
     q, k, v = query, key, value
@@ -92,7 +97,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
             attn_mask = attn_mask.to(dtype)
     if (_has_sdpa and attn_mask is None and q.dtype == k.dtype == v.dtype
             and q.dtype in (torch.float16, torch.bfloat16) and q.shape[-1] in (64, 128, 256)
-            and (scale is None or scale > 0)):
+            and _native_scale(scale)):
         return _ops._sdpa_forward(q.contiguous(), k.contiguous(), v.contiguous(),
                                   0.0 if scale is None else scale, is_causal)[0]
     # Mirror the math path in attention(), including zero gradients for
@@ -115,6 +120,35 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
     if attn_mask is not None:
         p = p.masked_fill(empty, 0)
     return p @ v
+
+
+def _causal_sdpa(query, key, value, attn_mask=None, dropout_p=0.0,
+                 is_causal=False, *, scale=None, enable_gqa=False):
+    # Match the input conversions in scaled_dot_product_attention before
+    # deciding whether the proven mask can use the native causal kernel.
+    if torch.is_autocast_enabled("aurora"):
+        supported = (torch.get_autocast_dtype("aurora") in (torch.bfloat16, torch.float16)
+                     and query.dtype in _floats and key.dtype in _floats and value.dtype in _floats)
+    else:
+        supported = query.dtype == key.dtype == value.dtype and query.dtype in (torch.bfloat16, torch.float16)
+    if (supported and not is_causal and not dropout_p and query.ndim == key.ndim == value.ndim == 4
+            and query.device.type == "aurora" and attn_mask.dtype == torch.bool
+            and query.device == key.device == value.device == attn_mask.device
+            and query.numel() and key.numel()
+            and (query.shape[1] == key.shape[1] or (enable_gqa and query.shape[1] % key.shape[1] == 0))
+            and query.shape[0] == key.shape[0] and key.shape == value.shape
+            and query.shape[-2:] == key.shape[-2:] and query.shape[-1] in (64, 128, 256)
+            and attn_mask.shape == (query.shape[0], 1, query.shape[2], query.shape[2])
+            and _native_scale(scale)):
+        attn_mask, is_causal = None, True
+    return scaled_dot_product_attention(query, key, value, attn_mask, dropout_p,
+                                        is_causal, scale=scale, enable_gqa=enable_gqa)
+
+
+def select_sdpa(mask):
+    from ._causal_mask import is_static_causal
+
+    return _causal_sdpa if _has_sdpa and is_static_causal(mask) else scaled_dot_product_attention
 
 
 TRAINING_LOWERINGS: tuple[tuple[Any, Callable[..., Any]], ...] = (

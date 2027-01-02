@@ -90,3 +90,66 @@ def test_rms_norm_noncontig_and_1d_input():
     _verify(model, (x, w), (x, w), dy, torch.bfloat16, has_dw=True)
     x1, w1, dy1 = _au(32, requires_grad=False), _au(32), _au(32, requires_grad=False)
     _verify(model, (x1, w1), (w1,), dy1, torch.float32, has_dw=True, has_dx=False)
+
+
+@pytest.fixture
+def rms_calls(monkeypatch):
+    """Observe the actual graph passed to AOT, including rejected expressions."""
+    import importlib
+    compiler = importlib.import_module("torch_aurora.compile")
+    rewrite = compiler._rewrite_rms_norm
+    calls = []
+
+    def observe(gm):
+        rewrite(gm)
+        gm.graph.lint()
+        calls.append(sum(n.target is torch.ops.aurora._rms_forward.default for n in gm.graph.nodes))
+
+    monkeypatch.setattr(compiler, "_rewrite_rms_norm", observe)
+    return calls
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_expanded_rms_norm_rounds_before_weight(dtype, rms_calls):
+    def model(a, w):
+        x = a.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        y = x * torch.rsqrt(variance + 1e-6)
+        return w * y.to(a.dtype)
+
+    def reference(a, w):
+        return w * F.rms_norm(a.float(), (64,), None, 1e-6).to(a.dtype)
+
+    torch.manual_seed(103)
+    compiled = torch.compile(model, backend="aurora", fullgraph=True, dynamic=False,
+                             options={"cudagraphs": True})
+    before = au.cpu_fallback_count()
+    for _ in range(4):
+        a = _au(2, 3, 4, 64, dtype=torch.bfloat16)
+        w = _au(64, dtype=dtype)
+        dy = _au(*a.shape, dtype=dtype, requires_grad=False)
+        expected = _run_grads(reference, (a, w), (a, w), dy)
+        actual = _run_grads(compiled, (a, w), (a, w), dy)
+        for result, ref in zip(actual, expected):
+            torch.testing.assert_close(result, ref, atol=0, rtol=0)
+    assert rms_calls == [1]
+    assert au.cpu_fallback_count() == before
+
+
+@pytest.mark.parametrize("case", ["axis", "power", "shared", "epsilon", "layout", "dtype"])
+def test_expanded_rms_norm_rejects_other_expressions(case, rms_calls):
+    def model(a):
+        x = a.to(torch.float32)
+        variance = x.pow(4 if case == "power" else 2).mean(
+            -2 if case == "axis" else -1, keepdim=True)
+        y = x * torch.rsqrt(variance + (0.0 if case == "epsilon" else 1e-6))
+        out = y.to(torch.bfloat16)
+        return (out, variance) if case == "shared" else out
+
+    torch.manual_seed(104)
+    a = _au(4, 32, dtype=torch.float32 if case == "dtype" else torch.bfloat16)
+    if case == "layout":
+        a = a.t()
+    compiled = torch.compile(model, backend="aurora", fullgraph=True, dynamic=False)
+    torch.testing.assert_close(compiled(a), model(a), rtol=0.01, atol=1e-5)
+    assert rms_calls == [0]

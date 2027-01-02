@@ -110,6 +110,7 @@ def _native_boundaries():
     _dynamo_hooks.install_aurora_hooks(
         aurora_backend,
         inline_lowerings=_compile_training.get_training_lowerings(),
+        mask_lowerings={_compile_training.scaled_dot_product_attention: _compile_training.select_sdpa},
         op_redirects=redirects,
         native_boundaries=boundaries,
     )
@@ -308,6 +309,65 @@ def _native_swiglu(gm):
     return True
 
 
+def _rewrite_rms_norm(gm):
+    """Fuse the unweighted FP32 core before AOT differentiates the reduction."""
+    if not _compiler_ops.has_compiler_op("rms"):
+        return
+    changed = False
+    for mul in list(gm.graph.nodes):
+        if mul.op != "call_function" or mul.target is not operator.mul or mul.kwargs:
+            continue
+        # Require the exact straight-line sequence. Never move a read across
+        # a mutation, drop another use of the variance, or fold the weight
+        # into the reduction before the model's BF16 rounding point.
+        inv = mul.prev
+        if inv.op != "call_function" or inv.target is not torch.rsqrt:
+            continue
+        add = inv.prev
+        mean = add.prev
+        square = mean.prev
+        x = square.prev
+        cast = mul.next
+        if not (
+            mul.args == (x, inv)
+            and inv.args == (add,) and not inv.kwargs
+            and add.op == "call_function" and add.target is operator.add
+            and len(add.args) == 2 and add.args[0] is mean and not add.kwargs
+            and mean.op == "call_method" and mean.target == "mean"
+            and mean.args == (square, -1) and mean.kwargs == {"keepdim": True}
+            and square.op == "call_method" and square.target == "pow"
+            and len(square.args) == 2 and type(square.args[1]) is int
+            and square.args == (x, 2) and not square.kwargs
+            and x.op == "call_method" and x.target == "to"
+            and len(x.args) == 2 and isinstance(x.args[0], fx.Node)
+            and x.args[1] is torch.float32 and not x.kwargs
+            and cast.op == "call_method" and cast.target == "to"
+            and cast.args == (mul, torch.bfloat16) and not cast.kwargs
+            and len(x.users) == 2
+            and all(len(n.users) == 1 for n in (square, mean, add, inv, mul))
+        ):
+            continue
+        eps = add.args[1]
+        value = x.meta.get("example_value")
+        source = x.args[0].meta.get("example_value")
+        if not (
+            type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1
+            and _capturable_tensor(value) and value.dtype == torch.float32
+            and value.ndim and value.numel() and value.is_contiguous()
+            and _capturable_tensor(source) and source.dtype == torch.bfloat16
+        ):
+            continue
+        with gm.graph.inserting_before(mul):
+            pair = gm.graph.call_function(torch.ops.aurora._rms_forward.default, (x, None, eps))
+        mul.target = operator.getitem
+        mul.args = (pair, 0)
+        for node in (inv, add, mean, square):
+            gm.graph.erase_node(node)
+        changed = True
+    if changed:
+        gm.recompile()
+
+
 def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
     from torch._dynamo.backends.common import aot_autograd
 
@@ -337,6 +397,7 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
             )
         ):
             return gm.forward
+    _rewrite_rms_norm(gm)
     lower = partial(_lower, capture=True) if capture else _lower
     return aot_autograd(fw_compiler=lower, bw_compiler=lower, inference_compiler=lower)(gm, example_inputs)
 
@@ -866,9 +927,41 @@ def _fusion(inputs, group, outputs):
     return fused
 
 
+def _restore_bool_writes(graph):
+    # Functionalization writes a modified expand back as base + (new - base).
+    # Boolean addition cannot clear bits. For a shape-preserving expand the
+    # new scatter already is the complete updated value.
+    aten = torch.ops.aten
+    changed = False
+    for add in list(graph.nodes):
+        if add.target != aten.add.Tensor or add.kwargs or len(add.args) != 2:
+            continue
+        base, sub = add.args
+        if (not isinstance(base, fx.Node) or not isinstance(sub, fx.Node)
+                or sub.target != aten.sub.Tensor or sub.kwargs or len(sub.users) != 1
+                or len(sub.args) != 2 or sub.args[1] is not base):
+            continue
+        new = sub.args[0]
+        if (not isinstance(new, fx.Node) or new.target != aten.select_scatter.default
+                or len(new.users) != 1):
+            continue
+        view = new.args[0]
+        if (view.target != aten.expand.default or view.args[0] is not base
+                or not all(_capturable_tensor(_val(n)) and _val(n).dtype == torch.bool
+                           for n in (base, new, add)) or _val(base).shape != _val(new).shape):
+            continue
+        add.replace_all_uses_with(new)
+        graph.erase_node(add)
+        graph.erase_node(sub)
+        changed = True
+    return changed
+
+
 def _lower(gm, example_inputs, capture=False):
     from torch._functorch.aot_autograd import make_boxed_func
 
+    if _restore_bool_writes(gm.graph):
+        gm.recompile()
     graph = fx.Graph()
     env = {}
     # AOT inserts detach views for saved tensors. Keep the view and its
