@@ -54,7 +54,7 @@ Keep the wheel packaging boundary and the host HIPRTC JIT dependency distinct:
 - **Host HIPRTC JIT tools (never bundled in wheels):**
   `torch.compile(backend="aurora")` pointwise fusion invokes `hiprtc-compile`
   together with its sibling Python helpers (`hipvk.py`, `hip_clang_spv.py`,
-  `hip_spv_wmma.py`, `hip_spv_recursion.py`) and a host C++/Clang compiler.
+  `hip_spv_ir.py`, `hip_spv_wmma.py`, `hip_spv_recursion.py`) and a host C++/Clang compiler.
   Even with `--bundle-libs` wheels, provide the matching SDK's `bin/`
   directory on `PATH`, pass `--sdk-prefix PATH` to `tools/compat_matrix.py`,
   or set `AURORA_HIP_PREFIX` / `AURORA_HIPRTC_COMPILER`.
@@ -113,7 +113,8 @@ default (`--modes backend-only paired`):
   - Autoloads via `torch.backends` without training hooks or eager
     `transformers` imports and runs strict-mode backward
     (`test_training_package.py -k standalone`).
-  - Runs the standalone compiler suite: `test_compiler_ops.py`,
+  - Runs the standalone compiler suite: `test_compiler_ops.py`, `test_operator_contract.py`,
+    `test_replay_ownership.py`, `test_jit_plan.py`,
     `test_compile_rms.py`, `test_compile_ce.py`, `test_compile_sdpa.py`,
     `test_compile_transformer.py`, and `test_wave3_compile.py` (FakeTensor
     and `opcheck`, RMSNorm, cross-entropy, Flash/math SDPA, full decoder

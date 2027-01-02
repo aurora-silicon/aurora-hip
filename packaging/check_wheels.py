@@ -21,6 +21,9 @@ REQUIRED_BACKEND_MODULES = {
     "torch_aurora/__init__.py",
     "torch_aurora/_compile_training.py",
     "torch_aurora/_compiler_ops.py",
+    "torch_aurora/_dynamo_hooks.py",
+    "torch_aurora/_extensions.py",
+    "torch_aurora/_replay.py",
     "torch_aurora/_training.py",
     "torch_aurora/ane.py",
     "torch_aurora/compile.py",
@@ -46,6 +49,7 @@ FORBIDDEN_JIT_TOOLS = {
     "hiprtc-compile",
     "hipvk.py",
     "hip_clang_spv.py",
+    "hip_spv_ir.py",
     "hip_spv_wmma.py",
     "hip_spv_recursion.py",
 }

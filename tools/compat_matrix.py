@@ -22,6 +22,9 @@ MODES = ("backend-only", "paired")
 
 COMPILER_TESTS = (
     TESTS / "test_compiler_ops.py",
+    TESTS / "test_operator_contract.py",
+    TESTS / "test_replay_ownership.py",
+    TESTS / "test_jit_plan.py",
     TESTS / "test_compile_rms.py",
     TESTS / "test_compile_ce.py",
     TESTS / "test_compile_sdpa.py",

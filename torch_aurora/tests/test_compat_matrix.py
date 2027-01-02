@@ -67,6 +67,9 @@ class CompatMatrixTests(unittest.TestCase):
             compiler_names,
             {
                 "test_compiler_ops.py",
+                "test_operator_contract.py",
+                "test_replay_ownership.py",
+                "test_jit_plan.py",
                 "test_compile_rms.py",
                 "test_compile_ce.py",
                 "test_compile_sdpa.py",
