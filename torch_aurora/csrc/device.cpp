@@ -6,10 +6,20 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
 namespace ta {
 using namespace c10;
 const Device dev(kPrivateUse1, 0);
 void check(hipError_t e) {
+    // This error is being raised to Python now. Leaving it pending would
+    // make the next successful launch fail its hipGetLastError() check.
+    if (e != hipSuccess && hipPeekAtLastError() == e)
+        hipGetLastError();
     TORCH_CHECK(e == hipSuccess, "Aurora HIP: ", hipGetErrorString(e), " (", int(e), ")");
 }
 void register_allocator();
@@ -27,11 +37,101 @@ static int count() {
     int n = 0;
     return hipGetDeviceCount(&n) == hipSuccess ? n : 0;
 }
-static hipStream_t create() {
-    hipStream_t s;
+// c10::Stream is a copyable value type with no destructor or destroyStream hook
+// in DeviceGuardImplInterface, and AuroraCachingAllocator / Graph retain raw
+// hipStream_t owners indefinitely. Bound HIP stream growth with a fixed-size
+// per-priority pool (matching PyTorch's 32-stream CUDA/HIP pools), creating
+// slots lazily on first use with a lock-free round-robin fast path.
+static constexpr size_t kStreamsPerPool = 32;
+static constexpr int kGreatestPriority = -1;
+static constexpr int kLeastPriority = 1;
+static constexpr size_t kPriorityPools =
+    static_cast<size_t>(kLeastPriority - kGreatestPriority + 1);
+static_assert(sizeof(StreamId) >= sizeof(hipStream_t));
+static_assert(std::atomic<hipStream_t>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+struct PriorityPool {
+    std::array<std::atomic<hipStream_t>, kStreamsPerPool> slots{};
+    std::atomic<uint64_t> next{0};
+    std::atomic<size_t> created{0};
+    std::mutex init_mutex;
+};
+
+struct StreamPools {
+    std::array<PriorityPool, kPriorityPools> by_priority{};
+    std::atomic<size_t> active_captures{0};
+};
+
+// Keep pool storage alive across teardown, matching AuroraCachingAllocator,
+// because storage and graph destructors can outlive Python module unload.
+static StreamPools &stream_pools() {
+    static auto *pools = new StreamPools;
+    return *pools;
+}
+
+static std::atomic<size_t> default_stream_created{0};
+
+static hipStream_t create_default() {
+    hipStream_t s = nullptr;
     check(hipStreamCreate(&s));
     return s;
 }
+
+static hipStream_t create_pooled(int priority) {
+    hipStream_t s = nullptr;
+    check(hipStreamCreateWithPriority(&s, hipStreamNonBlocking, priority));
+    return s;
+}
+
+static hipStream_t default_native_stream() {
+    static hipStream_t base = [] {
+        hipStream_t s = create_default();
+        default_stream_created.store(1, std::memory_order_release);
+        return s;
+    }();
+    return base;
+}
+
+static hipStream_t slot_stream(PriorityPool &pool, size_t idx, int priority) {
+    hipStream_t s = pool.slots[idx].load(std::memory_order_acquire);
+    if (s)
+        return s;
+    std::lock_guard lock(pool.init_mutex);
+    s = pool.slots[idx].load(std::memory_order_relaxed);
+    if (!s) {
+        s = create_pooled(priority);
+        pool.created.fetch_add(1, std::memory_order_release);
+        pool.slots[idx].store(s, std::memory_order_release);
+    }
+    return s;
+}
+
+static bool is_capturing(hipStream_t s) {
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    check(hipStreamIsCapturing(s, &status));
+    return status != hipStreamCaptureStatusNone;
+}
+
+static Stream pooled_stream(int priority) {
+    const int clamped = std::clamp(priority, kGreatestPriority, kLeastPriority);
+    auto &pools = stream_pools();
+    auto &pool = pools.by_priority[static_cast<size_t>(clamped - kGreatestPriority)];
+    const uint64_t start = pool.next.fetch_add(1, std::memory_order_relaxed);
+    if (pools.active_captures.load(std::memory_order_acquire) == 0) {
+        hipStream_t s = slot_stream(pool, static_cast<size_t>(start % kStreamsPerPool), clamped);
+        return Stream(Stream::UNSAFE, dev, reinterpret_cast<StreamId>(s));
+    }
+    for (size_t offset = 0; offset < kStreamsPerPool; ++offset) {
+        const size_t idx = static_cast<size_t>((start + offset) % kStreamsPerPool);
+        hipStream_t s = slot_stream(pool, idx, clamped);
+        if (!is_capturing(s))
+            return Stream(Stream::UNSAFE, dev, reinterpret_cast<StreamId>(s));
+    }
+    TORCH_CHECK(false, "Aurora HIP: all ", kStreamsPerPool, " pooled streams for priority ",
+                clamped, " are currently capturing");
+}
+
 // PyTorch 2.16 replaced the two event modes with combinable flags.
 template <typename Flag> static bool timing_enabled(Flag flags) {
     if constexpr (requires { Flag::TIMING; })
@@ -41,8 +141,7 @@ template <typename Flag> static bool timing_enabled(Flag flags) {
 }
 static thread_local StreamId current = 0;
 static hipStream_t native_stream(StreamId id) {
-    static hipStream_t base = create();
-    return id ? reinterpret_cast<hipStream_t>(id) : base;
+    return id ? reinterpret_cast<hipStream_t>(id) : default_native_stream();
 }
 hipStream_t stream() { return native_stream(current); }
 static hipStream_t native_stream(Stream s) { return native_stream(s.id()); }
@@ -65,24 +164,46 @@ struct AuroraGuardImpl final : impl::DeviceGuardImplInterface {
     void setDevice(Device d) const override { validate(d); }
     void uncheckedSetDevice(Device) const noexcept override {}
     DeviceIndex deviceCount() const noexcept override { return count(); }
-    Stream getStream(Device) const override { return Stream(Stream::UNSAFE, dev, current); }
-    Stream getDefaultStream(Device) const override { return Stream(Stream::DEFAULT, dev); }
-    Stream getNewStream(Device, int) const override {
-        return Stream(Stream::UNSAFE, dev, reinterpret_cast<StreamId>(create()));
+    Stream getStream(Device d) const override {
+        validate(d);
+        return Stream(Stream::UNSAFE, dev, current);
     }
-    Stream getStreamFromGlobalPool(Device d, bool) const override { return getNewStream(d, 0); }
+    Stream getDefaultStream(Device d) const override {
+        validate(d);
+        return Stream(Stream::DEFAULT, dev);
+    }
+    Stream getNewStream(Device d, int priority) const override {
+        validate(d);
+        return pooled_stream(priority);
+    }
+    Stream getStreamFromGlobalPool(Device d, bool isHighPriority) const override {
+        validate(d);
+        return pooled_stream(isHighPriority ? kGreatestPriority : 0);
+    }
     Stream exchangeStream(Stream s) const override {
+        validate(s.device());
         auto old = getStream(dev);
         current = s.id();
         return old;
     }
-    void *getStreamNativeHandle(Stream s) const override { return native_stream(s); }
-    bool queryStream(const Stream &s) const override { return ready(hipStreamQuery(native_stream(s))); }
+    void *getStreamNativeHandle(Stream s) const override {
+        validate(s.device());
+        return native_stream(s);
+    }
+    bool queryStream(const Stream &s) const override {
+        validate(s.device());
+        return ready(hipStreamQuery(native_stream(s)));
+    }
     void synchronizeStream(const Stream &s) const override {
+        validate(s.device());
         check(hipStreamSynchronize(native_stream(s)));
     }
-    void synchronizeDevice(DeviceIndex) const override { check(hipDeviceSynchronize()); }
+    void synchronizeDevice(DeviceIndex d) const override {
+        validate(Device(kPrivateUse1, d));
+        check(hipDeviceSynchronize());
+    }
     bool isStreamCapturing(const Stream &s) const override {
+        validate(s.device());
         hipStreamCaptureStatus status;
         check(hipStreamIsCapturing(native_stream(s), &status));
         return status == hipStreamCaptureStatusActive;
@@ -210,18 +331,41 @@ struct Graph {
     hipStream_t owner = nullptr;
     void *pins = nullptr;
     bool capturing = false;
+    Graph() = default;
+    Graph(const Graph &) = delete;
+    Graph &operator=(const Graph &) = delete;
     void begin() {
         TORCH_CHECK(!pins, "Graph already captured");
         owner = stream();
-        check(hipStreamBeginCapture(owner, hipStreamCaptureModeRelaxed));
+        auto &pools = stream_pools();
+        pools.active_captures.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            check(hipStreamBeginCapture(owner, hipStreamCaptureModeRelaxed));
+        } catch (...) {
+            pools.active_captures.fetch_sub(1, std::memory_order_acq_rel);
+            owner = nullptr;
+            throw;
+        }
+        try {
+            pins = begin_pool(owner);
+        } catch (...) {
+            hipGraph_t discarded = nullptr;
+            hipStreamEndCapture(owner, &discarded);
+            if (discarded)
+                hipGraphDestroy(discarded);
+            pools.active_captures.fetch_sub(1, std::memory_order_acq_rel);
+            owner = nullptr;
+            throw;
+        }
         capturing = true;
-        pins = begin_pool(owner);
     }
     void end() {
         TORCH_CHECK(capturing && owner == stream(), "End capture on the original stream");
         capturing = false;
         end_pool(owner);
-        check(hipStreamEndCapture(owner, &graph));
+        auto rc = hipStreamEndCapture(owner, &graph);
+        stream_pools().active_captures.fetch_sub(1, std::memory_order_acq_rel);
+        check(rc);
         check(hipGraphInstantiate(&exec, graph));
     }
     void replay() {
@@ -230,8 +374,10 @@ struct Graph {
     }
     ~Graph() {
         if (capturing) {
+            capturing = false;
             end_pool(owner);
             hipStreamEndCapture(owner, &graph);
+            stream_pools().active_captures.fetch_sub(1, std::memory_order_acq_rel);
         }
         if (exec)
             hipGraphExecDestroy(exec);
@@ -333,6 +479,23 @@ PYBIND11_MODULE(_C, m) {
     });
     m.def("is_bf16_supported", [] { return true; });
     m.def("memory_stats", &stats);
+    m.def("stream_pool_stats", [] {
+        const auto &pools = stream_pools();
+        const size_t high = pools.by_priority[0].created.load(std::memory_order_acquire);
+        const size_t normal = pools.by_priority[1].created.load(std::memory_order_acquire);
+        const size_t low = pools.by_priority[2].created.load(std::memory_order_acquire);
+        const size_t base = default_stream_created.load(std::memory_order_acquire);
+        py::dict out;
+        out["pool_size"] = kStreamsPerPool;
+        out["default_created"] = base;
+        out["high_priority_created"] = high;
+        out["normal_priority_created"] = normal;
+        out["low_priority_created"] = low;
+        out["pooled_created"] = high + normal + low;
+        out["total_created"] = base + high + normal + low;
+        out["active_captures"] = pools.active_captures.load(std::memory_order_acquire);
+        return out;
+    });
     m.def("empty_cache", &empty_cache);
     m.def("reset_peak", &reset_peak);
     m.def("strict_mode", &strict);
