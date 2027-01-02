@@ -15,7 +15,7 @@ from functools import partial
 import torch
 from torch import fx
 
-from . import _C, _compiler_ops, _compile_training
+from . import _C, _compiler_ops, _compile_training, _dynamo_hooks
 
 _stats = {
     "fused_graphs": 0,
@@ -84,27 +84,19 @@ def compile(model, **kwargs):
 
 
 def register_compile_backend():
-    from torch._dynamo.backends.registry import register_backend
-
     _compiler_ops.register_compiler_ops()
-    if not getattr(aurora_backend, "_registered", False):
-        aurora_backend._dynamo_backend_init = _native_boundaries
-        register_backend(compiler_fn=aurora_backend, name="aurora")
-        aurora_backend._registered = True
-
-
-def _aurora_trace(tx, x):
-    return (
-        getattr(tx.output.compiler_fn, "compiler_fn", None) is aurora_backend
-        and getattr(getattr(x, "device", None), "type", None) == "aurora"
+    _compile_training.refresh_availability()
+    _dynamo_hooks.register_backend_once(
+        "aurora", aurora_backend, init_fn=_native_boundaries
     )
 
 
+def _aurora_trace(tx, x):
+    return _dynamo_hooks.is_backend_device_trace(aurora_backend, tx, x)
+
+
 def _has_aurora_arg(tx, args, kwargs):
-    for v in (*args, *kwargs.values()):
-        if _aurora_trace(tx, v):
-            return True
-    return False
+    return _dynamo_hooks.has_backend_device_arg(aurora_backend, tx, args, kwargs)
 
 
 def _native_boundaries():
@@ -112,77 +104,15 @@ def _native_boundaries():
     # kernels dereference real device storage, so break *before* fake execution.
     # Compiler-native ops under torch.ops.aurora have Fake/Meta + AOTAutograd
     # registrations; redirect legacy torch_aurora::* calls to them when ready.
-    from torch._dynamo.variables.functions import UserFunctionVariable
-    from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
-
     _compiler_ops.register_compiler_ops()
-
-    def native(self, tx, *args, **kwargs):
-        if _has_aurora_arg(tx, args, kwargs):
-            raise torch._dynamo.exc.Unsupported("Native Aurora autograd kernel")
-
-    def make_redirect(op_name):
-        target = getattr(torch.ops.aurora, op_name)
-
-        def redirect(self, tx, *args, **kwargs):
-            if _has_aurora_arg(tx, args, kwargs):
-                return TorchInGraphFunctionVariable(target).call_function(
-                    tx, list(args), kwargs
-                )
-            return None
-
-        return redirect
-
-    def inline_aurora(fn):
-        # Dynamo's handler table is process-wide. Inline the lowering only
-        # for this backend and device. Other traces keep their usual rules.
-        def redirect(self, tx, *args, **kwargs):
-            if _has_aurora_arg(tx, args, kwargs):
-                return UserFunctionVariable(fn).call_function(tx, list(args), kwargs)
-            return None
-
-        return redirect
-
-    handlers = TorchInGraphFunctionVariable._get_handlers()
-    F = torch.nn.functional
-    for op, fn in (
-        (F.cross_entropy, _compile_training.cross_entropy),
-        (F.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
-        (F.rms_norm, _compile_training.rms_norm),
-        (torch.rms_norm, _compile_training.rms_norm),
-        (torch.ops.aten.rms_norm, _compile_training.rms_norm),
-        (torch.ops.aten.cross_entropy_loss, _compile_training.cross_entropy_loss),
-        (torch.ops.aten.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
-    ):
-        handler = inline_aurora(fn)
-        handlers.setdefault(op, handler)
-        if isinstance(op, torch._ops.OpOverloadPacket):
-            handlers.setdefault(op.default, handler)
-    for name in (
-        "fused_rope",
-        "fused_swiglu",
-        "chunked_cross_entropy",
-        "moe_swiglu",
-        "qlora_linear",
-        "flash_attn_varlen",
-        "flash_attn_window",
-    ):
-        op = getattr(_C, name, None)
-        if op is not None:
-            handler = (
-                make_redirect(name)
-                if name in _compiler_ops.COMPILER_OP_NAMES
-                and _compiler_ops.has_compiler_op(name)
-                else native
-            )
-            handlers.setdefault(op, handler)
-            handlers.setdefault(op.default, handler)
-
-    # LoRA is registered directly under aurora, without a pybind alias.
-    lora = getattr(torch.ops.aurora, "lora_linear", None)
-    if isinstance(lora, torch._ops.OpOverloadPacket):
-        handlers.setdefault(lora, native)
-        handlers.setdefault(lora.default, native)
+    _compile_training.refresh_availability()
+    redirects, boundaries = _compiler_ops.resolve_dynamo_op_routing()
+    _dynamo_hooks.install_aurora_hooks(
+        aurora_backend,
+        inline_lowerings=_compile_training.get_training_lowerings(),
+        op_redirects=redirects,
+        native_boundaries=boundaries,
+    )
 
     initialize = getattr(aurora_backend, "training_init", None)
     if initialize is not None:
