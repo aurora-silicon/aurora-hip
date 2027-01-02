@@ -826,9 +826,9 @@ accumulation order and needs no additional workspace. Set
 switch also disables the small-rank TN optimizations. For 70B QLoRA the
 wide workspace option below lets the full MLP weights reach this path.
 
-On the M5 Max (G17C), aligned BF16 projections below that 384 MiB
-threshold with both weight dimensions at least 8,192 and at least 4,096
-input rows group 32 token tiles per weight tile instead of eight.
+On Apple GPUs with 32–40 reported compute units, aligned BF16 projections
+below that 384 MiB threshold with all dimensions at least 8,192 group
+32 token tiles per weight tile instead of eight.
 This keeps register prefetch and the same FP32 accumulation order.
 Both paths require 32-lane CoopMat2, 64×64 output tiles and a reduction
 length divisible by 16. The same

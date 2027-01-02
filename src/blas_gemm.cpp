@@ -15,16 +15,23 @@
 namespace aurora {
 
 namespace {
-// The 32-tile traversal was measured on the single-die M5 Max. Keep the
-// original order on the dual-die Ultra and unknown GPUs. Aurora exposes
-// one device, named e.g. "Apple G17C (B1)" or "Apple M5 Max (G17C B1)".
+// Borealis reports activeComputeUnitCount through multiProcessorCount.
+// Tune near one active unit per tile of the 32-tile strip, up to the
+// largest tested winning width. Unknown and wider GPUs keep eight tiles.
+constexpr bool wideTnUnits(int units) {
+    constexpr int stripTiles = 32;
+    constexpr int maxTunedUnits = 40;
+    return units >= stripTiles && units <= maxTunedUnits;
+}
+static_assert(wideTnUnits(32) && wideTnUnits(40));
+static_assert(!wideTnUnits(0) && !wideTnUnits(1) && !wideTnUnits(80));
+
 bool preferWideTn() {
+    // Aurora exposes a single device. Query it only for eligible products.
     static const bool enabled = [] {
         hipDeviceProp_t props{};
         return hipGetDeviceProperties(&props, 0) == hipSuccess &&
-               std::strncmp(props.name, "Apple ", 6) == 0 &&
-               (std::strncmp(props.name + 6, "G17C ", 5) == 0 ||
-                std::strstr(props.name, "(G17C ") != nullptr);
+               std::strncmp(props.name, "Apple ", 6) == 0 && wideTnUnits(props.multiProcessorCount);
     }();
     return enabled;
 }
@@ -438,9 +445,9 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                             uint64_t(m) * k >= (192ull << 20))
                             return launchTile(bfb_coop_dir_4x2_2sg_linear_tn, 64, 64, dim3(64), 8192);
                         // For long K and wide weights, visit 32 token tiles per
-                        // weight tile instead of eight. Require two full strips
+                        // weight tile instead of eight. Require four full strips
                         // of tokens and keep the larger linear case above.
-                        if (tnOpt && bfb && n >= 4096 && std::min(m, k) >= 8192 && preferWideTn())
+                        if (tnOpt && bfb && std::min({m, n, k}) >= 8192 && preferWideTn())
                             return launchTile(bfb_coop_dir_4x2_2sg_wide_tn, 64, 64, dim3(64), 8192);
                         // Short projections spend a larger fraction of each tile
                         // staging FP32 results through shared memory. Keep the

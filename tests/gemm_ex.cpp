@@ -457,13 +457,14 @@ int main() {
             HIPBLAS_OP_T, HIPBLAS_OP_N, 2570, 130, 512, 1, 1.0f, 0.5f, 0.15);
         checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
                                           HIPBLAS_OP_T, HIPBLAS_OP_N, 130, 70, 128, 4, 0.5f, -0.25f, 0.05);
-        // Opt in on large devices to avoid a half-trillion operations on
-        // software backends. Tile 65 exercises a one-tile final strip.
+        // Opt in on large devices to avoid a trillion operations on
+        // software backends. Tile 129 exercises a one-tile final strip.
         if (std::getenv("AURORA_HIP_TEST_LARGE_GEMM")) {
-            std::printf("Large BF16 projection on %s\n", props.name);
+            std::printf("Large BF16 projection on %s (%d compute units)\n", props.name,
+                        props.multiProcessorCount);
             checkTransformerShape<hipblasBfloat16, hipblasBfloat16>(
                 handle, HIP_R_16BF, HIP_R_16BF, HIPBLAS_COMPUTE_32F,
-                HIPBLAS_OP_T, HIPBLAS_OP_N, 8192, 4160, 8192, 1, 0.5f, 1.0f, 0.0);
+                HIPBLAS_OP_T, HIPBLAS_OP_N, 8192, 8256, 8192, 1, 0.5f, 1.0f, 0.0);
         }
         // Vocab-scale GEMV (m > 65535) exercises grid-strided SKINNY reduction.
         checkTransformerShape<half, half>(handle, HIP_R_16F, HIP_R_16F, HIPBLAS_COMPUTE_16F,
