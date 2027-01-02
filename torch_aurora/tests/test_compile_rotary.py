@@ -104,3 +104,27 @@ def test_split_rotary_wide_indices(monkeypatch, calls):
     f = torch.compile(_rotate, backend="aurora", dynamic=False, fullgraph=True)
     _check(f, _rotate, *_inputs(3, 7))
     assert calls == [False, True]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_split_rotary_replay(calls, reuse):
+    """Replay both directions with fresh inputs and changing table values."""
+    torch.manual_seed(259)
+    f = torch.compile(_rotate, backend="aurora", dynamic=False, fullgraph=True,
+                      options={"cudagraphs": True})
+    before = au.cpu_fallback_count()
+    for i in range(7):
+        x, c, s, dy = _inputs(2, 17)
+        if reuse and i:
+            saved_c.copy_(c)
+            saved_s.copy_(s)
+        else:
+            saved_c, saved_s = c.contiguous(), s
+        _check(f, _rotate, x, saved_c, saved_s, dy.contiguous())
+        if i == 2:
+            warmed = au.compile_stats()
+            assert set(calls) == {False, True}
+            calls.clear()
+    assert not calls
+    assert au.compile_stats()["graph_replays"] - warmed["graph_replays"] == 8
+    assert au.cpu_fallback_count() == before

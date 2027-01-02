@@ -9,6 +9,7 @@ This module is the single source of truth for:
 
    - ``aurora::fused_swiglu`` / ``aurora::_fused_swiglu_backward``
    - ``aurora::fused_rope`` / ``aurora::_fused_rope_backward``
+   - ``aurora::_split_rotary`` / ``aurora::_split_rotary_grad``
    - ``aurora::flash_attn_window`` -> ``aurora::_flash_attn_window_forward`` /
      ``aurora::_flash_attn_window_backward``
    - ``aurora::_rms_forward`` or ``aurora::_rms_forward_cpu_eps`` / ``aurora::_rms_backward``
@@ -36,6 +37,7 @@ from typing import Any, Callable, Mapping
 
 import torch
 
+from . import _rotary
 from ._dynamo_hooks import NATIVE_BOUNDARY_REASON
 
 FP_DTYPES: tuple[torch.dtype, ...] = (torch.float32, torch.float16, torch.bfloat16)
@@ -820,6 +822,16 @@ COMPILER_OP_SPECS: tuple[CompilerOpSpec, ...] = (
         capturable=True,
     ),
     CompilerOpSpec(
+        name="split_rotary",
+        forward_op="_split_rotary",
+        backward_op="_split_rotary_grad",
+        fake_forward=_rotary._fake,
+        fake_backward=_rotary._fake,
+        setup_context=_rotary._save,
+        backward=_rotary._backward,
+        capturable=True,
+    ),
+    CompilerOpSpec(
         name="flash_attn_window",
         forward_op="_flash_attn_window_forward",
         backward_op="_flash_attn_window_backward",
@@ -911,6 +923,14 @@ NATIVE_BOUNDARY_OPS: tuple[NativeBoundaryOpSpec, ...] = (
 def _register_spec(spec: CompilerOpSpec) -> None:
     if spec.name in _REGISTERED_OPS:
         return
+    if spec.name == "split_rotary":
+        # The JIT kernels have no C++ schema. Both are stateless device
+        # operations and compile during replay's two uncaptured warmups.
+        lib = torch.library.Library("aurora", "FRAGMENT")
+        for name, impl in ((spec.forward_op, _rotary._rot), (spec.backward_op, _rotary._grad)):
+            lib.define(f"{name}(Tensor x, Tensor c, Tensor s) -> Tensor")
+            lib.impl(name, impl, "PrivateUse1")
+        _KEEP_ALIVE_LIBS.append(lib)
     if not all(_has_aurora_schema(schema) for schema in spec.required_schemas):
         return
     torch.library.register_fake(spec.forward_schema, spec.fake_forward)

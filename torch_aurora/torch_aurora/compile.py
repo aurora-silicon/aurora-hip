@@ -15,7 +15,7 @@ from functools import partial
 import torch
 from torch import fx
 
-from . import _C, _compiler_ops, _compile_training, _dynamo_hooks
+from . import _C, _compiler_ops, _compile_training, _dynamo_hooks, _rotary
 
 _stats = {
     "fused_graphs": 0,
@@ -439,10 +439,7 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
         ):
             return gm.forward
     _rewrite_rms_norm(gm)
-    if not capture:
-        from . import _rotary
-
-        _rotary.rewrite(gm)
+    _rotary.rewrite(gm)
     lower = partial(_lower, capture=True) if capture else _lower
     return aot_autograd(fw_compiler=lower, bw_compiler=lower, inference_compiler=lower)(gm, example_inputs)
 

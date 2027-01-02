@@ -70,18 +70,14 @@ def _run(x, c, s, backward):
     return y
 
 
-@torch.library.custom_op("aurora::_split_rotary", mutates_args=())
 def _rot(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return _run(x, c, s, False)
 
 
-@torch.library.custom_op("aurora::_split_rotary_grad", mutates_args=())
 def _grad(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return _run(x, c, s, True)
 
 
-@_rot.register_fake
-@_grad.register_fake
 def _fake(x, c, s):
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
@@ -91,10 +87,7 @@ def _save(ctx, inputs, output):
 
 
 def _backward(ctx, grad):
-    return _grad(grad, *ctx.saved_tensors), None, None
-
-
-_rot.register_autograd(_backward, setup_context=_save)
+    return torch.ops.aurora._split_rotary_grad.default(grad, *ctx.saved_tensors), None, None
 
 
 def _eligible(x, c, s):

@@ -59,6 +59,7 @@ def test_operator_catalog_consolidated_on_aurora_namespace():
     assert set(names) == {
         "fused_swiglu",
         "fused_rope",
+        "split_rotary",
         "flash_attn_window",
         "rms",
         "ce",
