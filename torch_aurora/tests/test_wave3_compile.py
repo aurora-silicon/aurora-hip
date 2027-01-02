@@ -275,3 +275,53 @@ def test_half_subnormal_rounding_between_fused_ops():
 
     compiled = torch.compile(model, backend="aurora", fullgraph=True)
     torch.testing.assert_close(compiled(x).cpu(), model(x).cpu(), rtol=0, atol=0)
+
+
+def test_fused_index_width():
+    """A small logical grid can still address offsets that need 64 bits."""
+    from torch_aurora.compile import _index
+
+    row = torch.empty(768, device="meta")
+    assert "unsigned(i)" in _index(row, (1024, 768), [], True)
+    assert "unsigned(i)" not in _index(row, (2**23, 768), [], True)
+    assert "unsigned(W)" in _index(row, (1024, 768), [], False)
+    edge = torch.empty(65536, device="meta")
+    assert "unsigned" not in _index(edge, (65536, 65536), [], False)
+    # No physical allocation is needed to test the large stride case.
+    view = torch.empty_strided((6, 768), (2**30, 1), device="meta")
+    offset = _index(view, (6, 768), [], True)
+    assert "I((unsigned(i)/768))*1073741824" in offset
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fused_index_coordinates(monkeypatch, dynamic):
+    """Exercise non-power-of-two broadcasts and transposes in a real launch."""
+    from importlib import import_module
+
+    compiler = import_module("torch_aurora.compile")
+    source = compiler._source
+    kernels = []
+
+    def record(*args, **kwargs):
+        code = source(*args, **kwargs)
+        kernels.append(code)
+        return code
+
+    monkeypatch.setattr(compiler, "_source", record)
+
+    def mix(x, y, row):
+        return (x + y) * row
+
+    compiled = torch.compile(mix, backend="aurora", fullgraph=True, dynamic=dynamic)
+    before = au.cpu_fallback_count()
+    shapes = [(2, 64), (3, 96), (2, 64)] if dynamic else [(2, 64)] * 2
+    for batch, width in shapes:
+        x = _input(batch, 13, 21, width).transpose(1, 2)
+        y = _input(batch, 21, 13, width)
+        row = _input(width)
+        actual = compiled(x, y, row)
+        torch.testing.assert_close(actual.cpu(), mix(x, y, row).cpu(), atol=0, rtol=0)
+    assert any("unsigned(i)" in code for code in kernels)
+    if dynamic:
+        assert any("unsigned(W)" in code and "unsigned(s" in code for code in kernels)
+    assert au.cpu_fallback_count() == before

@@ -455,3 +455,42 @@ def test_extension_has_no_libtorch_python_dependency():
     needed = [line for line in out.splitlines() if "(NEEDED)" in line]
     assert needed, "expected ELF NEEDED entries on _C extension"
     assert not any("libtorch_python" in line for line in needed), needed
+
+
+def test_jit_plan_rotating_shapes(monkeypatch):
+    """Warm layouts must reuse native plans with fresh input storage and bounded eviction."""
+    torch.manual_seed(1763)
+    launch = au._C.jit_launch
+    misses = 0
+
+    def count_launch(*args):
+        nonlocal misses
+        misses += 1
+        return launch(*args)
+
+    monkeypatch.setattr(au._C, "jit_launch", count_launch)
+
+    def mix(x, y, row):
+        return (x + y) * row
+
+    f = torch.compile(mix, backend="aurora", fullgraph=True, dynamic=True)
+    before = au.cpu_fallback_count()
+
+    def run(b, length):
+        x = torch.randn(b, 5, length, 64).to("aurora").transpose(1, 2)
+        y = torch.randn(b, length, 5, 64).to("aurora")
+        row = torch.randn(64).to("aurora")
+        torch.testing.assert_close(f(x, y, row), mix(x, y, row), rtol=0, atol=0)
+
+    shapes = [(2, 128), (4, 64), (8, 32), (3, 76)]
+    for shape in shapes:
+        run(*shape)
+    assert misses == 4
+    for shape in shapes:
+        run(*shape)
+    assert misses == 4
+    run(6, 38)
+    assert misses == 5
+    run(*shapes[0])
+    assert misses == 6
+    assert au.cpu_fallback_count() == before

@@ -9,9 +9,10 @@ This module is the single source of truth for:
 
    - ``aurora::fused_swiglu`` / ``aurora::_fused_swiglu_backward``
    - ``aurora::fused_rope`` / ``aurora::_fused_rope_backward``
+   - ``aurora::_split_rotary`` / ``aurora::_split_rotary_grad``
    - ``aurora::flash_attn_window`` -> ``aurora::_flash_attn_window_forward`` /
      ``aurora::_flash_attn_window_backward``
-   - ``aurora::_rms_forward`` / ``aurora::_rms_backward``
+   - ``aurora::_rms_forward`` or ``aurora::_rms_forward_cpu_eps`` / ``aurora::_rms_backward``
    - ``aurora::_ce_forward`` / ``aurora::_ce_backward``
    - ``aurora::_sdpa_forward`` / ``aurora::_sdpa_backward``
 
@@ -36,6 +37,7 @@ from typing import Any, Callable, Mapping
 
 import torch
 
+from . import _rotary
 from ._dynamo_hooks import NATIVE_BOUNDARY_REASON
 
 FP_DTYPES: tuple[torch.dtype, ...] = (torch.float32, torch.float16, torch.bfloat16)
@@ -515,6 +517,22 @@ def _fake_rms_forward(
     )
 
 
+def _check_rms_epsilon(eps: torch.Tensor) -> None:
+    if eps.device.type != "cpu" or eps.ndim or eps.dtype != torch.float64 or eps.requires_grad:
+        raise ValueError("Expected a scalar CPU float64 RMS epsilon without gradients")
+
+
+def _fake_rms_cpu_eps(x: torch.Tensor, w: torch.Tensor | None, eps: torch.Tensor):
+    _check_rms_epsilon(eps)
+    return _fake_rms_forward(x, w, 0.0)
+
+
+def _rms_forward_cpu_eps(x: torch.Tensor, w: torch.Tensor | None, eps: torch.Tensor):
+    # Reject device scalars before item() so the adapter cannot introduce a GPU sync.
+    _check_rms_epsilon(eps)
+    return torch.ops.aurora._rms_forward.default(x, w, eps.item())
+
+
 def _fake_rms_backward(
     dy: torch.Tensor,
     x: torch.Tensor,
@@ -804,6 +822,16 @@ COMPILER_OP_SPECS: tuple[CompilerOpSpec, ...] = (
         capturable=True,
     ),
     CompilerOpSpec(
+        name="split_rotary",
+        forward_op="_split_rotary",
+        backward_op="_split_rotary_grad",
+        fake_forward=_rotary._fake,
+        fake_backward=_rotary._fake,
+        setup_context=_rotary._save,
+        backward=_rotary._backward,
+        capturable=True,
+    ),
+    CompilerOpSpec(
         name="flash_attn_window",
         forward_op="_flash_attn_window_forward",
         backward_op="_flash_attn_window_backward",
@@ -895,6 +923,14 @@ NATIVE_BOUNDARY_OPS: tuple[NativeBoundaryOpSpec, ...] = (
 def _register_spec(spec: CompilerOpSpec) -> None:
     if spec.name in _REGISTERED_OPS:
         return
+    if spec.name == "split_rotary":
+        # The JIT kernels have no C++ schema. Both are stateless device
+        # operations and compile during replay's two uncaptured warmups.
+        lib = torch.library.Library("aurora", "FRAGMENT")
+        for name, impl in ((spec.forward_op, _rotary._rot), (spec.backward_op, _rotary._grad)):
+            lib.define(f"{name}(Tensor x, Tensor c, Tensor s) -> Tensor")
+            lib.impl(name, impl, "PrivateUse1")
+        _KEEP_ALIVE_LIBS.append(lib)
     if not all(_has_aurora_schema(schema) for schema in spec.required_schemas):
         return
     torch.library.register_fake(spec.forward_schema, spec.fake_forward)
@@ -904,6 +940,16 @@ def _register_spec(spec: CompilerOpSpec) -> None:
         spec.backward,
         setup_context=spec.setup_context,
     )
+    if spec.name == "rms":
+        # This adapter shares RMS backward but reads a fresh CPU scalar on
+        # each call, so it must stay outside the graph capture allowlist.
+        lib = torch.library.Library("aurora", "FRAGMENT")
+        lib.define("_rms_forward_cpu_eps(Tensor x, Tensor? w, Tensor eps) -> (Tensor, Tensor)")
+        lib.impl("_rms_forward_cpu_eps", _rms_forward_cpu_eps, "PrivateUse1")
+        name = "aurora::_rms_forward_cpu_eps"
+        torch.library.register_fake(name, _fake_rms_cpu_eps)
+        torch.library.register_autograd(name, _rms_backward, setup_context=_rms_setup_context)
+        _KEEP_ALIVE_LIBS.append(lib)
     if spec.public_op is not None and spec.composite_impl is not None:
         cia_lib = torch.library.Library("aurora", "IMPL", "CompositeImplicitAutograd")
         cia_lib.impl(spec.public_op, spec.composite_impl)

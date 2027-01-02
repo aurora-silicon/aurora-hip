@@ -92,6 +92,16 @@ The native fused AdamW implementation updates PyTorch version counters so
 backward detects an optimizer step that changed a saved tensor. This also
 covers explicit `fused=True` with the backend installed alone.
 
+The Aurora compiler recognizes the split-half rotary
+expression used by Llama and Qwen3 for 64-wide BF16 heads with shared, non-trainable
+sine and cosine tables of shape `[1, 1, sequence, 64]` after broadcasting
+axes are inserted. It rounds both products before adding them and supports
+first-order gradients for the input. Dynamic compilation supports changing
+batch and sequence lengths. HIP graph replay can reuse both directions
+for matching layouts while reading the current table values. Trainable
+tables, other head widths and graphs that reuse
+intermediate products keep their original operations.
+
 Aurora streams share a bounded pool of 32 HIP streams per priority,
 created on demand. Priority is a hint on the single Vulkan queue.
 The default stream has a separate identity. Two logical streams can share a

@@ -15,7 +15,7 @@ from functools import partial
 import torch
 from torch import fx
 
-from . import _C, _compiler_ops, _compile_training, _dynamo_hooks
+from . import _C, _compiler_ops, _compile_training, _dynamo_hooks, _rotary
 
 _stats = {
     "fused_graphs": 0,
@@ -309,8 +309,32 @@ def _native_swiglu(gm):
     return True
 
 
+def _lifted_rms_epsilon(item):
+    """Only accept Dynamo's boxed Python float, never a device scalar or a user tensor."""
+    if item.op != "call_method" or item.target != "item" or len(item.args) != 1 or item.kwargs:
+        return False
+    arg = item.args[0]
+    if not isinstance(arg, fx.Node) or arg.op != "placeholder":
+        return False
+    grapharg = arg.meta.get("grapharg")
+    t = arg.meta.get("example_value")
+    eps = item.meta.get("example_value")
+    return (
+        getattr(grapharg, "pass_arg_as_tensor", False)
+        and getattr(grapharg, "is_tensor", True) is False
+        and isinstance(t, torch.Tensor) and t.device.type == "cpu"
+        and t.dtype == torch.float64 and t.ndim == 0 and not t.requires_grad
+        and isinstance(eps, torch.SymFloat) and eps.node.has_hint()
+        # Guard the supported interval. Other values must
+        # take the original expression even after a successful first call.
+        and torch.finfo(torch.float32).tiny <= eps <= 1
+    )
+
+
 def _rewrite_rms_norm(gm):
     """Fuse the unweighted FP32 core before AOT differentiates the reduction."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     if not _compiler_ops.has_compiler_op("rms"):
         return
     changed = False
@@ -324,15 +348,18 @@ def _rewrite_rms_norm(gm):
         if inv.op != "call_function" or inv.target is not torch.rsqrt:
             continue
         add = inv.prev
-        mean = add.prev
+        if add.op != "call_function" or add.target is not operator.add or len(add.args) != 2 or add.kwargs:
+            continue
+        eps = add.args[1]
+        lifted = isinstance(eps, fx.Node) and eps is add.prev
+        mean = eps.prev if lifted else add.prev
         square = mean.prev
         x = square.prev
         cast = mul.next
         if not (
             mul.args == (x, inv)
             and inv.args == (add,) and not inv.kwargs
-            and add.op == "call_function" and add.target is operator.add
-            and len(add.args) == 2 and add.args[0] is mean and not add.kwargs
+            and add.args[0] is mean
             and mean.op == "call_method" and mean.target == "mean"
             and mean.args == (square, -1) and mean.kwargs == {"keepdim": True}
             and square.op == "call_method" and square.target == "pow"
@@ -347,18 +374,32 @@ def _rewrite_rms_norm(gm):
             and all(len(n.users) == 1 for n in (square, mean, add, inv, mul))
         ):
             continue
-        eps = add.args[1]
         value = x.meta.get("example_value")
         source = x.args[0].meta.get("example_value")
         if not (
-            type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1
-            and _capturable_tensor(value) and value.dtype == torch.float32
-            and value.ndim and value.numel() and value.is_contiguous()
-            and _capturable_tensor(source) and source.dtype == torch.bfloat16
+            isinstance(value, torch.Tensor) and value.device.type == "aurora"
+            and value.dtype == torch.float32 and value.ndim
+            # The native op accepts varying dimensions but rejects empty rows.
+            # Require a proof from existing shape constraints, not a new guard.
+            and all(statically_known_true(d > 0) for d in value.shape)
+            and value.is_contiguous()
+            and isinstance(source, torch.Tensor) and source.device == value.device
+            and source.dtype == torch.bfloat16
         ):
             continue
+        op = torch.ops.aurora._rms_forward.default
         with gm.graph.inserting_before(mul):
-            pair = gm.graph.call_function(torch.ops.aurora._rms_forward.default, (x, None, eps))
+            if lifted:
+                if not _lifted_rms_epsilon(eps):
+                    continue
+                # AOT tensorifies scalar arithmetic. Passing the SymFloat
+                # directly to a float schema instead specializes every value.
+                zero = gm.graph.call_function(torch.zeros, ((),), {"device": "cpu", "dtype": torch.float64})
+                eps = gm.graph.call_function(torch.add, (zero, eps))
+                op = torch.ops.aurora._rms_forward_cpu_eps.default
+            elif not (type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1):
+                continue
+            pair = gm.graph.call_function(op, (x, None, eps))
         mul.target = operator.getitem
         mul.args = (pair, 0)
         for node in (inv, add, mean, square):
@@ -398,6 +439,7 @@ def aurora_backend(gm, example_inputs, options=None, mode=None, **kwargs):
         ):
             return gm.forward
     _rewrite_rms_norm(gm)
+    _rotary.rewrite(gm)
     lower = partial(_lower, capture=True) if capture else _lower
     return aot_autograd(fw_compiler=lower, bw_compiler=lower, inference_compiler=lower)(gm, example_inputs)
 
@@ -674,11 +716,15 @@ def _index(t, shape, scalars, fixed):
     if t.numel() == 1:
         return "0"
     strides = [0] * (len(shape) - t.ndim) + [s if d != 1 else 0 for d, s in zip(t.shape, t.stride())]
-    # Static inner sizes let the translator turn expensive 64-bit division
-    # and remainder into shifts/masks. The outer batch never enters the key.
-    width = shape[-1] if fixed else "W"
+    # At launch all extents are concrete. For a nonempty grid every
+    # coordinate divisor (one extent or a suffix product) is at most the
+    # element count. Strides need not be, so widen before multiplying.
+    # The emitted expression keys the variant if a batch crosses 2**32.
+    narrow = math.prod(shape) < 2**32
+    index = "unsigned(i)" if narrow else "i"
+    width = shape[-1] if fixed else ("unsigned(W)" if narrow else "W")
     if strides[-1] == 1 and not any(strides[:-1]):
-        return f"(i%{width})"
+        return f"({index}%{width})"
     if not strides[-1] and tuple(t.shape[:-1]) == shape[:-1]:
         step = 1
         for size, stride in zip(reversed(shape[:-1]), reversed(strides[:-1])):
@@ -686,7 +732,7 @@ def _index(t, shape, scalars, fixed):
                 break
             step *= size
         else:
-            return f"(i/{width})"
+            return f"({index}/{width})"
     terms = []
 
     def parameter(value):
@@ -695,12 +741,18 @@ def _index(t, shape, scalars, fixed):
         scalars.append(value)
         return f"s{len(scalars)}"
 
+    def divisor(value):
+        arg = parameter(value)
+        return f"unsigned({arg})" if narrow and not fixed else arg
+
     step = 1
     for axis in reversed(range(len(shape))):
         if strides[axis]:
-            coord = "i" if axis == len(shape) - 1 else f"(i/{parameter(step)})"
+            coord = index if axis == len(shape) - 1 else f"({index}/{divisor(step)})"
             if axis:
-                coord = f"({coord}%{parameter(shape[axis])})"
+                coord = f"({coord}%{divisor(shape[axis])})"
+            if narrow:
+                coord = f"I({coord})"
             terms.append(f"{coord}*{parameter(strides[axis])}")
         step *= shape[axis]
     return "+".join(terms) or "0"
@@ -857,11 +909,14 @@ def _fusion(inputs, group, outputs):
     vector = not reductions and len(dtypes) == 1 and torch.bool not in dtypes
     fixed = all(d.isdecimal() for d in full[1:])
     variants = {}
-    plan = None
+    # A rotating set of batch or sequence lengths would miss a single
+    # last-plan cache on every step. Each native plan owns metadata only
+    # and validates the incoming layout and alignment before launching.
+    plans = ()
 
     def fused(*args):
-        nonlocal plan
-        if plan is not None:
+        nonlocal plans
+        for plan in plans:
             values = plan(args)
             if values is not None:
                 _stats["cache_hits"] += 1
@@ -922,6 +977,7 @@ def _fusion(inputs, group, outputs):
         params = [count, width, *scalars, *powers.values()]
         _C.jit_launch(handle, (blocks, 1, 1), (256, 1, 1), 0, [*args, *results, *params])
         plan = _C.jit_plan(handle, blocks, args, results, params, lanes > 1)
+        plans = (plan, *plans[:3])
         return tuple(results)
 
     return fused
