@@ -15,6 +15,27 @@
 namespace aurora {
 
 namespace {
+// Borealis reports activeComputeUnitCount through multiProcessorCount.
+// Tune near one active unit per tile of the 32-tile strip, up to the
+// largest tested winning width. Unknown and wider GPUs keep eight tiles.
+constexpr bool wideTnUnits(int units) {
+    constexpr int stripTiles = 32;
+    constexpr int maxTunedUnits = 40;
+    return units >= stripTiles && units <= maxTunedUnits;
+}
+static_assert(wideTnUnits(32) && wideTnUnits(40));
+static_assert(!wideTnUnits(0) && !wideTnUnits(1) && !wideTnUnits(80));
+
+bool preferWideTn() {
+    // Aurora exposes a single device. Query it only for eligible products.
+    static const bool enabled = [] {
+        hipDeviceProp_t props{};
+        return hipGetDeviceProperties(&props, 0) == hipSuccess &&
+               std::strncmp(props.name, "Apple ", 6) == 0 && wideTnUnits(props.multiProcessorCount);
+    }();
+    return enabled;
+}
+
 // Compute an exact sub-slab byte span for a column-major (possibly strided-batched)
 // matrix starting at base + off * elemSize. Falls back conservatively to {base, 0}
 // (remainder of underlying allocation) on zero dimensions or any arithmetic overflow,
@@ -423,6 +444,11 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                         if (tnOpt && bfb && n >= 1024 && std::min(m, k) >= 8192 &&
                             uint64_t(m) * k >= (192ull << 20))
                             return launchTile(bfb_coop_dir_4x2_2sg_linear_tn, 64, 64, dim3(64), 8192);
+                        // For long K and wide weights, visit 32 token tiles per
+                        // weight tile instead of eight. Require four full strips
+                        // of tokens and keep the larger linear case above.
+                        if (tnOpt && bfb && std::min({m, n, k}) >= 8192 && preferWideTn())
+                            return launchTile(bfb_coop_dir_4x2_2sg_wide_tn, 64, 64, dim3(64), 8192);
                         // Short projections spend a larger fraction of each tile
                         // staging FP32 results through shared memory. Keep the
                         // original epilogue for scaled or accumulating products.

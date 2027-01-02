@@ -826,6 +826,20 @@ accumulation order and needs no additional workspace. Set
 switch also disables the small-rank TN optimizations. For 70B QLoRA the
 wide workspace option below lets the full MLP weights reach this path.
 
+On Apple GPUs with 32–40 reported compute units, aligned BF16 projections
+below that 384 MiB threshold with all dimensions at least 8,192 group
+32 token tiles per weight tile instead of eight.
+This keeps register prefetch and the same FP32 accumulation order.
+Both paths require 32-lane CoopMat2, 64×64 output tiles and a reduction
+length divisible by 16. The same
+`AURORA_HIP_GEMM_TN_OPT=0` switch restores the eight-tile traversal.
+
+Run `python tools/bench_bf16.py 4096 8192` with torch_aurora installed
+to time synchronized square BF16 `X @ W.T` products with output allocation.
+It checks sampled results against FP64 and rejects CPU fallback. For an
+exact full-output check with a partial final strip on a large GPU, run
+`AURORA_HIP_TEST_LARGE_GEMM=1 ./build/test_gemm_ex`.
+
 The library leaves these options off by default. The automatic Qwen3
 pretraining example can set the two saved-logits options for its run.
 Compare using the same inputs and check memory and training parity.
