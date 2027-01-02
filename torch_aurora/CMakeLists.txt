@@ -50,10 +50,11 @@ if(AURORA_BUILD_TRAINING_PACKAGE)
     message(FATAL_ERROR "Cannot stage aurora_training over an existing path: ${training_link}")
   endif()
   file(CREATE_LINK "${training_source}" "${training_link}" SYMBOLIC)
+  file(REMOVE_RECURSE "${training_metadata}")
   file(WRITE "${training_metadata}/METADATA" "Metadata-Version: 2.1\nName: aurora-training-dev\nVersion: 0\n")
   file(WRITE "${training_metadata}/entry_points.txt" "[torch_aurora.extensions.v1]\ntraining = aurora_training\n")
 else()
-  file(REMOVE "${training_metadata}/entry_points.txt" "${training_metadata}/METADATA")
+  file(REMOVE_RECURSE "${training_metadata}")
 endif()
 
 # Enable fused training kernels and FlashAttention-2 Fwd+Bwd by default when

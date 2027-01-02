@@ -13,6 +13,19 @@
 #                       hook without registering a PyTorch backend entry point)
 #
 # Pass --backend-only to build only the standalone native torch-aurora wheel.
+#
+# Packaging vs. runtime JIT dependencies:
+#   - Wheel build: cmake, C++20 compiler, installed Aurora HIP SDK (--prefix),
+#     and in --python: torch>=2.5, setuptools>=70.1 (or setuptools>=68 + wheel),
+#     plus one wheel frontend (python-build, pip, or uv).
+#   - Runtime shared libs: --bundle-libs copies libaurora_*.so* (and optional
+#     liblily_ane.so*) into torch-aurora so eager ops run without external
+#     LD_LIBRARY_PATH entries.
+#   - Runtime HIPRTC JIT: torch.compile(backend="aurora") pointwise fusion
+#     invokes host hiprtc-compile alongside its Python helpers (hipvk.py,
+#     hip_clang_spv.py, ...) and a C++/Clang compiler. These host compiler tools
+#     are never bundled in Python wheels; keep <prefix>/bin on PATH or set
+#     AURORA_HIP_PREFIX / AURORA_HIPRTC_COMPILER at runtime.
 
 set -euo pipefail
 
@@ -20,6 +33,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TORCH_AURORA_SRC="${REPO_ROOT}/torch_aurora"
 AURORA_TRAINING_SRC="${REPO_ROOT}/training"
+SETUP_HELPER="${SCRIPT_DIR}/torch_aurora_setup.py"
+WHEEL_CHECKER="${SCRIPT_DIR}/check_wheels.py"
 
 AURORA_HIP_PREFIX="${AURORA_HIP_PREFIX:-/usr}"
 PYTHON_BIN="${PYTHON:-python3}"
@@ -42,10 +57,20 @@ Options:
   --out-dir PATH      Directory to write wheels (default: <repo>/dist)
   --build-dir PATH    Persistent CMake build directory (default: temporary dir, auto-cleaned)
   --jobs N            Parallel build jobs (default: nproc)
-  --bundle-libs       Copy libaurora_*.so into the torch_aurora wheel alongside _C*.so (uses \$ORIGIN RPATH)
+  --bundle-libs       Copy runtime libaurora_*.so* (and optional liblily_ane.so*) into
+                      torch-aurora alongside _C*.so (uses \$ORIGIN RPATH; does not bundle
+                      host hiprtc-compile / HIPRTC JIT tools)
   --backend-only      Build, stage, and validate only the native torch-aurora wheel
                       (configures CMake with -DAURORA_BUILD_TRAINING_PACKAGE=OFF)
   -h, --help          Show this help message
+
+Dependencies:
+  Build-time: cmake, C++20 compiler, Aurora HIP SDK (--prefix), and in --python:
+              torch>=2.5, setuptools>=70.1 (or setuptools>=68 + wheel), and one of
+              python-build, pip, or uv.
+  JIT runtime: torch.compile(backend="aurora") pointwise fusion requires host
+               hiprtc-compile and its sibling Python helpers (on PATH, under
+               AURORA_HIP_PREFIX/bin, or via AURORA_HIPRTC_COMPILER).
 EOF
 }
 
@@ -117,6 +142,11 @@ if [[ "${BACKEND_ONLY}" -eq 0 ]]; then
   fi
 fi
 
+if [[ ! -f "${SETUP_HELPER}" || ! -f "${WHEEL_CHECKER}" ]]; then
+  echo "error: packaging helpers not found under ${SCRIPT_DIR}" >&2
+  exit 1
+fi
+
 if [[ ! -f "${AURORA_HIP_PREFIX}/lib/cmake/AuroraHIP/AuroraHIPConfig.cmake" ]]; then
   echo "error: AuroraHIP CMake package not found at ${AURORA_HIP_PREFIX}/lib/cmake/AuroraHIP/AuroraHIPConfig.cmake" >&2
   echo "       Install aurora-hip first or pass --prefix PATH." >&2
@@ -125,6 +155,30 @@ fi
 
 if [[ ! -x "${AURORA_HIP_PREFIX}/bin/hipcc" ]]; then
   echo "error: hipcc not found at ${AURORA_HIP_PREFIX}/bin/hipcc" >&2
+  exit 1
+fi
+
+if [[ ! -x "${AURORA_HIP_PREFIX}/bin/hiprtc-compile" || ! -f "${AURORA_HIP_PREFIX}/bin/hipvk.py" ]]; then
+  echo "warning: HIPRTC JIT tools (hiprtc-compile + hipvk.py) not found under ${AURORA_HIP_PREFIX}/bin." >&2
+  echo "         Eager PyTorch ops will still build, but torch.compile(backend=\"aurora\") pointwise" >&2
+  echo "         fusion requires hiprtc-compile and its helpers at runtime." >&2
+fi
+
+if ! "${PYTHON_BIN}" -I -c '
+import setuptools
+try:
+    import setuptools.command.bdist_wheel
+except ImportError:
+    import wheel.bdist_wheel
+' >/dev/null 2>&1; then
+  echo "error: ${PYTHON_BIN} needs setuptools>=70.1 (or setuptools>=68 with wheel) to build wheels" >&2
+  exit 1
+fi
+
+if ! "${PYTHON_BIN}" -I -c 'import build.__main__' >/dev/null 2>&1 \
+   && ! "${PYTHON_BIN}" -I -m pip --version >/dev/null 2>&1 \
+   && ! command -v uv >/dev/null 2>&1; then
+  echo "error: need python-build, pip, or uv (plus setuptools) to assemble wheels" >&2
   exit 1
 fi
 
@@ -239,37 +293,10 @@ if [[ "${BUNDLE_LIBS}" -eq 1 ]]; then
   fi
 fi
 
-# Emit a staging-only setup.py so setuptools produces a platform/ABI-tagged
+# Reuse the tracked staging setup shim so setuptools produces a platform/ABI-tagged
 # binary wheel (Root-Is-Purelib: false) while keeping pyproject.toml metadata
 # and [project.entry-points."torch.backends"] untouched.
-cat > "${STAGE_DIR}/setup.py" <<'PYEOF'
-import sysconfig
-from setuptools import Distribution, setup
-from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
-
-
-class BinaryDistribution(Distribution):
-    def has_ext_modules(self):
-        return True
-
-
-class PlatformWheel(_bdist_wheel):
-    def finalize_options(self):
-        super().finalize_options()
-        self.root_is_pure = False
-
-    def get_tag(self):
-        python, abi, plat = super().get_tag()
-        if python.startswith("py"):
-            ver = sysconfig.get_config_var("py_version_nodot") or ""
-            if ver:
-                python = f"cp{ver}"
-                abi = f"cp{ver}"
-        return python, abi, plat
-
-
-setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": PlatformWheel})
-PYEOF
+cp "${SETUP_HELPER}" "${STAGE_DIR}/setup.py"
 
 
 # Build both artifacts in isolation before copying anything to the output.
@@ -283,14 +310,22 @@ if [[ "${BACKEND_ONLY}" -eq 0 ]]; then
   build_wheel_from_stage "${training_stage}" "${wheels}"
 fi
 
+BUNDLED_POLICY="forbid"
+if [[ "${BUNDLE_LIBS}" -eq 1 ]]; then
+  BUNDLED_POLICY="require"
+fi
+
 echo "==> Verifying wheel boundaries, metadata, and entry points"
-"${PYTHON_BIN}" -I "${SCRIPT_DIR}/check_wheels.py" "${wheels}" "${BACKEND_ONLY}"
+"${PYTHON_BIN}" -I "${WHEEL_CHECKER}" "${wheels}" "${BACKEND_ONLY}" --bundled-libs "${BUNDLED_POLICY}"
 
 cp "${wheels}/"*.whl "${OUT_DIR}/"
 echo "==> Wrote wheels to ${OUT_DIR}:"
 for whl in "${wheels}/"*.whl; do
   echo "    ${OUT_DIR}/$(basename "${whl}")"
 done
+if [[ "${BUNDLE_LIBS}" -eq 1 ]]; then
+  echo "==> Note: --bundle-libs packages runtime shared libraries only; keep ${AURORA_HIP_PREFIX}/bin on PATH (or set AURORA_HIP_PREFIX / AURORA_HIPRTC_COMPILER) for torch.compile HIPRTC JIT."
+fi
 if command -v readelf >/dev/null 2>&1; then
   echo "==> ELF RUNPATH on built _C extension:"
   readelf -d "${EXT_SOS[0]}" | grep -E 'RPATH|RUNPATH|NEEDED' || true
