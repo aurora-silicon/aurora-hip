@@ -311,6 +311,8 @@ def _native_swiglu(gm):
 
 def _rewrite_rms_norm(gm):
     """Fuse the unweighted FP32 core before AOT differentiates the reduction."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     if not _compiler_ops.has_compiler_op("rms"):
         return
     changed = False
@@ -352,9 +354,14 @@ def _rewrite_rms_norm(gm):
         source = x.args[0].meta.get("example_value")
         if not (
             type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1
-            and _capturable_tensor(value) and value.dtype == torch.float32
-            and value.ndim and value.numel() and value.is_contiguous()
-            and _capturable_tensor(source) and source.dtype == torch.bfloat16
+            and isinstance(value, torch.Tensor) and value.device.type == "aurora"
+            and value.dtype == torch.float32 and value.ndim
+            # The native op accepts varying dimensions but rejects empty rows.
+            # Require a proof from existing shape constraints, not a new guard.
+            and all(statically_known_true(d > 0) for d in value.shape)
+            and value.is_contiguous()
+            and isinstance(source, torch.Tensor) and source.device == value.device
+            and source.dtype == torch.bfloat16
         ):
             continue
         with gm.graph.inserting_before(mul):

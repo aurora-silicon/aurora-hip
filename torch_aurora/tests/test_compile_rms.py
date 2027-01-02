@@ -153,3 +153,44 @@ def test_expanded_rms_norm_rejects_other_expressions(case, rms_calls):
     compiled = torch.compile(model, backend="aurora", fullgraph=True, dynamic=False)
     torch.testing.assert_close(compiled(a), model(a), rtol=0.01, atol=1e-5)
     assert rms_calls == [0]
+
+
+def test_expanded_rms_norm_dynamic_rows(rms_calls):
+    """Reuse the native core across sequence lengths without enabling dynamic replay."""
+    def model(a):
+        x = a.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        return (x * torch.rsqrt(variance + 1e-6)).to(a.dtype)
+
+    def reference(a):
+        return F.rms_norm(a.float(), (a.size(-1),), None, 1e-6).to(a.dtype)
+
+    torch.manual_seed(105)
+    compiled = torch.compile(model, backend="aurora", fullgraph=True, dynamic=True)
+    before = au.cpu_fallback_count()
+    for batch, length, width in [(2, 13, 96), (3, 17, 128), (2, 13, 96)]:
+        a = _au(batch, length, width, dtype=torch.bfloat16)
+        dy = _au(*a.shape, dtype=a.dtype, requires_grad=False)
+        expected = _run_grads(reference, (a,), (a,), dy)
+        actual = _run_grads(compiled, (a,), (a,), dy)
+        for result, ref in zip(actual, expected):
+            torch.testing.assert_close(result, ref, atol=0, rtol=0)
+    assert rms_calls == [1]
+    empty = _au(2, 0, 96, dtype=torch.bfloat16)
+    assert compiled(empty).shape == empty.shape
+    assert rms_calls == [1, 0]
+    assert au.cpu_fallback_count() == before
+
+
+def test_expanded_rms_norm_keeps_runtime_epsilon(rms_calls):
+    def model(a, eps):
+        x = a.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        return (x * torch.rsqrt(variance + eps)).to(a.dtype)
+
+    compiled = torch.compile(model, backend="aurora", fullgraph=True, dynamic=True)
+    a = _au(3, 17, 96, dtype=torch.bfloat16)
+    for epsilon in (1e-6, 0.5):
+        eps = torch.tensor(epsilon, device="aurora")
+        torch.testing.assert_close(compiled(a, eps), model(a, eps), rtol=0.01, atol=1e-5)
+    assert rms_calls == [0]
