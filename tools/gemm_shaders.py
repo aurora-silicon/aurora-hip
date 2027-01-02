@@ -302,12 +302,15 @@ void main() {
     uint wgx = gl_WorkGroupID.x;
     uint wgy = gl_WorkGroupID.y;
 #if !LINEAR_GRID
+#ifndef STRIP_N
+#define STRIP_N 8u
+#endif
     uint lin = wgy * tilesM + wgx;
-    uint strip_tiles = tilesM * 8u;
+    uint strip_tiles = tilesM * STRIP_N;
     uint strip = lin / strip_tiles;
     uint rem = lin - strip * strip_tiles;
-    uint first_n = strip * 8u;
-    uint width_n = min(8u, tilesN - first_n);
+    uint first_n = strip * STRIP_N;
+    uint width_n = min(STRIP_N, tilesN - first_n);
     wgy = first_n + (rem % width_n);
     wgx = rem / width_n;
 #endif
@@ -2891,6 +2894,11 @@ def main() -> None:
     # - 2x2_4sg_k4 (64x64, 4 subgroups) accelerates tiny-K LoRA up-projections (k <= 64);
     #   large-K 64x64 TN stays on 4x2_2sg to preserve full register occupancy.
     # - Skinny 2-subgroup tiles (16x64, 32x64, 64x16, 64x32) accelerate LoRA down/dA TN GEMMs.
+    # Reuse each weight tile across more token tiles on long, wide projections.
+    specs.append(("bfb_coop_dir_4x2_2sg_wide_tn", H_COOP_DIR, 'vulkan1.2',
+                  dict(BF=1, C_F32=0, C_BF16=1, SG_M=1, SG_N=2, RM=4, RN=2,
+                       TA=1, TB=0, PREFETCH=1, STRIP_N="32u")))
+
     # Large BF16 projections walk output features first without lookahead loads.
     specs.append(("bfb_coop_dir_4x2_2sg_linear_tn", H_COOP_DIR, 'vulkan1.2',
                   dict(BF=1, C_F32=0, C_BF16=1, SG_M=1, SG_N=2, RM=4, RN=2,

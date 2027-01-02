@@ -423,6 +423,11 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                         if (tnOpt && bfb && n >= 1024 && std::min(m, k) >= 8192 &&
                             uint64_t(m) * k >= (192ull << 20))
                             return launchTile(bfb_coop_dir_4x2_2sg_linear_tn, 64, 64, dim3(64), 8192);
+                        // For long K and wide weights, visit 32 token tiles per
+                        // weight tile instead of eight. Require two full strips
+                        // of tokens and keep the larger linear case above.
+                        if (tnOpt && bfb && n >= 4096 && std::min(m, k) >= 8192)
+                            return launchTile(bfb_coop_dir_4x2_2sg_wide_tn, 64, 64, dim3(64), 8192);
                         // Short projections spend a larger fraction of each tile
                         // staging FP32 results through shared memory. Keep the
                         // original epilogue for scaled or accumulating products.
