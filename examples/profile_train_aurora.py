@@ -5,7 +5,7 @@ Demonstrates ``torch_aurora.profiler`` (Vulkan hardware GPU timestamps with zero
 mid-step synchronization):
 
 1. Builds an unmodified HuggingFace ``Qwen3ForCausalLM`` wrapped in ``peft``
-   LoRA and accelerated with ``torch_aurora.patch_hf(model)``.
+   LoRA and accelerated with ``aurora_training.patch_hf(model)``.
 2. Runs warmup steps, then profiles a full ``forward`` + ``backward`` +
    ``optimizer`` step using ``torch_aurora.profiler.profile`` and
    ``torch_aurora.profiler.record_function``.
@@ -160,7 +160,9 @@ def build_qwen3_lora(
 
     patch_summary: dict[str, Any] = {}
     if use_patch_hf:
-        patch_summary = torch_aurora.patch_hf(model)
+        import aurora_training
+
+        patch_summary = aurora_training.patch_hf(model)
 
     model = model.to("aurora")
     model.train()

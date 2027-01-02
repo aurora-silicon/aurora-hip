@@ -4,6 +4,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import os
+import pickle
 import subprocess
 import sys
 from unittest.mock import patch
@@ -37,9 +38,12 @@ def _check_imports(first, standalone, enabled):
     assert getattr(adam.adam, "_aurora_training", False) == active
 
     if standalone:
-        assert not hasattr(backend, "patch_hf")
+        with pytest.raises(AttributeError, match="install|Install"):
+            backend.patch_hf
         return
 
+    # Checking before the explicit import catches lost plugin discovery.
+    assert "aurora_training" in sys.modules
     import aurora_training as training
 
     for name in ("patch_hf", "unpatch_hf", "modernbert_attention", "QloraLinear", "AdamW8bit"):
@@ -48,6 +52,20 @@ def _check_imports(first, standalone, enabled):
         assert importlib.import_module(f"torch_aurora.{name}") is importlib.import_module(
             f"aurora_training.{name}"
         )
+
+    for name in ("ane", "fp8"):
+        native = importlib.import_module(f"torch_aurora.{name}")
+        policy = importlib.import_module(f"aurora_training.{name}")
+        assert native is not policy
+        for attr in policy.__all__:
+            assert attr in native.__all__
+            assert getattr(native, attr) is getattr(policy, attr)
+
+    # Protocol 0 GLOBAL references produced by the combined package.
+    for module, name in (("hf_patch", "patch_hf"), ("optim", "AdamW8bit"),
+                         ("qlora", "QloraLinear"), ("modernbert", "modernbert_attention")):
+        legacy = f"ctorch_aurora.{module}\n{name}\n.".encode()
+        assert pickle.loads(legacy) is getattr(training, name)
 
     # Calling the entry point again must not add wrappers or import hooks.
     before = torch.nn.Module.to, torch.nn.Module.aurora, adam.adam, list(sys.meta_path)

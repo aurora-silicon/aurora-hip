@@ -7,17 +7,40 @@ integration, QLoRA and 8-bit AdamW. It ships as the pure Python distribution
 ## Install
 
 Follow the [build instructions](../docs/training-stack.md#build--install) to
-build both wheels. With PyTorch and the model's dependencies already installed,
-run this from the repository root in a fresh Python environment.
+build both wheels. With PyTorch (and any model dependencies) already installed,
+run this from the repository root so `pip` enforces the `torch>=2.5` and
+`torch-aurora` / `aurora-training` pairing while preserving the installed
+`torch` wheel (avoid `--no-deps` and `--force-reinstall`):
 
 ```sh
-python -m pip install --no-deps dist/torch_aurora-*.whl dist/aurora_training-*.whl
+python -m pip install --no-index --find-links dist \
+  dist/torch_aurora-*.whl dist/aurora_training-*.whl
 ```
 
-For a backend-only installation, install just the native wheel. Adding the
-training wheel later enables automatic selection on the next Python startup.
-The first split release pairs `aurora-training` 0.1.0 with `torch-aurora` 0.2.x.
-Upgrade both wheels together from the combined backend version 0.1.0. Restart running interpreters after installing or removing either wheel.
+To replace locally rebuilt wheels with the same version, run
+`python -m pip uninstall -y torch-aurora aurora-training` before the command
+above. `aurora-training[hf]` owns the optional Hugging Face dependencies
+(`transformers`, `peft`, `safetensors`), and `torch-aurora[hf]` depends on
+compatible `aurora-training[hf]`. Existing `torch-aurora[hf]` users upgrading
+from the combined `0.1.0` wheel can run:
+
+```sh
+python -m pip install --no-index --find-links dist --upgrade "torch-aurora[hf]"
+```
+
+Drop `--no-index` and pass `--upgrade-strategy only-if-needed` if `pip` should
+also install missing Hugging Face extras from a package index while leaving an
+already-installed compatible `torch` wheel untouched.
+
+For a backend-only installation without `aurora-training` or Hugging Face
+dependencies, install just the native wheel with
+`python -m pip install --no-index dist/torch_aurora-*.whl`. Adding the training
+wheel later (`python -m pip install --no-index --find-links dist dist/aurora_training-*.whl`)
+verifies compatibility with the installed backend and enables automatic
+selection on the next Python startup. The first split release pairs
+`aurora-training` 0.1.0 with `torch-aurora` 0.2.x. Upgrade both wheels together
+from the combined backend version 0.1.0, and restart running interpreters after
+installing or removing either wheel.
 
 ## Use
 

@@ -32,6 +32,7 @@ module method, modeling-module function, and merged QLoRA or FP8 linear layer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib
 import inspect
 import math
 import sys
@@ -1018,18 +1019,20 @@ def patch_hf(
         raise ValueError("ane cannot be combined with qlora or fp8")
     if fp8:
         try:
-            from torch_aurora.fp8 import FP8Linear, convert_model_fp8
+            from torch_aurora.fp8 import FP8Linear
         except ImportError as exc:
             raise ImportError("patch_hf(fp8=True) requires torch_aurora.fp8") from exc
+        from .fp8 import convert_model_fp8
     if ane:
         if ane_mode not in ("inference", "lora"):
             raise ValueError(
                 f"Unsupported ane_mode {ane_mode!r}; expected 'inference' or 'lora'"
             )
         try:
-            from torch_aurora.ane import patch_model_ane
+            importlib.import_module("torch_aurora.ane")
         except ImportError as exc:
             raise ImportError("patch_hf(ane=True) requires torch_aurora.ane") from exc
+        from .ane import patch_model_ane
     if ce_chunk_size <= 0:
         raise ValueError(f"ce_chunk_size must be positive, got {ce_chunk_size}")
 
@@ -1311,7 +1314,7 @@ def unpatch_hf(model: nn.Module) -> dict[str, Any]:
 
     ane_restored = 0
     if record.ane_restores:
-        from torch_aurora.ane import unpatch_model_ane
+        from .ane import unpatch_model_ane
 
         ane_restored = unpatch_model_ane(record.ane_restores)
     if record.ane_grad_flags:

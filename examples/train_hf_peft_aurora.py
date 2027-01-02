@@ -989,7 +989,8 @@ def _can_auto_train(args, model, meta, runtime) -> bool:
             or args.mode != "pretrain" or args.dtype != "bf16" or args.grad_accum != 1
             or args.grad_checkpoint or args.warmup < 2 or args.steps + args.warmup > 2**24
             or args.master_adamw or args.dense_causal or args.graph
-            or not _dense_qwen3(model, args)):
+            or not _dense_qwen3(model, args)
+            or not hasattr(runtime.ta_mod, "patch_hf")):
         return False
     from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 

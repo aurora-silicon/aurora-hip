@@ -3,8 +3,8 @@
 
 Demonstrates drop-in FP8 training and fine-tuning of unmodified HuggingFace
 ``transformers`` causal language models (``Qwen3ForCausalLM`` /
-``LlamaForCausalLM``) backed by :mod:`torch_aurora.fp8` (``FP8Linear`` +
-``convert_model_fp8``), ``torch_aurora.patch_hf`` (fused RMSNorm, RoPE, SwiGLU,
+``LlamaForCausalLM``) backed by ``torch_aurora.fp8.FP8Linear``,
+``aurora_training.convert_model_fp8``, ``aurora_training.patch_hf`` (fused RMSNorm, RoPE, SwiGLU,
 and chunked cross-entropy), and ``AdamW`` / ``AdamW8bit`` on
 ``device="aurora"`` with **zero CPU fallbacks** and **zero steady-state
 ``hipMalloc``s**.
@@ -571,7 +571,7 @@ def build_fp8_model(
     args: argparse.Namespace,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Construct a HuggingFace CausalLM on ``meta`` and stream-convert to :class:`FP8Linear`."""
-    from torch_aurora.fp8 import (  # type: ignore[import-not-found]
+    from aurora_training.fp8 import (  # type: ignore[import-not-found]
         DEFAULT_FP8_TARGET_MODULES,
         convert_model_fp8,
     )
@@ -607,9 +607,9 @@ def build_fp8_model(
 
     patch_summary: dict[str, Any] | None = None
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        patch_summary = torch_aurora.patch_hf(
+        patch_summary = aurora_training.patch_hf(
             model,
             ce_chunk_size=args.ce_chunk_size,
             qlora=False,
@@ -640,7 +640,7 @@ def build_dense_bf16_model(
     args: argparse.Namespace,
 ) -> tuple[nn.Module, int]:
     """Construct a matching dense BF16/FP16 HuggingFace model (pretrain or dense LoRA)."""
-    from torch_aurora.fp8 import DEFAULT_FP8_TARGET_MODULES  # type: ignore[import-not-found]
+    from aurora_training.fp8 import DEFAULT_FP8_TARGET_MODULES  # type: ignore[import-not-found]
 
     seq_len = args.seq_len or preset.seq_len
     cfg, model_cls, _ = _build_hf_config(preset, arch, seq_len, args.attn_impl)
@@ -678,9 +678,9 @@ def build_dense_bf16_model(
         _enable_grad_checkpointing(model)
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.patch_hf(
+        aurora_training.patch_hf(
             model,
             ce_chunk_size=args.ce_chunk_size,
             qlora=False,
@@ -778,7 +778,7 @@ def make_optimizer(
     device_name: str,
 ) -> torch.optim.Optimizer:
     if optimizer_name == "adamw8bit":
-        from torch_aurora.optim import AdamW8bit  # type: ignore[import-not-found]
+        from aurora_training import AdamW8bit  # type: ignore[import-not-found]
 
         return AdamW8bit(
             params,
@@ -885,11 +885,11 @@ def run_parity_check(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     """Compare FP8 training loss, gradients, updated params, and ``to_linear()`` vs BF16 ref."""
-    from torch_aurora.fp8 import (  # type: ignore[import-not-found]
+    from aurora_training.fp8 import (  # type: ignore[import-not-found]
         DEFAULT_FP8_TARGET_MODULES,
-        FP8Linear,
         convert_model_fp8,
     )
+    from torch_aurora.fp8 import FP8Linear
 
     seq_len = args.seq_len or preset.seq_len
     batch_size = args.batch_size or preset.default_batch_size
@@ -949,9 +949,9 @@ def run_parity_check(
         _enable_grad_checkpointing(ref_model)
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.patch_hf(
+        aurora_training.patch_hf(
             fp8_model,
             ce_chunk_size=args.ce_chunk_size,
             qlora=False,
@@ -1166,9 +1166,9 @@ def run_parity_check(
             print(f"  ERROR: {msg}", file=sys.stderr)
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.unpatch_hf(fp8_model)
+        aurora_training.unpatch_hf(fp8_model)
     del fp8_model, ref_model, ref_opt, tgt_opt
     runtime.empty_cache()
 
@@ -1248,9 +1248,9 @@ def run_compare_bf16(
     bf16_peak_vram = runtime.max_memory_allocated()
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.unpatch_hf(bf16_model)
+        aurora_training.unpatch_hf(bf16_model)
     del bf16_model, bf16_opt, bf16_trainable
     runtime.empty_cache()
 
@@ -1325,9 +1325,9 @@ def run_compare_bf16(
         hip_mallocs_after = runtime.hip_malloc_count()
 
         if args.patch_hf and runtime.device_name == "aurora":
-            import torch_aurora  # type: ignore[import-not-found]
+            import aurora_training  # type: ignore[import-not-found]
 
-            torch_aurora.unpatch_hf(bf16_model)
+            aurora_training.unpatch_hf(bf16_model)
         del bf16_model, bf16_opt, bf16_trainable
     else:
         # Large model fallback: sequential measured loops to avoid 2x VRAM OOM.
@@ -1351,9 +1351,9 @@ def run_compare_bf16(
         hip_mallocs_after = runtime.hip_malloc_count()
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.unpatch_hf(fp8_model)
+        aurora_training.unpatch_hf(fp8_model)
     del fp8_model, fp8_opt, fp8_trainable
     runtime.empty_cache()
 
@@ -1585,9 +1585,9 @@ def run_benchmark(
             )
 
     if args.patch_hf and runtime.device_name == "aurora":
-        import torch_aurora  # type: ignore[import-not-found]
+        import aurora_training  # type: ignore[import-not-found]
 
-        torch_aurora.unpatch_hf(model)
+        aurora_training.unpatch_hf(model)
     del model, optimizer, trainable
     runtime.empty_cache()
 
@@ -1697,13 +1697,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="patch_hf",
         action="store_true",
         default=True,
-        help="Apply torch_aurora.patch_hf fused kernels (default: on for aurora).",
+        help="Apply aurora_training.patch_hf fused kernels (default: on for aurora).",
     )
     patch_group.add_argument(
         "--no-patch-hf",
         dest="patch_hf",
         action="store_false",
-        help="Disable torch_aurora.patch_hf fused kernels.",
+        help="Disable aurora_training.patch_hf fused kernels.",
     )
     parser.add_argument(
         "--ce-chunk-size",

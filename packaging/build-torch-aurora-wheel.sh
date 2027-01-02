@@ -8,8 +8,9 @@
 #                       and clean ELF RUNPATH entries so `import torch` resolves
 #                       libaurora_*.so without LD_LIBRARY_PATH)
 #   2. aurora-training (pure-Python wheel depending on compatible torch-aurora,
-#                       providing the `hf` extra and public training APIs,
-#                       without registering a PyTorch backend entry point)
+#                       providing the `hf` extra, public training APIs, and the
+#                       [project.entry-points."torch_aurora.extensions.v1"]
+#                       hook without registering a PyTorch backend entry point)
 #
 # Pass --backend-only to build only the standalone native torch-aurora wheel.
 
@@ -282,38 +283,14 @@ if [[ "${BACKEND_ONLY}" -eq 0 ]]; then
   build_wheel_from_stage "${training_stage}" "${wheels}"
 fi
 
-echo "==> Verifying package boundaries and PyTorch autoload"
-"${PYTHON_BIN}" -I - "${wheels}" "${BACKEND_ONLY}" <<'PYEOF'
-import sys
-import zipfile
-from pathlib import Path
-
-root = Path(sys.argv[1])
-backend, = root.glob("torch_aurora-*.whl")
-with zipfile.ZipFile(backend) as zf:
-    files = zf.namelist()
-    if not any(n.startswith("torch_aurora/_C") and n.endswith(".so") for n in files):
-        raise SystemExit("Missing torch_aurora native extension")
-    if "torch_aurora/__init__.py" not in files or any(n.startswith("aurora_training/") for n in files):
-        raise SystemExit("Expected only the torch_aurora package in the backend wheel")
-    entry, = (n for n in files if n.endswith(".dist-info/entry_points.txt"))
-    ep = zf.read(entry).decode()
-    if "[torch.backends]" not in ep or "torch_aurora:_autoload" not in ep:
-        raise SystemExit("Missing PyTorch backend registration")
-
-if sys.argv[2] == "0":
-    training, = root.glob("aurora_training-*-py3-none-any.whl")
-    with zipfile.ZipFile(training) as zf:
-        names = zf.namelist()
-        for module in ("__init__", "_training", "hf_patch", "modernbert", "optim", "qlora"):
-            if f"aurora_training/{module}.py" not in names:
-                raise SystemExit(f"Training wheel is missing {module}.py")
-        if any(n.startswith("torch_aurora/") or n.endswith((".so", "/entry_points.txt")) for n in names):
-            raise SystemExit("Unexpected native code or registration in training wheel")
-PYEOF
+echo "==> Verifying wheel boundaries, metadata, and entry points"
+"${PYTHON_BIN}" -I "${SCRIPT_DIR}/check_wheels.py" "${wheels}" "${BACKEND_ONLY}"
 
 cp "${wheels}/"*.whl "${OUT_DIR}/"
-echo "==> Wrote wheels to ${OUT_DIR}"
+echo "==> Wrote wheels to ${OUT_DIR}:"
+for whl in "${wheels}/"*.whl; do
+  echo "    ${OUT_DIR}/$(basename "${whl}")"
+done
 if command -v readelf >/dev/null 2>&1; then
   echo "==> ELF RUNPATH on built _C extension:"
   readelf -d "${EXT_SOS[0]}" | grep -E 'RPATH|RUNPATH|NEEDED' || true

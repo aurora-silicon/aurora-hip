@@ -90,19 +90,20 @@ adds automatic training optimizations and Hugging Face integrations. Both use
 the same HIP SDK. The [Arch package](packaging/arch/PKGBUILD) installs the SDK
 and libraries separately.
 
-With PyTorch and the model dependencies installed, build and install the pair.
+Build both wheels with the Python environment that will run them. Start
+with PyTorch and the model dependencies installed and an empty `dist/`.
 
 ```sh
 packaging/build-torch-aurora-wheel.sh \
-  --prefix "$PWD/build-shared/prefix" \
-  --bundle-libs
-python -m pip install --no-deps --force-reinstall \
-  dist/torch_aurora-*.whl dist/aurora_training-*.whl
+  --prefix "$PWD/build-shared/prefix" --bundle-libs
+python -m pip install --no-index dist/torch_aurora-*.whl dist/aurora_training-*.whl
 ```
 
-For the native device alone, pass `--backend-only` and install just the
-`torch_aurora` wheel. Existing training users upgrading from the single wheel
-should install both together to retain automatic selection and legacy imports.
+Upgrading from the combined 0.1.0 wheel? Install both wheels to keep automatic
+training and legacy imports. The `torch-aurora[hf]` extra also selects the
+compatible training package. For just the device, build with `--backend-only`
+and install the native wheel. See the [installation guide](docs/training-stack.md#build--install)
+for dependency resolution and upgrades.
 
 Run unmodified PyTorch, HuggingFace `transformers` + `peft`, `trl`, `diffusers`,
 or multi-process `torch.distributed` (`gloo` DDP) directly:

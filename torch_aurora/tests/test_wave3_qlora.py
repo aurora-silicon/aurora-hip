@@ -1,13 +1,20 @@
 """Exercise a multi-strip BF16 QLoRA projection, including a nonzero adapter."""
 
+import importlib.util
+
 import pytest
 import torch
 from torch.nn import functional as F
 
 au = pytest.importorskip("torch_aurora")
 pytestmark = pytest.mark.skipif(not au.is_available(), reason="requires Aurora HIP")
+needs_training_pkg = pytest.mark.skipif(
+    importlib.util.find_spec("aurora_training") is None,
+    reason="requires aurora-training",
+)
 
 
+@needs_training_pkg
 @pytest.mark.parametrize("fmt", ["nf4", "int4"])
 def test_qlora_wide_gradients(monkeypatch, fmt):
     from torch_aurora.qlora import QloraLinear
@@ -50,6 +57,7 @@ def test_qlora_wide_gradients(monkeypatch, fmt):
             assert (actual - expected).norm() <= 0.012 * expected.norm()
 
 
+@needs_training_pkg
 @pytest.mark.parametrize("shape", [(32, 128), (2, 16, 128), (2, 2, 8, 128)])
 def test_wide_adapter_updates_matrix_without_copy_slices(monkeypatch, shape):
     from torch_aurora.qlora import QloraLinear
@@ -91,7 +99,8 @@ def test_wide_adapter_updates_matrix_without_copy_slices(monkeypatch, shape):
 
 
 def test_qlora_wide_down_projection(monkeypatch):
-    from torch_aurora.qlora import QloraLinear
+    if not (hasattr(au, "qlora_quantize") and hasattr(au, "qlora_linear")):
+        pytest.skip("requires libaurora_qlora")
 
     # With 3072 output rows the SDK balances the work across two strips.
     # Halving the token count instead preserves the original single GEMM
@@ -99,14 +108,17 @@ def test_qlora_wide_down_projection(monkeypatch):
     monkeypatch.setenv("AURORA_HIP_QLORA_WIDE", "1")
     torch.manual_seed(191)
     n, k, m = 2048, 24576, 3072
-    w = QloraLinear.from_empty(k, m, seed=51)
+    gen = torch.Generator(device="aurora").manual_seed(51)
+    dense = torch.empty((m, k), dtype=torch.bfloat16, device="aurora").normal_(
+        0.0, 0.02, generator=gen
+    )
+    packed, scales = au.qlora_quantize(dense, 64, 0)
+    del dense
     x = torch.randn(n, k, dtype=torch.bfloat16).to("aurora").requires_grad_()
     dy = torch.randn(n, m, dtype=x.dtype).to("aurora")
 
     def project(a):
-        return au.qlora_linear(
-            a, w.weight_packed, w.weight_scales, None, m, k, w.block_size, w.qlora_format
-        )
+        return au.qlora_linear(a, packed, scales, None, m, k, 64, 0)
 
     before = au.cpu_fallback_count()
     au.reset_peak_memory_stats()

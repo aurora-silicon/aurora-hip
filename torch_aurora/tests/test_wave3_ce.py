@@ -1,5 +1,7 @@
 """Frozen LM-head chunked CE parity, replay and workspace checks."""
 
+import importlib.util
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -12,6 +14,10 @@ except ImportError:
 pytestmark = pytest.mark.skipif(
     not hasattr(au, "chunked_cross_entropy") or not au.is_available(),
     reason="Requires torch_aurora with libaurora_train and an Aurora device",
+)
+needs_training_pkg = pytest.mark.skipif(
+    importlib.util.find_spec("aurora_training") is None,
+    reason="requires aurora-training",
 )
 
 DISABLE = "AURORA_HIP_DISABLE_CE_PRECOMPUTE"
@@ -208,6 +214,7 @@ def test_pretrain_workspace_bound_and_scaling(monkeypatch, chunk, hit, ignored):
     assert count() - before == int(hit)
 
 
+@needs_training_pkg
 @pytest.mark.parametrize("prefix,kept", [((5, 7), 4), ((0, 0), 8), ((9, 9), 8)])
 def test_sft_host_labels_preserve_next_token_boundary(prefix, kept):
     from torch_aurora.hf_patch import _causal_loss_rows
@@ -230,6 +237,7 @@ def test_sft_host_labels_preserve_next_token_boundary(prefix, kept):
     torch.testing.assert_close(actual, reference, equal_nan=True)
 
 
+@needs_training_pkg
 def test_prompt_trim_keeps_full_gemm_tiles():
     from torch_aurora.hf_patch import _causal_loss_rows
 
@@ -243,6 +251,7 @@ def test_prompt_trim_keeps_full_gemm_tiles():
     assert torch.equal(ids.view(2, 128), labels[:, 128:])
 
 
+@needs_training_pkg
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("ignored", [False, True])
 def test_shift_preserves_device_tiles(batch, ignored):
@@ -268,6 +277,7 @@ def test_shift_preserves_device_tiles(batch, ignored):
     assert au.cpu_fallback_count() == before
 
 
+@needs_training_pkg
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("ignored", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])

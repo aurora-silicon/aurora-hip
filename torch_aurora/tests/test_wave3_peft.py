@@ -1,6 +1,9 @@
 """Stock PEFT dispatch tests. Only the native parity test requires Aurora."""
 
+import importlib
+import importlib.util
 from pathlib import Path
+import sys
 
 import pytest
 import torch
@@ -24,9 +27,15 @@ def _model(*, bias=True, **kwargs):
 
 @pytest.fixture
 def cpu_patch(monkeypatch):
-    # Import just the Python patch so these tests also run without the extension.
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "training" / "aurora_training"))
-    import hf_patch
+    if importlib.util.find_spec("aurora_training") and importlib.util.find_spec("torch_aurora"):
+        hf_patch = importlib.import_module("aurora_training.hf_patch")
+    else:
+        # Exercise the policy on CPU without loading the native extension.
+        path = Path(__file__).resolve().parents[2] / "training/aurora_training/hf_patch.py"
+        spec = importlib.util.spec_from_file_location("aurora_training.hf_patch", path)
+        hf_patch = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, hf_patch)
+        spec.loader.exec_module(hf_patch)
 
     calls = []
 
@@ -218,6 +227,8 @@ def test_native_peft_parity(monkeypatch, amp):
     au = pytest.importorskip("torch_aurora")
     if not hasattr(au, "is_available") or not au.is_available():
         pytest.skip("Requires the Aurora extension and device")
+    if importlib.util.find_spec("aurora_training") is None:
+        pytest.skip("requires aurora-training")
     model, layer = _model(bias=not amp)
     if amp:
         layer.base_layer.bfloat16()  # Keep FP32 master adapters.
@@ -251,6 +262,8 @@ def test_checkpoint_replays_patched_decoder(arch):
     au = pytest.importorskip("torch_aurora")
     if not au.is_available():
         pytest.skip("requires Aurora")
+    if importlib.util.find_spec("aurora_training") is None:
+        pytest.skip("requires aurora-training")
     hf = pytest.importorskip("transformers")
     config = getattr(hf, arch + "Config")(
         vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=1,

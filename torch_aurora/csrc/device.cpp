@@ -32,6 +32,13 @@ static hipStream_t create() {
     check(hipStreamCreate(&s));
     return s;
 }
+// PyTorch 2.16 replaced the two event modes with combinable flags.
+template <typename Flag> static bool timing_enabled(Flag flags) {
+    if constexpr (requires { Flag::TIMING; })
+        return flags & Flag::TIMING;
+    else
+        return flags == Flag::BACKEND_DEFAULT;
+}
 static thread_local StreamId current = 0;
 static hipStream_t native_stream(StreamId id) {
     static hipStream_t base = create();
@@ -83,7 +90,7 @@ struct AuroraGuardImpl final : impl::DeviceGuardImplInterface {
     void record(void **p, const Stream &s, DeviceIndex, EventFlag flags) const override {
         if (!*p) {
             hipEvent_t event;
-            unsigned options = flags & EventFlag::TIMING ? hipEventDefault : hipEventDisableTiming;
+            unsigned options = timing_enabled(flags) ? hipEventDefault : hipEventDisableTiming;
             check(hipEventCreateWithFlags(&event, options));
             *p = event;
         }

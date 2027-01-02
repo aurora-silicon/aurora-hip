@@ -6,7 +6,9 @@ import sys
 import torch
 import torch_aurora as _backend
 
-from . import hf_patch, modernbert, optim, qlora
+from . import _compile, ane, fp8, hf_patch, modernbert, optim, qlora
+from .ane import patch_model_ane, unpatch_model_ane
+from .fp8 import convert_model_fp8
 from .hf_patch import patch_hf, unpatch_hf
 from .modernbert import modernbert_attention
 from .optim import AdamW8bit
@@ -33,6 +35,9 @@ __all__ = [
     "optim",
     "qlora",
     "patch_hf",
+    "patch_model_ane",
+    "unpatch_model_ane",
+    "convert_model_fp8",
     "unpatch_hf",
     "modernbert_attention",
     "AdamW8bit",
@@ -54,20 +59,18 @@ __all__ = [
 
 
 def _activate():
-    # Old imports and pickled references must resolve to the same objects as
-    # the new APIs. Keep a single set of model patches and optimizer classes.
-    for name in __all__:
-        setattr(_backend, name, globals()[name])
-    for module in (hf_patch, modernbert, optim, qlora):
-        sys.modules["torch_aurora." + module.__name__.rsplit(".", 1)[1]] = module
-
+    modules = [hf_patch, modernbert, optim, qlora]
     if (os.environ.get("TORCH_AURORA_AUTO_TRAINING", "1") != "0"
             and hasattr(torch.ops.torch_aurora, "_can_swiglu_down")):
         from . import _training
 
-        _backend._training = sys.modules["torch_aurora._training"] = _training
+        modules.append(_training)
         _training.install()
         _training.install_adamw()
+    _backend.register_training_api(
+        sys.modules[__name__], modules=modules, extensions=(ane, fp8),
+        compiler_init=_compile.install,
+    )
 
 
 _activate()

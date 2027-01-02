@@ -33,3 +33,6 @@ namespaces = false
 
 [tool.setuptools.package-data]
 aurora_training = ["*.pyi", "py.typed"]
+
+[project.entry-points."torch_aurora.extensions.v1"]
+training = "aurora_training"

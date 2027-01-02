@@ -1,6 +1,7 @@
 """Run with PYTHONPATH=<cmake-build> python tests/test_privateuse1.py."""
 
 import copy
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -948,6 +949,7 @@ class AuroraTest(unittest.TestCase):
             for actual, expected in zip(captured, step(), strict=True):
                 torch.testing.assert_close(actual.cpu(), expected.cpu())
 
+    @unittest.skipIf(importlib.util.find_spec("aurora_training") is None, "requires aurora-training")
     def test_fp8_patch_hf(self):
         model = nn.Module()
         model.q_proj = nn.Linear(128, 16)

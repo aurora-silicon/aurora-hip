@@ -1,5 +1,6 @@
 """CPU checks for the HF example's policy and real training data contract."""
 
+import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +131,7 @@ def test_automatic_graph_on_eligible_gpu(hf, tmp_path):
         pytest.skip("requires Aurora training support")
     x = torch.zeros((256, 256), dtype=torch.bfloat16, device="aurora")
     fused = torch.ops.torch_aurora._swiglu_down_backward(x, x, x, x)[2]
+    fused = fused and importlib.util.find_spec("aurora_training") is not None
     output = tmp_path / "metrics.json"
     hf.main(["--mode", "pretrain", "--size", "tiny", "--fresh-batches", "--strict",
              "--warmup", "2", "--steps", "3", "--json", str(output)])

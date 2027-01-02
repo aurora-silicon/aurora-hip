@@ -1919,6 +1919,37 @@ struct SwiGLU : torch::autograd::Function<SwiGLU> {
     }
 };
 
+static Tensor swiglu_fwd_op(Tensor gate, Tensor up) {
+    TORCH_CHECK(gate.device() == up.device() && gate.dtype() == up.dtype() &&
+                    gate.sizes().equals(up.sizes()),
+                "Expected matching gate and up tensors");
+    auto dt = blas_type(gate);
+    gate = gate.contiguous();
+    up = up.contiguous();
+    auto out = make(gate.sizes(), gate.scalar_type());
+    if (gate.numel())
+        check(auroraSwigluForward(gate.data_ptr(), up.data_ptr(), out.data_ptr(), dt,
+                                  gate.numel(), stream()));
+    return out;
+}
+
+static std::tuple<Tensor, Tensor> swiglu_bwd_op(Tensor grad_out, Tensor gate, Tensor up) {
+    TORCH_CHECK(grad_out.device() == gate.device() && up.device() == gate.device() &&
+                    grad_out.dtype() == gate.dtype() && up.dtype() == gate.dtype() &&
+                    grad_out.sizes().equals(gate.sizes()) && up.sizes().equals(gate.sizes()),
+                "Expected matching grad_out, gate and up tensors");
+    auto dt = blas_type(gate);
+    grad_out = grad_out.contiguous();
+    gate = gate.contiguous();
+    up = up.contiguous();
+    auto dg = make(gate.sizes(), gate.scalar_type());
+    auto du = make(up.sizes(), up.scalar_type());
+    if (gate.numel())
+        check(auroraSwigluBackward(grad_out.data_ptr(), gate.data_ptr(), up.data_ptr(),
+                                   dg.data_ptr(), du.data_ptr(), dt, gate.numel(), stream()));
+    return {dg, du};
+}
+
 // The benchmark keeps the ordinary forward and weight gradient. Report
 // whether this product actually fused so tests can distinguish the fallback.
 static std::tuple<Tensor, Tensor, bool> swiglu_down_backward(
@@ -1985,22 +2016,45 @@ struct Rope : torch::autograd::Function<Rope> {
     }
 };
 
+static Tensor rope_table(Tensor t, int64_t seq, int64_t dim, ScalarType dtype) {
+    if (t.dim() == 4) {
+        TORCH_CHECK(t.size(0) == 1 && t.size(1) == 1 && t.size(3) == dim && dim % 2 == 0,
+                    "Expected [1, 1, seq, head_dim] RoPE table");
+        t = t[0][0].narrow(1, 0, dim / 2);
+    }
+    TORCH_CHECK(t.dim() == 2 && t.size(0) >= seq && t.size(1) > 0 && t.size(1) <= dim / 2,
+                "Invalid [seq, rotary_dim / 2] RoPE table");
+    return t.narrow(0, 0, seq).to(dtype).contiguous();
+}
+
 static Tensor fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved, bool bshd) {
     TORCH_CHECK(x.dim() == 4 && cos.device() == x.device() && sin.device() == x.device() &&
                     cos.sizes().equals(sin.sizes()), "Expected 4-D input and matching RoPE tables");
     blas_type(x);
     int64_t seq = x.size(bshd ? 1 : 2), dim = x.size(-1);
-    auto table = [&](Tensor t) {
-        if (t.dim() == 4) {
-            TORCH_CHECK(t.size(0) == 1 && t.size(1) == 1 && t.size(3) == dim && dim % 2 == 0,
-                        "Expected [1, 1, seq, head_dim] RoPE table");
-            t = t[0][0].narrow(1, 0, dim / 2);
-        }
-        TORCH_CHECK(t.dim() == 2 && t.size(0) >= seq && t.size(1) > 0 && t.size(1) <= dim / 2,
-                    "Invalid [seq, rotary_dim / 2] RoPE table");
-        return t.narrow(0, 0, seq).to(x.scalar_type()).contiguous();
-    };
-    return Rope::apply(x.contiguous(), table(cos), table(sin), interleaved, bshd);
+    auto dt = x.scalar_type();
+    return Rope::apply(x.contiguous(), rope_table(cos, seq, dim, dt),
+                       rope_table(sin, seq, dim, dt), interleaved, bshd);
+}
+
+static Tensor rope_kernel_op(Tensor x, Tensor cos, Tensor sin, bool interleaved, bool bshd,
+                             bool back) {
+    TORCH_CHECK(x.dim() == 4 && cos.device() == x.device() && sin.device() == x.device() &&
+                    cos.sizes().equals(sin.sizes()), "Expected 4-D input and matching RoPE tables");
+    blas_type(x);
+    int64_t seq = x.size(bshd ? 1 : 2), dim = x.size(-1);
+    auto dt = x.scalar_type();
+    return Rope::rotate(x.contiguous(), rope_table(cos, seq, dim, dt),
+                        rope_table(sin, seq, dim, dt), interleaved, bshd, back);
+}
+
+static Tensor rope_fwd_op(Tensor x, Tensor cos, Tensor sin, bool interleaved, bool bshd) {
+    return rope_kernel_op(std::move(x), std::move(cos), std::move(sin), interleaved, bshd, false);
+}
+
+static Tensor rope_bwd_op(Tensor grad_out, Tensor cos, Tensor sin, bool interleaved, bool bshd) {
+    return rope_kernel_op(std::move(grad_out), std::move(cos), std::move(sin), interleaved, bshd,
+                          true);
 }
 
 struct ChunkedCE : torch::autograd::Function<ChunkedCE> {
@@ -2441,6 +2495,65 @@ static void adamw_8bit_step_op(Tensor param, Tensor grad, Tensor m_quant, Tensor
 #endif
 
 #ifdef AURORA_HAS_FLASH_ATTN
+static void check_flash_window_inputs(const Tensor &q, const Tensor &k, const Tensor &v,
+                                      int64_t radius, double scale) {
+    for (const auto &x : {q, k, v})
+        TORCH_CHECK(x.device().type() == key && x.device() == q.device() &&
+                        x.dtype() == q.dtype() && (x.scalar_type() == at::kBFloat16 ||
+                                                   x.scalar_type() == at::kHalf) &&
+                        x.dim() == 4 && x.size(3) == 64 && x.numel() && x.numel() <= INT_MAX,
+                    "Expected nonempty Aurora FP16 or BF16 [B,H,S,64] tensors");
+    TORCH_CHECK(k.sizes().equals(v.sizes()) && q.size(0) == k.size(0) &&
+                    q.size(2) == k.size(2) && q.size(1) % k.size(1) == 0,
+                "Incompatible sliding window attention shapes");
+    TORCH_CHECK(radius >= 0 && radius <= INT_MAX && float(scale) > 0 &&
+                    std::isfinite(float(scale)),
+                "Invalid window radius or scale");
+}
+
+static std::tuple<Tensor, Tensor> flash_attn_window_fwd_op(Tensor q, Tensor k, Tensor v,
+                                                           int64_t radius, bool causal,
+                                                           double scale) {
+    check_flash_window_inputs(q, k, v, radius, scale);
+    q = q.contiguous();
+    k = k.contiguous();
+    v = v.contiguous();
+    auto out = make(q.sizes(), q.scalar_type());
+    auto lse = make(q.sizes().slice(0, 3), at::kFloat);
+    check(auroraFlashAttentionWindowForward(
+        q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), lse.data_ptr<float>(),
+        blas_type(q), q.size(0), q.size(1), k.size(1), q.size(2), k.size(2), q.size(3), scale,
+        causal, radius, stream()));
+    return {out, lse};
+}
+
+static std::tuple<Tensor, Tensor, Tensor> flash_attn_window_bwd_op(
+    Tensor grad_out, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, int64_t radius,
+    bool causal, double scale) {
+    check_flash_window_inputs(q, k, v, radius, scale);
+    TORCH_CHECK(grad_out.device() == q.device() && grad_out.dtype() == q.dtype() &&
+                    grad_out.sizes().equals(q.sizes()) && out.device() == q.device() &&
+                    out.dtype() == q.dtype() && out.sizes().equals(q.sizes()) &&
+                    lse.device() == q.device() && lse.scalar_type() == at::kFloat &&
+                    lse.sizes().equals(q.sizes().slice(0, 3)),
+                "Incompatible sliding window attention backward tensors");
+    q = q.contiguous();
+    k = k.contiguous();
+    v = v.contiguous();
+    out = out.contiguous();
+    lse = lse.contiguous();
+    auto dy = grad_out.contiguous();
+    auto dq = make(q.sizes(), q.scalar_type());
+    auto dk = make(k.sizes(), k.scalar_type());
+    auto dv = make(v.sizes(), v.scalar_type());
+    check(auroraFlashAttentionWindowBackward(
+        q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), dy.data_ptr(),
+        lse.data_ptr<float>(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), blas_type(q),
+        q.size(0), q.size(1), k.size(1), q.size(2), k.size(2), q.size(3), scale, causal, radius,
+        stream()));
+    return {dq, dk, dv};
+}
+
 struct FlashWindow : torch::autograd::Function<FlashWindow> {
     static Tensor forward(Context *ctx, Tensor q, Tensor k, Tensor v, int64_t radius,
                           bool causal, double scale) {
@@ -2777,6 +2890,38 @@ TORCH_LIBRARY(torch_aurora, m) {
           "Tensor cu_seqlens_kv, int max_seqlen_q, int max_seqlen_kv, bool causal=False, "
           "int window_left=-1, float? scale=None) -> Tensor",
           flash_attn_varlen);
+#endif
+}
+
+// Stateless PrivateUse1 primitives under the public `aurora` namespace.
+// Fake/Meta and AOTAutograd-safe autograd formulas are attached in Python
+// (`torch_aurora._compiler_ops`) so Dynamo/AOTAutograd trace without graph breaks
+// while executing the exact same native kernels.
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("fused_swiglu(Tensor gate, Tensor up) -> Tensor");
+    m.def("_fused_swiglu_backward(Tensor grad_out, Tensor gate, Tensor up) -> (Tensor, Tensor)");
+    m.def("fused_rope(Tensor x, Tensor cos, Tensor sin, bool interleaved=False, bool bshd=False) "
+          "-> Tensor");
+    m.def("_fused_rope_backward(Tensor grad_out, Tensor cos, Tensor sin, bool interleaved=False, "
+          "bool bshd=False) -> Tensor");
+#ifdef AURORA_HAS_FLASH_ATTN
+    m.def("_flash_attn_window_forward(Tensor q, Tensor k, Tensor v, int radius, "
+          "bool causal=False, float scale=0.125) -> (Tensor, Tensor)");
+    m.def("_flash_attn_window_backward(Tensor grad_out, Tensor q, Tensor k, Tensor v, "
+          "Tensor out, Tensor lse, int radius, bool causal=False, float scale=0.125) "
+          "-> (Tensor, Tensor, Tensor)");
+    m.def("flash_attn_window(Tensor q, Tensor k, Tensor v, int radius, bool causal=False, "
+          "float scale=0.125) -> Tensor");
+#endif
+}
+TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) {
+    m.impl("fused_swiglu", swiglu_fwd_op);
+    m.impl("_fused_swiglu_backward", swiglu_bwd_op);
+    m.impl("fused_rope", rope_fwd_op);
+    m.impl("_fused_rope_backward", rope_bwd_op);
+#ifdef AURORA_HAS_FLASH_ATTN
+    m.impl("_flash_attn_window_forward", flash_attn_window_fwd_op);
+    m.impl("_flash_attn_window_backward", flash_attn_window_bwd_op);
 #endif
 }
 

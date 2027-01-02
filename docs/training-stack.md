@@ -126,15 +126,29 @@ output directory so the globs select one version of each wheel.
 ```sh
 packaging/build-torch-aurora-wheel.sh --python "$(command -v python3)" \
   --prefix "$PWD/build-shared/prefix" --bundle-libs
-python3 -m pip install --no-deps --force-reinstall \
+python3 -m pip install --no-index --find-links dist \
   dist/torch_aurora-*.whl dist/aurora_training-*.whl
 ```
 
-Use `--backend-only` to build only the native wheel. Installing the native
-wheel alone does not remove an existing training installation. For an existing
-environment, uninstall `aurora-training` and restart Python to use only the
-device backend. Install both wheels when upgrading from the original combined
-wheel.
+Using `--no-index --find-links dist` without `--no-deps` or `--force-reinstall`
+enforces `torch>=2.5` and the compatible `aurora-training` / `torch-aurora`
+pairing while preserving the installed `torch` wheel. To reinstall locally
+rebuilt wheels with the same version, run
+`python3 -m pip uninstall -y torch-aurora aurora-training` first. Existing
+`torch-aurora[hf]` environments upgrading from the original combined `0.1.0`
+wheel can run
+`python3 -m pip install --no-index --find-links dist --upgrade "torch-aurora[hf]"`
+(or drop `--no-index` and pass `--upgrade-strategy only-if-needed` to fetch
+missing Hugging Face extras without replacing `torch`), because
+`torch-aurora[hf]` opts into the compatible `aurora-training[hf]` distribution.
+
+Use `--backend-only` to build only the native wheel and install it with
+`python3 -m pip install --no-index dist/torch_aurora-*.whl` for a clean
+native-only environment without `aurora-training` or Hugging Face dependencies.
+Installing the native wheel alone does not remove an existing training
+installation; uninstall `aurora-training` and restart Python to use only the
+device backend. Install both wheels (or upgrade `torch-aurora[hf]`) when
+upgrading from the original combined wheel.
 
 For development, use the CMake tree directly. It includes both packages by
 default. Set `-DAURORA_BUILD_TRAINING_PACKAGE=OFF` for the backend alone.
@@ -292,7 +306,7 @@ explicit, then uses the Transformers attention and mask registries on
 transfer. An explicit `attn_implementation="sdpa"`, `"eager"` or another
 backend takes precedence. Set `TORCH_AURORA_AUTO_TRAINING=0` before
 importing PyTorch to disable automatic selection. The explicit
-`attn_implementation=torch_aurora.modernbert_attention()` option remains
+`attn_implementation=aurora_training.modernbert_attention()` option remains
 available for setups without transfer-time discovery. Tested with
 Transformers 5.27.1.
 
@@ -616,12 +630,12 @@ python3 examples/train_hf_peft_aurora.py \
 
 ## 1-Line HuggingFace Acceleration (`patch_hf`), `AdamW8bit`, and SFT / GRPO Post-Training
 
-### Liger-Style `torch_aurora.patch_hf(model)`
+### Liger-Style `aurora_training.patch_hf(model)`
 
 Unmodified HuggingFace `transformers` models upcast every `RMSNorm` activation
 to FP32 in Python, apply unfused `rotate_half`/`cat` RoPE, compute unfused
 `silu(gate) * up`, and materialize the full `[B * S, vocab_size]` FP32 logits
-tensor inside `ForCausalLMLoss`. One call to `torch_aurora.patch_hf(model)`
+tensor inside `ForCausalLMLoss`. One call to `aurora_training.patch_hf(model)`
 replaces all four hot paths in-place for `Qwen3ForCausalLM`, `Qwen2ForCausalLM`,
 `LlamaForCausalLM`, and `MistralForCausalLM` (both raw and wrapped in
 `peft.PeftModel`, whether called before or after `get_peft_model`):
@@ -681,7 +695,7 @@ fusion while preserving the accelerated projections and normalization
 inside the layer. Check that backward revisits a projection before
 comparing memory with a non-checkpointed run.
 
-Call `torch_aurora.unpatch_hf(model)` to restore every patched method and
+Call `aurora_training.unpatch_hf(model)` to restore every patched method and
 modeling-module function cleanly. On `ewb-pc` (RX 7900 XTX, RADV), an
 interleaved A/B on real HuggingFace `Qwen3-1B` + `peft` LoRA (`B=4, S=1024`,
 BF16, `V=32,000`) measured **1.24× speedup** (`1,665 -> 2,061 tok/s`) and
@@ -771,27 +785,49 @@ inputs with 24,576–32,768 features, 3,072–8,192 outputs, and at least
 output width a multiple of 1,024. This bounds the forward workspace
 at 128 MiB. Other layers and backward can still set the training peak.
 
-For `torch.compile(fn, backend="aurora", options={"native_lora": True,
-"native_swiglu": True})`, the compiler recognizes isolated static
-training graphs for a bias-free linear plus a low-rank update (FP32 or
-BF16) and `F.silu(gate) * up` (FP32). These use first-order native
-autograd and skip the rewrite during graph capture. Explicit native
-LoRA calls require graph breaks, so leave `fullgraph=False` for them.
+### Compiling training operations
 
-### Blockwise 8-Bit Optimizer (`torch_aurora.AdamW8bit`)
+With the corresponding native libraries installed, `torch.ops.aurora.fused_swiglu`,
+`torch.ops.aurora.fused_rope` and `torch.ops.aurora.flash_attn_window` support
+FakeTensor shape inference and compiled forward and first-order backward passes.
+The Aurora compiler redirects existing `torch_aurora` calls to these operations
+while tracing. Eager callers keep the original C++ autograd path.
 
-`torch_aurora.AdamW8bit` implements blockwise 8-bit quantized AdamW
+```python
+def activation(gate, up, residual):
+    return torch.ops.aurora.fused_swiglu(gate, up) + residual
+
+compiled = torch.compile(activation, backend="aurora", fullgraph=True)
+```
+
+For ordinary PyTorch expressions, `options={"native_swiglu": True}` recognizes
+`F.silu(gate) * up` inside larger training graphs, including an MLP with a
+residual. It requires contiguous, equally shaped static FP32 inputs and a
+single use of the activation. Lower precision retains the original rounding
+between SiLU and multiplication. Static graphs can use `"cudagraphs": True`
+for HIP graph replay.
+
+`"native_lora": True` recognizes an isolated static bias-free linear plus a
+low-rank update (FP32 or BF16) outside capture. Leave `fullgraph=False` for
+explicit native LoRA, RMSNorm, cross-entropy and general SDPA calls. Those
+operations still require graph breaks.
+
+### Blockwise 8-Bit Optimizer (`aurora_training.AdamW8bit`)
+
+`aurora_training.AdamW8bit` implements blockwise 8-bit quantized AdamW
 (`block_size=256` default), storing centered `uint8` first moments and
 `sqrt(v)`-domain `uint8` second moments with one FP32 scale per block:
 
 - **~4× optimizer state reduction:** `2.03 bytes/param` vs `8 bytes/param` for
   FP32 `AdamW` (**3.94× measured compression** on `device="aurora"`).
-- **Zero CPU fallbacks:** dispatches to native `_C.adamw_8bit_step`
+- **Zero CPU fallbacks:** dispatches to native `torch_aurora.adamw_8bit_step`
   (`auroraAdamW8bitStep`) when compiled into `_C`, and otherwise runs a
   zero-fallback GPU PyTorch kernel entirely on `device="aurora"`.
 
 ```python
-optimizer = torch_aurora.AdamW8bit(
+import aurora_training
+
+optimizer = aurora_training.AdamW8bit(
     [p for p in model.parameters() if p.requires_grad],
     lr=2e-4, betas=(0.9, 0.95), weight_decay=0.01,
 )

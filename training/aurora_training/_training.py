@@ -34,6 +34,11 @@ def _functional(self, x):
     return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def _functional_local(self, x):
+    down_proj = self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+    return down_proj
+
+
 def _silu(self, input):
     return nn.functional.silu(input)
 
@@ -46,14 +51,28 @@ def _rms(self, hidden_states):
     return self.weight * hidden_states.to(input_dtype)
 
 
+def _rms_local(self, hidden_states):
+    input_dtype = hidden_states.dtype
+    x = hidden_states.to(torch.float32)
+    variance = x.pow(2).mean(-1, keepdim=True)
+    x = x * torch.rsqrt(variance + self.variance_epsilon)
+    return self.weight * x.to(input_dtype)
+
+
 def _matches(fn, reference):
-    if type(fn) is not FunctionType or fn.__defaults__ or fn.__closure__:
+    if type(fn) is not FunctionType or fn.__defaults__ or fn.__kwdefaults__ or fn.__closure__:
         return False
     a, b = fn.__code__, reference.__code__
+    # Keep formal parameter names exact for keyword calls, while allowing
+    # harmlessly renamed local temporaries in the same bytecode slots.
     return (a.co_code == b.co_code and a.co_names == b.co_names
-            and a.co_consts == b.co_consts and a.co_varnames == b.co_varnames
-            and a.co_argcount == b.co_argcount and a.co_kwonlyargcount == 0
-            and a.co_posonlyargcount == 0 and not (a.co_flags & 0x0c)
+            and a.co_consts == b.co_consts
+            and tuple(map(type, a.co_consts)) == tuple(map(type, b.co_consts))
+            and a.co_argcount == b.co_argcount
+            and a.co_varnames[:b.co_argcount] == b.co_varnames[:b.co_argcount]
+            and a.co_nlocals == b.co_nlocals
+            and a.co_kwonlyargcount == 0 and a.co_posonlyargcount == 0
+            and not (a.co_flags & 0x0c) and not a.co_freevars and not a.co_cellvars
             and getattr(a, "co_exceptiontable", b"") == b"")
 
 
@@ -164,7 +183,7 @@ class _Forward(partial):
         return type(self), (self.func, owner(), *args)
 
 
-def _project(owner, original, functional, x):
+def _project(owner, original, functional, /, x):
     mod = owner()
     if not _can_fuse(mod, x, functional):
         return original(mod, x)
@@ -172,7 +191,7 @@ def _project(owner, original, functional, x):
     return _Down.apply(gate, up, mod.down_proj.weight.to(gate.dtype))
 
 
-def _normalize(owner, original, hidden_states):
+def _normalize(owner, original, /, hidden_states):
     mod = owner()
     x = hidden_states
     if (not _eager(x) or x.ndim < 1 or not x.is_contiguous()
@@ -196,9 +215,9 @@ def _prepare(root):
         fn = inspect.getattr_static(type(mod), "forward", None)
         if _matches(fn, _mlp) or _matches(fn, _direct):
             mod.forward = _Forward(_project, mod, fn, False)
-        elif _matches(fn, _functional) and fn.__globals__.get("F") is F:
+        elif (_matches(fn, _functional) or _matches(fn, _functional_local)) and fn.__globals__.get("F") is F:
             mod.forward = _Forward(_project, mod, fn, True)
-        elif _matches(fn, _rms) and fn.__globals__.get("torch") is torch:
+        elif (_matches(fn, _rms) or _matches(fn, _rms_local)) and fn.__globals__.get("torch") is torch:
             mod.forward = _Forward(_normalize, mod, fn)
 
 

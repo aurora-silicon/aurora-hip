@@ -18,6 +18,7 @@ Comprehensive verification of:
 from __future__ import annotations
 
 import copy
+import importlib.util
 import math
 import unittest
 from unittest.mock import patch
@@ -649,6 +650,8 @@ class AneGdnQuantTest(unittest.TestCase):
         mod_64 = au.AneFrozenLoraLinear(in_f, out_f, w, r=4, chunk_m=64)
         self.assertEqual(mod_64.chunk_m, 64)
 
+    @unittest.skipIf(importlib.util.find_spec("aurora_training") is None, "requires aurora-training")
+    def test_patch_model_ane_chunk_m_defaults(self):
         model = Qwen3ForCausalLM(hidden=32, ff=64, num_layers=1)
         _, restores = au.patch_model_ane(model.model, mode="lora", lora_r=4)
         self.assertEqual(model.model.layers[0].attn.q_proj.chunk_m, 256)
@@ -1228,6 +1231,7 @@ class AneGdnQuantTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             fl.finish_forward(tok, x_dev, gpu_weights=w_dev)
 
+    @unittest.skipIf(importlib.util.find_spec("aurora_training") is None, "requires aurora-training")
     def test_patch_model_ane_and_hf_patch_ane(self):
         model = Qwen3ForCausalLM(hidden=32, ff=64, num_layers=2, with_moe=True).to("aurora")
         orig_grad_flags = {name: p.requires_grad for name, p in model.named_parameters()}
@@ -1275,6 +1279,7 @@ class AneGdnQuantTest(unittest.TestCase):
         restored = au.unpatch_model_ane(restores)
         self.assertEqual(restored, pm_summary["replaced"])
 
+    @unittest.skipIf(importlib.util.find_spec("aurora_training") is None, "requires aurora-training")
     def test_patch_hf_gdn(self):
         if not _has_binding("gdn_gated_rmsnorm"):
             self.skipTest("built without libaurora_gdn")
