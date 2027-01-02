@@ -868,8 +868,10 @@ class AneGdnQuantTest(unittest.TestCase):
         a_tb_ref = nn.Parameter(mod_tb.lora_A.detach().cpu().clone())
         b_tb_ref = nn.Parameter(mod_tb.lora_B.detach().cpu().clone())
         bias_tb_ref = nn.Parameter(b_tb.detach().clone())
-        opt_dev = torch.optim.SGD([mod_tb.lora_A, mod_tb.lora_B, mod_tb.bias], lr=0.2)
-        opt_ref = torch.optim.SGD([a_tb_ref, b_tb_ref, bias_tb_ref], lr=0.2)
+        # The random gradient sums 64 tokens. Keep the adapter update
+        # small enough that cancellation cannot hide a stale bias.
+        opt_dev = torch.optim.SGD([mod_tb.lora_A, mod_tb.lora_B, mod_tb.bias], lr=0.01)
+        opt_ref = torch.optim.SGD([a_tb_ref, b_tb_ref, bias_tb_ref], lr=0.01)
         scale = 16.0 / r
         for step in range(2):
             opt_dev.zero_grad()
@@ -897,10 +899,18 @@ class AneGdnQuantTest(unittest.TestCase):
                 ],
                 f"trainable bias step {step} must force gpu_only (ane_rows=0)",
             )
+            y_tb_dev_cpu = y_tb_dev.detach().cpu()
             self.assertTrue(
-                torch.allclose(y_tb_dev.detach().cpu(), y_tb_ref.detach(), atol=1e-4, rtol=1e-4),
+                torch.allclose(y_tb_dev_cpu, y_tb_ref.detach(), atol=1e-4, rtol=1e-4),
                 f"trainable bias step {step} forward mismatch",
             )
+            if step:
+                delta = bias_tb_ref.detach() - b_tb
+                self.assertGreater(delta.abs().max().item(), 1e-2)
+                torch.testing.assert_close(mod_tb.bias.detach().cpu(), bias_tb_ref.detach(),
+                                           atol=1e-4, rtol=1e-4)
+                stale = y_tb_ref.detach() - delta
+                self.assertFalse(torch.allclose(y_tb_dev_cpu, stale, atol=1e-4, rtol=1e-4))
             self.assertTrue(torch.allclose(x_tb_dev.grad.cpu(), x_tb_cpu.grad, atol=1e-4, rtol=1e-4))
             self.assertTrue(torch.allclose(mod_tb.lora_A.grad.cpu(), a_tb_ref.grad, atol=1e-4, rtol=1e-4))
             self.assertTrue(torch.allclose(mod_tb.lora_B.grad.cpu(), b_tb_ref.grad, atol=1e-4, rtol=1e-4))

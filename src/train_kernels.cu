@@ -594,6 +594,11 @@ __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const f
             }
             float a = fold(dot, scratch) / float(n);
             float b = mean ? fold(sum, scratch) / float(n) : 0.f;
+            // Match rmsHeadDx for FP32 heads even when the driver chooses
+            // a different reassociation for (x * inv) * a. A frozen unit
+            // weight must preserve the gradient before casting to BF16.
+            const bool head = W == 4 && !mean && (n == 64 || n == 128);
+            const float rowScale = head ? a * inv : a;
             for (I vj = threadIdx.x; vj < vecCount; vj += block) {
                 I off = vj * W;
                 float xv[W], gv[W], wv[W], dxv[W];
@@ -605,7 +610,8 @@ __device__ inline void normGradImpl(const T* dy, const T* x, const T* w, const f
                 for (int k = 0; k < W; ++k) {
                     float z = (xv[k] - mu) * inv;
                     float v = gv[k] * (w ? wv[k] : 1.f);
-                    dxv[k] = (v - b - z * a) * inv;
+                    dxv[k] = head ? fmaf(-xv[k], rowScale, v) * inv
+                                   : (v - b - z * a) * inv;
                 }
                 Vec128<T>::store(dxr + off, dxv);
             }
