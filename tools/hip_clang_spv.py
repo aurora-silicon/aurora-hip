@@ -30,7 +30,7 @@ import clang.cindex as ci
 
 sys.dont_write_bytecode = True
 import hipvk  # Reuse the host launch syntax, registration and runtime ABI only.
-from hip_spv_ir import (ControlFlow, P, TYPES, U, describe, int_width, kind, llvm, operands,
+from hip_spv_ir import (ControlFlow, P, TYPES, U, bind, describe, int_width, kind, llvm, operands,
                         pointer_roots, scalar_kind, scope_name, symbol_name, type_kind, walk, wide_int)
 
 
