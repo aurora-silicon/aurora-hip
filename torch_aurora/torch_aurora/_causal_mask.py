@@ -60,7 +60,8 @@ def is_static_causal(mask: fx.Node) -> bool:
     try:
         # Starting at zero and advancing by one makes every segment id zero.
         pos = take("unsqueeze", positions(), 0)
-        ids = take("expand", pos, batch, -1)
+        # Transformers skips the batch expansion for one sequence.
+        ids = pos if batch == 1 else take("expand", pos, batch, -1)
         all_rows = slice(None)
         first = take(operator.getitem, ids, (all_rows, slice(1)))
         prev = take(operator.sub, first, 1)

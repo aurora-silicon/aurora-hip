@@ -103,8 +103,9 @@ def test_clear_expanded_mask_column():
     assert torch.count_nonzero(dv[:, :, 0]) == 0
 
 
+@pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("kind", ["dense", "padding", "packed", "window", "offset", "modified"])
-def test_transformers_mask_causality(kind):
+def test_transformers_mask_causality(kind, batch):
     hf = pytest.importorskip("transformers", minversion="5.27.1")
     from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
@@ -126,8 +127,8 @@ def test_transformers_mask_causality(kind):
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.09)
 
     run = torch.compile(attend, backend="aurora", fullgraph=True, dynamic=False, options={"cudagraphs": True})
-    q, k, v = (_au(2, 2, 32, 64) for _ in range(3))
-    dy = _au(2, 2, 32, 64, requires_grad=False)
+    q, k, v = (_au(batch, 2, 32, 64) for _ in range(3))
+    dy = _au(batch, 2, 32, 64, requires_grad=False)
     before = _AU.compile_stats()
     fallback = _AU.cpu_fallback_count()
     for i in range(4):
@@ -138,7 +139,7 @@ def test_transformers_mask_causality(kind):
             positions[split:] -= split
             positions = positions.unsqueeze(0).to("aurora")
         if kind == "padding":
-            padding = torch.ones(2, 32, dtype=torch.long)
+            padding = torch.ones(batch, 32, dtype=torch.long)
             padding[0, :split] = 0
             padding = padding.to("aurora")
         # The causal reference avoids the eager mask factory's SDPA skip.
