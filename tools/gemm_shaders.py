@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Compile specialized Vulkan compute shaders for hipBLAS GEMM into a C++ header."""
-import concurrent.futures
-import os
-import subprocess
-import sys
-from pathlib import Path
+
+from shader_build import compile_variants, generator_args, word_list
 
 # Shared-memory tiled 16x16x16 FP16->FP32 cooperative matrix GEMM (32x64 fallback
 # when M is a multiple of 32 but not 64).
@@ -2851,27 +2848,8 @@ void main() {
 }
 '''
 
-def compile_glsl(glslc: str, source: str, env: str, defines: dict, validate: bool = False) -> str:
-    cmd = [glslc, '-fshader-stage=compute', f'--target-env={env}', '-O', '-o', '-']
-    for k, v in defines.items():
-        cmd.append(f'-D{k}={v}')
-    cmd.append('-')
-    res = subprocess.run(cmd, input=source.encode(), stdout=subprocess.PIPE, check=True)
-    binary = res.stdout
-    if validate:
-        subprocess.run(['spirv-val', '--target-env', env, '-'], input=binary, check=True)
-    import struct
-    return ', '.join(str(x) for x, in struct.iter_unpack('<I', binary))
-
 def main() -> None:
-    args = sys.argv[1:]
-    validate = False
-    if '--validate' in args:
-        validate = True
-        args.remove('--validate')
-    if len(args) != 2:
-        sys.exit(f"usage: {sys.argv[0]} [--validate] <glslc> <output.hpp>")
-    glslc, out_path = args[0], Path(args[1])
+    glslc, out_path, validate = generator_args()
 
     specs = []
     # Direct cooperative-matrix tile suite (16x16x16 FP16/BF16 -> FP16/BF16/FP32):
@@ -3101,12 +3079,9 @@ def main() -> None:
         "namespace aurora::gemm_spv {",
         "struct Shader { const uint32_t* words; size_t bytes; };",
     ]
-    workers = min(len(specs), max(1, os.cpu_count() or 1))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        compiled = list(pool.map(
-            lambda item: (item[0], compile_glsl(glslc, item[1], item[2], item[3], validate=validate)),
-            specs))
-    for name, words in compiled:
+    compiled = compile_variants(glslc, specs, validate)
+    for name, binary in compiled:
+        words = word_list(binary)
         lines.append(f"static constexpr uint32_t k_{name}[] = {{{words}}};")
         lines.append(f"static constexpr Shader {name} = {{k_{name}, sizeof(k_{name})}};")
     # Keep the dispatch geometry paired with each skinny specialization.

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Generate single-dispatch grouped GEMMs, indexed by dtype, subgroup and mode."""
-from pathlib import Path
-import sys
 
-from gemm_shaders import compile_glsl
+from shader_build import compile_glsl, generator_args, word_list
 
 
 HEADER = r"""#version 460
@@ -278,12 +276,7 @@ void multiply(uint row, uint col) {
 
 
 def main():
-    args = sys.argv[1:]
-    validate = '--validate' in args
-    if validate:
-        args.remove('--validate')
-    glslc, path = args
-    output = Path(path)
+    glslc, output, validate = generator_args()
     output.parent.mkdir(parents=True, exist_ok=True)
     lines = ['#pragma once', 'namespace aurora::moe_spv {',
              'struct Shader { const uint32_t* words; size_t bytes; unsigned threads, rows, shared; };']
@@ -302,7 +295,7 @@ def main():
                     if bf or mode != 2:
                         shared += 4 * 16 * 64
                 assert shared <= 32768
-                words = compile_glsl(glslc, source, 'vulkan1.2', defs, validate)
+                words = word_list(compile_glsl(glslc, source, 'vulkan1.2', defs, validate))
                 name = f'{dtype}_{sg}_{mode}'
                 lines.append(f'inline constexpr uint32_t {name}[] = {{{words}}};')
                 table.append(f'{{{name}, sizeof({name}), {sg or 64}, {bm}, {shared}}}')

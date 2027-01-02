@@ -94,11 +94,7 @@ endif()
 # -------------------------------------------------------------------------
 # aurora_ane: ANE runtime, HWX backend, calibration, and interop shaders
 # -------------------------------------------------------------------------
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/ane_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/ane_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/ane_shaders.hpp"
-  DEPENDS tools/ane_shaders.py VERBATIM)
+aurora_shaders(ane)
 add_library(aurora_ane
   src/ane/calibration.cpp
   src/ane/interop_kernels.cpp
@@ -148,16 +144,8 @@ set_target_properties(aurora_ane PROPERTIES INSTALL_RPATH "$ORIGIN" EXPORT_NAME 
 # -------------------------------------------------------------------------
 # aurora_quant: affine Q4/Q8, NVFP4/WHT, INT8-activation CoopMat & sorted MoE
 # -------------------------------------------------------------------------
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/quant_nax_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/quant_nax_shaders.hpp"
-  DEPENDS tools/quant_nax_shaders.py VERBATIM)
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/nvfp4_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/nvfp4_shaders.hpp"
-  DEPENDS tools/nvfp4_shaders.py VERBATIM)
+aurora_shaders(quant_nax)
+aurora_shaders(nvfp4)
 add_library(aurora_quant
   src/quant_nax.cpp
   src/nvfp4.cpp
@@ -172,11 +160,7 @@ set_target_properties(aurora_quant PROPERTIES INSTALL_RPATH "$ORIGIN" EXPORT_NAM
 # -------------------------------------------------------------------------
 # aurora_gdn: Gated DeltaNet, INT8 state codec & fused LoRA side-branch
 # -------------------------------------------------------------------------
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/gdn_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/gdn_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/gdn_shaders.hpp"
-  DEPENDS tools/gdn_shaders.py VERBATIM)
+aurora_shaders(gdn)
 add_library(aurora_gdn
   src/gdn.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/gdn_shaders.hpp")

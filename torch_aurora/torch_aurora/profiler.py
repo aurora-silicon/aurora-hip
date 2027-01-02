@@ -184,10 +184,6 @@ def _build_autograd_func_map() -> dict[Any, str]:
         _add(getattr(aten_ns, "rms_norm", None), "aten::rms_norm")
         _add(getattr(aten_ns, "scaled_dot_product_attention", None), "aten::scaled_dot_product_attention")
         _add(getattr(aten_ns, "cross_entropy_loss", None), "aten::cross_entropy_loss")
-        fused_adamw = getattr(aten_ns, "_fused_adamw_", None)
-        _add(fused_adamw, "aten::_fused_adamw_")
-        if fused_adamw is not None:
-            _add(getattr(fused_adamw, "tensor_lr", None), "aten::_fused_adamw_")
 
     # Custom torch_aurora fused training / QLoRA / FlashAttention / MoE ops
     ta_ops = getattr(torch.ops, "torch_aurora", None)

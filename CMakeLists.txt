@@ -4,7 +4,7 @@ find_package(Vulkan 1.1 REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLC glslc REQUIRED)
 include(CTest)
-add_library(aurora_hip src/clang_bundle.cpp src/device.cpp src/runtime.cpp src/dispatch.cpp src/interop.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
+add_library(aurora_hip src/clang_bundle.cpp src/device.cpp src/runtime.cpp src/vk_device.cpp src/dispatch.cpp src/interop.cpp src/module.cpp src/rtc.cpp src/vmm.cpp src/arrays.cpp)
 target_compile_features(aurora_hip PUBLIC cxx_std_17)
 target_include_directories(aurora_hip PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -27,10 +27,16 @@ foreach(lib fft blas rand sparse solver)
   aurora_library(hip${lib} ${lib} ${lib})
 endforeach()
 target_link_libraries(aurora_hipsolver PUBLIC aurora_hipblas)
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/gemm_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hpp"
-  DEPENDS tools/gemm_shaders.py VERBATIM)
+
+function(aurora_shaders name)
+  set(script "${PROJECT_SOURCE_DIR}/tools/${name}_shaders.py")
+  set(header "${CMAKE_CURRENT_BINARY_DIR}/generated/${name}_shaders.hpp")
+  add_custom_command(OUTPUT "${header}"
+    COMMAND Python3::Interpreter -B "${script}" "${GLSLC}" "${header}"
+    DEPENDS "${script}" "${PROJECT_SOURCE_DIR}/tools/shader_build.py" VERBATIM)
+endfunction()
+
+aurora_shaders(gemm)
 target_sources(aurora_hipblas PRIVATE src/blas_gemm.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/gemm_shaders.hpp")
 target_include_directories(aurora_hipblas PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 aurora_library(rocprim scan rocprim)
@@ -88,10 +94,7 @@ target_link_libraries(pagerank PRIVATE aurora_hipsolver)
 aurora_library(miopen miopen miopen)
 target_link_libraries(aurora_miopen PUBLIC aurora_hipblas)
 hip_source(decode.cpp src/decode.hip)
-add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/flash_attn_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/flash_attn_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/flash_attn_shaders.hpp"
-  DEPENDS tools/flash_attn_shaders.py VERBATIM)
+aurora_shaders(flash_attn)
 target_sources(aurora_miopen PRIVATE decode.cpp src/flash_attn_cm.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/flash_attn_shaders.hpp")
 target_include_directories(aurora_miopen PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_executable(least_squares examples/least_squares.cpp)
@@ -454,99 +457,45 @@ if(BUILD_TESTING)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/portable-programs.txt" CONTENT "${programs}")
   endif()
 endif()
-set(train_obj "${CMAKE_CURRENT_BINARY_DIR}/train_kernels.o")
-add_custom_command(
-  OUTPUT "${train_obj}"
-  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
-          "${PROJECT_SOURCE_DIR}/tools/hipcc"
-          --clang-spv -x c++ -fPIC -O3 -c
-          "${PROJECT_SOURCE_DIR}/src/train_kernels.cu"
-          -o "${train_obj}"
-  DEPENDS src/train_kernels.cu include/aurora/train.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
-          include/hip/aurora_device_runtime.h
-          include/hip/hip_bfloat16.h
-          include/hip/hip_runtime.h include/hip/library_types.h
-  VERBATIM)
-set_source_files_properties("${train_obj}" PROPERTIES
-  GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(aurora_train src/train_ops.cpp "${train_obj}")
+
+# These libraries use the Clang SPIR-V frontend for device code. Keep the
+# compiler and common headers in one dependency list for incremental builds.
+function(aurora_kernel_library name host)
+  set(source "src/${name}_kernels.cu")
+  set(object "${CMAKE_CURRENT_BINARY_DIR}/${name}_kernels.o")
+  add_custom_command(OUTPUT "${object}"
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
+            "${PROJECT_SOURCE_DIR}/tools/hipcc" --clang-spv -x c++ -fPIC -O3 -c
+            "${PROJECT_SOURCE_DIR}/${source}" -o "${object}"
+    DEPENDS "${source}" "include/aurora/${name}.h" ${ARGN}
+            tools/hipcc tools/hip_clang_spv.py tools/hip_spv_ir.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
+            include/hip/aurora_device_runtime.h include/hip/hip_bfloat16.h
+            include/hip/hip_runtime.h include/hip/library_types.h
+    VERBATIM)
+  set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  add_library(aurora_${name} "${host}" "${object}")
+endfunction()
+
+aurora_kernel_library(train src/train_ops.cpp)
 target_link_libraries(aurora_train PUBLIC aurora_hip)
 set_target_properties(aurora_train PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME train)
 
-set(qlora_obj "${CMAKE_CURRENT_BINARY_DIR}/qlora_kernels.o")
-add_custom_command(
-  OUTPUT "${qlora_obj}"
-  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
-          "${PROJECT_SOURCE_DIR}/tools/hipcc"
-          --clang-spv -x c++ -fPIC -O3 -c
-          "${PROJECT_SOURCE_DIR}/src/qlora_kernels.cu"
-          -o "${qlora_obj}"
-  DEPENDS src/qlora_kernels.cu include/aurora/qlora.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
-          include/hip/aurora_device_runtime.h
-          include/hip/hip_bfloat16.h
-          include/hip/hip_runtime.h include/hip/library_types.h
-  VERBATIM)
-set_source_files_properties("${qlora_obj}" PROPERTIES
-  GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(aurora_qlora src/qlora.cpp "${qlora_obj}")
+aurora_kernel_library(qlora src/qlora.cpp)
 target_link_libraries(aurora_qlora PUBLIC aurora_hip aurora_hipblas)
 set_target_properties(aurora_qlora PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME qlora)
 
-set(moe_obj "${CMAKE_CURRENT_BINARY_DIR}/moe_kernels.o")
-add_custom_command(
-  OUTPUT "${moe_obj}"
-  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
-          "${PROJECT_SOURCE_DIR}/tools/hipcc"
-          --clang-spv -x c++ -fPIC -O3 -c
-          "${PROJECT_SOURCE_DIR}/src/moe_kernels.cu"
-          -o "${moe_obj}"
-  DEPENDS src/moe_kernels.cu include/aurora/moe.h
-          include/aurora/train.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
-          include/hip/aurora_device_runtime.h
-          include/hip/hip_bfloat16.h
-          include/hip/hip_runtime.h include/hip/library_types.h
-  VERBATIM)
-set_source_files_properties("${moe_obj}" PROPERTIES
-  GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(aurora_moe src/moe.cpp "${moe_obj}")
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/moe_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp"
-  DEPENDS tools/moe_shaders.py tools/gemm_shaders.py VERBATIM)
+aurora_kernel_library(moe src/moe.cpp include/aurora/train.h)
+aurora_shaders(moe)
 target_sources(aurora_moe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/moe_shaders.hpp")
 target_include_directories(aurora_moe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(aurora_moe PUBLIC aurora_hip aurora_hipblas aurora_train)
 set_target_properties(aurora_moe PROPERTIES
   INSTALL_RPATH "$ORIGIN" EXPORT_NAME moe)
 
-set(fp8_obj "${CMAKE_CURRENT_BINARY_DIR}/fp8_kernels.o")
-add_custom_command(
-  OUTPUT "${fp8_obj}"
-  COMMAND ${CMAKE_COMMAND} -E env "PATH=/usr/bin:$ENV{PATH}"
-          "${PROJECT_SOURCE_DIR}/tools/hipcc"
-          --clang-spv -x c++ -fPIC -O3 -c
-          "${PROJECT_SOURCE_DIR}/src/fp8_kernels.cu"
-          -o "${fp8_obj}"
-  DEPENDS src/fp8_kernels.cu include/aurora/fp8.h
-          tools/hipcc tools/hip_clang_spv.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py
-          include/hip/aurora_device_runtime.h
-          include/hip/hip_bfloat16.h
-          include/hip/hip_runtime.h include/hip/library_types.h
-  VERBATIM)
-set_source_files_properties("${fp8_obj}" PROPERTIES
-  GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(aurora_fp8 src/fp8.cpp "${fp8_obj}")
-add_custom_command(
-  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp"
-  COMMAND Python3::Interpreter -B "${PROJECT_SOURCE_DIR}/tools/fp8_shaders.py"
-          "${GLSLC}" "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp"
-  DEPENDS tools/fp8_shaders.py VERBATIM)
+aurora_kernel_library(fp8 src/fp8.cpp)
+aurora_shaders(fp8)
 target_sources(aurora_fp8 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/fp8_shaders.hpp")
 target_include_directories(aurora_fp8 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(aurora_fp8 PUBLIC aurora_hip aurora_hipblas Vulkan::Vulkan)
@@ -609,7 +558,7 @@ install(TARGETS aurora_hip aurora_hipblas aurora_hipfft aurora_hiprand aurora_hi
 install(EXPORT AuroraHIPTargets NAMESPACE AuroraHIP:: DESTINATION lib/cmake/AuroraHIP)
 install(FILES cmake/AuroraHIPConfig.cmake DESTINATION lib/cmake/AuroraHIP)
 install(DIRECTORY include/ DESTINATION include)
-install(FILES tools/hip_spv_wmma.py tools/hip_spv_recursion.py DESTINATION bin)
+install(FILES tools/hip_spv_ir.py tools/hip_spv_wmma.py tools/hip_spv_recursion.py DESTINATION bin)
 install(PROGRAMS tools/hipcc tools/hipvk.py tools/hip_clang_spv.py tools/hiprtc-compile DESTINATION bin)
 
 # Keep the core SDK independent of framework wheels. PyTorch and Triton

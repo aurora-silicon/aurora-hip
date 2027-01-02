@@ -11,7 +11,7 @@ add_custom_command(OUTPUT aten_kernels.o
           -o aten_kernels.o
   DEPENDS csrc/aten_kernels.cu "${HIPCC}" VERBATIM)
 Python3_add_library(_C MODULE csrc/device.cpp csrc/allocator.cpp csrc/ops.cpp csrc/jit_launch.cpp
-                   csrc/ane_ops.cpp csrc/gdn_ops.cpp
+                   csrc/ane_ops.cpp csrc/gdn_ops.cpp csrc/expert_ops.cpp
                    ${CMAKE_CURRENT_BINARY_DIR}/aten_kernels.o)
 target_compile_features(_C PRIVATE cxx_std_20)
 target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES} AuroraHIP::runtime AuroraHIP::blas)
@@ -50,10 +50,11 @@ if(AURORA_BUILD_TRAINING_PACKAGE)
     message(FATAL_ERROR "Cannot stage aurora_training over an existing path: ${training_link}")
   endif()
   file(CREATE_LINK "${training_source}" "${training_link}" SYMBOLIC)
+  file(REMOVE_RECURSE "${training_metadata}")
   file(WRITE "${training_metadata}/METADATA" "Metadata-Version: 2.1\nName: aurora-training-dev\nVersion: 0\n")
   file(WRITE "${training_metadata}/entry_points.txt" "[torch_aurora.extensions.v1]\ntraining = aurora_training\n")
 else()
-  file(REMOVE "${training_metadata}/entry_points.txt" "${training_metadata}/METADATA")
+  file(REMOVE_RECURSE "${training_metadata}")
 endif()
 
 # Enable fused training kernels and FlashAttention-2 Fwd+Bwd by default when

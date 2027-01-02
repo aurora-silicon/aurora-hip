@@ -6,7 +6,7 @@ import sys
 import torch
 import torch_aurora as _backend
 
-from . import _compile, ane, fp8, hf_patch, modernbert, optim, qlora
+from . import ane, fp8, hf_patch, modernbert, optim, qlora
 from .ane import patch_model_ane, unpatch_model_ane
 from .fp8 import convert_model_fp8
 from .hf_patch import patch_hf, unpatch_hf
@@ -58,19 +58,29 @@ __all__ = [
 ]
 
 
+def _install_compiler_rules(is_aurora_trace):
+    from . import _compile
+
+    return _compile.install(is_aurora_trace)
+
+
 def _activate():
+    policy = None
     modules = [hf_patch, modernbert, optim, qlora]
     if (os.environ.get("TORCH_AURORA_AUTO_TRAINING", "1") != "0"
             and hasattr(torch.ops.torch_aurora, "_can_swiglu_down")):
         from . import _training
 
         modules.append(_training)
-        _training.install()
-        _training.install_adamw()
+        policy = _training
     _backend.register_training_api(
         sys.modules[__name__], modules=modules, extensions=(ane, fp8),
-        compiler_init=_compile.install,
+        compiler_init=_install_compiler_rules,
     )
+    # Only touch process-wide PyTorch defaults after alias validation succeeds.
+    if policy is not None:
+        policy.install()
+        policy.install_adamw()
 
 
 _activate()
