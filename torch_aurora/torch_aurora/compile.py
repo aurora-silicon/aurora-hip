@@ -309,6 +309,28 @@ def _native_swiglu(gm):
     return True
 
 
+def _lifted_rms_epsilon(item):
+    """Only accept Dynamo's boxed Python float, never a device scalar or a user tensor."""
+    if item.op != "call_method" or item.target != "item" or len(item.args) != 1 or item.kwargs:
+        return False
+    arg = item.args[0]
+    if not isinstance(arg, fx.Node) or arg.op != "placeholder":
+        return False
+    grapharg = arg.meta.get("grapharg")
+    t = arg.meta.get("example_value")
+    eps = item.meta.get("example_value")
+    return (
+        getattr(grapharg, "pass_arg_as_tensor", False)
+        and getattr(grapharg, "is_tensor", True) is False
+        and isinstance(t, torch.Tensor) and t.device.type == "cpu"
+        and t.dtype == torch.float64 and t.ndim == 0 and not t.requires_grad
+        and isinstance(eps, torch.SymFloat) and eps.node.has_hint()
+        # Guard the supported interval. Other values must
+        # take the original expression even after a successful first call.
+        and torch.finfo(torch.float32).tiny <= eps <= 1
+    )
+
+
 def _rewrite_rms_norm(gm):
     """Fuse the unweighted FP32 core before AOT differentiates the reduction."""
     from torch.fx.experimental.symbolic_shapes import statically_known_true
@@ -326,15 +348,18 @@ def _rewrite_rms_norm(gm):
         if inv.op != "call_function" or inv.target is not torch.rsqrt:
             continue
         add = inv.prev
-        mean = add.prev
+        if add.op != "call_function" or add.target is not operator.add or len(add.args) != 2 or add.kwargs:
+            continue
+        eps = add.args[1]
+        lifted = isinstance(eps, fx.Node) and eps is add.prev
+        mean = eps.prev if lifted else add.prev
         square = mean.prev
         x = square.prev
         cast = mul.next
         if not (
             mul.args == (x, inv)
             and inv.args == (add,) and not inv.kwargs
-            and add.op == "call_function" and add.target is operator.add
-            and len(add.args) == 2 and add.args[0] is mean and not add.kwargs
+            and add.args[0] is mean
             and mean.op == "call_method" and mean.target == "mean"
             and mean.args == (square, -1) and mean.kwargs == {"keepdim": True}
             and square.op == "call_method" and square.target == "pow"
@@ -349,12 +374,10 @@ def _rewrite_rms_norm(gm):
             and all(len(n.users) == 1 for n in (square, mean, add, inv, mul))
         ):
             continue
-        eps = add.args[1]
         value = x.meta.get("example_value")
         source = x.args[0].meta.get("example_value")
         if not (
-            type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1
-            and isinstance(value, torch.Tensor) and value.device.type == "aurora"
+            isinstance(value, torch.Tensor) and value.device.type == "aurora"
             and value.dtype == torch.float32 and value.ndim
             # The native op accepts varying dimensions but rejects empty rows.
             # Require a proof from existing shape constraints, not a new guard.
@@ -364,8 +387,19 @@ def _rewrite_rms_norm(gm):
             and source.dtype == torch.bfloat16
         ):
             continue
+        op = torch.ops.aurora._rms_forward.default
         with gm.graph.inserting_before(mul):
-            pair = gm.graph.call_function(torch.ops.aurora._rms_forward.default, (x, None, eps))
+            if lifted:
+                if not _lifted_rms_epsilon(eps):
+                    continue
+                # AOT tensorifies scalar arithmetic. Passing the SymFloat
+                # directly to a float schema instead specializes every value.
+                zero = gm.graph.call_function(torch.zeros, ((),), {"device": "cpu", "dtype": torch.float64})
+                eps = gm.graph.call_function(torch.add, (zero, eps))
+                op = torch.ops.aurora._rms_forward_cpu_eps.default
+            elif not (type(eps) is float and torch.finfo(torch.float32).tiny <= eps <= 1):
+                continue
+            pair = gm.graph.call_function(op, (x, None, eps))
         mul.target = operator.getitem
         mul.args = (pair, 0)
         for node in (inv, add, mean, square):

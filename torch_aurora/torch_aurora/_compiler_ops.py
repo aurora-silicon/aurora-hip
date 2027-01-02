@@ -11,7 +11,7 @@ This module is the single source of truth for:
    - ``aurora::fused_rope`` / ``aurora::_fused_rope_backward``
    - ``aurora::flash_attn_window`` -> ``aurora::_flash_attn_window_forward`` /
      ``aurora::_flash_attn_window_backward``
-   - ``aurora::_rms_forward`` / ``aurora::_rms_backward``
+   - ``aurora::_rms_forward`` or ``aurora::_rms_forward_cpu_eps`` / ``aurora::_rms_backward``
    - ``aurora::_ce_forward`` / ``aurora::_ce_backward``
    - ``aurora::_sdpa_forward`` / ``aurora::_sdpa_backward``
 
@@ -515,6 +515,22 @@ def _fake_rms_forward(
     )
 
 
+def _check_rms_epsilon(eps: torch.Tensor) -> None:
+    if eps.device.type != "cpu" or eps.ndim or eps.dtype != torch.float64 or eps.requires_grad:
+        raise ValueError("Expected a scalar CPU float64 RMS epsilon without gradients")
+
+
+def _fake_rms_cpu_eps(x: torch.Tensor, w: torch.Tensor | None, eps: torch.Tensor):
+    _check_rms_epsilon(eps)
+    return _fake_rms_forward(x, w, 0.0)
+
+
+def _rms_forward_cpu_eps(x: torch.Tensor, w: torch.Tensor | None, eps: torch.Tensor):
+    # Reject device scalars before item() so the adapter cannot introduce a GPU sync.
+    _check_rms_epsilon(eps)
+    return torch.ops.aurora._rms_forward.default(x, w, eps.item())
+
+
 def _fake_rms_backward(
     dy: torch.Tensor,
     x: torch.Tensor,
@@ -904,6 +920,16 @@ def _register_spec(spec: CompilerOpSpec) -> None:
         spec.backward,
         setup_context=spec.setup_context,
     )
+    if spec.name == "rms":
+        # This adapter shares RMS backward but reads a fresh CPU scalar on
+        # each call, so it must stay outside the graph capture allowlist.
+        lib = torch.library.Library("aurora", "FRAGMENT")
+        lib.define("_rms_forward_cpu_eps(Tensor x, Tensor? w, Tensor eps) -> (Tensor, Tensor)")
+        lib.impl("_rms_forward_cpu_eps", _rms_forward_cpu_eps, "PrivateUse1")
+        name = "aurora::_rms_forward_cpu_eps"
+        torch.library.register_fake(name, _fake_rms_cpu_eps)
+        torch.library.register_autograd(name, _rms_backward, setup_context=_rms_setup_context)
+        _KEEP_ALIVE_LIBS.append(lib)
     if spec.public_op is not None and spec.composite_impl is not None:
         cia_lib = torch.library.Library("aurora", "IMPL", "CompositeImplicitAutograd")
         cia_lib.impl(spec.public_op, spec.composite_impl)
