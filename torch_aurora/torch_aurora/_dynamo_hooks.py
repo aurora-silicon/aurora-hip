@@ -61,7 +61,9 @@ def _contains_device_arg(value: Any, device_type: str, depth: int = 0) -> bool:
         return False
     if isinstance(value, (list, tuple)):
         return any(_contains_device_arg(item, device_type, depth + 1) for item in value)
-    items = getattr(value, "items", None)
+    # Dynamo 2.15 exposes a raising "items" property on scalar constants.
+    # Only recurse into the stored elements of a traced list or tuple.
+    items = getattr(value, "__dict__", {}).get("items")
     if isinstance(items, (list, tuple)):
         return any(_contains_device_arg(item, device_type, depth + 1) for item in items)
     return False
