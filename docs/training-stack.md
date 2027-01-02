@@ -109,6 +109,14 @@ result. Compare `graph_input_copies`, `graph_input_copies_skipped` and
 These counters describe compiler-managed graphs. The manual training example
 below manages its own buffers.
 
+For full-sequence transformer training, the compiler recognizes the dense
+causal mask generated from sequential positions by Transformers 5.27.1.
+Eligible FP16 and BF16 attention uses the same fused causal operator as an
+explicit causal call. This can change floating-point rounding. The compiler
+checks how the mask was built without reading its values. Supplied positions,
+padding, sliding windows, changed masks and unfamiliar constructions keep
+their regular masked attention path.
+
 ### Key design properties
 
 - **Zero custom wrappers:** Models use plain `torch.nn.Module`, `nn.Linear`,

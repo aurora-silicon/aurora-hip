@@ -110,6 +110,7 @@ def _native_boundaries():
     _dynamo_hooks.install_aurora_hooks(
         aurora_backend,
         inline_lowerings=_compile_training.get_training_lowerings(),
+        mask_lowerings={_compile_training.scaled_dot_product_attention: _compile_training.select_sdpa},
         op_redirects=redirects,
         native_boundaries=boundaries,
     )

@@ -101,3 +101,58 @@ def test_clear_expanded_mask_column():
     out, _, _, dv = _check(attend, (q, k, v, mask), dy, tol=1e-2)
     assert torch.count_nonzero(out[:, :, 0]) == 0
     assert torch.count_nonzero(dv[:, :, 0]) == 0
+
+
+@pytest.mark.parametrize("kind", ["dense", "padding", "packed", "window", "offset", "modified"])
+def test_transformers_mask_causality(kind):
+    hf = pytest.importorskip("transformers", minversion="5.27.1")
+    from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
+
+    torch.manual_seed(905)
+    cfg = hf.Qwen3Config(hidden_size=128, num_attention_heads=2, num_key_value_heads=2,
+                        num_hidden_layers=1, head_dim=64, attn_implementation="sdpa")
+    if kind == "window":
+        cfg.sliding_window = 8
+        cfg.layer_types = ["sliding_attention"]
+    build = create_sliding_window_causal_mask if kind == "window" else create_causal_mask
+
+    def attend(q, k, v, positions, padding):
+        if positions is None:
+            positions = (torch.arange(q.shape[2], device=q.device) + (3 if kind == "offset" else 0)).unsqueeze(0)
+        mask = build(config=cfg, inputs_embeds=q[:, 0], attention_mask=padding,
+                     cache=None, position_ids=positions, allow_is_causal_skip=kind != "modified")
+        if kind == "modified":
+            mask[:, :, :, 0] = False
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.09)
+
+    run = torch.compile(attend, backend="aurora", fullgraph=True, dynamic=False, options={"cudagraphs": True})
+    q, k, v = (_au(2, 2, 32, 64) for _ in range(3))
+    dy = _au(2, 2, 32, 64, requires_grad=False)
+    before = _AU.compile_stats()
+    fallback = _AU.cpu_fallback_count()
+    for i in range(4):
+        split = 10 + i
+        positions = padding = None
+        if kind == "packed":
+            positions = torch.arange(32)
+            positions[split:] -= split
+            positions = positions.unsqueeze(0).to("aurora")
+        if kind == "padding":
+            padding = torch.ones(2, 32, dtype=torch.long)
+            padding[0, :split] = 0
+            padding = padding.to("aurora")
+        # The causal reference avoids the eager mask factory's SDPA skip.
+        if kind in ("dense", "offset"):
+            def ref(a, b, c):
+                return F.scaled_dot_product_attention(a, b, c, is_causal=True, scale=0.09)
+        else:
+            def ref(a, b, c):
+                return attend(a, b, c, positions, padding)
+        want = _eval(ref, (q, k, v), dy)
+        got = _eval(lambda a, b, c: run(a, b, c, positions, padding), (q, k, v), dy)
+        tol = 0 if kind == "dense" else 1e-2
+        for actual, expected in zip(got, want, strict=True):
+            torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+    assert _AU.cpu_fallback_count() == fallback
+    if kind == "dense":
+        assert _AU.compile_stats()["graph_replays"] == before["graph_replays"] + 4
