@@ -15,6 +15,20 @@
 namespace aurora {
 
 namespace {
+// The 32-tile traversal was measured on the single-die M5 Max. Keep the
+// original order on the dual-die Ultra and unknown GPUs. Aurora exposes
+// one device, named e.g. "Apple G17C (B1)" or "Apple M5 Max (G17C B1)".
+bool preferWideTn() {
+    static const bool enabled = [] {
+        hipDeviceProp_t props{};
+        return hipGetDeviceProperties(&props, 0) == hipSuccess &&
+               std::strncmp(props.name, "Apple ", 6) == 0 &&
+               (std::strncmp(props.name + 6, "G17C ", 5) == 0 ||
+                std::strstr(props.name, "(G17C ") != nullptr);
+    }();
+    return enabled;
+}
+
 // Compute an exact sub-slab byte span for a column-major (possibly strided-batched)
 // matrix starting at base + off * elemSize. Falls back conservatively to {base, 0}
 // (remainder of underlying allocation) on zero dimensions or any arithmetic overflow,
@@ -426,7 +440,7 @@ hipError_t fastGemm(hipDataType input, bool isHalfOut, bool ta, bool tb,
                         // For long K and wide weights, visit 32 token tiles per
                         // weight tile instead of eight. Require two full strips
                         // of tokens and keep the larger linear case above.
-                        if (tnOpt && bfb && n >= 4096 && std::min(m, k) >= 8192)
+                        if (tnOpt && bfb && n >= 4096 && std::min(m, k) >= 8192 && preferWideTn())
                             return launchTile(bfb_coop_dir_4x2_2sg_wide_tn, 64, 64, dim3(64), 8192);
                         // Short projections spend a larger fraction of each tile
                         // staging FP32 results through shared memory. Keep the
