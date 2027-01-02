@@ -674,11 +674,15 @@ def _index(t, shape, scalars, fixed):
     if t.numel() == 1:
         return "0"
     strides = [0] * (len(shape) - t.ndim) + [s if d != 1 else 0 for d, s in zip(t.shape, t.stride())]
-    # Static inner sizes let the translator turn expensive 64-bit division
-    # and remainder into shifts/masks. The outer batch never enters the key.
+    # Fixed non-power-of-two dimensions otherwise require expensive 64-bit
+    # division on the GPU. Only narrow the in-bounds logical index, never
+    # the loop counter or the storage offset (strides may be much larger).
+    # The expression is part of the variant key if the batch crosses 2**32.
+    narrow = fixed and math.prod(shape) < 2**32
+    index = "unsigned(i)" if narrow else "i"
     width = shape[-1] if fixed else "W"
     if strides[-1] == 1 and not any(strides[:-1]):
-        return f"(i%{width})"
+        return f"({index}%{width})"
     if not strides[-1] and tuple(t.shape[:-1]) == shape[:-1]:
         step = 1
         for size, stride in zip(reversed(shape[:-1]), reversed(strides[:-1])):
@@ -686,7 +690,7 @@ def _index(t, shape, scalars, fixed):
                 break
             step *= size
         else:
-            return f"(i/{width})"
+            return f"({index}/{width})"
     terms = []
 
     def parameter(value):
@@ -698,9 +702,11 @@ def _index(t, shape, scalars, fixed):
     step = 1
     for axis in reversed(range(len(shape))):
         if strides[axis]:
-            coord = "i" if axis == len(shape) - 1 else f"(i/{parameter(step)})"
+            coord = index if axis == len(shape) - 1 else f"({index}/{parameter(step)})"
             if axis:
                 coord = f"({coord}%{parameter(shape[axis])})"
+            if narrow:
+                coord = f"I({coord})"
             terms.append(f"{coord}*{parameter(strides[axis])}")
         step *= shape[axis]
     return "+".join(terms) or "0"
