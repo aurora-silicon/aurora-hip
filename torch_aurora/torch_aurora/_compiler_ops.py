@@ -41,6 +41,12 @@ CAPTURABLE_AURORA_OPS: frozenset[str] = frozenset(
         "aurora::_fused_rope_backward",
         "aurora::_flash_attn_window_forward",
         "aurora::_flash_attn_window_backward",
+        "aurora::_rms_forward",
+        "aurora::_rms_backward",
+        "aurora::_ce_forward",
+        "aurora::_ce_backward",
+        "aurora::_sdpa_forward",
+        "aurora::_sdpa_backward",
     }
 )
 

@@ -2928,9 +2928,7 @@ TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) {
 struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
-    static Tensor forward(Context *ctx, Tensor x, Opt weight, double eps) {
-        auto xc = x.contiguous();
-        auto wc = weight ? weight->contiguous() : Tensor();
+    static std::tuple<Tensor, Tensor> run(const Tensor &xc, const Tensor &wc, double eps) {
         int64_t cols = xc.size(-1);
         int64_t rows = xc.numel() / cols;
         auto out = make(xc.sizes(), xc.scalar_type());
@@ -2938,6 +2936,34 @@ struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
         check(auroraRmsNormForward(xc.data_ptr(), wc.defined() ? wc.data_ptr() : nullptr,
                                    out.data_ptr(), rstd.data_ptr<float>(), blas_type(xc), rows,
                                    cols, float(eps), stream()));
+        return {out, rstd};
+    }
+    static std::tuple<Tensor, Tensor> grad(const Tensor &g, const Tensor &xc, const Tensor &wc,
+                                            const Tensor &rstd, bool need_dw) {
+        int64_t cols = xc.size(-1);
+        int64_t rows = xc.numel() / cols;
+        auto dy = g.contiguous();
+        auto dx = make(xc.sizes(), xc.scalar_type());
+        bool deterministic = need_dw && at::globalContext().deterministicAlgorithms();
+        auto dw_f32 = need_dw && !deterministic ? make({cols}, at::kFloat) : Tensor();
+        check(auroraRmsNormBackward(dy.data_ptr(), xc.data_ptr(),
+                                    wc.defined() ? wc.data_ptr() : nullptr, rstd.data_ptr<float>(),
+                                    dx.data_ptr(),
+                                    dw_f32.defined() ? dw_f32.data_ptr<float>() : nullptr,
+                                    blas_type(xc), rows, cols, stream()));
+        // The fused weight gradient uses unordered cross-block atomic adds.
+        // Keep the fused dX and use a fixed reduction order only when requested.
+        if (deterministic) {
+            auto normalized = xc.view({rows, cols}).to(at::kFloat) * rstd.view({rows, 1});
+            dw_f32 = (dy.view({rows, cols}).to(at::kFloat) * normalized).sum(0);
+        }
+        auto dw = dw_f32.defined() ? dw_f32.to(wc.scalar_type()) : Tensor();
+        return {dx, dw};
+    }
+    static Tensor forward(Context *ctx, Tensor x, Opt weight, double eps) {
+        auto xc = x.contiguous();
+        auto wc = weight ? weight->contiguous() : Tensor();
+        auto [out, rstd] = run(xc, wc, eps);
         ctx->save_for_backward({xc, wc, rstd});
         if (!wc.defined())
             ctx->saved_data["eps"] = eps;
@@ -2953,25 +2979,7 @@ struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
             auto cross = (xc * grads[0]).mean({-1}, true);
             return {(grads[0] - xc * cross * inv.square()) * inv, Tensor(), Tensor()};
         }
-        int64_t cols = xc.size(-1);
-        int64_t rows = xc.numel() / cols;
-        auto dy = grads[0].contiguous();
-        auto dx = make(xc.sizes(), xc.scalar_type());
-        bool need_dw = wc.defined() && ctx->needs_input_grad(1);
-        bool deterministic = need_dw && at::globalContext().deterministicAlgorithms();
-        auto dw_f32 = need_dw && !deterministic ? make({cols}, at::kFloat) : Tensor();
-        check(auroraRmsNormBackward(dy.data_ptr(), xc.data_ptr(),
-                                    wc.defined() ? wc.data_ptr() : nullptr, rstd.data_ptr<float>(),
-                                    dx.data_ptr(),
-                                    dw_f32.defined() ? dw_f32.data_ptr<float>() : nullptr,
-                                    blas_type(xc), rows, cols, stream()));
-        // The fused weight gradient uses unordered cross-block atomic adds.
-        // Keep the fused dX and use a fixed reduction order only when requested.
-        if (deterministic) {
-            auto normalized = xc.view({rows, cols}).to(at::kFloat) * rstd.view({rows, 1});
-            dw_f32 = (dy.view({rows, cols}).to(at::kFloat) * normalized).sum(0);
-        }
-        auto dw = dw_f32.defined() ? dw_f32.to(wc.scalar_type()) : Tensor();
+        auto [dx, dw] = grad(grads[0], xc, wc, rstd, wc.defined() && ctx->needs_input_grad(1));
         return {dx, dw, Tensor()};
     }
 };
@@ -2979,16 +2987,14 @@ struct FusedRmsNorm : torch::autograd::Function<FusedRmsNorm> {
 struct FusedCrossEntropy : torch::autograd::Function<FusedCrossEntropy> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
-    static Tensor forward(Context *ctx, Tensor logits, Tensor target, int64_t reduction,
-                          int64_t ignore_index, double label_smoothing) {
-        auto xc = logits.contiguous();
-        auto tc = target.contiguous();
+    static std::tuple<Tensor, Tensor> run(const Tensor &xc, const Tensor &tc, int64_t reduction,
+                                           int64_t ignore_index, double label_smoothing, bool fp32) {
         int64_t rows = xc.size(0), vocab = xc.size(1);
         auto losses = make({rows}, at::kFloat);
         check(auroraCrossEntropyForwardBackward(
             xc.data_ptr(), tc.data_ptr<int64_t>(), losses.data_ptr<float>(), nullptr,
             blas_type(xc), rows, vocab, ignore_index, float(label_smoothing), 1.0f, 0, stream()));
-        auto loss_type = at::autocast::is_autocast_enabled(key) ? at::kFloat : xc.scalar_type();
+        auto loss_type = fp32 ? at::kFloat : xc.scalar_type();
         Tensor valid;
         Tensor out;
         if (reduction == 0) {
@@ -2999,6 +3005,33 @@ struct FusedCrossEntropy : torch::autograd::Function<FusedCrossEntropy> {
             valid = tc.ne(ignore_index).sum().to(at::kFloat);
             out = (losses.sum() / valid).to(loss_type);
         }
+        return {out, valid};
+    }
+    static Tensor grad(const Tensor &dy, const Tensor &xc, const Tensor &tc, const Tensor &valid,
+                       int64_t reduction, int64_t ignore_index, double label_smoothing) {
+        int64_t rows = xc.size(0), vocab = xc.size(1);
+        auto dlogits = make(xc.sizes(), xc.scalar_type());
+        auto dummy_losses = make({rows}, at::kFloat);
+        auto g = dy.to(at::kFloat);
+        Tensor scale;
+        if (reduction == 1)
+            scale = at::where(valid.gt(0), g / valid, at::zeros_like(valid)).contiguous();
+        else if (reduction == 2)
+            scale = g.contiguous();
+        check(auroraCrossEntropyForwardBackwardDevScale(
+            xc.data_ptr(), tc.data_ptr<int64_t>(), dummy_losses.data_ptr<float>(),
+            dlogits.data_ptr(), blas_type(xc), rows, vocab, ignore_index, float(label_smoothing),
+            1.0f, scale.defined() ? scale.data_ptr<float>() : nullptr, 1, stream()));
+        if (reduction == 0)
+            dlogits.mul_(g.unsqueeze(1));
+        return dlogits;
+    }
+    static Tensor forward(Context *ctx, Tensor logits, Tensor target, int64_t reduction,
+                          int64_t ignore_index, double label_smoothing) {
+        auto xc = logits.contiguous();
+        auto tc = target.contiguous();
+        auto [out, valid] = run(xc, tc, reduction, ignore_index, label_smoothing,
+                                at::autocast::is_autocast_enabled(key));
         ctx->save_for_backward({xc, tc, valid});
         ctx->saved_data["reduction"] = reduction;
         ctx->saved_data["ignore_index"] = ignore_index;
@@ -3011,21 +3044,7 @@ struct FusedCrossEntropy : torch::autograd::Function<FusedCrossEntropy> {
         int64_t reduction = ctx->saved_data["reduction"].toInt();
         int64_t ignore_index = ctx->saved_data["ignore_index"].toInt();
         double label_smoothing = ctx->saved_data["label_smoothing"].toDouble();
-        int64_t rows = xc.size(0), vocab = xc.size(1);
-        auto dlogits = make(xc.sizes(), xc.scalar_type());
-        auto dummy_losses = make({rows}, at::kFloat);
-        auto g = grads[0].to(at::kFloat);
-        Tensor scale;
-        if (reduction == 1)
-            scale = at::where(valid.gt(0), g / valid, at::zeros_like(valid)).contiguous();
-        else if (reduction == 2)
-            scale = g.contiguous();
-        check(auroraCrossEntropyForwardBackwardDevScale(
-            xc.data_ptr(), tc.data_ptr<int64_t>(), dummy_losses.data_ptr<float>(),
-            dlogits.data_ptr(), blas_type(xc), rows, vocab, ignore_index, float(label_smoothing),
-            1.0f, scale.defined() ? scale.data_ptr<float>() : nullptr, 1, stream()));
-        if (reduction == 0)
-            dlogits.mul_(g.unsqueeze(1));
+        auto dlogits = grad(grads[0], xc, tc, valid, reduction, ignore_index, label_smoothing);
         return {dlogits, Tensor(), Tensor(), Tensor(), Tensor()};
     }
 };
@@ -3567,13 +3586,30 @@ static void norm(const Handle &h, Stack *stack) {
 struct Flash : torch::autograd::Function<Flash> {
     using Context = torch::autograd::AutogradContext;
     using Tensors = torch::autograd::variable_list;
-    static Tensor forward(Context *ctx, Tensor q, Tensor k, Tensor v, double scale, bool causal) {
+    static std::tuple<Tensor, Tensor> run(const Tensor &q, const Tensor &k, const Tensor &v,
+                                           double scale, bool causal) {
         auto out = at::empty_like(q);
         auto lse = make(q.sizes().slice(0, 3), at::kFloat);
         check(auroraFlashAttentionForward(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
                                           lse.data_ptr<float>(), blas_type(q), q.size(0), q.size(1),
                                           k.size(1), q.size(2), k.size(2), q.size(3), scale, causal,
                                           stream()));
+        return {out, lse};
+    }
+    static std::tuple<Tensor, Tensor, Tensor> grad(const Tensor &g, const Tensor &q,
+                                                    const Tensor &k, const Tensor &v,
+                                                    const Tensor &out, const Tensor &lse,
+                                                    double scale, bool causal) {
+        auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
+        auto dy = g.contiguous();
+        check(auroraFlashAttentionBackward(
+            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), dy.data_ptr(),
+            lse.data_ptr<float>(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), blas_type(q), q.size(0),
+            q.size(1), k.size(1), q.size(2), k.size(2), q.size(3), scale, causal, stream()));
+        return {dq, dk, dv};
+    }
+    static Tensor forward(Context *ctx, Tensor q, Tensor k, Tensor v, double scale, bool causal) {
+        auto [out, lse] = run(q, k, v, scale, causal);
         ctx->save_for_backward({q, k, v, out, lse});
         ctx->saved_data["scale"] = scale;
         ctx->saved_data["causal"] = causal;
@@ -3582,13 +3618,8 @@ struct Flash : torch::autograd::Function<Flash> {
     static Tensors backward(Context *ctx, Tensors grads) {
         auto saved = ctx->get_saved_variables();
         auto q = saved[0], k = saved[1], v = saved[2], out = saved[3], lse = saved[4];
-        auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
-        auto dy = grads[0].contiguous();
-        check(auroraFlashAttentionBackward(
-            q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), dy.data_ptr(),
-            lse.data_ptr<float>(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), blas_type(q), q.size(0),
-            q.size(1), k.size(1), q.size(2), k.size(2), q.size(3), ctx->saved_data["scale"].toDouble(),
-            ctx->saved_data["causal"].toBool(), stream()));
+        auto [dq, dk, dv] = grad(grads[0], q, k, v, out, lse, ctx->saved_data["scale"].toDouble(),
+                                 ctx->saved_data["causal"].toBool());
         return {dq, dk, dv, Tensor(), Tensor()};
     }
 };
@@ -3696,6 +3727,104 @@ TORCH_LIBRARY_IMPL(_c10d_functional, PrivateUse1, m) {
            torch::CppFunction::makeFromBoxedFunction<&functional_all_gather>());
 }
 #endif
+// AOTAutograd saves the auxiliary tensors as graph outputs. Eager and
+// compiled execution share the same kernels and reduction order.
+#ifdef AURORA_HAS_TRAIN_LIB
+static void check_rms(const Tensor &x, const Opt &w) {
+    TORCH_CHECK(x.device().type() == key && x.dim() && x.numel() && x.is_contiguous(),
+                "Expected dense Aurora RMS input");
+    TORCH_CHECK(!w || (w->device() == x.device() && w->dtype() == x.dtype() &&
+                       w->dim() == 1 && w->numel() == x.size(-1) && w->is_contiguous()),
+                "Invalid RMS weight");
+}
+
+static void check_ce(const Tensor &x, const Tensor &t, int64_t reduction) {
+    TORCH_CHECK(x.device().type() == key && t.device() == x.device() && x.dim() == 2 &&
+                    x.numel() && t.dim() == 1 && t.size(0) == x.size(0) &&
+                    t.scalar_type() == at::kLong && x.is_contiguous() && t.is_contiguous() &&
+                    reduction >= 0 && reduction <= 2,
+                "Invalid cross entropy inputs");
+}
+
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("_rms_forward(Tensor x, Tensor? w, float eps) -> (Tensor, Tensor)");
+    m.def("_rms_backward(Tensor dy, Tensor x, Tensor? w, Tensor inv, bool dw) -> (Tensor, Tensor?)");
+    m.def("_ce_forward(Tensor x, Tensor t, int reduction, int ignore, float smoothing, bool fp32) "
+          "-> (Tensor, Tensor?)");
+    m.def("_ce_backward(Tensor dy, Tensor x, Tensor t, Tensor? valid, int reduction, int ignore, "
+          "float smoothing) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) {
+    m.impl("_rms_forward", [](const Tensor &x, const Opt &w, double eps) {
+        check_rms(x, w);
+        return FusedRmsNorm::run(x, w.value_or(Tensor()), eps);
+    });
+    m.impl("_rms_backward", [](const Tensor &dy, const Tensor &x, const Opt &w,
+                               const Tensor &inv, bool dw) -> std::tuple<Tensor, Opt> {
+        check_rms(x, w);
+        TORCH_CHECK(dy.device() == x.device() && dy.dtype() == x.dtype() &&
+                        dy.sizes() == x.sizes() && inv.device() == x.device() &&
+                        inv.scalar_type() == at::kFloat && inv.is_contiguous() &&
+                        inv.numel() == x.numel() / x.size(-1) && (!dw || w),
+                    "Invalid RMS backward inputs");
+        auto [dx, weight] = FusedRmsNorm::grad(dy, x, w.value_or(Tensor()), inv, dw);
+        return {dx, dw ? Opt(weight) : std::nullopt};
+    });
+    m.impl("_ce_forward", [](const Tensor &x, const Tensor &t, int64_t reduction, int64_t ignore,
+                             double smoothing, bool fp32) -> std::tuple<Tensor, Opt> {
+        check_ce(x, t, reduction);
+        auto [out, valid] = FusedCrossEntropy::run(x, t, reduction, ignore, smoothing, fp32);
+        return {out, reduction == 1 ? Opt(valid) : std::nullopt};
+    });
+    m.impl("_ce_backward", [](const Tensor &dy, const Tensor &x, const Tensor &t, const Opt &valid,
+                              int64_t reduction, int64_t ignore, double smoothing) {
+        check_ce(x, t, reduction);
+        TORCH_CHECK(dy.device() == x.device() &&
+                        (reduction ? dy.dim() == 0 : dy.sizes() == t.sizes()) &&
+                        (reduction != 1 || (valid && valid->device() == x.device() &&
+                                            valid->dim() == 0 && valid->scalar_type() == at::kFloat)),
+                    "Invalid cross entropy backward inputs");
+        return FusedCrossEntropy::grad(dy, x, t, valid.value_or(Tensor()), reduction, ignore, smoothing);
+    });
+}
+#endif
+
+#ifdef AURORA_HAS_FLASH_ATTN
+static void check_flash(const Tensor &q, const Tensor &k, const Tensor &v) {
+    TORCH_CHECK(q.device().type() == key && (q.scalar_type() == at::kHalf ||
+                q.scalar_type() == at::kBFloat16), "Expected FP16 or BF16 Aurora query");
+    for (auto *x : {&q, &k, &v})
+        TORCH_CHECK(x->device() == q.device() && x->dtype() == q.dtype() &&
+                        x->dim() == 4 && x->numel() && x->is_contiguous(),
+                    "Invalid flash attention input");
+    TORCH_CHECK(k.sizes() == v.sizes() && q.size(0) == k.size(0) && q.size(1) % k.size(1) == 0 &&
+                    q.size(3) == k.size(3) && (q.size(3) == 64 || q.size(3) == 128 || q.size(3) == 256),
+                "Invalid flash attention shapes");
+}
+TORCH_LIBRARY_FRAGMENT(aurora, m) {
+    m.def("_sdpa_forward(Tensor q, Tensor k, Tensor v, float scale, bool causal) -> (Tensor, Tensor)");
+    m.def("_sdpa_backward(Tensor dy, Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, "
+          "float scale, bool causal) -> (Tensor, Tensor, Tensor)");
+}
+TORCH_LIBRARY_IMPL(aurora, PrivateUse1, m) {
+    m.impl("_sdpa_forward", [](const Tensor &q, const Tensor &k, const Tensor &v,
+                               double scale, bool causal) {
+        check_flash(q, k, v);
+        return Flash::run(q, k, v, scale, causal);
+    });
+    m.impl("_sdpa_backward", [](const Tensor &dy, const Tensor &q, const Tensor &k, const Tensor &v,
+                                const Tensor &out, const Tensor &lse, double scale, bool causal) {
+        check_flash(q, k, v);
+        TORCH_CHECK(dy.device() == q.device() && dy.dtype() == q.dtype() && dy.sizes() == q.sizes() &&
+                        out.device() == q.device() && out.dtype() == q.dtype() &&
+                        out.sizes() == q.sizes() && out.is_contiguous() && lse.device() == q.device() &&
+                        lse.scalar_type() == at::kFloat && lse.is_contiguous() &&
+                        lse.sizes() == q.sizes().slice(0, 3), "Invalid flash attention backward inputs");
+        return Flash::grad(dy, q, k, v, out, lse, scale, causal);
+    });
+}
+#endif
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #define BOX(op, fn) m.impl(op, torch::CppFunction::makeFromBoxedFunction<&fn>())
     BOX("empty.memory_format", allocate);

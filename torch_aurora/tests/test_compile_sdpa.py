@@ -1,0 +1,87 @@
+"""Fullgraph integration tests for compiled F.scaled_dot_product_attention on Aurora."""
+
+import gc
+import pytest
+import torch
+import torch.nn.functional as F
+
+_AU = pytest.importorskip("torch_aurora")
+pytestmark = pytest.mark.skipif(not _AU.is_available(), reason="requires Aurora HIP")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_graphs():
+    yield
+    gc.collect()
+
+
+@pytest.fixture(autouse=True)
+def _reset_dynamo():
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
+def _au(*shape, dtype=torch.bfloat16, requires_grad=True, bshd=False):
+    t = (torch.randn(shape) * 0.25).to("aurora", dtype)
+    return (t.transpose(1, 2).detach() if bshd else t).requires_grad_(requires_grad)
+
+
+def _eval(fn, inputs, dy, ac_dtype=None):
+    with torch.autocast("aurora", dtype=ac_dtype or torch.bfloat16, enabled=ac_dtype is not None):
+        y = fn(*inputs)
+    grads = torch.autograd.grad(y, tuple(t for t in inputs if t.requires_grad), dy)
+    return tuple(t.detach().cpu() for t in (y, *grads))
+
+
+def _check(fn, inputs, dy, *, tol=0, ac_dtype=None):
+    expected = _eval(fn, inputs, dy, ac_dtype)
+    compiled = torch.compile(fn, backend="aurora", fullgraph=True)
+    before = _AU.cpu_fallback_count()
+    actual = _eval(compiled, inputs, dy, ac_dtype)
+    assert _AU.cpu_fallback_count() == before
+    for got, want in zip(actual, expected):
+        assert got.dtype == want.dtype and torch.isfinite(got).all()
+        torch.testing.assert_close(got, want, rtol=tol, atol=tol)
+    return actual
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal,gqa,scale,dim", [
+    (False, False, None, 64), (True, True, None, 64), (True, True, 0.09, 128),
+])
+def test_flash_sdpa_fullgraph(dtype, causal, gqa, scale, dim):
+    torch.manual_seed(901)
+    kv = 2 if gqa else 4
+    q, k, v = _au(2, 32, 4, dim, dtype=dtype, bshd=True), _au(2, 32, kv, dim, dtype=dtype, bshd=True), _au(2, 32, kv, dim, dtype=dtype, bshd=True)
+    dy = _au(2, 4, 32, dim, dtype=dtype, requires_grad=False)
+    fn = lambda qi, ki, vi: F.scaled_dot_product_attention(qi, ki, vi, is_causal=causal, scale=scale, enable_gqa=gqa) + qi * 0.25
+    _check(fn, (q, k, v), dy)
+
+
+def test_autocast_sdpa_fullgraph():
+    torch.manual_seed(902)
+    q, k, v = _au(2, 4, 32, 64, dtype=torch.float32), _au(2, 2, 32, 64, dtype=torch.float32), _au(2, 2, 32, 64, dtype=torch.float32)
+    dy = _au(2, 4, 32, 64, dtype=torch.bfloat16, requires_grad=False)
+    fn = lambda qi, ki, vi: F.scaled_dot_product_attention(qi, ki, vi, is_causal=True, enable_gqa=True)
+    out, *grads = _check(fn, (q, k, v), dy, ac_dtype=torch.bfloat16)
+    assert out.dtype == torch.bfloat16 and all(g.dtype == torch.float32 for g in grads)
+
+
+@pytest.mark.parametrize("kind", ["fp32_causal_gqa", "bool_masked", "additive_masked"])
+def test_math_and_masked_sdpa_fullgraph(kind):
+    torch.manual_seed(903)
+    if kind == "fp32_causal_gqa":
+        q, k, v = _au(2, 4, 16, 32, dtype=torch.float32), _au(2, 2, 16, 32, dtype=torch.float32), _au(2, 2, 16, 32, dtype=torch.float32)
+        dy = _au(2, 4, 16, 32, dtype=torch.float32, requires_grad=False)
+        fn = lambda qi, ki, vi: F.scaled_dot_product_attention(qi, ki, vi, is_causal=True, scale=0.15, enable_gqa=True)
+        _check(fn, (q, k, v), dy, tol=1e-5)
+        return
+    dtype, dim, tol = (torch.bfloat16, 64, 1e-2) if kind == "bool_masked" else (torch.float32, 32, 1e-5)
+    q, k, v = _au(2, 4, 12, dim, dtype=dtype), _au(2, 4, 12, dim, dtype=dtype), _au(2, 4, 12, dim, dtype=dtype)
+    dy = _au(2, 4, 12, dim, dtype=dtype, requires_grad=False)
+    mask = torch.ones(2, 1, 12, 12, dtype=torch.bool).tril() if kind == "bool_masked" else torch.randn(2, 1, 12, 12) * 0.1
+    mask[:, :, 3, :] = False if kind == "bool_masked" else float("-inf")
+    mask = mask.to("aurora").requires_grad_(kind == "additive_masked")
+    out, *_ = _check(lambda qi, ki, vi, mi: F.scaled_dot_product_attention(qi, ki, vi, attn_mask=mi), (q, k, v, mask), dy, tol=tol)
+    assert torch.equal(out[:, :, 3, :], torch.zeros_like(out[:, :, 3, :]))

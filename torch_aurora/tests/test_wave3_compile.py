@@ -46,34 +46,17 @@ def test_lora_native_boundary(overload):
     torch.testing.assert_close(_run(compiled, inputs, dy), _run(model, inputs, dy), rtol=0, atol=0)
 
 
-def test_unsupported_native_boundaries():
-    torch.manual_seed(35)
+@pytest.mark.skipif(not hasattr(au, "chunked_cross_entropy"), reason="requires libaurora_train")
+def test_chunked_loss_still_requires_a_graph_break():
     x = _input(4, 16)
-    w = _input(16)
-    with pytest.raises(torch._dynamo.exc.Unsupported, match="Native Aurora autograd kernel"):
-        torch.compile(lambda a, b: F.rms_norm(a, (16,), b, 1e-5) + 1.0, backend="aurora", fullgraph=True)(x, w)
-
-    logits = _input(4, 16)
+    lm_w = _input(16, 16)
     targets = torch.randint(0, 16, (4,)).to("aurora")
     with pytest.raises(torch._dynamo.exc.Unsupported, match="Native Aurora autograd kernel"):
-        torch.compile(lambda a, t: F.cross_entropy(a, t) * 2.0, backend="aurora", fullgraph=True)(logits, targets)
-
-    q = _input(1, 2, 8, 64, dtype=torch.bfloat16)
-    with pytest.raises(torch._dynamo.exc.Unsupported, match="Native Aurora autograd kernel"):
         torch.compile(
-            lambda a: F.scaled_dot_product_attention(a, a, a, is_causal=True) + a,
+            lambda h, wt, t: au.chunked_cross_entropy(h, wt, t) + 1.0,
             backend="aurora",
             fullgraph=True,
-        )(q)
-
-    if hasattr(au, "chunked_cross_entropy"):
-        lm_w = _input(16, 16)
-        with pytest.raises(torch._dynamo.exc.Unsupported, match="Native Aurora autograd kernel"):
-            torch.compile(
-                lambda h, wt, t: au.chunked_cross_entropy(h, wt, t) + 1.0,
-                backend="aurora",
-                fullgraph=True,
-            )(x, lm_w, targets)
+        )(x, lm_w, targets)
 
 
 def _swiglu(gate, up):
@@ -256,3 +239,39 @@ def test_swiglu_does_not_move_past_gate_mutation():
     compiled = torch.compile(model, backend="aurora", fullgraph=True,
                              options={"native_swiglu": True})
     torch.testing.assert_close(_run(compiled, inputs, dy), _run(model, inputs, dy))
+
+
+def test_training_autocast_transitions():
+    def model(x, t, q):
+        return F.cross_entropy(x, t), F.scaled_dot_product_attention(q, q, q)
+
+    x = _input(8, 16, dtype=torch.bfloat16)
+    t = torch.arange(8).to("aurora")
+    q = _input(1, 2, 8, 64)
+    compiled = torch.compile(model, backend="aurora", fullgraph=True)
+    for dtype in (None, torch.bfloat16, torch.float16, None):
+        with torch.autocast("aurora", dtype=dtype or torch.bfloat16, enabled=dtype is not None):
+            expected = model(x, t, q)
+            actual = compiled(x, t, q)
+        for got, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got.cpu(), ref.cpu())
+
+
+def test_weighted_ce_eager_boundary():
+    def model(x, t, w):
+        return F.cross_entropy(x + 1, t, weight=w) * 2
+
+    inputs = (_input(8, 16), torch.arange(8).to("aurora"), torch.ones(16, device="aurora"))
+    compiled = torch.compile(model, backend="aurora", fullgraph=False)
+    torch.testing.assert_close(_run(compiled, inputs, None), _run(model, inputs, None))
+
+
+def test_half_subnormal_rounding_between_fused_ops():
+    # The product is halfway between FP16 subnormals. A single FMA rounds differently.
+    x = torch.full((2048,), -503 * 2**-24, dtype=torch.float16).to("aurora")
+
+    def model(a):
+        return a + a * 0.5
+
+    compiled = torch.compile(model, backend="aurora", fullgraph=True)
+    torch.testing.assert_close(compiled(x).cpu(), model(x).cpu(), rtol=0, atol=0)

@@ -15,7 +15,7 @@ from functools import partial
 import torch
 from torch import fx
 
-from . import _C, _compiler_ops
+from . import _C, _compiler_ops, _compile_training
 
 _stats = {
     "fused_graphs": 0,
@@ -112,6 +112,7 @@ def _native_boundaries():
     # kernels dereference real device storage, so break *before* fake execution.
     # Compiler-native ops under torch.ops.aurora have Fake/Meta + AOTAutograd
     # registrations; redirect legacy torch_aurora::* calls to them when ready.
+    from torch._dynamo.variables.functions import UserFunctionVariable
     from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 
     _compiler_ops.register_compiler_ops()
@@ -132,18 +133,31 @@ def _native_boundaries():
 
         return redirect
 
+    def inline_aurora(fn):
+        # Dynamo's handler table is process-wide. Inline the lowering only
+        # for this backend and device. Other traces keep their usual rules.
+        def redirect(self, tx, *args, **kwargs):
+            if _has_aurora_arg(tx, args, kwargs):
+                return UserFunctionVariable(fn).call_function(tx, list(args), kwargs)
+            return None
+
+        return redirect
+
     handlers = TorchInGraphFunctionVariable._get_handlers()
     F = torch.nn.functional
-    for op in (
-        F.cross_entropy,
-        F.scaled_dot_product_attention,
-        F.rms_norm,
-        torch.rms_norm,
-        torch.ops.aten.rms_norm.default,
-        torch.ops.aten.cross_entropy_loss.default,
-        torch.ops.aten.scaled_dot_product_attention.default,
+    for op, fn in (
+        (F.cross_entropy, _compile_training.cross_entropy),
+        (F.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
+        (F.rms_norm, _compile_training.rms_norm),
+        (torch.rms_norm, _compile_training.rms_norm),
+        (torch.ops.aten.rms_norm, _compile_training.rms_norm),
+        (torch.ops.aten.cross_entropy_loss, _compile_training.cross_entropy_loss),
+        (torch.ops.aten.scaled_dot_product_attention, _compile_training.scaled_dot_product_attention),
     ):
-        handlers.setdefault(op, native)
+        handler = inline_aurora(fn)
+        handlers.setdefault(op, handler)
+        if isinstance(op, torch._ops.OpOverloadPacket):
+            handlers.setdefault(op.default, handler)
     for name in (
         "fused_rope",
         "fused_swiglu",
@@ -800,6 +814,10 @@ def _source(inputs, group, outputs, indices, lanes, scalar_count, powers):
     exponents = {n: f"e{i}" for i, n in enumerate(powers)}
     params += [f"float {name}" for name in exponents.values()]
     lines = [_prelude, f'extern "C" __global__ void fused({", ".join(params)}) {{', "I tid=threadIdx.x;"]
+    # A contracted multiply-add can erase the intermediate FP16 rounding,
+    # including ties between adjacent subnormals.
+    if any(_val(n).dtype == torch.float16 for n in group):
+        lines.insert(2, "#pragma clang fp contract(off)")
     reductions = [n for n in group if _op(n) in _reductions]
     ready = set()
     addresses = dict(zip(inputs, indices))

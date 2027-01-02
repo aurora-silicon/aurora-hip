@@ -38,8 +38,9 @@ backend, = root.glob("torch_aurora-*.whl")
 b_files, b_meta, b_wheel, b_ep, b_base, b_hf = inspect_wheel(backend, "torch_aurora")
 if backend.name.endswith("-py3-none-any.whl") or (b_wheel.get("Root-Is-Purelib") or "").strip().lower() != "false":
     raise SystemExit("Expected platform/ABI-tagged torch-aurora wheel")
-if not any(n.startswith("torch_aurora/_C") and n.endswith(".so") for n in b_files) or not {"torch_aurora/__init__.py", "torch_aurora/_compiler_ops.py"}.issubset(b_files):
-    raise SystemExit("Missing torch_aurora native extension or __init__.py")
+required = {"torch_aurora/__init__.py", "torch_aurora/_compiler_ops.py", "torch_aurora/_compile_training.py"}
+if not any(n.startswith("torch_aurora/_C") and n.endswith(".so") for n in b_files) or not required.issubset(b_files):
+    raise SystemExit("Missing torch_aurora native extension or backend modules")
 if any(f"torch_aurora/{m}.py" in b_files for m in ("hf_patch", "modernbert", "optim", "qlora")):
     raise SystemExit("Moved training modules must not ship in torch-aurora wheel")
 if b_ep.get("torch.backends", "aurora", fallback="").strip() != "torch_aurora:_autoload" or b_ep.has_section("torch_aurora.extensions.v1"):

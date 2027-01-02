@@ -816,9 +816,26 @@ between SiLU and multiplication. Static graphs can use `"cudagraphs": True`
 for HIP graph replay.
 
 `"native_lora": True` recognizes an isolated static bias-free linear plus a
-low-rank update (FP32 or BF16) outside capture. Leave `fullgraph=False` for
-explicit native LoRA, RMSNorm, cross-entropy and general SDPA calls. Those
-operations still require graph breaks.
+low-rank update (FP32 or BF16) outside capture.
+
+The Aurora backend also traces ordinary PyTorch training calls. With the
+training and attention libraries installed, a decoder block can use
+`fullgraph=True` across all of the following operations.
+
+- `F.rms_norm` over the last dimension with an optional frozen or trainable weight.
+- Four-dimensional `F.scaled_dot_product_attention` without dropout. Unmasked
+  FP16 and BF16 inputs with head sizes 64, 128 or 256 and a positive scale
+  use FlashAttention, including causal and grouped-query attention. The math
+  path handles explicit masks, including fully masked rows.
+- `F.cross_entropy` with nonempty 2D logits, one int64 class index per row
+  and no class weights. Ignore indices, label smoothing and all three
+  reductions are supported.
+
+Compile the forward through the loss and call backward on the returned loss.
+AOTAutograd compiles first-order gradients separately. Keep the optimizer
+outside this region. Leave `fullgraph=False` for explicit native LoRA,
+chunked or class-weighted cross-entropy, multi-axis RMSNorm and attention
+with dropout so these calls can run eagerly.
 
 ### Blockwise 8-Bit Optimizer (`aurora_training.AdamW8bit`)
 
