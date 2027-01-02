@@ -389,98 +389,14 @@ def _capturable(nodes):
     return True
 
 
+from . import _replay as _replay_impl
+
+_replay_impl.init_stats(_stats)
+
+
 def _replay(fn):
     """Warm two real calls, then capture once per boxed AOT forward/backward."""
-    warmups = 0
-    signature = static = outputs = graph = None
-    disabled = False
-
-    def run(*args):
-        nonlocal warmups, signature, static, outputs, graph, disabled
-        if disabled or not args:
-            return fn(*args)
-        key = (
-            torch.aurora.current_stream().stream_id,
-            tuple((x.shape, x.stride(), x.dtype, x.device) for x in args),
-        )
-        if signature is not None and signature != key:
-            return fn(*args)
-        if warmups < 2:
-            signature = key
-            fallbacks = _C.cpu_fallback_count()
-            result = fn(*args)
-            warmups += 1
-            if _C.cpu_fallback_count() != fallbacks:
-                disabled = True
-            # The AOT epilogue can save a weight transpose or a detach of
-            # another output. Remember those relationships across replays.
-            seen = {x.untyped_storage()._cdata: x for x in args}
-            for x in result:
-                if x is None:
-                    continue
-                if not isinstance(x, torch.Tensor) or x.device.type != "aurora":
-                    disabled = True
-                    break
-                base = seen.setdefault(x.untyped_storage()._cdata, x)
-                if x.dtype != base.dtype or x.is_conj() or x.is_neg():
-                    disabled = True
-                    break
-                if (
-                    base is not x
-                    and not any(base is a for a in args)
-                    and (x.shape, x.stride(), x.storage_offset())
-                    != (base.shape, base.stride(), base.storage_offset())
-                ):
-                    disabled = True
-                    break
-            return result
-
-        if graph is None:
-            static = tuple(x.detach().clone() for x in args)
-            if any(x.stride() != y.stride() for x, y in zip(static, args)):
-                disabled = True
-                static = None
-                return fn(*args)
-            candidate = torch.aurora.Graph()
-            try:
-                with torch.aurora.graph(candidate):
-                    result = fn(*static)
-            except RuntimeError:
-                disabled = True
-                static = None
-                return fn(*args)
-            graph = candidate
-            owners = {x.untyped_storage()._cdata: i for i, x in enumerate(static)}
-            outputs = []
-            for x in result:
-                if x is None:
-                    outputs.append((None, None))
-                    continue
-                owner = owners.setdefault(x.untyped_storage()._cdata, len(static) + len(outputs))
-                outputs.append((owner, x))
-            _stats["graph_captures"] += 1
-        else:
-            for dst, src in zip(static, args):
-                dst.copy_(src)
-        graph.replay()
-        _stats["graph_replays"] += 1
-        # The caller may keep several forwards live before invoking backward.
-        values = []
-        for owner, x in outputs:
-            if owner is None:
-                value = None
-            elif owner < len(args):
-                value = args[owner]
-                if x is not static[owner]:
-                    value = value.as_strided(x.shape, x.stride(), value.storage_offset() + x.storage_offset())
-            elif owner == len(args) + len(values):
-                value = x.clone()
-            else:
-                value = values[owner - len(args)].detach()
-            values.append(value)
-        return tuple(values)
-
-    return run
+    return _replay_impl.replay(fn, _stats)
 
 
 def _literal(value):
