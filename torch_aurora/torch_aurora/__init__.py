@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import importlib
 import os
 from pathlib import Path
 import sys
@@ -389,61 +390,53 @@ for _op_name in ("adamw_8bit_step", "qlora_quantize", "qlora_linear", "flash_att
     if hasattr(_C, _op_name):
         globals()[_op_name] = getattr(_C, _op_name)
 
-from . import profiler  # noqa: E402
+_LAZY_NATIVE_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "ane",
+        "fp8",
+        "gdn",
+        "profiler",
+    }
+)
 
-try:
-    from .fp8 import (
-        FP8Linear,
-        fp8_capabilities,
-        fp8_dequantize_e4m3,
-        fp8_linear,
-        fp8_linear_train,
-        fp8_quantize_e4m3,
-    )
-except ImportError:
-    pass
-
-try:
-    from .ane import (
-        AneFrozenLoraLinear,
-        AneGeGLU,
-        AneGeluMLP,
-        AneLinear,
-        AneMultiLinear,
-        AneSharedSurface,
-        AneSwiGLU,
-        ane_available,
-        ane_clear_calibration_cache,
-        ane_device_info,
-        interop_caps,
-    )
-except ImportError:
-    pass
-
-try:
-    from .gdn import (
-        affine_dequantize,
-        affine_quantize,
-        gdn_causal_conv1d,
-        gdn_gated_rmsnorm,
-        gdn_prefill,
-        gdn_step,
-        linear_affine,
-        linear_int8_act,
-        linear_nvfp4,
-        lora_add,
-        moe_affine_grouped_gemm,
-        moe_sorted_grouped_gemm,
-        nvfp4_dequantize,
-        nvfp4_quantize,
-        nvfp4_wht_dequantize,
-        nvfp4_wht_quantize,
-        quantize_int8_symmetric,
-        state_codec_decode,
-        state_codec_encode,
-    )
-except ImportError:
-    pass
+_LAZY_NATIVE_EXPORTS: dict[str, str] = {
+    "FP8Linear": "fp8",
+    "fp8_capabilities": "fp8",
+    "fp8_dequantize_e4m3": "fp8",
+    "fp8_linear": "fp8",
+    "fp8_linear_train": "fp8",
+    "fp8_quantize_e4m3": "fp8",
+    "AneFrozenLoraLinear": "ane",
+    "AneGeGLU": "ane",
+    "AneGeluMLP": "ane",
+    "AneLinear": "ane",
+    "AneMultiLinear": "ane",
+    "AneSharedSurface": "ane",
+    "AneSwiGLU": "ane",
+    "ane_available": "ane",
+    "ane_clear_calibration_cache": "ane",
+    "ane_device_info": "ane",
+    "interop_caps": "ane",
+    "affine_dequantize": "gdn",
+    "affine_quantize": "gdn",
+    "gdn_causal_conv1d": "gdn",
+    "gdn_gated_rmsnorm": "gdn",
+    "gdn_prefill": "gdn",
+    "gdn_step": "gdn",
+    "linear_affine": "gdn",
+    "linear_int8_act": "gdn",
+    "linear_nvfp4": "gdn",
+    "lora_add": "gdn",
+    "moe_affine_grouped_gemm": "gdn",
+    "moe_sorted_grouped_gemm": "gdn",
+    "nvfp4_dequantize": "gdn",
+    "nvfp4_quantize": "gdn",
+    "nvfp4_wht_dequantize": "gdn",
+    "nvfp4_wht_quantize": "gdn",
+    "quantize_int8_symmetric": "gdn",
+    "state_codec_decode": "gdn",
+    "state_codec_encode": "gdn",
+}
 
 try:
     from .compile import compile, compile_stats, register_compile_backend
@@ -525,35 +518,66 @@ def register_distributed_backend() -> None:
     _distributed_library = library
 
 
+from . import _extensions  # noqa: E402
+
+_extension_registry = _extensions.ExtensionRegistry(sys.modules[__name__])
+
+
 # The backend owns compatibility aliases. A policy package can provide old
-# import paths without changing the set of device operations or registering
-# another PyTorch backend.
-def register_training_api(package, *, modules, extensions, compiler_init):
-    """Publish legacy training names, keeping native submodules intact."""
-    if "register_compile_backend" in globals():
-        from .compile import aurora_backend
-
-        aurora_backend.training_init = compiler_init
-    for name in package.__all__:
-        globals()[name] = getattr(package, name)
-    for module in modules:
-        name = module.__name__.rsplit(".", 1)[1]
-        sys.modules[f"{__name__}.{name}"] = globals()[name] = module
-    for extension in extensions:
-        name = extension.__name__.rsplit(".", 1)[1]
-        native = sys.modules.get(f"{__name__}.{name}")
-        if native is None:
-            continue
-        for attr in extension.__all__:
-            setattr(native, attr, getattr(extension, attr))
-            if attr not in native.__all__:
-                native.__all__.append(attr)
+# import paths only within the backend's scoped allowlist, without changing
+# native device operations or registering another PyTorch backend.
+def register_training_api(
+    package: Any,
+    *,
+    modules: Any = (),
+    extensions: Any = (),
+    compiler_init: Any = None,
+    exports: Any = None,
+) -> None:
+    """Publish scoped legacy training names, keeping native submodules intact."""
+    _extension_registry.register_training_api(
+        package,
+        modules=modules,
+        extensions=extensions,
+        compiler_init=compiler_init,
+        exports=exports,
+    )
 
 
-def __getattr__(name):
-    if name in {"patch_hf", "unpatch_hf", "modernbert_attention", "AdamW8bit",
-                "QloraLinear", "quantize_model_qlora", "from_pretrained_qlora",
-                "convert_model_fp8", "patch_model_ane", "unpatch_model_ane"}:
+def extension_load_errors() -> tuple[_extensions.ExtensionLoadError, ...]:
+    """Return diagnostic records for optional extensions that failed to load."""
+    return _extension_registry.load_errors
+
+
+def loaded_extensions() -> tuple[str, ...]:
+    """Return entry-point names of optional extensions that loaded cleanly."""
+    return _extension_registry.loaded_extensions
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_NATIVE_SUBMODULES:
+        try:
+            mod = importlib.import_module(f"{__name__}.{name}")
+        except ImportError as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+        globals()[name] = mod
+        return mod
+
+    native_submod = _LAZY_NATIVE_EXPORTS.get(name)
+    if native_submod is not None:
+        try:
+            mod = importlib.import_module(f"{__name__}.{native_submod}")
+            value = getattr(mod, name)
+        except (ImportError, AttributeError) as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+        globals()[name] = value
+        return value
+
+    found, value = _extension_registry.resolve_attr(name)
+    if found:
+        return value
+
+    if name in _extensions.LEGACY_TRAINING_EXPORTS:
         raise AttributeError(
             f"{__name__}.{name} requires aurora-training. Install both matching "
             "wheels or torch-aurora[hf], then restart Python."
@@ -561,14 +585,17 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _load_extensions():
-    from importlib.metadata import entry_points
+def __dir__() -> list[str]:
+    return sorted(
+        set(globals())
+        | _LAZY_NATIVE_SUBMODULES
+        | set(_LAZY_NATIVE_EXPORTS)
+        | _extension_registry.export_names
+    )
 
-    # Module-only entries register on import. If the extension imported us
-    # first it will finish registration itself after torch is ready.
-    for entry in entry_points(group="torch_aurora.extensions.v1"):
-        if entry.module not in sys.modules:
-            entry.load()
+
+def _load_extensions() -> tuple[str, ...]:
+    return _extension_registry.load_extensions()
 
 
 _load_extensions()
