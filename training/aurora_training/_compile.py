@@ -6,48 +6,33 @@ import sys
 import torch
 
 
-def _generated_positions(mask) -> bool:
-    """Keep the HF segment calculation in graph for static arange positions.
-
-    This only decides whether to force a graph break. Transformers still
-    constructs the full mask, and SDPA must independently prove causality.
-    """
-    node = getattr(getattr(mask, "proxy", None), "node", None)
-    for op in ("cumsum", operator.ne, torch.diff, "expand", "unsqueeze", operator.add):
-        if not isinstance(node, torch.fx.Node) or not node.args:
+def _generated_positions(positions) -> bool:
+    """Prove that every row is an unmodified, contiguous range from zero."""
+    node = getattr(getattr(positions, "proxy", None), "node", None)
+    expected_users = ()
+    for op in ("expand", "unsqueeze", operator.add):
+        if not isinstance(node, torch.fx.Node) or not node.args or node.kwargs:
             return False
-        if op == "expand" and node.target == "unsqueeze":
-            continue  # One sequence already has the required batch dimension.
+        # At entry to the packing check, even a view of these positions
+        # might already have been used to write a different sequence.
         if node.target != op:
+            if op == "expand" and node.target == "unsqueeze":
+                continue
             return False
-        # An intervening view can write through to the positions, even
-        # when the original producer chain is unchanged. Only the diff
-        # reads its input twice, once through the prepended first column.
-        source = node.args[0]
-        if not isinstance(source, torch.fx.Node):
+        if node.op != ("call_method" if isinstance(op, str) else "call_function"):
             return False
-        if op is torch.diff:
-            prev = node.kwargs.get("prepend")
-            if not isinstance(prev, torch.fx.Node) or prev.target != operator.sub or len(prev.args) != 2:
+        if tuple(node.users) != expected_users:
+            return False
+        if op == "expand":
+            if (len(node.args) != 3 or type(node.args[1]) is not int or node.args[1] < 1
+                    or type(node.args[2]) is not int or node.args[2] != -1):
                 return False
-            first = prev.args[0]
-            if (not isinstance(first, torch.fx.Node) or first.target != operator.getitem
-                    or first.args != (source, (slice(None), slice(1)))
-                    or set(source.users) != {first, node} or set(first.users) != {prev}):
-                return False
-        elif len(source.users) != 1:
+        elif len(node.args) != 2 or type(node.args[1]) is not int or node.args[1] != 0:
             return False
-        if op == "unsqueeze" and node.args[1:] != (0,):
-            return False
-        if op == "expand" and (len(node.args) != 3 or type(node.args[1]) is not int
-                               or type(node.args[2]) is not int or node.args[2] != -1):
-            return False
-        if op is operator.add and (len(node.args) != 2 or type(node.args[1]) is not int or node.args[1] != 0):
-            return False
-        node = source
+        expected_users, node = (node,), node.args[0]
     return (isinstance(node, torch.fx.Node) and node.target is torch.arange
             and len(node.args) == 1 and type(node.args[0]) is int and node.args[0] > 1
-            and node.kwargs.keys() <= {"device", "dtype"}
+            and tuple(node.users) == expected_users and node.kwargs.keys() <= {"device", "dtype"}
             and node.kwargs.get("device") == torch.device("aurora", 0)
             and node.kwargs.get("dtype", torch.long) is torch.long)
 
@@ -67,8 +52,23 @@ def install(is_aurora_trace):
         class PackingCheck(UserFunctionVariable):
             def call_function(self, tx, args, kwargs):
                 if (tx.f_code is packed.__code__ and not tx.one_graph and args
-                        and is_aurora_trace(tx, args[0]) and not _generated_positions(args[0])):
+                        and is_aurora_trace(tx, args[0])):
                     return ConstantVariable.create(False)
                 return super().call_function(tx, args, kwargs)
 
-        trace_rules.get_torch_obj_rule_map().setdefault(tracing, PackingCheck)
+        rules = trace_rules.get_torch_obj_rule_map()
+        rules.setdefault(tracing, PackingCheck)
+        preprocess = getattr(masking, "_preprocess_mask_arguments", None)
+        if not hasattr(preprocess, "__code__"):
+            return
+
+        class GeneratedPositions(UserFunctionVariable):
+            def call_function(self, tx, args, kwargs):
+                # Match the eager packing result before HF decides whether
+                # a window, a chunk or an overlay requires a mask at all.
+                if (tx.f_code is preprocess.__code__ and not tx.one_graph and len(args) == 1
+                        and not kwargs and is_aurora_trace(tx, args[0]) and _generated_positions(args[0])):
+                    return ConstantVariable.create(None)
+                return super().call_function(tx, args, kwargs)
+
+        rules.setdefault(packed, GeneratedPositions)

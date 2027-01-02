@@ -229,17 +229,28 @@ def test_ordinary_compile_shifted_chunk_positions():
     assert torch.equal(actual.cpu(), expected)
 
 
-@pytest.mark.parametrize("kind", ["positional", "autocast", "long", "offset"])
+@pytest.mark.parametrize("kind", [
+    "positional", "autocast", "long", "offset", "expanded", "window", "restricted", "chunk", "break",
+])
 def test_generated_mask_lowering(kind, monkeypatch):
     """Observe the forward operator. Offset positions have identical causal numerics."""
     hf = pytest.importorskip("transformers", minversion="5.27.1")
     pytest.importorskip("aurora_training")
-    from transformers.masking_utils import create_causal_mask
     from importlib import import_module
+    from transformers.masking_utils import (
+        create_causal_mask, create_chunked_causal_mask, create_sliding_window_causal_mask,
+    )
 
     compiler = import_module("torch_aurora.compile")
 
     cfg = hf.LlamaConfig(attn_implementation="sdpa")
+    build = create_causal_mask
+    if kind in ("window", "restricted"):
+        cfg = hf.MistralConfig(sliding_window=8 if kind == "restricted" else 4096, attn_implementation="sdpa")
+        build = create_sliding_window_causal_mask
+    if kind == "chunk":
+        cfg.attention_chunk_size = 64
+        build = create_chunked_causal_mask
     targets = set()
     lower = compiler._lower
 
@@ -255,8 +266,11 @@ def test_generated_mask_lowering(kind, monkeypatch):
         else:
             ids = torch.arange(q.shape[2], device=q.device)
         pos = (ids + (3 if kind == "offset" else 0)).unsqueeze(0)
-        mask = create_causal_mask(config=cfg, inputs_embeds=q[:, 0], attention_mask=None,
-                                  cache=None, position_ids=pos)
+        if kind == "expanded":
+            pos = pos.expand(q.shape[0], -1)
+        mask = build(config=cfg, inputs_embeds=q[:, 0], attention_mask=None, cache=None, position_ids=pos)
+        if kind == "break":
+            torch._dynamo.graph_break()
         if kind == "positional":
             return F.scaled_dot_product_attention(q, k, v, mask, is_causal=mask is None)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
@@ -267,9 +281,10 @@ def test_generated_mask_lowering(kind, monkeypatch):
     dtype = torch.float32 if kind == "autocast" else torch.bfloat16
     xs = tuple(_au(2, 2, 32, 64, dtype=dtype, requires_grad=False) for _ in range(3))
     with torch.autocast("aurora", dtype=torch.bfloat16, enabled=kind == "autocast"):
-        expected = F.scaled_dot_product_attention(*xs, is_causal=True)
+        expected = attend(*xs) if kind == "restricted" else F.scaled_dot_product_attention(*xs, is_causal=True)
         actual = run(*xs)
     assert targets
-    assert (torch.ops.aurora._sdpa_forward.default in targets) == (kind != "offset")
-    tol = 1e-2 if kind == "offset" else 0
+    masked = kind in ("offset", "restricted")
+    assert (torch.ops.aurora._sdpa_forward.default in targets) == (not masked)
+    tol = 1e-2 if masked else 0
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=tol, rtol=tol)
