@@ -2576,6 +2576,15 @@ static void cross_entropy(const Handle &, Stack *stack) {
     }
     s = {at::nll_loss_nd(at::log_softmax(logits, 1), target, weight, reduction, ignore_index)};
 }
+static void check_can_bump_version(const Tensor &t) {
+    TORCH_CHECK(t.unsafeGetTensorImpl()->version_counter().enabled() ||
+                    c10::InferenceMode::is_enabled(),
+                "Inplace update to inference tensor outside InferenceMode is not allowed."
+                "You can make a clone to get a normal tensor before doing inplace update.");
+}
+static void bump_version(const Tensor &t) {
+    t.unsafeGetTensorImpl()->bump_version();
+}
 static void fused_adamw(const Handle &, Stack *stack) {
     auto &s = *stack;
     auto params = s[0].toTensorVector();
@@ -2627,14 +2636,22 @@ static void fused_adamw(const Handle &, Stack *stack) {
                     "Invalid AMP state");
         float host_lr = get_host_lr();
         for (size_t i = 0; i < params.size(); ++i) {
+            auto step = state_steps[i];
+            TORCH_CHECK(type(step) == F32 && step.numel() == 1 && type(params[i]) <= BF16 &&
+                            type(grads[i]) <= BF16 && type(exp_avgs[i]) <= BF16 &&
+                            type(exp_avgs[i]) == type(exp_avg_sqs[i]) &&
+                            params[i].sizes() == grads[i].sizes() &&
+                            params[i].sizes() == exp_avgs[i].sizes() &&
+                            params[i].sizes() == exp_avg_sqs[i].sizes(),
+                        "Invalid scaled AdamW operands");
+            if (!params[i].numel())
+                continue;
+            check_can_bump_version(params[i]);
+            check_can_bump_version(grads[i]);
+            check_can_bump_version(exp_avgs[i]);
+            check_can_bump_version(exp_avg_sqs[i]);
             auto p = params[i].contiguous(), g = grads[i].contiguous();
             auto m = exp_avgs[i].contiguous(), v = exp_avg_sqs[i].contiguous();
-            auto step = state_steps[i];
-            TORCH_CHECK(type(step) == F32 && step.numel() == 1 && type(p) <= BF16 &&
-                            type(g) <= BF16 && type(m) <= BF16 && type(m) == type(v) &&
-                            p.sizes() == g.sizes() && p.sizes() == m.sizes() &&
-                            p.sizes() == v.sizes(),
-                        "Invalid scaled AdamW operands");
             Adam args{p.numel(),  type(p),      type(g),      type(m),
                       host_lr,    float(beta1), float(beta2), float(weight_decay),
                       float(eps), gscale};
@@ -2645,6 +2662,12 @@ static void fused_adamw(const Handle &, Stack *stack) {
             copy_to(g, grads[i]);
             copy_to(m, exp_avgs[i]);
             copy_to(v, exp_avg_sqs[i]);
+            // Bump versions without reading found_inf on the host so GradScaler
+            // and graph capture stay asynchronous; scaled_adam writes p, g, m, v.
+            bump_version(params[i]);
+            bump_version(grads[i]);
+            bump_version(exp_avgs[i]);
+            bump_version(exp_avg_sqs[i]);
         }
         s.clear();
         return;
@@ -2656,6 +2679,7 @@ static void fused_adamw(const Handle &, Stack *stack) {
         return st == at::kFloat ? 0 : st == at::kHalf ? 1 : st == at::kBFloat16 ? 2 : -1;
     };
     AuroraAdamWTensorDesc buckets[9][AURORA_ADAMW_BATCH_MAX];
+    size_t bucket_indices[9][AURORA_ADAMW_BATCH_MAX];
     int counts[9] = {};
     // Default torch.optim.AdamW keeps its step counters on the host. Batch
     // equal steps without moving state or assuming every parameter had a grad.
@@ -2666,6 +2690,12 @@ static void fused_adamw(const Handle &, Stack *stack) {
         check(auroraAdamWMultiTensorStep(buckets[b], counts[b], kDtypes[b / 3], kDtypes[b % 3], lr,
                                          lr_dev_ptr, float(beta1), float(beta2), float(eps),
                                          float(weight_decay), host_steps[b], gscale, stream()));
+        for (int j = 0; j < counts[b]; ++j) {
+            size_t idx = bucket_indices[b][j];
+            bump_version(params[idx]);
+            bump_version(exp_avgs[idx]);
+            bump_version(exp_avg_sqs[idx]);
+        }
         counts[b] = 0;
     };
     for (size_t i = 0; i < params.size(); ++i) {
@@ -2687,6 +2717,9 @@ static void fused_adamw(const Handle &, Stack *stack) {
                     step_t.numel() == 1;
         if (dense && step_t.is_cpu() && !lr_is_tensor && pi == BF16 && gi == BF16 &&
             m.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16) {
+            check_can_bump_version(p);
+            check_can_bump_version(m);
+            check_can_bump_version(v);
             const double step = step_t.item<float>();
             const double rate = s[6].toDouble();
             EagerAdamBF16 args{p.numel(), float(1 - rate * weight_decay), gscale,
@@ -2695,7 +2728,13 @@ static void fused_adamw(const Handle &, Stack *stack) {
                                float(-rate / (1 - std::pow(beta1, step)))};
             eager_adam_bf16(stream(), args, p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr());
             check(hipGetLastError());
+            bump_version(p);
+            bump_version(m);
+            bump_version(v);
         } else if (dense && m.scalar_type() == at::kFloat && v.scalar_type() == at::kFloat) {
+            check_can_bump_version(p);
+            check_can_bump_version(m);
+            check_can_bump_version(v);
             int b = pi * 3 + gi;
             const float *device_step = nullptr;
             if (step_t.is_cpu()) {
@@ -2707,25 +2746,53 @@ static void fused_adamw(const Handle &, Stack *stack) {
             } else {
                 device_step = step_t.data_ptr<float>();
             }
+            bucket_indices[b][counts[b]] = i;
             buckets[b][counts[b]++] = {p.data_ptr(), g.data_ptr(), m.data_ptr<float>(),
                                        v.data_ptr<float>(), nullptr, device_step,
                                        p.numel()};
             if (counts[b] == AURORA_ADAMW_BATCH_MAX)
                 flush(b);
         } else {
+            check_can_bump_version(p);
+            check_can_bump_version(m);
+            check_can_bump_version(v);
             float host_lr = get_host_lr();
             float step = step_t.item<float>();
             double bc1 = 1.0 - std::pow(beta1, double(step));
             double bc2 = 1.0 - std::pow(beta2, double(step));
+            struct BumpOnExit {
+                const Tensor &p, &m, &v;
+                bool p_written = false, m_written = false, v_written = false;
+                explicit BumpOnExit(const Tensor &p_, const Tensor &m_, const Tensor &v_)
+                    : p(p_), m(m_), v(v_) {}
+                ~BumpOnExit() {
+                    if (p_written)
+                        bump_version(p);
+                    if (m_written)
+                        bump_version(m);
+                    if (v_written)
+                        bump_version(v);
+                }
+            } bump(p, m, v);
+            // Suppress ADInplaceOrView on internal ATen ops so this fallback
+            // bumps each mutated tensor once (matching the fused kernels and
+            // avoiding double-counting under InferenceMode or direct dispatch).
+            at::AutoDispatchBelowADInplaceOrView guard;
             auto gf = g.to(at::kFloat);
             if (gscale != 1.0f)
                 gf = gf * gscale;
-            if (weight_decay != 0.0)
+            if (weight_decay != 0.0) {
                 p.mul_(1.0 - double(host_lr) * weight_decay);
+                bump.p_written = true;
+            }
             m.lerp_(gf.to(m.scalar_type()), 1.0 - beta1);
-            v.mul_(beta2).addcmul_(gf.to(v.scalar_type()), gf.to(v.scalar_type()), 1.0 - beta2);
+            bump.m_written = true;
+            v.mul_(beta2);
+            bump.v_written = true;
+            v.addcmul_(gf.to(v.scalar_type()), gf.to(v.scalar_type()), 1.0 - beta2);
             auto denom = (v.to(at::kFloat).sqrt() / std::sqrt(bc2)).add_(eps);
             p.addcdiv_(m.to(p.scalar_type()), denom.to(p.scalar_type()), -double(host_lr) / bc1);
+            bump.p_written = true;
         }
     }
     for (int b = 0; b < 9; ++b)
@@ -3470,8 +3537,6 @@ TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m) {
     BOX("rms_norm", norm);
 #ifdef AURORA_HAS_TRAIN_LIB
     BOX("cross_entropy_loss", cross_entropy);
-    BOX("_fused_adamw_", fused_adamw);
-    BOX("_fused_adamw_.tensor_lr", fused_adamw);
 #endif
     m.impl("scaled_dot_product_attention", attention);
 }

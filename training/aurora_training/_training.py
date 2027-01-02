@@ -326,11 +326,7 @@ def install_adamw():
         if not _default_adamw(args, kwargs):
             return original(*args, **kwargs)
         kwargs["fused"] = True
-        result = original(*args, **kwargs)
-        # The fused ATen operator writes through raw pointers. Saved tensors
-        # must still detect an optimizer step between forward and backward.
-        torch.autograd.graph.increment_version(args[0] + args[2] + args[3])
-        return result
+        return original(*args, **kwargs)
 
     adam._aurora_training = True
     module.adam = adam
