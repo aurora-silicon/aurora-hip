@@ -284,14 +284,17 @@ def test_fused_index_width():
     row = torch.empty(768, device="meta")
     assert "unsigned(i)" in _index(row, (1024, 768), [], True)
     assert "unsigned(i)" not in _index(row, (2**23, 768), [], True)
-    assert "unsigned(i)" not in _index(row, (1024, 768), [], False)
+    assert "unsigned(W)" in _index(row, (1024, 768), [], False)
+    edge = torch.empty(65536, device="meta")
+    assert "unsigned" not in _index(edge, (65536, 65536), [], False)
     # No physical allocation is needed to test the large stride case.
     view = torch.empty_strided((6, 768), (2**30, 1), device="meta")
     offset = _index(view, (6, 768), [], True)
     assert "I((unsigned(i)/768))*1073741824" in offset
 
 
-def test_fused_index_coordinates(monkeypatch):
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fused_index_coordinates(monkeypatch, dynamic):
     """Exercise non-power-of-two broadcasts and transposes in a real launch."""
     from importlib import import_module
 
@@ -309,13 +312,16 @@ def test_fused_index_coordinates(monkeypatch):
     def mix(x, y, row):
         return (x + y) * row
 
-    compiled = torch.compile(mix, backend="aurora", fullgraph=True, dynamic=False)
+    compiled = torch.compile(mix, backend="aurora", fullgraph=True, dynamic=dynamic)
     before = au.cpu_fallback_count()
-    for _ in range(2):
-        x = _input(2, 13, 21, 64).transpose(1, 2)
-        y = _input(2, 21, 13, 64)
-        row = _input(64)
+    shapes = [(2, 64), (3, 96), (2, 64)] if dynamic else [(2, 64)] * 2
+    for batch, width in shapes:
+        x = _input(batch, 13, 21, width).transpose(1, 2)
+        y = _input(batch, 21, 13, width)
+        row = _input(width)
         actual = compiled(x, y, row)
         torch.testing.assert_close(actual.cpu(), mix(x, y, row).cpu(), atol=0, rtol=0)
     assert any("unsigned(i)" in code for code in kernels)
+    if dynamic:
+        assert any("unsigned(W)" in code and "unsigned(s" in code for code in kernels)
     assert au.cpu_fallback_count() == before

@@ -674,13 +674,13 @@ def _index(t, shape, scalars, fixed):
     if t.numel() == 1:
         return "0"
     strides = [0] * (len(shape) - t.ndim) + [s if d != 1 else 0 for d, s in zip(t.shape, t.stride())]
-    # Fixed non-power-of-two dimensions otherwise require expensive 64-bit
-    # division on the GPU. Only narrow the in-bounds logical index, never
-    # the loop counter or the storage offset (strides may be much larger).
-    # The expression is part of the variant key if the batch crosses 2**32.
-    narrow = fixed and math.prod(shape) < 2**32
+    # At launch all extents are concrete. For a nonempty grid every
+    # coordinate divisor (one extent or a suffix product) is at most the
+    # element count. Strides need not be, so widen before multiplying.
+    # The emitted expression keys the variant if a batch crosses 2**32.
+    narrow = math.prod(shape) < 2**32
     index = "unsigned(i)" if narrow else "i"
-    width = shape[-1] if fixed else "W"
+    width = shape[-1] if fixed else ("unsigned(W)" if narrow else "W")
     if strides[-1] == 1 and not any(strides[:-1]):
         return f"({index}%{width})"
     if not strides[-1] and tuple(t.shape[:-1]) == shape[:-1]:
@@ -699,12 +699,16 @@ def _index(t, shape, scalars, fixed):
         scalars.append(value)
         return f"s{len(scalars)}"
 
+    def divisor(value):
+        arg = parameter(value)
+        return f"unsigned({arg})" if narrow and not fixed else arg
+
     step = 1
     for axis in reversed(range(len(shape))):
         if strides[axis]:
-            coord = index if axis == len(shape) - 1 else f"({index}/{parameter(step)})"
+            coord = index if axis == len(shape) - 1 else f"({index}/{divisor(step)})"
             if axis:
-                coord = f"({coord}%{parameter(shape[axis])})"
+                coord = f"({coord}%{divisor(shape[axis])})"
             if narrow:
                 coord = f"I({coord})"
             terms.append(f"{coord}*{parameter(strides[axis])}")
